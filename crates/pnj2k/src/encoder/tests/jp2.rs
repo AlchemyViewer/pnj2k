@@ -457,6 +457,67 @@ fn an_alpha_dropped_takes_the_channels_a_mapping_makes_of_it() {
     }
 }
 
+/// The fill under transparent pixels takes the alpha for opacity where it
+/// is one. An alpha the component mapping looks up in the palette holds
+/// indices: a pixel of index 0 is no more transparent than one of any
+/// other, so nothing is filled, and every pixel decodes to its palette
+/// colours. An alpha the mapping takes as it is still says where the fill
+/// goes.
+#[test]
+fn a_fill_takes_no_alpha_a_palette_looks_up() {
+    let (w, h) = (16u32, 16u32);
+    let px: Vec<u8> = (0..w * h)
+        .flat_map(|i| [(i % 4) as u8, if i % 3 == 0 { 0 } else { 255 }])
+        .collect();
+    let image = ImageRef::new(&px, w, h, (w * 2) as usize, 2);
+    let values: Vec<i64> = (0..256).flat_map(|e| [e, 255 - e, e / 2]).collect();
+    let palette = Palette::new(&[(8, false); 3], values);
+    let (pal, direct) = (ComponentMapping::palette, ComponentMapping::direct);
+    let encode = |fill: bool, mapping: &[ComponentMapping], defs: &[ChannelDefinition]| {
+        let jp2 = Jp2::new().palette(palette.clone(), mapping).channels(defs);
+        let params = EncodeParams::builder()
+            .reversible(true)
+            .fill_transparent(fill)
+            .jp2(jp2)
+            .build()
+            .unwrap();
+        Encoder::new(params).encode(&image).unwrap()
+    };
+    let decode = |bytes: &[u8]| {
+        let cs = Codestream::parse(bytes, Mode::Strict).unwrap();
+        assert!(cs.warnings().is_empty(), "{:?}", cs.warnings());
+        Decoder::new().decode(&cs, bytes, &request()).unwrap()
+    };
+    // The second component as indices of the palette's third column.
+    let mapping = [pal(0, 0), pal(0, 1), pal(1, 2)];
+    let bytes = encode(true, &mapping, &[]);
+    let img = decode(&bytes);
+    assert_eq!(img.format().channels(), 3);
+    for (i, p) in img.as_u8().unwrap().chunks(3).enumerate() {
+        let e = (i % 4) as u8;
+        let third = if i % 3 == 0 { 0 } else { 127 };
+        assert_eq!(p, [e, 255 - e, third], "pixel {i}");
+    }
+    assert!(
+        bytes == encode(false, &mapping, &[]),
+        "the file a fill makes"
+    );
+    // The second component as the opacity of the palette's colours: the
+    // colour under its 0s is filled, and the rest decodes as it was.
+    let mapping = [pal(0, 0), pal(0, 1), pal(0, 2), direct(1)];
+    let defs = [ChannelDefinition::new(3, ChannelDefinition::OPACITY, 0)];
+    let bytes = encode(true, &mapping, &defs);
+    assert!(bytes != encode(false, &mapping, &defs), "nothing filled");
+    let img = decode(&bytes);
+    assert_eq!(img.format().channels(), 4);
+    for (i, p) in img.as_u8().unwrap().chunks(4).enumerate() {
+        let e = (i % 4) as u8;
+        if i % 3 != 0 {
+            assert_eq!(p, [e, 255 - e, e / 2, 255], "pixel {i}");
+        }
+    }
+}
+
 /// An image of channels past its colours holds a channel definition box
 /// listing every channel (T.800 I.5.3.6), with or without a definition
 /// given: the colours in order, then channels of unspecified type and no

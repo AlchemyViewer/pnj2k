@@ -943,7 +943,7 @@ to an eighth of the raw image (and one more with no limit when lossless).
 | Stage | Module | Does |
 |---|---|---|
 | Plan | `plan.rs` | the codestream in the decoder's own types (SIZ, each component's coding style and quantisation, the progression and its changes), checked against Part 1's limits and a declared profile's |
-| Prepare | `prepare.rs`, `source.rs`, `samples.rs` | packs interleaved rows top to bottom, drops an alpha that is opaque everywhere, fills under transparent pixels where asked, resizes; takes planar components of any depth |
+| Prepare | `prepare.rs`, `source.rs`, `samples.rs` | packs interleaved rows top to bottom, drops an alpha that is opaque everywhere, fills under transparent pixels where asked (neither for an alpha a JP2 palette looks up), resizes; takes planar components of any depth |
 | Colour and wavelet | `mod.rs`, `forward.rs`, `kernels.rs`, `vector.rs` | level shifts, the forward colour transform and the forward wavelet (F.4) over each tile-component from wherever it starts on the grid, in `f32` for the 9/7 of up to 16 bits and `f64` past them, and integers for the 5/3 |
 | Regions of interest | `roi.rs` | which coefficients a region's samples need, traced back through each level, and the shift that puts them above the rest (Annex H) |
 | Tier-1 | `block.rs`, `mq.rs` | quantises each code-block and codes its passes in every style, with each pass's length and distortion, on 32- or 64-bit magnitudes |

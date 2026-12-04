@@ -99,7 +99,10 @@ impl Jp2 {
     /// it, and their definitions ([`Jp2::channels`]), each later channel
     /// taking the number of the one before it. An alpha the mapping looks
     /// up in the palette is a column of indices, which a file without it
-    /// cannot give: it is kept, as an alpha that is not opaque is.
+    /// cannot give: it is kept, as an alpha that is not opaque is. Its
+    /// indices say nothing of opacity, so
+    /// [`fill_transparent`](super::EncodeParamsBuilder::fill_transparent)
+    /// fills nothing under it.
     #[must_use]
     pub fn palette(mut self, palette: Palette, mapping: &[ComponentMapping]) -> Self {
         self.palette = Some((palette, mapping.to_vec()));

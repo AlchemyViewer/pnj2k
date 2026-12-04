@@ -493,7 +493,8 @@ as written.
   layer's target;
   data maps coded without the colour transform; lossless normal maps with
   the colour transform an estimate says codes smaller; an opt-in fill
-  under transparent pixels.
+  under transparent pixels, which takes no alpha a JP2 palette looks up
+  for opacity, its samples being indices.
 - `EncodeParams::second_life`: Second Life's upload profile as a preset,
   with its layer schedule (`EncodeParamsBuilder::rate`), each layer
   filled to its size, T.800's contrast sensitivity weights

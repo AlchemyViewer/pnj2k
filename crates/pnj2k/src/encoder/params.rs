@@ -1186,6 +1186,10 @@ impl EncodeParamsBuilder {
     ///
     /// Off by default because these pixels may be visible if the texture is
     /// used as opaque or masked content. Applies only to interleaved 8-bit images.
+    ///
+    /// The alpha is the second of two channels or the fourth of four. One
+    /// that a JP2 file's palette looks up ([`Jp2::palette`]) holds indices,
+    /// not opacity, and nothing is filled.
     #[must_use]
     pub fn fill_transparent(mut self, fill: bool) -> Self {
         self.params.fill_transparent = fill;
