@@ -2094,6 +2094,78 @@ fn codestreams_extend_over_appended_bytes() {
     }
 }
 
+/// A main header alone, which `pnj2k_codestream_parse` refuses as
+/// truncated, parses alone as a codestream of no tile-part: its image info
+/// and decode are those of the sample's image, mid-grey, with the
+/// truncation warned of, and extended over the whole data it is the
+/// codestream a parse gives. Strict mode refuses it, and data that ends
+/// before QCD is whole is truncated.
+#[test]
+fn a_main_header_parses_alone() {
+    let data = sample(3);
+    let sot = data.windows(2).position(|w| w == [0xFF, 0x90]).unwrap();
+    let header = &data[..sot];
+    let dec = Dec::new();
+    let mut out = null_mut();
+    let p = params();
+    // SAFETY: valid decoder, data, params, out pointers and image.
+    unsafe {
+        let s = pnj2k_codestream_parse(dec.0, header.as_ptr(), sot, null(), &raw mut out);
+        assert_eq!((s, out), (PNJ2K_TRUNCATED, null_mut()));
+        let s =
+            pnj2k_codestream_parse_main_header(dec.0, header.as_ptr(), sot, null(), &raw mut out);
+        assert_eq!(s, PNJ2K_OK, "{}", dec.error());
+        let cs = Cs(out);
+        assert_eq!(pnj2k_decoder_warning_count(dec.0), 1);
+        let mut w = warning();
+        assert_eq!(pnj2k_decoder_warning(dec.0, 0, &raw mut w), PNJ2K_OK);
+        let truncated = pnj2k_warning_kind::PNJ2K_WARNING_TRUNCATED as u32;
+        assert_eq!(w.kind, truncated);
+        assert_eq!(pnj2k_codestream_comment_count(cs.0), 1);
+
+        let mut img = owned_image();
+        let s = pnj2k_codestream_image_info(dec.0, cs.0, &raw const p, &raw mut img);
+        assert_eq!(s, PNJ2K_OK, "{}", dec.error());
+        assert_eq!((img.width, img.height, img.size), (8, 8, 8 * 8 * 3));
+        let mut buf = [0u8; 8 * 8 * 3];
+        img.pixels = buf.as_mut_ptr();
+        let s = pnj2k_codestream_decode(
+            dec.0,
+            cs.0,
+            header.as_ptr(),
+            sot,
+            &raw const p,
+            &raw mut img,
+        );
+        assert_eq!(s, PNJ2K_OK, "{}", dec.error());
+        assert!(buf.iter().all(|&v| v == 128));
+        assert_eq!(pnj2k_decoder_warning(dec.0, 0, &raw mut w), PNJ2K_OK);
+        assert_eq!(w.kind, truncated);
+
+        let s = pnj2k_codestream_extend(dec.0, cs.0, data.as_ptr(), data.len());
+        assert_eq!(s, PNJ2K_OK, "{}", dec.error());
+        assert_eq!(pnj2k_decoder_warning_count(dec.0), 0);
+        let mut r = reach();
+        let s = pnj2k_codestream_reach(dec.0, cs.0, data.as_ptr(), data.len(), &raw mut r);
+        assert_eq!(s, PNJ2K_OK);
+        assert!(r.complete);
+
+        let mut pp = parse_params();
+        pp.mode = pnj2k_mode::PNJ2K_MODE_STRICT as u32;
+        let s = pnj2k_codestream_parse_main_header(
+            dec.0,
+            header.as_ptr(),
+            sot,
+            &raw const pp,
+            &raw mut out,
+        );
+        assert_eq!((s, out), (PNJ2K_STRICT, null_mut()));
+        // The data ends inside COD, at bytes 51 to 64.
+        let s = pnj2k_codestream_parse_main_header(dec.0, data.as_ptr(), 60, null(), &raw mut out);
+        assert_eq!((s, out), (PNJ2K_TRUNCATED, null_mut()));
+    }
+}
+
 #[test]
 fn image_info_gives_the_buffer_a_decode_needs() {
     let data = sample(3);

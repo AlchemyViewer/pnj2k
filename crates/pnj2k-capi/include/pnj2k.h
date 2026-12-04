@@ -2704,13 +2704,47 @@ pnj2k_status pnj2k_codestream_parse(struct pnj2k_decoder *dec,
                                     struct pnj2k_codestream **out);
 
 /**
+ * Parses the main header `data` begins with alone, as a codestream of no
+ * tile-part, which decodes to mid-grey.
+ *
+ * Its decodes give every tile missing, each sample at the middle of its
+ * component's range, with the warning `PNJ2K_WARNING_TRUNCATED`. It is for the first bytes of a stream, which `pnj2k_codestream_parse`
+ * refuses with `PNJ2K_TRUNCATED` until they hold the SOT marker that ends
+ * the main header, since a longer prefix may hold more of its marker
+ * segments: a viewer decodes it where it would decode the texture, at the
+ * image's size and in its pixel format. The main header's marker segments
+ * `data` holds whole are read, up to its first SOT or EOC marker; a
+ * segment the data ends inside is not, nor anything from the first SOT
+ * marker on. So its levels, registration and comments may not be those of
+ * the whole codestream. `pnj2k_codestream_extend` with more of the data
+ * parses it as `pnj2k_codestream_parse` does.
+ *
+ * A codestream whose EOC marker follows its main header parses as
+ * `pnj2k_codestream_parse` gives it. The data is `PNJ2K_TRUNCATED` only
+ * where it ends before the main header's SIZ, COD and QCD marker segments
+ * are whole. Strict mode, which fails on every warning, refuses the rest
+ * as `PNJ2K_STRICT`. Otherwise as `pnj2k_codestream_parse`, whose
+ * arguments it takes.
+ *
+ * # Safety
+ *
+ * As `pnj2k_codestream_parse`.
+ */
+pnj2k_status pnj2k_codestream_parse_main_header(struct pnj2k_decoder *dec,
+                                                const uint8_t *data,
+                                                size_t len,
+                                                const struct pnj2k_parse_params *params,
+                                                struct pnj2k_codestream **out);
+
+/**
  * Frees a codestream, on any thread, once no other thread uses it. NULL
  * is ignored.
  *
  * # Safety
  *
- * `cs` is NULL or a codestream from `pnj2k_codestream_parse` that no
- * thread is using, not used again.
+ * `cs` is NULL or a codestream from `pnj2k_codestream_parse` or
+ * `pnj2k_codestream_parse_main_header` that no thread is using, not used
+ * again.
  */
 void pnj2k_codestream_free(struct pnj2k_codestream *cs);
 
@@ -2745,9 +2779,10 @@ pnj2k_status pnj2k_codestream_extend(struct pnj2k_decoder *dec,
  *
  * # Safety
  *
- * `cs` is NULL or a codestream from `pnj2k_codestream_parse`, not yet
- * freed, that no thread is extending; `out` is NULL or points to a
- * `pnj2k_info` whose `struct_size` is set.
+ * `cs` is NULL or a codestream from `pnj2k_codestream_parse` or
+ * `pnj2k_codestream_parse_main_header`, not yet freed, that no thread is
+ * extending; `out` is NULL or points to a `pnj2k_info` whose
+ * `struct_size` is set.
  */
 pnj2k_status pnj2k_codestream_info(const struct pnj2k_codestream *cs, struct pnj2k_info *out);
 
@@ -2769,8 +2804,9 @@ pnj2k_status pnj2k_codestream_component(const struct pnj2k_codestream *cs,
  *
  * # Safety
  *
- * `cs` is NULL or a codestream from `pnj2k_codestream_parse`, not yet
- * freed, that no thread is extending.
+ * `cs` is NULL or a codestream from `pnj2k_codestream_parse` or
+ * `pnj2k_codestream_parse_main_header`, not yet freed, that no thread is
+ * extending.
  */
 size_t pnj2k_codestream_comment_count(const struct pnj2k_codestream *cs);
 
@@ -2838,8 +2874,9 @@ pnj2k_status pnj2k_codestream_image_info(struct pnj2k_decoder *dec,
  *
  * # Safety
  *
- * As `pnj2k_decode`, `cs` a codestream from `pnj2k_codestream_parse`, not
- * yet freed, that no thread is extending.
+ * As `pnj2k_decode`, `cs` a codestream from `pnj2k_codestream_parse` or
+ * `pnj2k_codestream_parse_main_header`, not yet freed, that no thread is
+ * extending.
  */
 pnj2k_status pnj2k_codestream_decode(struct pnj2k_decoder *dec,
                                      const struct pnj2k_codestream *cs,

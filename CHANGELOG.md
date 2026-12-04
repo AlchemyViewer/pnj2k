@@ -61,6 +61,14 @@ as written.
   every lossless decode of an image, is exact as before.
 - `Codestream::decoded_shape`, giving a `DecodedShape`: the pixel format
   and size a decode gives, from the headers alone.
+- `Codestream::parse_main_header` and `parse_main_header_with_limits`
+  (`pnj2k_codestream_parse_main_header` in C): the main header a stream's
+  first bytes hold, read alone as a codestream of no tile-part, which
+  decodes to mid-grey with `Warning::Truncated` at the image's size and in
+  its format, for any request. `parse` refuses such a prefix as
+  `Error::Truncated` until the SOT marker that ends the main header comes,
+  since a longer one may hold more of its segments; before that refusal
+  it parsed, and decoded so.
 - `probe_with_limits`, a probe under the `Limits` a parse is given
   (`pnj2k_probe_with_limits` in C).
 - `DecodeRequest::region`: a rectangle of the image decoded alone, its
@@ -629,7 +637,8 @@ as written.
   `pnj2k_planes_get`, `pnj2k_planes_free`), of the whole image or a
   region of it, converted to sRGB (`PNJ2K_SRGB`) or upsampled
   (`PNJ2K_UPSAMPLE`) on request; codestreams parsed once with limits
-  (`pnj2k_codestream_parse`, `pnj2k_parse_params`), decoded many times,
+  (`pnj2k_codestream_parse`, `pnj2k_parse_params`), or their main header
+  alone (`pnj2k_codestream_parse_main_header`), decoded many times,
   extended over appended bytes, and asked their information,
   components, comments, image layout and reach; warnings and a message
   per decoder; cancellation tokens (`pnj2k_cancel_new` and the rest); a

@@ -127,8 +127,9 @@ pub unsafe extern "C" fn pnj2k_probe_with_limits(
 ///
 /// # Safety
 ///
-/// `cs` is NULL or a codestream from `pnj2k_codestream_parse`, not yet
-/// freed, that no thread is extending.
+/// `cs` is NULL or a codestream from `pnj2k_codestream_parse` or
+/// `pnj2k_codestream_parse_main_header`, not yet freed, that no thread is
+/// extending.
 unsafe fn codestream<'a>(cs: *const pnj2k_codestream) -> Result<&'a Codestream, Fail> {
     // SAFETY: as this function's contract.
     unsafe { cs.as_ref() }
@@ -177,13 +178,64 @@ pub unsafe extern "C" fn pnj2k_codestream_parse(
     }
 }
 
+/// Parses the main header `data` begins with alone, as a codestream of no
+/// tile-part, which decodes to mid-grey.
+///
+/// Its decodes give every tile missing, each sample at the middle of its
+/// component's range, with the warning `PNJ2K_WARNING_TRUNCATED`. It is for the first bytes of a stream, which `pnj2k_codestream_parse`
+/// refuses with `PNJ2K_TRUNCATED` until they hold the SOT marker that ends
+/// the main header, since a longer prefix may hold more of its marker
+/// segments: a viewer decodes it where it would decode the texture, at the
+/// image's size and in its pixel format. The main header's marker segments
+/// `data` holds whole are read, up to its first SOT or EOC marker; a
+/// segment the data ends inside is not, nor anything from the first SOT
+/// marker on. So its levels, registration and comments may not be those of
+/// the whole codestream. `pnj2k_codestream_extend` with more of the data
+/// parses it as `pnj2k_codestream_parse` does.
+///
+/// A codestream whose EOC marker follows its main header parses as
+/// `pnj2k_codestream_parse` gives it. The data is `PNJ2K_TRUNCATED` only
+/// where it ends before the main header's SIZ, COD and QCD marker segments
+/// are whole. Strict mode, which fails on every warning, refuses the rest
+/// as `PNJ2K_STRICT`. Otherwise as `pnj2k_codestream_parse`, whose
+/// arguments it takes.
+///
+/// # Safety
+///
+/// As `pnj2k_codestream_parse`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pnj2k_codestream_parse_main_header(
+    dec: *mut pnj2k_decoder,
+    data: *const u8,
+    len: usize,
+    params: *const pnj2k_parse_params,
+    out: *mut *mut pnj2k_codestream,
+) -> pnj2k_status {
+    // SAFETY: as this function's contract.
+    unsafe {
+        clear_out(out);
+        with(dec, |d| {
+            if out.is_null() {
+                return Err(arg("the pnj2k_codestream* pointer is NULL"));
+            }
+            let data = bytes(data, len)?;
+            let (mode, limits) = parse_options(params)?;
+            let cs = Codestream::parse_main_header_with_limits(data, mode, limits)?;
+            d.record(cs.warnings(), None);
+            out.write(Box::into_raw(Box::new(pnj2k_codestream { cs })));
+            Ok(())
+        })
+    }
+}
+
 /// Frees a codestream, on any thread, once no other thread uses it. NULL
 /// is ignored.
 ///
 /// # Safety
 ///
-/// `cs` is NULL or a codestream from `pnj2k_codestream_parse` that no
-/// thread is using, not used again.
+/// `cs` is NULL or a codestream from `pnj2k_codestream_parse` or
+/// `pnj2k_codestream_parse_main_header` that no thread is using, not used
+/// again.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pnj2k_codestream_free(cs: *mut pnj2k_codestream) {
     if !cs.is_null() {
@@ -235,9 +287,10 @@ pub unsafe extern "C" fn pnj2k_codestream_extend(
 ///
 /// # Safety
 ///
-/// `cs` is NULL or a codestream from `pnj2k_codestream_parse`, not yet
-/// freed, that no thread is extending; `out` is NULL or points to a
-/// `pnj2k_info` whose `struct_size` is set.
+/// `cs` is NULL or a codestream from `pnj2k_codestream_parse` or
+/// `pnj2k_codestream_parse_main_header`, not yet freed, that no thread is
+/// extending; `out` is NULL or points to a `pnj2k_info` whose
+/// `struct_size` is set.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pnj2k_codestream_info(
     cs: *const pnj2k_codestream,
@@ -291,8 +344,9 @@ pub unsafe extern "C" fn pnj2k_codestream_component(
 ///
 /// # Safety
 ///
-/// `cs` is NULL or a codestream from `pnj2k_codestream_parse`, not yet
-/// freed, that no thread is extending.
+/// `cs` is NULL or a codestream from `pnj2k_codestream_parse` or
+/// `pnj2k_codestream_parse_main_header`, not yet freed, that no thread is
+/// extending.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pnj2k_codestream_comment_count(cs: *const pnj2k_codestream) -> usize {
     // SAFETY: as this function's contract.
@@ -408,8 +462,9 @@ pub unsafe extern "C" fn pnj2k_codestream_image_info(
 ///
 /// # Safety
 ///
-/// As `pnj2k_decode`, `cs` a codestream from `pnj2k_codestream_parse`, not
-/// yet freed, that no thread is extending.
+/// As `pnj2k_decode`, `cs` a codestream from `pnj2k_codestream_parse` or
+/// `pnj2k_codestream_parse_main_header`, not yet freed, that no thread is
+/// extending.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pnj2k_codestream_decode(
     dec: *mut pnj2k_decoder,

@@ -2,8 +2,9 @@
 
 use pnj2k::{
     Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, ImageRef, Mode, Progression,
-    decode::Image,
+    decode::{Image, PixelFormat},
     encode::{Layer, Markers, Tiles},
+    jp2::Jp2,
 };
 
 /// A codestream of 65 535 layers, the most there can be (T.800 Table A.14),
@@ -122,6 +123,70 @@ fn a_tile_cut_short_as_b11_allows_decodes_as_its_prefix() {
         assert!(!image.reach().is_complete(), "{percent}%");
         let reach = cs.reach(&cut).unwrap();
         assert_eq!(reach, prefix.reach(&bytes[..end]).unwrap(), "{percent}%");
+    }
+}
+
+/// A main header read alone (`Codestream::parse_main_header`), which
+/// `parse` refuses until the SOT marker that ends it comes, decodes as the
+/// prefix that holds that marker's two bytes does once parsed: every tile
+/// missing, mid-grey, at the size, in the format and with the reach and
+/// warnings that prefix gives, whatever the request asks for. So does the
+/// main header of a JP2 file, inside its codestream box.
+#[test]
+fn a_main_header_alone_decodes_as_its_prefix_with_the_sot_marker() {
+    let (w, h) = (40u32, 24u32);
+    let pixels: Vec<u8> = (0..w * h * 4).map(|i| (i * 13 % 251) as u8).collect();
+    let requests = [
+        DecodeRequest::new(),
+        DecodeRequest::new().reduce(2),
+        DecodeRequest::new().components(3..4),
+        DecodeRequest::new().region(4, 2, 16, 8),
+        DecodeRequest::new().flip_rows(true),
+        DecodeRequest::new().format(PixelFormat::Rgba16),
+    ];
+    for jp2 in [false, true] {
+        let mut params = EncodeParams::builder().levels(3);
+        if jp2 {
+            params = params.jp2(Jp2::new());
+        }
+        let bytes = Encoder::new(params.build().unwrap())
+            .encode(&ImageRef::new(&pixels, w, h, (w * 4) as usize, 4))
+            .unwrap();
+        let soc = bytes
+            .windows(4)
+            .position(|m| m == [0xFF, 0x4F, 0xFF, 0x51])
+            .unwrap();
+        let sot = segment_at(&bytes, soc + 2, 0xFF90);
+        let (header, marked) = (&bytes[..sot], &bytes[..sot + 2]);
+        assert_eq!(
+            Codestream::parse(header, Mode::Lenient).unwrap_err(),
+            pnj2k::Error::Truncated
+        );
+        let alone = Codestream::parse_main_header(header, Mode::Lenient).unwrap();
+        let parsed = Codestream::parse(marked, Mode::Lenient).unwrap();
+        assert_eq!(alone.warnings(), parsed.warnings(), "JP2 {jp2}");
+        assert_eq!(alone.info(), parsed.info(), "JP2 {jp2}");
+        let mut decoder = Decoder::new();
+        for req in &requests {
+            let at = format!("JP2 {jp2}, {req:?}");
+            assert_eq!(
+                alone.decoded_shape(req).unwrap(),
+                parsed.decoded_shape(req).unwrap(),
+                "{at}"
+            );
+            let image = decoder.decode(&alone, header, req).unwrap();
+            let want = decoder.decode(&parsed, marked, req).unwrap();
+            assert!(image == want, "{at}: the decodes differ");
+            assert_eq!(image.warnings(), [pnj2k::Warning::Truncated], "{at}");
+            assert!(!image.reach().is_complete(), "{at}");
+        }
+        let image = decoder
+            .decode(&alone, header, &DecodeRequest::new())
+            .unwrap();
+        assert!(
+            image.as_u8().unwrap().iter().all(|&v| v == 128),
+            "JP2 {jp2}"
+        );
     }
 }
 

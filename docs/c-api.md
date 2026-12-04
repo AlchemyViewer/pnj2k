@@ -462,6 +462,15 @@ pnj2k_codestream_free(cs);
   until the codestream is extended or freed.
 - The parse's mode and limits hold for its decodes (`params.parse` is
   ignored).
+- `pnj2k_codestream_parse` gives `PNJ2K_TRUNCATED` until the data holds
+  the SOT marker that ends the main header, since a longer prefix may hold
+  more of its segments. `pnj2k_codestream_parse_main_header`, which takes
+  the same arguments, reads the main header alone, the segments the data
+  holds whole, as a codestream of no tile-part: its image info and decodes
+  are those of the image, mid-grey, with `PNJ2K_WARNING_TRUNCATED`, so a
+  viewer can show the texture's first bytes at its size. Its levels and
+  comments are those of the segments read; extend it as any codestream
+  once more bytes come. Strict mode refuses it as `PNJ2K_STRICT`.
 
 ## Reach
 

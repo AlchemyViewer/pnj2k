@@ -1104,6 +1104,7 @@ proptest::proptest! {
     #[test]
     fn parse_never_panics(bytes in proptest::collection::vec(proptest::num::u8::ANY, 0..300)) {
         let _ = Codestream::parse(&bytes, Mode::Lenient);
+        let _ = Codestream::parse_main_header(&bytes, Mode::Lenient);
         let _ = probe(&bytes);
     }
 
@@ -1121,6 +1122,7 @@ proptest::proptest! {
         s.truncate(cut.max(1));
         let _ = Codestream::parse(&s, Mode::Lenient);
         let _ = Codestream::parse(&s, Mode::Strict);
+        let _ = Codestream::parse_main_header(&s, Mode::Lenient);
         let _ = probe(&s);
     }
 }
@@ -1554,6 +1556,82 @@ fn a_codestream_without_tile_parts_is_reported() {
     assert_eq!(lenient_err(&main_header(1)), Error::Truncated);
     let sot = [main_header(1), vec![0xFF, 0x90]].concat();
     assert_eq!(lenient(&sot).warnings(), [Warning::Truncated]);
+}
+
+/// A main header read alone parses in lenient mode as a codestream of no
+/// tile-part, with `Warning::Truncated`, wherever the data ends once SIZ,
+/// COD and QCD are whole: between its marker segments, which `parse`
+/// refuses; inside one, which it leaves unread, so that a COC or a comment
+/// counts only once whole; and past its end, at the first tile-part, which
+/// it does not read. Strict mode refuses that warning, as it does for a
+/// prefix that holds the SOT marker. Where EOC ends the main header, it
+/// parses as `parse` gives it, in either mode.
+#[test]
+fn a_main_header_alone_parses_as_a_codestream_of_no_tile_part() {
+    let mut b = vec![0xFF, 0x4F];
+    seg(&mut b, SIZ, &siz(8, 8, 8, 1));
+    let siz_end = b.len();
+    seg(&mut b, markers::COD, &[0, 0, 0, 1, 0, 2, 4, 4, 0, 1]);
+    let qcd = [
+        0x20,
+        8 << 3,
+        9 << 3,
+        9 << 3,
+        10 << 3,
+        9 << 3,
+        9 << 3,
+        10 << 3,
+    ];
+    seg(&mut b, markers::QCD, &qcd);
+    let qcd_end = b.len();
+    // A COC that leaves the component no levels, and a comment.
+    seg(&mut b, COC, &[0, 0, 0, 4, 4, 0, 1]);
+    let coc_end = b.len();
+    seg(&mut b, COM, &[0, 1, b'h', b'i']);
+    let header_end = b.len();
+    let whole = eoc([b.clone(), tile_part(0, &[], &[0], None)].concat());
+    // Where the data ends, and the levels and comments read.
+    for (cut, levels, comments) in [
+        (qcd_end, 2, 0),
+        (qcd_end + 5, 2, 0),
+        (coc_end, 0, 0),
+        (coc_end + 1, 0, 0),
+        (header_end - 1, 0, 0),
+        (header_end, 0, 1),
+        (header_end + 1, 0, 1),
+        (header_end + 2, 0, 1),
+        (whole.len(), 0, 1),
+    ] {
+        let cs = Codestream::parse_main_header(&whole[..cut], Mode::Lenient).unwrap();
+        assert_eq!(
+            (cs.min_levels(), cs.comments().len(), cs.warnings()),
+            (levels, comments, &[Warning::Truncated][..]),
+            "cut at {cut}"
+        );
+        assert!(cs.tile_parts.is_empty(), "cut at {cut}");
+        assert!(cs.truncated, "cut at {cut}");
+        assert_eq!(
+            Codestream::parse_main_header(&whole[..cut], Mode::Strict).unwrap_err(),
+            Error::Strict(Warning::Truncated),
+            "cut at {cut}"
+        );
+    }
+    for mode in [Mode::Lenient, Mode::Strict] {
+        for cut in [1, siz_end - 1, siz_end, qcd_end - 1] {
+            assert_eq!(
+                Codestream::parse_main_header(&whole[..cut], mode).unwrap_err(),
+                Error::Truncated,
+                "{mode:?}, cut at {cut}"
+            );
+        }
+        let empty = eoc(b.clone());
+        let warnings = |cs: Codestream| cs.warnings().to_vec();
+        assert_eq!(
+            Codestream::parse_main_header(&empty, mode).map(warnings),
+            Codestream::parse(&empty, mode).map(warnings),
+            "{mode:?}"
+        );
+    }
 }
 
 #[test]

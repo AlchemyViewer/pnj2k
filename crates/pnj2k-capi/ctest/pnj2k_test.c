@@ -646,6 +646,32 @@ static void test_codestream(const unsigned char *data, size_t len) {
     CHECK_STATUS(dec, pnj2k_codestream_decode(dec, cs, data, 8, NULL, &image),
                  PNJ2K_DATA_MISMATCH);
 
+    /* The main header alone, which a parse refuses as truncated, parsed
+     * alone: a codestream of no tile-part, which decodes to the same
+     * mid-grey with the truncation warned of. */
+    pnj2k_codestream_free(cs);
+    cs = NULL;
+    {
+        size_t sot = 2;
+        pnj2k_warning w;
+        while (sot + 1 < len && !(data[sot] == 0xFF && data[sot + 1] == 0x90)) {
+            sot++;
+        }
+        CHECK_STATUS(dec, pnj2k_codestream_parse(dec, data, sot, &parse, &cs), PNJ2K_TRUNCATED);
+        CHECK(cs == NULL);
+        CHECK_STATUS(dec, pnj2k_codestream_parse_main_header(dec, data, sot, &parse, &cs),
+                     PNJ2K_OK);
+        CHECK(cs != NULL);
+        memset(pixels, 0, sizeof pixels);
+        CHECK_STATUS(dec, pnj2k_codestream_decode(dec, cs, data, sot, NULL, &image), PNJ2K_OK);
+        CHECK(all_equal(pixels, sizeof pixels, 128));
+        CHECK(pnj2k_decoder_warning_count(dec) == 1);
+        memset(&w, 0, sizeof w);
+        w.struct_size = sizeof w;
+        CHECK_STATUS(dec, pnj2k_decoder_warning(dec, 0, &w), PNJ2K_OK);
+        CHECK(w.kind == PNJ2K_WARNING_TRUNCATED);
+    }
+
     /* The layout limit holds a codestream's reach and decodes. */
     pnj2k_codestream_free(cs);
     cs = NULL;

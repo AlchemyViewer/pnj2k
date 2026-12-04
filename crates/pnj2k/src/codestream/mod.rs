@@ -522,6 +522,80 @@ impl Codestream {
         Parser::<()>::new(data, mode, limits)?.run(None)
     }
 
+    /// Parses the main header `data` begins with alone, as a codestream of
+    /// no tile-part, which decodes to mid-grey.
+    ///
+    /// Its decodes give every tile missing, each sample at the middle of
+    /// its component's range, with [`Warning::Truncated`]. It is for the first bytes of a stream, which [`parse`](Self::parse)
+    /// refuses as [`Error::Truncated`] until they hold the SOT marker that
+    /// ends the main header, since a longer prefix may hold more of its
+    /// marker segments: a viewer shows such a decode at the image's size,
+    /// in its pixel format, where it would show a decode of the texture.
+    /// The main header's marker segments that `data` holds whole are read,
+    /// up to its first SOT or EOC marker; a segment the data ends inside is
+    /// not, nor anything from the first SOT marker on. So its levels,
+    /// [registration](Self::registration) and [comments](Self::comments)
+    /// may not be those of a parse of the whole codestream, whose main
+    /// header can hold more segments. Once more of the data has come,
+    /// [`extend`](Self::extend) and [`parse_again`](Self::parse_again)
+    /// parse it as `parse` does.
+    ///
+    /// A codestream whose EOC marker follows its main header parses as it
+    /// does with `parse`, with [`Warning::NoTileParts`]. Strict mode, which
+    /// fails on every warning, refuses the rest as
+    /// `Error::Strict(Warning::Truncated)`, as it refuses a prefix that holds
+    /// the SOT marker.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// // An 8x8 texture, encoded as Second Life uploads it, of which only
+    /// // the main header has come.
+    /// let pixels: Vec<u8> = (0..64).map(|i| i * 4).collect();
+    /// let bytes = pnj2k::Encoder::new(pnj2k::EncodeParams::second_life())
+    ///     .encode(&pnj2k::ImageRef::new(&pixels, 8, 8, 8, 1))?;
+    /// let sot = bytes.windows(2).position(|w| w == [0xFF, 0x90]).unwrap();
+    /// let header = &bytes[..sot];
+    ///
+    /// let mode = pnj2k::Mode::Lenient;
+    /// assert_eq!(
+    ///     pnj2k::Codestream::parse(header, mode).unwrap_err(),
+    ///     pnj2k::Error::Truncated
+    /// );
+    /// let cs = pnj2k::Codestream::parse_main_header(header, mode)?;
+    /// let image = pnj2k::Decoder::new().decode(&cs, header, &pnj2k::DecodeRequest::new())?;
+    /// assert_eq!((image.width(), image.height()), (8, 8));
+    /// assert!(image.as_u8().unwrap().iter().all(|&v| v == 128));
+    /// # Ok::<(), pnj2k::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`parse`](Self::parse), but for a prefix that ends before the
+    /// SOT marker that ends the main header, which is
+    /// [`Error::Truncated`] only where the data ends before its SIZ, COD
+    /// and QCD marker segments are whole.
+    pub fn parse_main_header(data: &[u8], mode: Mode) -> Result<Self, Error> {
+        Self::parse_main_header_with_limits(data, mode, Limits::default())
+    }
+
+    /// Parses the main header `data` begins with alone, as
+    /// [`parse_main_header`](Self::parse_main_header) does, refusing images
+    /// larger than `limits` allow.
+    ///
+    /// # Errors
+    ///
+    /// As [`parse_main_header`](Self::parse_main_header).
+    pub fn parse_main_header_with_limits(
+        data: &[u8],
+        mode: Mode,
+        limits: Limits,
+    ) -> Result<Self, Error> {
+        let mut parser = Parser::<()>::new(data, mode, limits)?;
+        parser.alone = true;
+        parser.run(None)
+    }
+
     /// A summary of the main header.
     #[must_use]
     pub fn info(&self) -> Info {
@@ -1529,6 +1603,11 @@ struct Parser<'a, L: MarkerLog = ()> {
     /// Whether the codestream lies in a JP2 codestream box that is whole:
     /// it then ends at `end` whatever a longer prefix of the file holds.
     whole: bool,
+    /// Whether the parse reads the main header alone
+    /// ([`Codestream::parse_main_header`]): it ends where the data does,
+    /// before a marker segment the data ends inside, or at an SOT marker,
+    /// and the parse reads no tile-part.
+    alone: bool,
     limits: Limits,
     w: Warnings,
     /// Whether the data ends before the codestream does.
@@ -1619,6 +1698,7 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
             start: 0,
             end: data.len(),
             whole: false,
+            alone: false,
             limits,
             w,
             truncated: false,
@@ -1686,6 +1766,12 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
     fn walk(mut self, keep: Option<&mut Head>, log: &mut L) -> Result<Codestream, Error> {
         let data = self.data;
         let (siz, params, cod, qcd, main_end) = self.main_header()?;
+        // Read alone, the main header is all of the codestream there is: no
+        // tile-part after it is read. An EOC marker on which it ends still
+        // ends the codestream, which then has none.
+        if self.alone && self.code(main_end) != Some(EOC) {
+            self.end = main_end;
+        }
         // What the walk past the main header reads of it beside the
         // codestream's own fields, as it stands before that walk.
         let (cap, ht, comments) = (self.cap, self.ht, self.comments.len());
@@ -1789,7 +1875,14 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
 
         // The main header, up to the first SOT.
         loop {
-            match header.next()? {
+            let next = match header.next() {
+                // Read alone, the main header ends before a marker segment
+                // the data ends inside, as where the data ends between
+                // segments: the walk stays where that segment begins.
+                Err(Error::Truncated) if self.alone => Marker::Out,
+                next => next?,
+            };
+            match next {
                 Marker::Segment {
                     code,
                     pos,
@@ -1817,8 +1910,13 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
                 // The data ends between marker segments, at the end of a
                 // codestream box that is whole: no longer file brings the
                 // main header more. Other data that ends there may be a
-                // prefix, whose longer ones hold more of its segments.
-                Marker::Out if self.whole && main.cod.is_some() && main.qcd.is_some() => break,
+                // prefix, whose longer ones hold more of its segments, and
+                // ends it only where the main header is read alone.
+                Marker::Out
+                    if (self.whole || self.alone) && main.cod.is_some() && main.qcd.is_some() =>
+                {
+                    break;
+                }
                 Marker::Out => return Err(Error::Truncated),
             }
         }

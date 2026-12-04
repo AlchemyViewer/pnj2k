@@ -135,7 +135,12 @@ it: data that ends before one, between the header's segments, is
 COC, a POC or a CRG that changes what the parse gives. The data may end
 anywhere after that marker, even inside the first tile-part's header,
 which decodes to an image of every component's mid-level (zero
-coefficients). A JP2 file that ends before its
+coefficients). `Codestream::parse_main_header` gives that image sooner:
+it reads the main header alone, the segments the data holds whole up to
+the first SOT or EOC marker, as a codestream of no tile-part, which
+decodes to the same mid-level with `Warning::Truncated` once SIZ, COD
+and QCD are whole, its levels and comments those of the segments read.
+A JP2 file that ends before its
 codestream box, or between boxes with none of them a codestream box, is
 `Error::Truncated` too, since a longer file could go on. A main header
 that ends where a whole codestream box does is not truncated: no longer
