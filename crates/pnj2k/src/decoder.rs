@@ -1433,15 +1433,89 @@ const NARROW_PRECISION: u8 = 8;
 const REV16_PLANES: i32 = 14;
 
 /// The line-based 5/3 works in `i32` for components up to this many bits
-/// and [`REV32_PLANES`] bit-planes. One past either is decoded with its
-/// tile whole, in 64-bit samples: [`path_of`] and [`wide_work`] draw the
-/// same line, so that a component sent the deep way is given samples wide
-/// enough for it.
+/// and the bit-planes [`rev32_planes`] allows. One past either is decoded
+/// with its tile whole, in 64-bit samples: [`path_of`] and [`wide_work`]
+/// draw the same line, so that a component sent the deep way is given
+/// samples wide enough for it.
 const REV32_PRECISION: u8 = 26;
 
 /// The most bit-planes, any region-of-interest shift included, of a
-/// component the 5/3 synthesises in `i32`.
-const REV32_PLANES: i32 = 30;
+/// component the 5/3 synthesises in `i32` through `levels` levels: the
+/// most whose samples cannot pass 32 bits at any step of the synthesis,
+/// nor of the reversible colour transform after it ([`rev_reach`]),
+/// whatever coefficients of that many planes a codestream gives. 29 with
+/// no level, 25 at 4 to 8 levels, and 23 from 17 to 32.
+///
+/// The steps wrap, and one past 32 bits came back from the other end of
+/// the range: coefficients of 30 bit-planes, which the limit was, can take
+/// a step to 2.5 times 2^30. Saturating each step instead, as the 16-bit
+/// 5/3 does, made a lossless decode up to a fifth slower, the 32-bit 5/3
+/// having no vector form. Under this limit a component of up to 16 bits
+/// with up to six guard bits and no region of interest keeps the path at
+/// any number of levels (its HH band has `16 + guard + 1` bit-planes); one
+/// with more planes, of a deeper image or of a codestream made to pass
+/// it, goes to the 64-bit path, which takes it exactly.
+///
+/// Part 1 code-blocks give no magnitude past their bit-planes. An HT
+/// block's cleanup pass can (T.814 7.6 gives bits above Mb no place, and
+/// [`crate::tier1::ht`] keeps them), which this limit does not bound.
+fn rev32_planes(levels: u8) -> i32 {
+    i32::from(REV32_PLANES[usize::from(levels).min(REV32_PLANES.len() - 1)])
+}
+
+/// [`rev32_planes`] by levels, of the 32 a codestream may have.
+const REV32_PLANES: [u8; 33] = {
+    let mut most = [0; 33];
+    let mut levels = 0;
+    while levels < most.len() {
+        let mut planes = 31;
+        while rev_reach(planes, levels as u32) > i32::MAX as u64 {
+            planes -= 1;
+        }
+        most[levels] = planes as u8;
+        levels += 1;
+    }
+    most
+};
+
+/// The most any sample of the 5/3's synthesis through `levels` levels, or
+/// of the reversible colour transform after it, can reach from
+/// coefficients of `planes` bit-planes, which are at most `2^planes - 1`:
+/// the outputs of each step and the sums it takes, bounded step by step.
+///
+/// Of a line whose low-pass samples are at most `l` and high-pass `h`, the
+/// update (T.800 Formula F-5) sums at most `2h + 2` and makes an even
+/// sample at most `l + h / 2 + 1`; the prediction (F-6) sums two of those
+/// and makes an odd sample at most `l + h + 2`, its own high-pass sample
+/// being one of the two the even samples beside it took (it is `(l1 + l2)
+/// / 2 + 3h1 / 4 - (h0 + h2) / 8` but for three floors). A level takes the
+/// rows of the low-pass and HL bands to `a + b + 2`, those of LH and HH to
+/// `2b + 2`, and the columns of those to `a + 3b + 6`, for low-pass samples
+/// at most `a` and the level's bands' `b`. The colour transform's green
+/// sums two chroma and is at most one and a half times a sample, and red
+/// and blue at most two and a half.
+const fn rev_reach(planes: u32, levels: u32) -> u64 {
+    const fn max(a: u64, b: u64) -> u64 {
+        if a > b { a } else { b }
+    }
+    let band = (1u64 << planes) - 1;
+    let (mut low, mut most) = (band, band);
+    let mut level = 0;
+    while level < levels {
+        let rows_low = low + band + 2;
+        let rows_high = 2 * band + 2;
+        // The predictions' sums across the rows, and down the columns
+        // theirs and the updates'.
+        most = max(most, 2 * low + band + 2);
+        most = max(most, 3 * band + 2);
+        most = max(most, 2 * rows_low + rows_high + 2);
+        most = max(most, 2 * rows_high + 2);
+        low = rows_low + rows_high + 2;
+        most = max(most, low);
+        level += 1;
+    }
+    max(most, 2 * low + low / 2 + 2)
+}
 
 /// The 9/7 works in `f32` for components up to this many bits, and float
 /// planes hold them as `f32`; deeper ones take `f64`.
@@ -3440,7 +3514,7 @@ fn wide_work(cs: &Codestream, p: &TileParams, tile: &Tile, c: usize, top: u8) ->
     let precision = cs.siz.components[c].precision;
     if cp.style.reversible {
         precision > REV32_PRECISION
-            || max_planes(tile, c, top, i32::from(cp.roi_shift)) > REV32_PLANES
+            || max_planes(tile, c, top, i32::from(cp.roi_shift)) > rev32_planes(top)
     } else {
         precision > IRR32_PRECISION
     }
@@ -3757,7 +3831,7 @@ fn path_of(
             .unwrap_or(0);
         if precision <= NARROW_PRECISION && planes <= REV16_PLANES {
             Path::Rev16
-        } else if precision <= REV32_PRECISION && planes <= REV32_PLANES {
+        } else if precision <= REV32_PRECISION && planes <= rev32_planes(top) {
             Path::Rev32
         } else {
             Path::Deep

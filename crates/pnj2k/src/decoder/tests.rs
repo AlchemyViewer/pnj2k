@@ -1405,10 +1405,12 @@ fn coded(
     b
 }
 
-/// The 5/3 of a tile decoded whole wraps on hostile code-blocks rather than
-/// overflowing: in `i64` where a region-of-interest shift takes the
-/// component past 30 bit-planes, in `i32` for a shallow component beside
-/// such a one, and in the colour transform over such components.
+/// The 5/3 of a tile decoded whole takes hostile code-blocks without
+/// overflowing: in `i64`, wrapping, where a region-of-interest shift takes
+/// the component past 30 bit-planes; in `i32` for a shallow component
+/// beside such a one, of the 26 bit-planes the 32-bit 5/3 takes at three
+/// levels ([`super::rev32_planes`]); and in the colour transform over
+/// such components.
 #[test]
 fn hostile_code_blocks_in_a_tile_decoded_whole_wrap() {
     for seed in 1..=3 {
@@ -1430,13 +1432,13 @@ fn hostile_code_blocks_in_a_tile_decoded_whole_wrap() {
         assert!(planes.is_ok(), "{:?}", planes.err());
         let spec = Spec {
             precisions: &[8, 8],
-            exponent: 24,
+            exponent: 20,
             roi: &[(1, 100)],
             ..spec
         };
         let data = coded(&spec, |c, _, _| {
             if c == 0 {
-                (0, 88, rng.bytes(1500))
+                (0, 76, rng.bytes(1500))
             } else {
                 (100, 1, rng.bytes(4))
             }
@@ -1455,6 +1457,120 @@ fn hostile_code_blocks_in_a_tile_decoded_whole_wrap() {
         let cs = Codestream::parse(&data, Mode::Lenient).unwrap();
         let image = Decoder::new().decode(&cs, &data, &DecodeRequest::new());
         assert!(image.is_ok(), "{:?}", image.err());
+    }
+}
+
+/// The 32-bit 5/3 takes components of as many bit-planes as cannot take
+/// its synthesis, or the colour transform after it, past 32 bits: 29 with
+/// no level, 27 at one, 26 at two or three, 25 at four to eight, 24 at
+/// nine to sixteen and 23 from there to the 32 a codestream may have.
+#[test]
+fn the_32_bit_53_takes_as_many_bit_planes_as_cannot_pass_32_bits() {
+    use super::{REV32_PLANES, rev_reach, rev32_planes};
+
+    let want = |levels: u8| match levels {
+        0 => 29,
+        1 => 27,
+        2..=3 => 26,
+        4..=8 => 25,
+        9..=16 => 24,
+        _ => 23,
+    };
+    for levels in 0..=40u8 {
+        assert_eq!(
+            rev32_planes(levels),
+            want(levels.min(32)),
+            "{levels} levels"
+        );
+    }
+    for (levels, &planes) in REV32_PLANES.iter().enumerate() {
+        let (planes, levels) = (u32::from(planes), levels as u32);
+        let fits = |planes| i32::try_from(rev_reach(planes, levels)).is_ok();
+        assert!(fits(planes) && !fits(planes + 1), "{levels} levels");
+    }
+}
+
+/// [`super::rev_reach`] holds what the 5/3 makes of the coefficients that
+/// take a sample furthest: every coefficient at the most `planes`
+/// bit-planes hold, `2^planes - 1`, with the sign the sample answers it
+/// with, found one coefficient at a time. Over a 32 by 32 image through one
+/// to four levels, at a sample of each parity across and down; and twice
+/// that, the most red or blue can be of three such components, the colour
+/// transform having its greatest reach from luma and one chroma at their
+/// most and the other at its least.
+#[test]
+fn the_53s_reach_holds_the_coefficients_that_take_a_sample_furthest() {
+    use super::rev_reach;
+    use crate::transform::{BandBuf, synthesize_level};
+
+    const N: usize = 32;
+    const PLANES: u32 = 20;
+    // The image from coefficients laid out by level, each level's low-pass
+    // band at the top left of the one above it.
+    let synthesise = |coefficients: &[i64], levels: usize| {
+        let mut size = N >> levels;
+        let mut low: Vec<i64> = (0..size * size)
+            .map(|i| coefficients[i / size * N + i % size])
+            .collect();
+        let (mut out, mut line, mut ext) = (Vec::new(), Vec::new(), Vec::new());
+        while size < N {
+            let band = |x0: usize, y0: usize| -> Vec<i64> {
+                (0..size * size)
+                    .map(|i| coefficients[(y0 + i / size) * N + x0 + i % size])
+                    .collect()
+            };
+            let (hl, lh, hh) = (band(size, 0), band(0, size), band(size, size));
+            let view = |data| BandBuf {
+                x0: 0,
+                y0: 0,
+                width: size as u32,
+                height: size as u32,
+                data,
+            };
+            let to = 2 * size as u32;
+            synthesize_level(
+                &view(&low),
+                &view(&hl),
+                &view(&lh),
+                &view(&hh),
+                (0, 0, to, to),
+                &mut out,
+                &mut line,
+                &mut ext,
+            );
+            std::mem::swap(&mut low, &mut out);
+            size *= 2;
+        }
+        low
+    };
+    let most = (1i64 << PLANES) - 1;
+    let middle = N / 2 * N + N / 2;
+    for levels in 1..=4 {
+        // Each coefficient's image, alone and large.
+        let answers: Vec<Vec<i64>> = (0..N * N)
+            .map(|i| {
+                let mut one = vec![0; N * N];
+                one[i] = 1 << 24;
+                synthesise(&one, levels)
+            })
+            .collect();
+        let mut furthest = 0;
+        for at in [middle, middle + 1, middle + N, middle + N + 1] {
+            let coefficients: Vec<i64> = answers.iter().map(|a| a[at].signum() * most).collect();
+            furthest = furthest.max(synthesise(&coefficients, levels)[at].unsigned_abs());
+        }
+        // Four times the most at one level, 6.7 times at four: under half
+        // the reach, which also counts the colour transform two and a
+        // half times its samples.
+        assert!(
+            furthest > 3 * most.unsigned_abs(),
+            "{levels} levels: {furthest}"
+        );
+        let reach = rev_reach(PLANES, levels as u32);
+        assert!(
+            2 * furthest <= reach,
+            "{levels} levels: {furthest} against {reach}"
+        );
     }
 }
 

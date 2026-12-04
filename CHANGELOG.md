@@ -155,10 +155,22 @@ as written.
   together, 292 at most: past 255 too, as a shift of 219 to 255 (T.800
   Table A.26) gives them, the tile read on after them.
 - A tile-component too deep for the line-based transforms (over 16 bits
-  under the 9/7, or 26 bits or 30 bit-planes under the 5/3) is decoded
-  whole, with the other two where the colour transform joins it to them,
-  and the tile's other components line by line: a component decodes to
-  the same samples whatever else a decode asks for.
+  under the 9/7; under the 5/3, over 26 bits or more bit-planes than its
+  levels let 32 bits hold, 23 to 29) is decoded whole, with the other two
+  where the colour transform joins it to them, and the tile's other
+  components line by line: a component decodes to the same samples
+  whatever else a decode asks for.
+- The 5/3 in 32-bit integers takes a component only where no
+  coefficients of its bit-planes can take a step of its synthesis, or of
+  the reversible colour transform after it, past 32 bits: 29 bit-planes
+  with no level, 25 at four to eight levels, 23 at 17 or more. It took
+  30, whose coefficients a codestream can make take a step past 32 bits,
+  where it wrapped and sent a sample to the opposite end of the range
+  from the exact transform's. A component of up to 16 bits with up to six
+  guard bits and no region of interest keeps the path at any number of
+  levels; one of more planes goes to the 64-bit one, which is exact. An HT
+  code-block's cleanup pass can still give magnitudes past its
+  bit-planes, which this does not bound.
 - A code-block's length written in more than 32 bits, which T.800
   B.10.7.1 allows (its NOTE 2: any number of bits), is read as high bits
   that are zero and a 32-bit value, with Lblock held to 16 bits; a set

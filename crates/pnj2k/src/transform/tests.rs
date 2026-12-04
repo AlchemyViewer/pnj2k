@@ -631,11 +631,11 @@ impl Bits {
 /// first cleanup pass makes the coefficient significant at its top bit and
 /// each refinement pass after it gives one bit more. An empty packet where
 /// `value` is 0.
-fn one_coefficient_packet(value: i16, mb: u32) -> Vec<u8> {
+fn one_coefficient_packet(value: i32, mb: u32) -> Vec<u8> {
     use crate::tier1::mq::{Context, encoder::MqEncoder};
 
     let mut header = Bits::default();
-    let magnitude = u32::from(value.unsigned_abs());
+    let magnitude = value.unsigned_abs();
     if magnitude == 0 {
         header.bits(0, 1);
         return header.finish();
@@ -686,9 +686,10 @@ fn one_coefficient_packet(value: i16, mb: u32) -> Vec<u8> {
 
 /// A 2 by 1 image of 8-bit unsigned components, reversible with one
 /// decomposition level, each component's low-pass and high-pass
-/// coefficients those `coefficients` gives it, every band of 14 bit-planes
-/// (one guard bit, exponent 14): the most the 16-bit 5/3 takes.
-fn two_samples(coefficients: &[(i16, i16)], mct: bool) -> Vec<u8> {
+/// coefficients those `coefficients` gives it, every band of `planes`
+/// bit-planes (one guard bit, exponent `planes`): 14 is the most the 16-bit
+/// 5/3 takes, and 30 the most the 32-bit one does.
+fn two_samples(coefficients: &[(i32, i32)], planes: u8, mct: bool) -> Vec<u8> {
     let segment = |out: &mut Vec<u8>, code: u16, body: &[u8]| {
         out.extend_from_slice(&code.to_be_bytes());
         out.extend_from_slice(&((body.len() + 2) as u16).to_be_bytes());
@@ -708,17 +709,15 @@ fn two_samples(coefficients: &[(i16, i16)], mct: bool) -> Vec<u8> {
     // LRCP, one layer, the colour transform or none; one level, 64 by 64
     // code-blocks, no style, the 5/3.
     segment(&mut b, 0xFF52, &[0, 0, 0, 1, u8::from(mct), 1, 4, 4, 0, 1]);
-    segment(
-        &mut b,
-        0xFF5C,
-        &[1 << 5, 14 << 3, 14 << 3, 14 << 3, 14 << 3],
-    );
+    let eps = planes << 3;
+    segment(&mut b, 0xFF5C, &[1 << 5, eps, eps, eps, eps]);
     // The low-pass band's packets, then the first level's, whose HL band
     // alone has samples (the image is one row high).
     let mut data = Vec::new();
     for r in 0..2 {
         for &(low, high) in coefficients {
-            data.extend(one_coefficient_packet(if r == 0 { low } else { high }, 14));
+            let value = if r == 0 { low } else { high };
+            data.extend(one_coefficient_packet(value, planes.into()));
         }
     }
     b.extend_from_slice(&[0xFF, 0x90, 0, 10, 0, 0]);
@@ -741,22 +740,36 @@ fn two_samples(coefficients: &[(i16, i16)], mct: bool) -> Vec<u8> {
 /// pixel is 255, 0, 255, where a wrapping sum made the first white.
 #[test]
 fn a_16_bit_53_synthesis_past_16_bits_clamps_as_wider_samples_do() {
+    two_samples_decode_to(
+        14,
+        &[
+            (&[(16383, -16383)], false, &[255, 255]),
+            (
+                &[(0, 0), (16383, -16383), (16383, -16383)],
+                true,
+                &[255, 0, 255, 255, 0, 255],
+            ),
+        ],
+    );
+}
+
+/// A case of [`two_samples_decode_to`]: each component's coefficients,
+/// whether the colour transform joins them, and the pixels they decode to.
+type TwoSamples<'a> = (&'a [(i32, i32)], bool, &'a [u8]);
+
+/// Each case's [`two_samples`] of `planes` bit-planes decoded to pixels and
+/// to planes.
+fn two_samples_decode_to(planes: u8, cases: &[TwoSamples<'_>]) {
     use crate::decode::Samples;
     use crate::{Codestream, DecodeRequest, Decoder, Mode};
 
-    for (coefficients, mct, want) in [
-        (&[(16383i16, -16383i16)][..], false, &[255u8, 255][..]),
-        (
-            &[(0, 0), (16383, -16383), (16383, -16383)][..],
-            true,
-            &[255, 0, 255, 255, 0, 255][..],
-        ),
-    ] {
-        let data = two_samples(coefficients, mct);
+    for &(coefficients, mct, want) in cases {
+        let data = two_samples(coefficients, planes, mct);
         let cs = Codestream::parse(&data, Mode::Strict).unwrap();
         let mut decoder = Decoder::new();
         let image = decoder.decode(&cs, &data, &DecodeRequest::new()).unwrap();
-        assert_eq!(image.as_u8(), Some(want), "pixels, colour transform {mct}");
+        let case = format!("{coefficients:?}, colour transform {mct}");
+        assert_eq!(image.as_u8(), Some(want), "pixels, {case}");
         assert!(image.warnings().is_empty(), "{:?}", image.warnings());
         let planes = decoder
             .decode_planes(&cs, &data, &DecodeRequest::new())
@@ -767,7 +780,54 @@ fn a_16_bit_53_synthesis_past_16_bits_clamps_as_wider_samples_do() {
                 panic!("{:?}", p.samples());
             };
             let want: Vec<i32> = (0..2).map(|x| i32::from(want[x * channels + c])).collect();
-            assert_eq!(got, &want, "component {c}, colour transform {mct}");
+            assert_eq!(got, &want, "component {c}, {case}");
         }
+    }
+}
+
+/// A codestream may give an 8-bit component, say, coefficients of up to
+/// 30 bit-planes, whose synthesis can pass 32 bits where no image's does.
+/// Each decodes to the exact transform's samples clamped: of 27 bit-planes
+/// through the 32-bit 5/3, which coefficients of that many cannot take past
+/// 32 bits at one level with the colour transform, and of 30 through the
+/// 64-bit one. The 32-bit 5/3 took 30 as well, and wrapped.
+///
+/// With M = 2^30 - 1, the most a coefficient of 30 bit-planes holds,
+/// low-pass M and high-pass -M make the even sample M + (2^29 - 1) = 3 *
+/// 2^29 - 2 (Formula F-5) and the odd one -M + 3 * 2^29 - 2 = 2^29 - 1
+/// (Formula F-6), whose sum of two even samples passes 32 bits: both clamp
+/// to 255, where the 32-bit path's wrapping sum took the odd sample to 0.
+/// Low-pass -M and high-pass M make the even sample -M - 2^29 and the odd
+/// one -2^29, both 0, where the update's sum of two high-pass samples and 2
+/// wrapped and made the odd one 255.
+///
+/// Through the reversible colour transform (G-6 to G-8), with no luma and
+/// both chroma of the first pair, green is -(3 * 2^28 - 1) at the first
+/// pixel and -(2^28 - 1) at the second, and red and blue 3 * 2^28 - 1 and
+/// 2^28: each pixel is 255, 0, 255, where wrapping sums made the first
+/// white and the second black. With luma of the first pair and chroma of
+/// the second, green at the first pixel is 3 * 2^29 - 2 + 3 * 2^28, past
+/// 32 bits, and red and blue that less 3 * 2^29 - 1, which is 3 * 2^28 -
+/// 1: the pixel is white, as is the second, whose green is 3 * 2^28 - 1
+/// and red and blue 2^28 - 1; a wrapping sum made the second black. Of 27
+/// bit-planes, every sample is about an eighth of these, and the pixels
+/// the same.
+#[test]
+fn coefficients_of_up_to_30_bit_planes_decode_as_the_exact_53_clamps_them() {
+    for planes in [27, 30] {
+        let m = (1 << planes) - 1;
+        two_samples_decode_to(
+            planes,
+            &[
+                (&[(m, -m)], false, &[255, 255]),
+                (&[(-m, m)], false, &[0, 0]),
+                (
+                    &[(0, 0), (m, -m), (m, -m)],
+                    true,
+                    &[255, 0, 255, 255, 0, 255],
+                ),
+                (&[(m, -m), (-m, m), (-m, m)], true, &[255; 6]),
+            ],
+        );
     }
 }

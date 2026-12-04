@@ -203,7 +203,12 @@ A prefix decodes to exactly this:
   stops at the end of 16 bits, so that the output clamps such a sample to
   the end of the range the 32-bit path takes it to; a step whose result
   fits 16 bits gives the 32-bit path's samples, so a lossless decode is
-  exact as before.
+  exact as before. The 5/3 in 32-bit integers takes a component only of
+  as many bit-planes as cannot take it past 32 bits, 23 to 29 by its
+  levels, and the rest go to 64 bits, so that a codestream's coefficients
+  of more planes decode exactly and clamp; HT code-blocks, whose cleanup
+  pass can give magnitudes past their bit-planes, can still take it past
+  32 bits, where a sample comes back from the other end of the range.
 - **What the data held.** Every decode's result carries a `Reach`: for each
   number of discarded levels, the quality layers whose packets were all
   wholly present for the resolutions such a decode needs, and whether every

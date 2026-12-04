@@ -738,7 +738,21 @@ path saturates, the colour transform's with them, so that such an area
 keeps its end of the range rather than coming back from the other: about
 1% of the decode of a codestream's first bytes, and nothing of a whole
 file's. Deeper
-components use `i32` or `f32`.
+components use `i32` or `f32`. The 5/3 in `i32` takes components of up
+to 26 bits and as many bit-planes as cannot take any step of its
+synthesis, or of the reversible colour transform after it, past 32 bits,
+whatever the coefficients (`rev32_planes`): 29 with no level, 25 at four
+to eight levels, 23 at 17 or more, bounded step by step (`rev_reach`). Its
+steps wrap, and at the 30 bit-planes it once took a codestream's
+coefficients could take one past 32 bits and send a sample to the other
+end of the range. Saturating the steps, as the 16-bit 5/3 does, made a
+lossless decode 1 to 2% slower and a codestream's first bytes up to a
+fifth, the 32-bit 5/3 having no vector form and SSE2 no saturating 32-bit
+sum; a component of up to 16 bits has 18 or 19 bit-planes with one or two
+guard bits and keeps the path, and one past the bound goes to the 64-bit
+path. An HT block's cleanup pass can give magnitudes past the block's
+bit-planes, which T.814 7.6 gives no place and Tier-1 keeps, so the bound
+holds for Part 1 code-blocks alone.
 
 A component whose precision or bit-planes exceed these paths, including
 ROI shifts, goes to `transform/mod.rs` for whole-plane synthesis, with
@@ -748,8 +762,8 @@ other components stay on the line-based paths, so that a component
 decodes to the same samples whatever else a decode asks for. The whole-plane transform is also the line-based transform's
 test reference. Neither's integer lifting overflows, because hostile blocks
 can produce arbitrary coefficients: the 5/3 in 32 and 64 bits wraps in
-both, and the 16-bit 5/3 and 9/7, which the line-based transform alone
-has, saturate.
+both, the 32-bit one only on what its bound leaves out, and the 16-bit
+5/3 and 9/7, which the line-based transform alone has, saturate.
 
 ## Output
 
