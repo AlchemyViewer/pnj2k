@@ -3495,10 +3495,13 @@ fn decode_component<T: FromCoefficient>(
 
 /// Reads every tile's packets from `data` into `packets`, every layer and
 /// resolution of every component, carrying on where the read of `old`'s
-/// shorter prefix stopped wherever `old` held the same tile-parts, image
-/// and coding parameters. Checked because a longer prefix can resolve a
-/// damaged segment's length otherwise, changing the coding parameters even
-/// where the main header's bytes are the same.
+/// shorter prefix stopped wherever `old` held the same tile-parts, with the
+/// same packed headers (PPM), image and coding parameters. Checked because
+/// a longer prefix can resolve a damaged segment's length otherwise,
+/// changing the coding parameters even where the main header's bytes are
+/// the same; and can count the SOT markers before a tile-part otherwise,
+/// where damage puts one inside a tile-part's length, which gives the
+/// tile-part another tile-part's packed headers (`Parser::tile_part_end`).
 pub(crate) fn read_packets(
     cs: &Codestream,
     data: &[u8],
@@ -3536,11 +3539,15 @@ pub(crate) fn read_packets(
         }));
         let p = cs.tile_params(t as u32);
         let same = |k: &TilePackets| {
+            let read = k.parts.len();
             old.tiles.get(t).is_some_and(Option::is_some)
                 && old.siz == cs.siz
                 && old.tile_params(t as u32) == p
-                && k.parts.len() <= parts.len()
-                && k.parts[..] == parts[..k.parts.len()]
+                && read <= parts.len()
+                && k.parts[..] == parts[..read]
+                && packed_headers(old, t)
+                    .take(read)
+                    .eq(packed_headers(cs, t).take(read))
                 && !k.parts.is_empty()
         };
         let rect = cs.siz.tile_rect(t as u32);
@@ -3593,6 +3600,16 @@ pub(crate) fn read_packets(
     }
     packets.spare = spare;
     Ok(())
+}
+
+/// The packed headers (PPM) of each of tile `t`'s tile-parts in `cs`, in
+/// the order its packets are read from them: none where the codestream has
+/// no PPM marker segment.
+fn packed_headers(cs: &Codestream, t: usize) -> impl Iterator<Item = &[Range<usize>]> {
+    let ct = cs.tiles.get(t).and_then(|ct| ct.as_deref());
+    ct.into_iter()
+        .flat_map(|ct| ct.parts.iter())
+        .map(|&i| &*cs.tile_parts[i as usize].ppm)
 }
 
 /// What `data` holds of every tile's packets, without decoding.

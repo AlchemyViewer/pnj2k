@@ -181,6 +181,18 @@ fn an_extended_codestream_decodes_as_a_parse_of_its_prefix() {
             damaged[at..at + 6].fill(0xFF);
             streams.push(damaged);
         }
+        // And with the second tile-part's SOD marker made an SOT marker. A
+        // prefix that ends in the last tile-part cannot rule out a
+        // tile-part hidden in the second's length, so its parse takes that
+        // marker for one, and gives the tile-parts after it, the third's
+        // whole among them, the packed headers (PPM) of the one after each;
+        // the codestream whole rules it out, and gives each its own.
+        let first = segment_at(&bytes, 2, 0xFF90);
+        let psot = u32::from_be_bytes(bytes[first + 6..first + 10].try_into().unwrap());
+        let sod = segment_at(&bytes, first + psot as usize, 0xFF93);
+        let mut damaged = bytes.clone();
+        damaged[sod + 1] = 0x90;
+        streams.push(damaged);
         for data in &streams {
             let mut extended: Option<Codestream> = None;
             let mut decoder = Decoder::new();
