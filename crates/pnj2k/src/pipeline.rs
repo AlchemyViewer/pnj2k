@@ -975,11 +975,12 @@ struct Strip<T> {
     cut: Cells,
     /// Whether the row held lies in `cells`.
     celled: bool,
-    /// Whether the row held, decoded here, is all zeros and its samples
-    /// are yet to be written: no code-block of it the decode needs was
-    /// decoded, as of a short prefix's finer subbands none is. Its rows
-    /// are copied out as zeros, and its samples zeroed only where a row is
-    /// read where it lies ([`row_at`](Self::row_at)).
+    /// Whether the row held is all zeros: decoded here, no code-block of
+    /// it the decode needs was decoded, as of a short prefix's finer
+    /// subbands none is, and its samples are yet to be written; decoded
+    /// ahead, none has a pass to decode. Its rows are copied out as zeros,
+    /// and the samples of one decoded here zeroed only where a row is read
+    /// where it lies ([`row_at`](Self::row_at)).
     zero: bool,
     /// The subband rows the strip holds.
     y0: u32,
@@ -1138,10 +1139,10 @@ impl<T: Lane> Strip<T> {
             return Ok(());
         }
         let i = self.reach(v, ops, ctx)?;
-        if self.celled {
-            self.cut.gather(&self.cells, i, cols, out);
-        } else if self.zero {
+        if self.zero {
             out.fill(T::default());
+        } else if self.celled {
+            self.cut.gather(&self.cells, i, cols, out);
         } else {
             out.copy_from_slice(&self.samples[i * self.stride..][cols]);
         }
@@ -1241,14 +1242,22 @@ impl<T: Lane> Strip<T> {
         if c0 >= c1 {
             return Ok(());
         }
-        if let Some(ahead) = ctx.ahead
-            && ahead.take::<T>(self.feed, k, &mut self.cells, ctx)?
-        {
-            return Ok(());
-        }
         let first = (band.blocks + k * band.bw) as usize;
         let tile = ctx.tile;
         let blocks = &tile.blocks[first + c0 as usize..first + c1 as usize];
+        // Decoded ahead, a row none of whose code-blocks has a pass to
+        // decode is zeros whoever decodes it, as its cells then hold, and
+        // is copied out as zeros rather than gathered from them.
+        let empty = self.celled
+            && blocks
+                .iter()
+                .all(|cb| cb.passes == 0 || block_planes(&band, cb, self.roi).is_none());
+        if let Some(ahead) = ctx.ahead
+            && ahead.take::<T>(self.feed, k, &mut self.cells, ctx)?
+        {
+            self.zero = empty;
+            return Ok(());
+        }
         // Decoded here, the undecoded blocks before the first decoded are
         // zeroed only when one is: a row with none stays unwritten, as
         // all zeros ([`zero`](Self::zero)).
@@ -1300,7 +1309,7 @@ impl<T: Lane> Strip<T> {
                 ctx.level,
             );
         }
-        self.zero = none;
+        self.zero = none || empty;
         Ok(())
     }
 }
