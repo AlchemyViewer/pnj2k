@@ -1,7 +1,8 @@
 //! An image made ready to code: its rows read top to bottom, an alpha
 //! channel that is opaque everywhere dropped, the colour under fully
 //! transparent pixels filled where asked, but for an alpha a JP2 file's
-//! palette looks up, and the image resized where asked.
+//! palette looks up, and the image resized where asked, by nearest
+//! pixels where a JP2 file's palette looks up any of its components.
 //! The caller's rows are read as they are unless a fill or a resize
 //! changes them.
 
@@ -128,7 +129,15 @@ impl Prepared {
                         self.drop_last()?;
                     }
                 }
-                self.resize(tw, th, params.content)?;
+                // Indices a JP2 file's palette looks up, averaged, look up
+                // colours of none of the pixels they came from: such an
+                // image is resized as editors resize an indexed one, each
+                // pixel made a copy of the image's pixel nearest it.
+                let indexed = params
+                    .jp2
+                    .as_ref()
+                    .is_some_and(|jp2| (0..usize::from(self.channels)).any(|c| jp2.looks_up(c)));
+                self.resize(tw, th, params.content, indexed)?;
             }
         }
         self.raw_width = self.width;
@@ -176,21 +185,52 @@ impl Prepared {
         Ok(())
     }
 
-    fn resize(&mut self, tw: u32, th: u32, content: Content) -> Result<(), Error> {
+    /// Resizes `samples` to `tw` by `th`: by [`nearest`] pixels where
+    /// `indexed`, else by [`resample`].
+    fn resize(&mut self, tw: u32, th: u32, content: Content, indexed: bool) -> Result<(), Error> {
         let mut out = std::mem::take(&mut self.scratch);
-        resample(
-            &self.samples,
-            (self.width, self.height),
-            self.channels,
-            (tw, th),
-            content,
-            &mut out,
-        )?;
+        let (from, to) = ((self.width, self.height), (tw, th));
+        if indexed {
+            nearest(&self.samples, from, self.channels, to, &mut out)?;
+        } else {
+            resample(&self.samples, from, self.channels, to, content, &mut out)?;
+        }
         self.scratch = std::mem::replace(&mut self.samples, out);
         self.width = tw;
         self.height = th;
         Ok(())
     }
+}
+
+/// Resizes packed rows of `channels` interleaved channels from `from` to
+/// `to` pixels into `out`, each pixel made a copy of the one whose centre
+/// is nearest its own: [`Error::OutOfMemory`] where the system refuses
+/// what it makes.
+fn nearest(
+    samples: &[u8],
+    from: (u32, u32),
+    channels: u8,
+    to: (u32, u32),
+    out: &mut Vec<u8>,
+) -> Result<(), Error> {
+    let n = usize::from(channels);
+    let (w, h) = (from.0 as usize, from.1 as usize);
+    let (tw, th) = (to.0 as usize, to.1 as usize);
+    // Pixel i's centre, i + 1/2 of `to`, falls in pixel (2i + 1) * from /
+    // (2 * to) of `from`, which is below `from`. Sides of at most 32,768
+    // keep the product below 2^31.
+    let at = |i: usize, to: usize, from: usize| (2 * i + 1) * from / (2 * to);
+    let mut across = Vec::new();
+    across.try_reserve_exact(tw)?;
+    across.extend((0..tw).map(|x| at(x, tw, w) * n));
+    clear_for(out, tw * th * n)?;
+    for y in 0..th {
+        let row = &samples[at(y, th, h) * w * n..][..w * n];
+        for &x in &across {
+            out.extend_from_slice(&row[x..x + n]);
+        }
+    }
+    Ok(())
 }
 
 /// Resamples packed rows of `channels` interleaved channels from `from` to

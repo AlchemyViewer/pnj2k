@@ -1201,6 +1201,12 @@ impl EncodeParamsBuilder {
     /// Colour is averaged in linear light, normal maps are renormalised, and
     /// data is averaged as it is. Interleaved 8-bit images only, to no more
     /// pixels than 64 times the image's and 2048 by 2048 together.
+    ///
+    /// An image a JP2 file's palette looks up a component of
+    /// ([`Jp2::palette`]) holds indices, whose averages look up colours of
+    /// none of the pixels they came from: it is resized as image editors
+    /// resize an indexed image, each pixel made a copy of the image's pixel
+    /// nearest it, its indices and any other channels together.
     #[must_use]
     pub fn resize(mut self, width: u32, height: u32) -> Self {
         self.params.size = Some((width, height));

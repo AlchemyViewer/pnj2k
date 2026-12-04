@@ -515,7 +515,9 @@ as written.
   `ChannelDefinition::new` with its kinds and associations,
   `Resolution::new`, and `Colour::SRGB`, `GREYSCALE` and `SYCC`.
 - `resize`, and `EncodeParamsBuilder::resize`: resampling in linear light for
-  colour, with normal maps renormalised.
+  colour, with normal maps renormalised; an encode whose JP2 palette looks
+  up a component of the image copies each pixel from the image's nearest
+  it, since averaged indices look up other colours.
 - The feature `unstable-measure`, outside semantic versioning: `Report`,
   `Encoder::report`, `EncodeParamsBuilder::chroma_weights`,
   `EncodeParamsBuilder::pass_skipping` and `EncodeParamsBuilder::bypass`, for the

@@ -518,6 +518,66 @@ fn a_fill_takes_no_alpha_a_palette_looks_up() {
     }
 }
 
+/// A resize averages the samples around each pixel it makes, but those of
+/// a component a JP2 palette looks up are indices, whose average looks up
+/// a colour of none of them. Such an image is resized by nearest pixels:
+/// shrunk and grown, every pixel decodes to the channels of the image's
+/// pixel whose centre is nearest its own, whether the palette looks up the
+/// colours, beside an alpha taken as it is, or the second component alone.
+#[test]
+fn a_resize_copies_the_nearest_pixels_of_an_image_a_palette_looks_up() {
+    let (w, h) = (16u32, 12u32);
+    let source = |x: u32, y: u32| {
+        let alpha = if (x + 2 * y).is_multiple_of(3) {
+            0
+        } else {
+            255
+        };
+        [((x * 37 + y * 11) % 256) as u8, alpha]
+    };
+    let px: Vec<u8> = (0..h)
+        .flat_map(|y| (0..w).flat_map(move |x| source(x, y)))
+        .collect();
+    let image = ImageRef::new(&px, w, h, (w * 2) as usize, 2);
+    let values: Vec<i64> = (0..256).flat_map(|e| [e, 255 - e, e / 2]).collect();
+    let palette = Palette::new(&[(8, false); 3], values);
+    let (pal, direct) = (ComponentMapping::palette, ComponentMapping::direct);
+    let colours = [pal(0, 0), pal(0, 1), pal(0, 2), direct(1)];
+    let opacity = [ChannelDefinition::new(3, ChannelDefinition::OPACITY, 0)];
+    let second = [direct(0), pal(1, 2)];
+    // The channels each mapping makes of a pixel of the image.
+    let channels = |mapping: &[ComponentMapping], [e, a]: [u8; 2]| match mapping.len() {
+        4 => vec![e, 255 - e, e / 2, a],
+        _ => vec![e, a / 2],
+    };
+    for (mapping, defs) in [(&colours[..], &opacity[..]), (&second[..], &[][..])] {
+        for (tw, th) in [(8u32, 6u32), (11, 7), (24, 17)] {
+            let jp2 = Jp2::new().palette(palette.clone(), mapping).channels(defs);
+            let params = EncodeParams::builder()
+                .reversible(true)
+                .resize(tw, th)
+                .jp2(jp2)
+                .build()
+                .unwrap();
+            let bytes = Encoder::new(params).encode(&image).unwrap();
+            let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+            assert!(cs.warnings().is_empty(), "{:?}", cs.warnings());
+            let img = Decoder::new().decode(&cs, &bytes, &request()).unwrap();
+            assert_eq!((img.width(), img.height()), (tw, th));
+            let n = channels(mapping, [0, 0]).len();
+            assert_eq!(img.format().channels(), n);
+            let near = |i: u32, to: u32, from: u32| {
+                ((f64::from(i) + 0.5) * f64::from(from) / f64::from(to)).floor() as u32
+            };
+            for (i, p) in img.as_u8().unwrap().chunks(n).enumerate() {
+                let (x, y) = (i as u32 % tw, i as u32 / tw);
+                let want = channels(mapping, source(near(x, tw, w), near(y, th, h)));
+                assert_eq!(p, want, "{mapping:?} at {tw}x{th}: pixel ({x}, {y})");
+            }
+        }
+    }
+}
+
 /// An image of channels past its colours holds a channel definition box
 /// listing every channel (T.800 I.5.3.6), with or without a definition
 /// given: the colours in order, then channels of unspecified type and no

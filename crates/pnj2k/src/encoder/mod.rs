@@ -2469,6 +2469,11 @@ fn check(image: &ImageRef<'_>) -> Result<(), Error> {
 /// pixels bleeds into the visible pixels beside them. Gives packed rows of
 /// the image's channels.
 ///
+/// An encode whose JP2 file's palette looks up a component of the image
+/// ([`Jp2::palette`](crate::jp2::Jp2::palette)) resizes it otherwise, each
+/// pixel a copy of the image's nearest it, since averaged indices look up
+/// other colours.
+///
 /// # Examples
 ///
 /// ```

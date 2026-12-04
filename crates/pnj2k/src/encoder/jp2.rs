@@ -103,6 +103,10 @@ impl Jp2 {
     /// indices say nothing of opacity, so
     /// [`fill_transparent`](super::EncodeParamsBuilder::fill_transparent)
     /// fills nothing under it.
+    ///
+    /// A resize ([`resize`](super::EncodeParamsBuilder::resize)) of an
+    /// image the mapping looks up any component of averages nothing: each
+    /// pixel it makes is a copy of the image's pixel nearest it.
     #[must_use]
     pub fn palette(mut self, palette: Palette, mapping: &[ComponentMapping]) -> Self {
         self.palette = Some((palette, mapping.to_vec()));
