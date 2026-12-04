@@ -38,6 +38,7 @@ use fearless_simd::{
 use super::kernels::{self, ALPHA, Across, BETA, DELTA, GAMMA, Groups};
 use crate::tier1::fast::NEG;
 
+pub(crate) mod packs;
 pub(crate) mod rev32;
 
 const N: usize = 16;

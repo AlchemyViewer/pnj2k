@@ -865,9 +865,15 @@ a channel at a time, as each would go into its plane, each line is made
 the samples its plane would hold and those the pixels' samples that
 `output.rs` would make of them (`Scale16`, which `vector::rev32::scale16_line`
 applies sixteen samples at a time, the rescaling's multiply in 64-bit
-lanes). Such a decode makes no plane, and so neither fills one nor reads
-it back; it counts the planes against the limit as before, so that it
-succeeds and fails where it did.
+lanes). Where the pixels are the colour transform's three components
+alone, of one precision and signedness and on one path, the three lines
+go into the pixels in one pass (`vector::packs::scale16_rgb`, through
+`Parts::wide_rgb`): 32 pixels at a time, each eight pixels' 24 samples
+three shuffles of the three channels' bytes within their blocks and two
+choices between them, where each channel went into a line of its own and
+from there into the pixels a sample at a time. Such a decode makes no
+plane, and so neither fills one nor reads it back; it counts the planes
+against the limit as before, so that it succeeds and fails where it did.
 
 Where one vector packer takes every channel of the pixels, a line goes
 from the wavelet into them in one pass: the packer reads each component's

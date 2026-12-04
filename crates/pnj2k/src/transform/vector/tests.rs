@@ -60,6 +60,48 @@ proptest! {
         }
     }
 
+    /// Three lines of 32-bit samples go into 16-bit pixels of three
+    /// channels as each line goes into its channel alone: each sample,
+    /// clamped and shifted into a plane's range, through
+    /// [`Scale16::apply`] ([`rev32::scale16_line`]'s scalar form):
+    /// components of 1 to 16 bits, signed and not, samples within and far
+    /// past the range, lines of any length.
+    #[test]
+    fn three_lines_scaled_to_16_bit_pixels_match_each_alone(
+        lines in (0usize..140).prop_flat_map(|n| {
+            proptest::array::uniform3(proptest::collection::vec(any::<i32>(), n))
+        }),
+        precision in 1u8..=16,
+        signed: bool,
+        shifted: bool,
+        narrow in 0u32..31,
+    ) {
+        use crate::output::Scale16;
+        let lines = lines.map(|l| l.iter().map(|&v| v >> narrow).collect::<Vec<i32>>());
+        let n = lines[0].len();
+        let p = u32::from(precision);
+        let (lo, hi) = if signed {
+            (-(1i32 << (p - 1)), (1i32 << (p - 1)) - 1)
+        } else {
+            (0, (1i32 << p) - 1)
+        };
+        let dc = if signed || !shifted { 0 } else { 1i32 << (p - 1) };
+        let clamp = (lo - dc, hi - dc, dc);
+        let scale = Scale16::of(precision, signed).unwrap();
+        let mut want = vec![0u16; 3 * n];
+        for (c, line) in lines.iter().enumerate() {
+            for (x, &v) in line.iter().enumerate() {
+                want[3 * x + c] = scale.apply(v.clamp(clamp.0, clamp.1) + clamp.2);
+            }
+        }
+        for level in levels() {
+            let mut got = vec![0u16; 3 * n];
+            let three = [&*lines[0], &*lines[1], &*lines[2]];
+            packs::scale16_rgb(level, &mut got, three, clamp, scale);
+            prop_assert_eq!(&got, &want, "{:?}", level);
+        }
+    }
+
     /// The 5/3's steps in 32 bits wrap as the scalar kernels do, on lines
     /// of any length and samples of any size.
     #[test]

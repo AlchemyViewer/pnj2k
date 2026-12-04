@@ -2289,7 +2289,9 @@ impl Decoder {
             widest = widest.max(rect.width() as usize);
         }
         let (mut line, mut words) = (Vec::new(), Vec::new());
-        line.try_reserve_exact(widest)?;
+        // Three lines of the colour transform's components at once
+        // ([`Parts::wide_rgb`]).
+        line.try_reserve_exact(if comps.len() == 3 { 3 * widest } else { widest })?;
         words.try_reserve_exact(widest)?;
         let origin = comp_area(&cs.siz, usize::from(comps.start), req.reduce, area);
         let mut target = Target::Wide(Wide {
@@ -3953,6 +3955,11 @@ fn pull_lines(
                         parts.pull(c, y, ctx, held)?;
                     }
                     parts.colour();
+                    if let Target::Wide(wide) = target
+                        && parts.wide_rgb(wide, comps, rect, y)
+                    {
+                        continue;
+                    }
                     for c in 0..3 {
                         if comps.contains(&(c as u16)) {
                             parts.plane_line(target, c - usize::from(comps.start), c, rect, y);
@@ -5380,6 +5387,51 @@ impl<'d> Parts<'d> {
         }
         wide.line = line;
         wide.words = words;
+    }
+
+    /// Writes line `y` of the colour transform's three components into
+    /// 16-bit pixels of those three channels alone, the three at once
+    /// ([`vector::packs::scale16_rgb`]), as [`wide_line`](Self::wide_line)
+    /// writes each, where the three are components of one precision and
+    /// signedness on one path; gives whether it wrote them.
+    fn wide_rgb(&self, wide: &mut Wide<'_>, comps: &Range<u16>, rect: Rect, y: u32) -> bool {
+        let path = self.paths[0];
+        let width = rect.width() as usize;
+        let kind = |k: usize| (wide.kinds[k].0, wide.kinds[k].1);
+        let alike = *comps == (0..3)
+            && wide.channels == 3
+            && (kind(1), kind(2)) == (kind(0), kind(0))
+            && self.paths[..3].iter().all(|&p| p == path)
+            && path != Path::Deep
+            && width > 0;
+        if !alike {
+            return false;
+        }
+        let (dc, lo, hi) = wide.level(0);
+        let (precision, _, scale) = wide.kinds[0];
+        let (dc32, lo32, hi32) = (dc as i32, lo as i32, hi as i32);
+        let mut line = std::mem::take(&mut wide.line);
+        let (lines, clamp) = if path == Path::Rev32 {
+            let lines = [
+                &self.lines32[0][..width],
+                &self.lines32[1][..width],
+                &self.lines32[2][..width],
+            ];
+            (lines, (lo32 - dc32, hi32 - dc32, dc32))
+        } else {
+            line.clear();
+            line.resize(3 * width, 0);
+            for (c, out) in line.chunks_exact_mut(width).enumerate() {
+                let made = self.plane_ints(out, c, precision, (dc, lo, hi));
+                debug_assert!(made, "a component of up to 16 bits takes a line at once");
+            }
+            let (r, rest) = line.split_at(width);
+            let (g, b) = rest.split_at(width);
+            ([r, g, b], (lo32, hi32, 0))
+        };
+        vector::packs::scale16_rgb(self.level, wide.row(rect, y), lines, clamp, scale);
+        wide.line = line;
+        true
     }
 
     /// Writes component `c`'s line into `out`, the samples of an integer

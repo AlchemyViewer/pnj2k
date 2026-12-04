@@ -265,30 +265,30 @@ fn scale16<S: Simd>(
 }
 
 /// The clamp of [`scale16_line`], and what then makes a sample unsigned.
-struct Bounds<S: Simd> {
-    least: i32x16<S>,
-    most: i32x16<S>,
-    up: i32x16<S>,
+pub(super) struct Bounds<S: Simd> {
+    pub(super) least: i32x16<S>,
+    pub(super) most: i32x16<S>,
+    pub(super) up: i32x16<S>,
 }
 
 /// A rescaling's terms ([`Scale16::terms`]).
-struct Terms<S: Simd> {
-    most_out: u32x16<S>,
-    half: u32x16<S>,
-    m: u32x16<S>,
-    shift: u32,
+pub(super) struct Terms<S: Simd> {
+    pub(super) most_out: u32x16<S>,
+    pub(super) half: u32x16<S>,
+    pub(super) m: u32x16<S>,
+    pub(super) shift: u32,
 }
 
 /// Sixteen samples clamped and made unsigned.
 #[inline(always)]
-fn unsigned<S: Simd>(simd: S, b: &Bounds<S>, line: &[i32]) -> u32x16<S> {
+pub(super) fn unsigned<S: Simd>(simd: S, b: &Bounds<S>, line: &[i32]) -> u32x16<S> {
     let v = i32x16::from_slice(simd, line);
     (v.max(b.least).min(b.most) + b.up).bitcast()
 }
 
 /// Sixteen unsigned samples rescaled: `(u * most_out + half) * m >> shift`.
 #[inline(always)]
-fn rescaled<S: Simd>(simd: S, t: &Terms<S>, u: u32x16<S>) -> u32x16<S> {
+pub(super) fn rescaled<S: Simd>(simd: S, t: &Terms<S>, u: u32x16<S>) -> u32x16<S> {
     let n = u * t.most_out + t.half;
     let (low, high) = simd.widening_mul_u32x16(n, t.m);
     simd.narrow_u64x8(low >> t.shift, high >> t.shift)
