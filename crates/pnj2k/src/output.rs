@@ -1312,6 +1312,61 @@ pub(crate) fn scale(v: i64, precision: u8, signed: bool, bits: u32) -> u32 {
     ((u * max_out + max_in / 2) / max_in) as u32
 }
 
+/// [`scale`] for the integer samples of one plane, its division by the
+/// component's most a multiply and a shift: for a component and an output
+/// of at most 31 bits between them, as one of 9 to 15 bits and pixels of
+/// 16 are.
+///
+/// What `scale` divides, `n`, is under `2^k`, `k` the bits of the
+/// component and the output together, and the divisor `d`, the
+/// component's most, takes `l` bits. With `m = 2^(k + l) / d + 1`, rounded
+/// down before the 1 is added, `n / d` is `n * m >> (k + l)` for every
+/// such `n`, since `2^(k + l) < m * d <= 2^(k + l) + 2^l` (T. Granlund and
+/// P. L. Montgomery, "Division by invariant integers using
+/// multiplication", 1994, theorem 4.2). `m` is under `2^32`, as `n` is, so
+/// the product is one of two 32-bit numbers to 64 bits.
+#[derive(Clone, Copy, Debug)]
+struct Rescale {
+    /// What makes the samples unsigned, as `scale` has it.
+    offset: i32,
+    /// The component's most, and the output's.
+    most: i32,
+    most_out: u32,
+    m: u32,
+    shift: u32,
+}
+
+impl Rescale {
+    /// The rescaling of `plane`'s samples to `bits`, where they are 32-bit
+    /// integers of another depth and the multiply takes them.
+    fn of(plane: &Plane, bits: u32) -> Option<Self> {
+        let p = u32::from(plane.precision);
+        let k = p + bits;
+        if !matches!(plane.samples, Samples::I32(_)) || p == 0 || p == bits || k > 31 {
+            return None;
+        }
+        let d = (1u64 << p) - 1;
+        let l = u64::BITS - (d - 1).leading_zeros();
+        let m = u32::try_from((1u64 << (k + l)) / d + 1).ok()?;
+        Some(Self {
+            offset: if plane.signed { 1 << (p - 1) } else { 0 },
+            most: d as i32,
+            most_out: (1 << bits) - 1,
+            m,
+            shift: k + l,
+        })
+    }
+
+    /// Sample `v` rescaled, as [`scale`] rescales it.
+    #[inline]
+    fn apply(self, v: i32) -> u32 {
+        // Saturating, as `scale`'s sum in 64 bits clamps.
+        let u = v.saturating_add(self.offset).clamp(0, self.most) as u32;
+        let n = u * self.most_out + self.most as u32 / 2;
+        ((u64::from(n) * u64::from(self.m)) >> self.shift) as u32
+    }
+}
+
 /// The samples a buffer of `height` rows `stride` apart, each of `width`
 /// pixels of `channels` channels, must hold: every row but the last at its
 /// stride, and the last only as long as its pixels.
@@ -1507,10 +1562,22 @@ impl Rows {
         if packed.is_some() {
             return;
         }
+        // Planes of 32-bit integers of other depths, the rest of most
+        // decodes, rescaled without a division ([`Rescale`]).
+        let rescales: [Option<Rescale>; 4] =
+            std::array::from_fn(|c| planes.get(c).and_then(|p| Rescale::of(p, self.bits)));
         let channels = planes.len();
         for y in 0..self.h {
             let row = flip_row(y, self.h, self.flip) * self.stride;
             for (c, p) in planes.iter().enumerate() {
+                if let (Samples::I32(samples), Some(Some(r))) = (&p.samples, rescales.get(c)) {
+                    let line = &samples[y * p.width as usize..][..self.w];
+                    let pixels = buf[row..row + self.w * channels].chunks_exact_mut(channels);
+                    for (px, &v) in pixels.zip(line) {
+                        px[c] = narrow(r.apply(v));
+                    }
+                    continue;
+                }
                 for x in 0..self.w {
                     let v = p.samples.int(y * p.width as usize + x);
                     buf[row + x * channels + c] =
@@ -1625,6 +1692,50 @@ mod tests {
         assert_eq!(scale(-3, 8, false, 8), 0);
         assert_eq!(scale((1 << 38) - 1, 38, false, 16), 65535);
         assert_eq!(scale(1 << 37, 38, false, 16), 32768);
+    }
+
+    /// The multiply and shift give what `scale`'s division gives, for
+    /// every sample of every depth it takes up to 16 bits and samples past
+    /// the range, signed and not, into 8 and 16 bits; deeper components a
+    /// sample in 97 and the ends.
+    #[test]
+    fn rescaling_without_a_division_scales_as_scale() {
+        for bits in [8u32, 16] {
+            for precision in 1u8..=31 {
+                for signed in [false, true] {
+                    let plane = Plane {
+                        width: 0,
+                        height: 0,
+                        x0: 0,
+                        y0: 0,
+                        precision,
+                        signed,
+                        samples: Samples::I32(Vec::new()),
+                    };
+                    let p = i64::from(precision);
+                    let Some(r) = Rescale::of(&plane, bits) else {
+                        assert!(p + i64::from(bits) > 31 || p == i64::from(bits));
+                        continue;
+                    };
+                    let (lo, hi) = if signed {
+                        (-(1i64 << (p - 1)), (1i64 << (p - 1)) - 1)
+                    } else {
+                        (0, (1i64 << p) - 1)
+                    };
+                    let step = if precision <= 16 { 1 } else { 97 };
+                    let past = [lo - 1, lo - 1000, hi + 1, hi + 1000];
+                    let ends = [i64::from(i32::MIN), i64::from(i32::MAX), lo, hi];
+                    let samples = (lo..=hi).step_by(step).chain(past).chain(ends);
+                    for v in samples.filter_map(|v| i32::try_from(v).ok()) {
+                        assert_eq!(
+                            r.apply(v),
+                            scale(i64::from(v), precision, signed, bits),
+                            "{v} of {precision} bits, signed {signed}, into {bits}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// A float plane's sample far past its range, which comes to `scale`
