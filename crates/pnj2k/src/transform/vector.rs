@@ -622,6 +622,51 @@ pub(crate) fn ict_pack_f32(level: Level, out: &mut [u8], rows: &[&[f32]], width:
     dispatch!(level, simd => pack(simd, true, out, rows, width));
 }
 
+/// The level shift and the ends of the range below this far from 0, the
+/// sum of a rounded sample and the shift is whole and exact in an `f32`
+/// wherever it lies within the range.
+const PLANE_EXACT: i64 = 1 << 24;
+
+/// A line of floating-point samples as a plane's integer samples, as
+/// [`kernels::plane_f32`] makes them, where `dc`, `lo` and `hi` lie within
+/// [`PLANE_EXACT`] of 0, as they do of components of up to 24 bits.
+///
+/// The kernel works in `f32`: a sample is rounded, or taken as 0 where it
+/// is not finite, the shift added and the sum clamped. Where the exact sum
+/// lies within the range, the `f32` sum is that whole number; past an end,
+/// the `f32` sum, rounded towards it at most, lies at or past that end, so
+/// the clamp gives the end, as the scalar form's whole-number sum does.
+pub(crate) fn plane_f32(level: Level, out: &mut [i32], line: &[f32], dc: i64, lo: i64, hi: i64) {
+    assert!(
+        [dc, lo, hi].iter().all(|v| v.abs() < PLANE_EXACT),
+        "a shift of {dc} and a range of {lo} to {hi} past whole numbers in an f32"
+    );
+    dispatch!(level, simd => plane(simd, out, line, [dc, lo, hi]));
+}
+
+#[inline(always)]
+fn plane<S: Simd>(simd: S, out: &mut [i32], line: &[f32], [dc, lo, hi]: [i64; 3]) {
+    let len = out.len().min(line.len());
+    let (os, or) = out[..len].as_chunks_mut::<N>();
+    let (ls, lr) = line[..len].as_chunks::<N>();
+    let infinity = f32x16::splat(simd, f32::INFINITY);
+    let zero = f32x16::splat(simd, 0.0);
+    // Each within 2^24 of 0, so exact in an f32.
+    let (shift, least, most) = (
+        f32x16::splat(simd, dc as f32),
+        f32x16::splat(simd, lo as f32),
+        f32x16::splat(simd, hi as f32),
+    );
+    for (o, s) in os.iter_mut().zip(ls) {
+        let v = f32x16::from_slice(simd, s);
+        let finite = v.abs().simd_lt(infinity);
+        let r = finite.select(v.round_ties_even(), zero);
+        let t = (r + shift).max(least).min(most);
+        i32x16::truncate_from(t).store_slice(o);
+    }
+    kernels::plane_f32(or, lr, dc, lo, hi);
+}
+
 // The kernels in 16 bits.
 
 /// The 16-bit lanes a kernel takes at a time where a line has as many: one

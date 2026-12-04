@@ -4933,6 +4933,9 @@ impl<'d> Parts<'d> {
         let width = rect.width() as usize;
         let base = (y - plane.y0) as usize * pw + (rect.x0 - plane.x0) as usize;
         let precision = u32::from(plane.precision);
+        if self.plane_line_at_once(plane, c, base..base + width, (dc, lo, hi)) {
+            return;
+        }
         let put_int = |plane: &mut Plane, x: usize, v: i64| {
             let v = v.saturating_add(dc).clamp(lo, hi);
             match &mut plane.samples {
@@ -4996,6 +4999,63 @@ impl<'d> Parts<'d> {
             }
             Path::Deep => {}
         }
+    }
+
+    /// Writes component `c`'s line into samples `at` of `plane`, of level
+    /// shift and range `(dc, lo, hi)`, as [`plane_line`](Self::plane_line)
+    /// writes it a sample at a time, where the plane and the line's samples
+    /// are of the usual kinds: an integer plane of up to 24 bits from the
+    /// 9/7 in floating point or 16-bit fixed point or the 5/3 in 16 bits,
+    /// or a floating-point plane from the 9/7 in floating point. The kind of
+    /// each is taken once a line, rather than once a sample, and the line
+    /// goes in a loop of its own, or in floating point to integers, which
+    /// rounds, through a vector kernel. Gives whether it wrote the line.
+    fn plane_line_at_once(
+        &self,
+        plane: &mut Plane,
+        c: usize,
+        at: Range<usize>,
+        (dc, lo, hi): (i64, i64, i64),
+    ) -> bool {
+        // Up to 24 bits, the shift and the range lie well within an i32,
+        // and within the f32's whole numbers ([`vector::plane_f32`]).
+        if plane.precision > 24 {
+            return false;
+        }
+        let width = at.len();
+        let (dc32, lo32, hi32) = (dc as i32, lo as i32, hi as i32);
+        match (self.paths[c], &mut plane.samples) {
+            (Path::Irr32, Samples::I32(s)) => {
+                vector::plane_f32(
+                    self.level,
+                    &mut s[at],
+                    &self.lines_f[c][..width],
+                    dc,
+                    lo,
+                    hi,
+                );
+            }
+            (Path::Irr32, Samples::F32(s)) => {
+                let shift = dc as f64;
+                for (o, &v) in s[at].iter_mut().zip(&self.lines_f[c][..width]) {
+                    *o = (f64::from(v) + shift) as f32;
+                }
+            }
+            (Path::Irr16, Samples::I32(s)) => {
+                // Fixed-point samples carry `FIX - precision` fraction bits.
+                let shift = FIX - u32::from(plane.precision).min(FIX);
+                for (o, &v) in s[at].iter_mut().zip(&self.lines16[c][..width]) {
+                    *o = (round_shift(i32::from(v), shift) + dc32).clamp(lo32, hi32);
+                }
+            }
+            (Path::Rev16, Samples::I32(s)) => {
+                for (o, &v) in s[at].iter_mut().zip(&self.lines16[c][..width]) {
+                    *o = (i32::from(v) + dc32).clamp(lo32, hi32);
+                }
+            }
+            _ => return false,
+        }
+        true
     }
 }
 

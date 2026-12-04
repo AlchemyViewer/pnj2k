@@ -711,6 +711,17 @@ pub(crate) fn f32_as_fix(out: &mut [i16], v: &[f32]) {
     }
 }
 
+/// Floating-point samples as a plane's integer samples: each rounded half
+/// to even, or 0 where it is not finite, then level shifted by `dc` and
+/// clamped to `lo..=hi`, which lie within an `i32`.
+pub(crate) fn plane_f32(out: &mut [i32], line: &[f32], dc: i64, lo: i64, hi: i64) {
+    for (o, &v) in out.iter_mut().zip(line) {
+        let r = v.round_ties_even();
+        let r = if r.is_finite() { r as i64 } else { 0 };
+        *o = r.saturating_add(dc).clamp(lo, hi) as i32;
+    }
+}
+
 /// Floating-point samples of 8-bit components, no colour transform.
 pub(crate) fn pack_f32(out: &mut [u8], rows: &[&[f32]], width: usize) {
     let n = rows.len();

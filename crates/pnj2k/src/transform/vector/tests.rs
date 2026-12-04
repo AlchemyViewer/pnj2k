@@ -128,6 +128,41 @@ proptest! {
     }
 }
 
+proptest! {
+    /// A line to a plane's integer samples, of components of 1 to 24 bits,
+    /// signed or not: samples about the range, ties, samples far past it,
+    /// and samples no component gives, infinities and NaNs, which take 0.
+    #[test]
+    fn a_line_to_integer_samples_matches_its_scalar_form(
+        precision in 1u32..=24,
+        signed in any::<bool>(),
+        width in 0usize..70,
+        seed in proptest::collection::vec(-1.0f32..1.0, 70),
+    ) {
+        let (dc, lo, hi) = if signed {
+            (0, -(1i64 << (precision - 1)), (1i64 << (precision - 1)) - 1)
+        } else {
+            (1i64 << (precision - 1), 0, (1i64 << precision) - 1)
+        };
+        let odd = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 3.0e38, -3.0e38, -0.0];
+        let reach = (1i64 << precision) as f32;
+        let line: Vec<f32> = (0..width)
+            .map(|x| match x % 7 {
+                0 => odd[(x / 7) % odd.len()],
+                1 => (seed[x] * 8.0).round() + 0.5,
+                _ => seed[x] * reach * 1.5,
+            })
+            .collect();
+        let mut want = vec![0i32; width];
+        kernels::plane_f32(&mut want, &line, dc, lo, hi);
+        for level in levels() {
+            let mut got = vec![0i32; width];
+            plane_f32(level, &mut got, &line, dc, lo, hi);
+            prop_assert_eq!(&got, &want, "{:?}", level);
+        }
+    }
+}
+
 /// Samples no component gives but a kernel must still pack as its scalar
 /// form does: infinities clamp to the range's ends, a NaN becomes 0, and
 /// neither reaches the pixel's other channels.
