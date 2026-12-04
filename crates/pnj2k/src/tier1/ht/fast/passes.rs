@@ -51,6 +51,39 @@ const fn deposit() -> [[u8; 16]; 16] {
     table
 }
 
+/// What the significance propagation pass finds in a column of a stripe,
+/// by the column's samples it is to visit before it reads (bits 0 to 3,
+/// the first row's the lowest), those of them not yet significant (bits
+/// 4 to 7), and the next four bits of its bit-stream (bits 8 to 11): the
+/// samples it finds significant, in the low four bits, and from bit 4 the
+/// bits it reads. A sample found gives the one below it a neighbour, which
+/// the pass then visits where it is not yet significant.
+pub(super) static COLUMN: [u8; 4096] = columns();
+
+const fn columns() -> [u8; 4096] {
+    let mut table = [0u8; 4096];
+    let mut i = 0;
+    while i < table.len() {
+        let open = i >> 4 & 15;
+        let mut visits = i & open;
+        let (mut here, mut read) = (0, 0);
+        let mut row = 0;
+        while row < 4 {
+            if visits >> row & 1 != 0 {
+                if i >> (8 + read) & 1 != 0 {
+                    here |= 1 << row;
+                    visits |= 2 << row & open;
+                }
+                read += 1;
+            }
+            row += 1;
+        }
+        table[i] = (here | read << 4) as u8;
+        i += 1;
+    }
+    table
+}
+
 /// Decodes the passes `after` a cleanup pass, which code bit-plane
 /// `plane`, into `rows`, the `w` by `h` samples that pass left. Their
 /// segment begins `d`, and room for its two bit-streams unstuffed follows
@@ -195,18 +228,15 @@ fn significance(
                 (group, finds) = (x >> 2, 0);
             }
             // The column's samples that are in the block and were not
-            // significant, and of those the ones to visit.
+            // significant, and of those the ones to visit; and what the
+            // pass finds there, a bit read for each sample it visits.
             let open = !column(&before, x) & inside;
-            let mut visits = (column(&visit, x) | if to == x { given } else { 0 }) & open;
-            let mut here = 0;
+            let visits = column(&visit, x) | if to == x { given } else { 0 };
             bits.fill();
-            for row in 0..4 {
-                if visits >> row & 1 != 0 && bits.take(1) != 0 {
-                    here |= 1 << row;
-                    // The sample below now has a significant neighbour.
-                    visits |= 2 << row & open;
-                }
-            }
+            let next = (bits.hold & 15) as usize;
+            let found = COLUMN[(visits & 15 | open << 4) as usize | next << 8];
+            bits.skip(u32::from(found >> 4));
+            let here = u32::from(found & 15);
             if here != 0 {
                 for (row, word) in new.iter_mut().enumerate() {
                     *word |= u64::from(here >> row & 1) << x;

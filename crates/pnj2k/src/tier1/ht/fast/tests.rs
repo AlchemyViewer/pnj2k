@@ -236,3 +236,29 @@ fn a_marker_anywhere_in_a_cleanup_segment_is_found() {
         "{tally}"
     );
 }
+
+/// The significance propagation pass's column table gives what the pass
+/// read a sample at a time, as it did before the table: for every set of
+/// samples to visit, of samples not yet significant and of next four bits
+/// of the bit-stream, the samples found and the bits read.
+#[test]
+fn the_column_table_finds_what_a_sample_at_a_time_finds() {
+    for i in 0..4096usize {
+        let (visit, open, next) = (i as u32 & 15, i as u32 >> 4 & 15, (i >> 8) as u8);
+        let bytes = [next, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut bits = Bits::new(&bytes, 1);
+        let mut visits = visit & open;
+        let mut here = 0;
+        bits.fill();
+        for row in 0..4 {
+            if visits >> row & 1 != 0 && bits.take(1) != 0 {
+                here |= 1 << row;
+                visits |= 2 << row & open;
+            }
+        }
+        let found = passes::COLUMN[i];
+        let at = format!("visit {visit:04b}, open {open:04b}, bits {next:04b}");
+        assert_eq!(u32::from(found & 15), here, "{at}");
+        assert_eq!(usize::from(found >> 4), bits.read(), "{at}");
+    }
+}
