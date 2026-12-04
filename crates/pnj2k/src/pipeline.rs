@@ -529,7 +529,7 @@ impl Ctx<'_> {
             return Ok(false);
         }
         let mut room = tier1::Room::default();
-        needs.room(&mut room, cb, planes, style);
+        needs.room(&mut room, cb, planes, style, input.strict);
         self.t1.reserve(&room)?;
         let faults = decode_gathered(self.t1, self.gather, &input, band, cb, planes, style);
         self.report(faults)?;
@@ -743,8 +743,15 @@ impl Needs {
 
     /// Adds to `room` what decoding code-block `cb`, of `planes` bit-planes
     /// and code-block style `style`, takes: the decoder it goes to, as
-    /// [`decode_block`] decodes it.
-    pub(crate) fn room(&self, room: &mut tier1::Room, cb: &CodeBlock, planes: u32, style: u8) {
+    /// [`decode_block`] decodes it in a decode that is `strict` or not.
+    pub(crate) fn room(
+        &self,
+        room: &mut tier1::Room,
+        cb: &CodeBlock,
+        planes: u32,
+        style: u8,
+        strict: bool,
+    ) {
         let (w, h) = (cb.rect.width(), cb.rect.height());
         let style = cb.style(style);
         if style & block_style::HT != 0 {
@@ -761,7 +768,7 @@ impl Needs {
             }
             return;
         }
-        let fast = tier1::goes_fast(w, h, style, planes, self.one_segment);
+        let fast = tier1::goes_fast(w, h, style, planes, self.one_segment, strict);
         room.add(w, h, self.bytes, self.segments, fast);
     }
 }

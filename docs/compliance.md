@@ -86,7 +86,7 @@ The tests establish coverage only for combinations present in the suite.
 Its streams hold code-block styles 0x00, 0x04, 0x05, 0x0A, 0x10, 0x19,
 0x20, 0x28 and 0x34, and not selective arithmetic coding bypass alone or
 with predictable termination, which pnj2k decodes with its specialised
-decoder. The unit tests hold both Tier-1 decoders, over all 64 styles, to
+decoder (but in strict mode, under the flag, with the generic one). The unit tests hold both Tier-1 decoders, over all 64 styles, to
 a code-block encoder written from T.800 Annexes C and D alone
 (`tier1/reference.rs`), which shares none of their tables or pass
 schedule.
@@ -510,18 +510,39 @@ every raw segment that holds its last pass as Table D.9 ends it, its
 refinement pass or under termination on every pass its one, to that
 (`Warning::BadTermination`), and lenient mode decodes such a segment as
 it would without the byte and warns; one that a decode's layers cut
-short of its last pass is not held to it. Neither mode checks that a
-code-block coded under predictable termination ends each segment as
-D.4.2's procedure leaves an arithmetic one, or pads a raw one with the
-alternating bits D.6 gives it under that flag: a check needs each
-decoder's state at the end of every segment, which the specialised
-decoder's passes keep in registers.
+short of its last pass is not held to it.
 `a_raw_segment_ending_with_ff_is_a_fault`, in
 `crates/pnj2k/src/tier1/tests.rs`, puts 0xFF after a raw segment of
 blocks the reference encoder coded and decodes them after every pass,
 and `a_raw_segment_ending_with_ff_fails_strict_mode`, in
 `crates/pnj2k/src/decoder/tests.rs`, decodes such a codestream in both
 modes.
+
+Under predictable termination (D.4.2), strict mode holds each segment
+that ends with a termination, holding its last pass as Tables D.8 and
+D.9 end it or the code-block's last, to the end the procedure gives an
+arithmetic segment and D.6's padding of alternating bits a raw one
+(`Warning::BadTermination`): the decoder has read every byte of an
+arithmetic segment and then the one or two 0xFF bytes it supplies past
+its end that put the procedure's last byte, or the 0xFF it leaves off,
+at the top of the code register, which holds no bit from there up; and
+a raw segment's bits after the last read are 0, 1, 0 and so on to the
+end of its last byte, which is its last, or after a last 0xFF one byte
+more, 0x2A. A segment that a decode's layers cut short, or a
+code-block's last of fewer passes than its bit-planes allow, is not
+held to it: an encoder may have stopped coding there, or cut it short.
+Lenient mode does not look. The specialised decoder keeps its coders'
+state in registers, so a strict decode sends a code-block under the
+flag to the generic one, which looks at each segment's end.
+`a_segment_ending_otherwise_than_predictable_termination_is_a_fault`,
+in `crates/pnj2k/src/tier1/tests.rs`, codes blocks under every style
+with the flag by the reference encoder, and again flushed (C.2.9) and
+padded with 0s, and holds both decoders to the fault just where a
+segment held differs from its predictable termination; J.10's worked
+example decodes strictly under the flag with none; and
+`a_segment_not_terminated_predictably_fails_strict_mode`, in
+`crates/pnj2k/src/decoder/tests.rs`, decodes flushed segments under it
+in both modes.
 
 ## Position orders in strict mode
 

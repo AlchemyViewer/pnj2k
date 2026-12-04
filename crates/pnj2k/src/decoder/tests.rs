@@ -65,6 +65,19 @@ impl BitWriter {
         }
         self.bytes
     }
+
+    /// The bits of a raw codeword segment as predictable termination ends
+    /// one (T.800 D.6): the last byte's bits after them 0, 1, 0 and so on,
+    /// and after a last byte of 0xFF one more, its stuffed bit and seven
+    /// such.
+    fn finish_predictable(mut self) -> Vec<u8> {
+        let cap = self.capacity();
+        if self.n > 0 || cap == 7 {
+            let pad = cap - self.n;
+            self.bytes.push(self.cur << pad | 0x55 >> (8 - pad));
+        }
+        self.bytes
+    }
 }
 
 fn segment(out: &mut Vec<u8>, code: u16, body: &[u8]) {
@@ -4919,6 +4932,7 @@ type Pass = Vec<(usize, u32)>;
 /// after every pass. A segment of no decision has no byte (D.4.1).
 fn code_passes(passes: &[Pass], style: u8) -> Vec<(u32, Vec<u8>)> {
     let (bypass, reset, every) = (style & 1 != 0, style & 2 != 0, style & 4 != 0);
+    let predictable = style & 0x10 != 0;
     let initial = crate::tier1::mq::spec::initial;
     let mut contexts = initial();
     let (mut mq, mut raw) = (MqEncoder::new(), BitWriter::new());
@@ -4945,9 +4959,19 @@ fn code_passes(passes: &[Pass], style: u8) -> Vec<(u32, Vec<u8>)> {
             let bytes = if decisions == 0 {
                 Vec::new()
             } else if is_raw {
-                std::mem::replace(&mut raw, BitWriter::new()).finish()
+                let raw = std::mem::replace(&mut raw, BitWriter::new());
+                if predictable {
+                    raw.finish_predictable()
+                } else {
+                    raw.finish()
+                }
             } else {
-                std::mem::replace(&mut mq, MqEncoder::new()).finish()
+                let mq = std::mem::replace(&mut mq, MqEncoder::new());
+                if predictable {
+                    mq.finish_predictable()
+                } else {
+                    mq.finish()
+                }
             };
             segments.push((count, bytes));
             (count, decisions) = (0, 0);
@@ -5228,6 +5252,48 @@ fn contexts_reset_after_each_coding_pass() {
         let data = lone_styled(0x02, &passes);
         assert_ne!(data, lone_styled(0, &passes));
         assert_eq!(decoded_integers(&data), [sample]);
+    }
+}
+
+/// Under predictable termination, each codeword segment ends as T.800
+/// D.4.2 has it end: a strict decode refuses a code-block one of whose
+/// segments, holding its last pass, ends otherwise, and a lenient decode,
+/// which does not look, decodes it as any. Here a sample's passes,
+/// terminated on each pass or once at the block's last, each segment
+/// flushed (C.2.9) where the style says the termination is predictable.
+#[test]
+fn a_segment_not_terminated_predictably_fails_strict_mode() {
+    let passes = lone_passes(91, false, false);
+    let planes = (passes.len() as u32).div_ceil(3);
+    for style in [0x10, 0x14] {
+        let data = lone_styled(style, &passes);
+        assert_eq!(decoded_integers(&data), [219], "style {style:#x}");
+        let flushed = first_packet(8 - planes, &code_passes(&passes, style & !0x10));
+        let data = Single {
+            width: 1,
+            height: 1,
+            ssiz: 7,
+            layers: 1,
+            levels: 0,
+            style,
+            qcd: &[1 << 5, 8 << 3],
+            rgn: None,
+            ht: None,
+        }
+        .codestream(&flushed);
+        let warning = Warning::BadTermination { tile: 0 };
+        let decode = |mode| {
+            let cs = Codestream::parse(&data, mode)?;
+            Decoder::new().decode_planes(&cs, &data, &DecodeRequest::new())
+        };
+        assert_eq!(
+            decode(Mode::Strict).err(),
+            Some(Error::Strict(warning)),
+            "style {style:#x}"
+        );
+        let planes = decode(Mode::Lenient).unwrap();
+        assert_eq!(planes.warnings(), [], "style {style:#x}");
+        assert_eq!(integers(planes.planes()[0].samples()), [219]);
     }
 }
 

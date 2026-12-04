@@ -521,8 +521,12 @@ In lenient mode:
   ends with 0xFF, which D.6 forbids, is decoded as it would be without
   that byte, which the 0xFF a decoder supplies past a segment's end
   (D.4.1) stands in for, and warned of (`Warning::BadTermination`).
-  Predictable termination's rules (D.4.2, and D.6's padding under it)
-  are not checked.
+  Under predictable termination, a segment that holds its last pass as
+  Table D.8 or D.9 ends it, or the code-block's last, and ends otherwise
+  than D.4.2's procedure ends an arithmetic one, or D.6's alternating
+  padding a raw one, is decoded as any; a strict decode alone looks for
+  it, with the generic decoder, and fails on it
+  (`Warning::BadTermination`).
 - **HT code-blocks.** A decoder takes one HT set of a code-block (T.814
   7.1.1), the last that has a cleanup pass within the layers decoded.
   Where that set's cleanup segment is not as clause 7 has it, the last

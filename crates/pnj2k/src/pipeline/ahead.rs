@@ -954,7 +954,7 @@ impl Ahead {
                 }
                 self.samples += u64::from(cb.rect.width()) * u64::from(cb.rect.height());
                 bytes += needs.bytes as u64;
-                needs.room(&mut room, cb, planes, style);
+                needs.room(&mut room, cb, planes, style, input.strict);
             }
             // Its claims by those bytes, and no smaller than its feed's.
             row.batch = claim_size(row.batch, u64::from(cols.1 - cols.0), bytes);

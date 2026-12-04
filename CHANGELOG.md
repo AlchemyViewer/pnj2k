@@ -208,8 +208,10 @@ as written.
 - A raw codeword segment of selective arithmetic coding bypass that ends
   with 0xFF, which T.800 D.6 forbids, is decoded as it would be without
   that byte and warned of (`Warning::BadTermination`; in C,
-  `PNJ2K_WARNING_BAD_TERMINATION`), which strict mode fails on.
-  Predictable termination's rules (D.4.2) are not checked.
+  `PNJ2K_WARNING_BAD_TERMINATION`), which strict mode fails on; and,
+  which strict mode alone looks for, a segment of a code-block under
+  predictable termination that ends otherwise than D.4.2's procedure or
+  D.6's padding of alternating bits ends one.
 - A tile-part whose length (Psot) lands on a later SOT or EOC marker past
   another, which packet data cannot hold, ends at the first
   (`Warning::LengthMismatch`), which strict mode fails on: the tile-parts

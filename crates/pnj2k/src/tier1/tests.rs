@@ -261,6 +261,20 @@ fn the_worked_example_decodes_to_its_coefficients() {
         assert_eq!(d.decode_generic(block.bytes, &blk), Faults::default());
         assert!(!d.fast_used());
         assert_eq!(values(&d, 1, height), block.coefficients);
+        // The example's codeword is terminated as D.4.2 has it, which a
+        // strict decode under predictable termination finds it is, with
+        // the generic decoder.
+        let strict = Block {
+            style: block_style::ERTERM,
+            strict: Some(Strict {
+                top: block.planes,
+                magb: u32::MAX,
+            }),
+            ..blk
+        };
+        assert_eq!(d.decode(block.bytes, &strict), Faults::default());
+        assert!(!d.fast_used());
+        assert_eq!(values(&d, 1, height), block.coefficients);
     }
 }
 
@@ -623,6 +637,27 @@ fn predictable_termination_takes_the_specialised_decoder() {
         d.decode(&[0x12, 0x34, 0x56], &block(style));
         assert_eq!(d.fast_used(), fast, "style {style:#x}");
     }
+    // But a strict decode, which checks the termination, leaves it to the
+    // generic decoder, under bypass too.
+    let strict = Some(Strict {
+        top: 6,
+        magb: u32::MAX,
+    });
+    for (style, fast) in [
+        (0, true),
+        (block_style::BYPASS, true),
+        (block_style::ERTERM, false),
+        (block_style::ERTERM | block_style::BYPASS, false),
+    ] {
+        d.decode(
+            &[0x12, 0x34, 0x56],
+            &Block {
+                strict,
+                ..block(style)
+            },
+        );
+        assert_eq!(d.fast_used(), fast, "strict, style {style:#x}");
+    }
 }
 
 /// Codes `blocks` blocks with the reference encoder ([`reference`]), each
@@ -696,6 +731,29 @@ fn sweep(
                     failed = true;
                 }
             }
+            // A strict decode, which holds a block under predictable
+            // termination to its terminations, finds none wrong.
+            let strict = Block {
+                strict: Some(Strict {
+                    top: planes,
+                    magb: u32::MAX,
+                }),
+                ..blk
+            };
+            for generic in [false, true] {
+                let faults = if generic {
+                    shared.decode_generic(&data, &strict)
+                } else {
+                    shared.decode(&data, &strict)
+                };
+                let faults = (faults, Faults::default());
+                if let Some(e) = reference::differs(&shared, faults, &c, &want) {
+                    failures.push(format!(
+                        "{at}, cut after {n}, strict, generic {generic}: {e}"
+                    ));
+                    failed = true;
+                }
+            }
             if failed {
                 break;
             }
@@ -705,6 +763,93 @@ fn sweep(
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Under predictable termination, a strict decode holds each segment that
+/// ends with a termination to the end D.4.2 gives an arithmetic one and
+/// D.6 a raw one: one that holds its last pass as Tables D.8 and D.9 end
+/// it, or the block's last. Blocks the reference coded under every style
+/// with the flag decode strictly with no fault, after every pass. The same
+/// blocks coded without it, their arithmetic segments flushed (C.2.9) and
+/// their raw ones padded with 0s, decode under it to the same
+/// coefficients, with [`Faults::termination`] just where a segment so held
+/// differs from the one predictable termination makes, and through a
+/// lenient decode, which does not look, with no fault.
+#[test]
+fn a_segment_ending_otherwise_than_predictable_termination_is_a_fault() {
+    let mut rng = Rng(0xD042_D600_0000_0001);
+    let mut decoder = Decoder::default();
+    let mut failures = Vec::new();
+    let mut faulty = 0;
+    for style in (0..0x40u8).filter(|s| s & block_style::ERTERM != 0) {
+        for _ in 0..12 {
+            let (w, h) = (1 + rng.below(12) as usize, 1 + rng.below(12) as usize);
+            let planes = 1 + rng.below(12) as u32;
+            let orient = rng.pick(&ORIENTS);
+            let c = Coefficients::random(&mut rng, w, h, orient, planes);
+            let total = 3 * planes - 2;
+            let predictable = reference::encode(&c, style, total);
+            let flushed = reference::encode(&c, style & !block_style::ERTERM, total);
+            let at = format!("{w}x{h} {orient:?}, style {style:#04x}, {planes} planes");
+            for n in 0..=total {
+                // The segments a cut after `n` passes holds whole, where
+                // they end with a termination, and whether any of them
+                // differs between the two codings.
+                let differs = flushed
+                    .segments
+                    .iter()
+                    .zip(&predictable.segments)
+                    .filter(|(s, _)| {
+                        let end = s.first + s.passes;
+                        end <= n && (end >= segment_end(style, s.first) || end == total)
+                    })
+                    .any(|(f, p)| f.bytes != p.bytes);
+                faulty += u32::from(differs);
+                let want = predictable.after(n, planes, w * h);
+                for (coded, termination) in [(&predictable, false), (&flushed, differs)] {
+                    let (data, contributions) = reference::contributions(coded, n, Some(&mut rng));
+                    for strict in [
+                        None,
+                        Some(Strict {
+                            top: planes,
+                            magb: u32::MAX,
+                        }),
+                    ] {
+                        let blk = Block {
+                            width: w as u32,
+                            height: h as u32,
+                            orient,
+                            style,
+                            planes,
+                            contributions: &contributions,
+                            strict,
+                        };
+                        let wanted = Faults {
+                            termination: termination && strict.is_some(),
+                            ..Faults::default()
+                        };
+                        for generic in [false, true] {
+                            let faults = if generic {
+                                decoder.decode_generic(&data, &blk)
+                            } else {
+                                decoder.decode(&data, &blk)
+                            };
+                            let faults = (faults, wanted);
+                            if let Some(e) = reference::differs(&decoder, faults, &c, &want) {
+                                failures.push(format!(
+                                    "{at}, cut after {n}, termination {termination}, \
+                                     strict {}, generic {generic}: {e}",
+                                    strict.is_some()
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    assert!(faulty > 1000, "{faulty} cuts held a segment that differs");
 }
 
 /// Any style: Table A.19's six flags, each set or not.

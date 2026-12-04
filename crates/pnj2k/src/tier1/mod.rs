@@ -5,16 +5,21 @@
 //! rows: significance propagation, magnitude refinement and cleanup, the
 //! first plane by cleanup alone. Every code-block style is handled:
 //! selective arithmetic coding bypass, context reset, termination on every
-//! pass, vertically causal contexts, predictable termination (decoded
-//! without checking its termination pattern) and segmentation symbols. A
-//! raw segment of bypass that ends with 0xFF, which T.800 D.6 forbids, is
-//! decoded all the same and reported ([`Faults::termination`]).
+//! pass, vertically causal contexts, predictable termination and
+//! segmentation symbols. A raw segment of bypass that ends with 0xFF,
+//! which T.800 D.6 forbids, is decoded all the same and reported
+//! ([`Faults::termination`]), and so in a strict decode is a segment of a
+//! block under predictable termination that ends otherwise than D.4.2 or
+//! D.6 has it end ([`Decoder::decode_generic`]), which a lenient decode
+//! does not look for.
 //!
 //! Blocks of at most 64x64 samples and 29 bit-planes use the specialised
 //! decoder ([`fast`]) if their only possible style flags are predictable
-//! termination and selective arithmetic coding bypass. Without bypass,
-//! they must also have a single codeword segment. Other blocks use the
-//! generic decoder here, which is the specialised decoder's test reference.
+//! termination and selective arithmetic coding bypass, but in a strict
+//! decode, which checks predictable termination, bypass alone. Without
+//! bypass, they must also have a single codeword segment. Other blocks use
+//! the generic decoder here, which is the specialised decoder's test
+//! reference.
 //!
 //! A coefficient's magnitude is held at twice its value, with the half bit
 //! of the last plane decoded set: one that becomes significant at plane `p`
@@ -152,8 +157,9 @@ pub(crate) struct Faults {
     /// A segmentation symbol was wrong.
     pub(crate) segmentation: bool,
     /// A raw segment ended with 0xFF where it holds its last pass, which
-    /// T.800 D.6 forbids, and was decoded all the same
-    /// ([`raw_ends_with_ff`]).
+    /// T.800 D.6 forbids, or in a strict decode a segment of a block under
+    /// predictable termination ended otherwise than D.4.2 or D.6 has it
+    /// end; and was decoded all the same.
     pub(crate) termination: bool,
     /// An HT code-block's segments were not as T.814 has them, and its
     /// coefficients are all zero.
@@ -263,16 +269,22 @@ fn raw_segment_ends_with_ff(data: &[u8], blk: &Block<'_>) -> bool {
 
 /// Whether the specialised decoder supports this block's size, depth and
 /// style. Only BYPASS and ERTERM may be set; ERTERM does not change symbol
-/// decoding, and neither decoder checks the termination pattern it
-/// promises (T.800 D.4.2). Without BYPASS, `one_segment` must also be true.
+/// decoding, and the specialised decoder does not check the termination
+/// pattern it promises (T.800 D.4.2, D.6), which a `strict` decode leaves
+/// to the generic one. Without BYPASS, `one_segment` must also be true.
 pub(crate) fn goes_fast(
     width: u32,
     height: u32,
     style: u8,
     planes: u32,
     one_segment: bool,
+    strict: bool,
 ) -> bool {
-    let style = style & !block_style::ERTERM;
+    let style = if strict {
+        style
+    } else {
+        style & !block_style::ERTERM
+    };
     (style == block_style::BYPASS || style == 0 && one_segment)
         && width <= fast::MAX_SIDE
         && height <= fast::MAX_SIDE
@@ -579,7 +591,15 @@ impl Decoder {
     /// Whether a block goes to the specialised decoder ([`goes_fast`]).
     pub(crate) fn fits_fast(blk: &Block<'_>) -> bool {
         let one_segment = blk.contributions.iter().skip(1).all(|c| !c.new_segment);
-        goes_fast(blk.width, blk.height, blk.style, blk.planes, one_segment)
+        let strict = blk.strict.is_some();
+        goes_fast(
+            blk.width,
+            blk.height,
+            blk.style,
+            blk.planes,
+            one_segment,
+            strict,
+        )
     }
 
     fn decode_fast(&mut self, data: &[u8], blk: &Block<'_>) -> Faults {
@@ -620,6 +640,15 @@ impl Decoder {
 
     /// The generic decoder: every style and size, and any depth, of which
     /// it decodes the [`MAX_PLANES`] most significant planes.
+    ///
+    /// In a strict decode of a block under predictable termination, each
+    /// segment whose passes it decodes to the end is held to the end D.4.2
+    /// gives an arithmetic one and D.6 a raw one ([`Mq::ends_predictably`],
+    /// [`Raw::ends_predictably`]), where that end is a termination: the
+    /// segment holds its last pass as Tables D.8 and D.9 end it, or the
+    /// block's last, past which there is none. A segment that a decode's
+    /// layers cut short, or the block's last of fewer passes, which an
+    /// encoder may have cut short as well, is not held to it.
     pub(crate) fn decode_generic(&mut self, data: &[u8], blk: &Block<'_>) -> Faults {
         self.fast_used = false;
         let planes = blk.planes.min(MAX_PLANES);
@@ -652,6 +681,7 @@ impl Decoder {
             Orient::Hh => 2,
         };
         let vcausal = blk.style & block_style::VCAUSAL != 0;
+        let predictable = blk.strict.is_some() && blk.style & block_style::ERTERM != 0;
         let mut cx = INITIAL;
         let mut k = 0u32;
         let mut buf = std::mem::take(&mut self.buf);
@@ -673,7 +703,7 @@ impl Decoder {
             } else {
                 Coder::Mq(Mq::new(&buf))
             };
-            let end = k.saturating_add(passes);
+            let (first, end) = (k, k.saturating_add(passes));
             while k < end {
                 if k >= max_passes {
                     break 'segments;
@@ -713,6 +743,13 @@ impl Decoder {
                     cx = INITIAL;
                 }
                 k += 1;
+            }
+            let terminated = end >= segment_end(blk.style, first) || end == 3 * blk.planes - 2;
+            if predictable && terminated {
+                faults.termination |= !match &coder {
+                    Coder::Mq(mq) => mq.ends_predictably(),
+                    Coder::Raw(raw) => raw.ends_predictably(),
+                };
             }
         }
         self.buf = buf;

@@ -406,6 +406,12 @@ pub enum Warning {
     /// one. Its passes are decoded as they would be without that byte,
     /// for which the 0xFF bytes a decoder supplies past a segment's end
     /// (D.4.1) stand in.
+    ///
+    /// Or, which a strict decode alone looks for, a segment of a code-block
+    /// under predictable termination ends otherwise than D.4.2's procedure
+    /// ends an arithmetic one, or D.6's padding of alternating bits a raw
+    /// one: one that holds its last pass as Tables D.8 and D.9 end it, or
+    /// the code-block's last.
     BadTermination {
         /// The tile.
         tile: u32,

@@ -80,6 +80,8 @@ pub(crate) struct Mq<'a> {
     c: u32,
     a: u32,
     ct: u32,
+    /// The bytes of 0xFF fed past the marker that ends the data (C.3.4).
+    past: u32,
 }
 
 impl<'a> Mq<'a> {
@@ -96,6 +98,7 @@ impl<'a> Mq<'a> {
             c: u32::from(data[0]) << 16,
             a: 0x8000,
             ct: 0,
+            past: 0,
         };
         mq.byte_in();
         mq.c <<= 7;
@@ -109,6 +112,7 @@ impl<'a> Mq<'a> {
             if next > 0x8F {
                 self.c = self.c.wrapping_add(0xFF00);
                 self.ct = 8;
+                self.past += 1;
             } else {
                 self.pos += 1;
                 self.c = self.c.wrapping_add(u32::from(next) << 9);
@@ -133,6 +137,39 @@ impl<'a> Mq<'a> {
                 break;
             }
         }
+    }
+
+    /// Whether the segment, its passes decoded, ends as T.800 D.4.2's
+    /// predictable termination leaves one: the procedure pushes out the
+    /// code register's bits down to the top of the interval register's,
+    /// in whole bytes, and the last byte unless it is 0xFF, which the
+    /// decoder's 0xFF bytes past a segment's end (D.4.1) stand in for.
+    ///
+    /// So the decoder has read every byte of the segment, and as many of
+    /// the 0xFF bytes after it as put the last byte the procedure pushes
+    /// at the first byte boundary of the code register below its top 8
+    /// bits, or one more where that byte was 0xFF and is left off. The
+    /// code value lies within the interval, which its bits from there up
+    /// are the base of, and the 1 bits below, from the 0xFF bytes, less
+    /// than a unit above it: the register, the code value less the
+    /// interval's base, holds none of them.
+    pub(crate) fn ends_predictably(&self) -> bool {
+        // The segment's own bytes, before the 0xFF 0xFF that end it.
+        let len = self.data.len() - 2;
+        if self.pos != len {
+            return false;
+        }
+        // The bytes of 0xFF fed: the first after the segment, then those
+        // past the marker it makes with the second.
+        let fed = 1 + self.past;
+        // The last byte read sits from bit 16 - CT; the procedure's last
+        // at the boundary from bit 24 to 31 above it.
+        let (bottom, least) = if self.ct == 0 {
+            (24, 1)
+        } else {
+            (32 - self.ct, 2)
+        };
+        (fed == least || fed == least + 1) && self.c >> bottom == 0
     }
 
     /// Decodes one decision in context `cx` (DECODE).
@@ -195,6 +232,21 @@ impl<'a> Raw<'a> {
             c: 0,
             ct: 0,
         }
+    }
+
+    /// Whether the segment, its passes read, ends as T.800 D.6 has a raw
+    /// segment end under predictable termination: the bits after the last
+    /// read fill its last byte with 0, 1, 0 and so on, and where the last
+    /// bits read end a byte of 0xFF, a byte follows that holds the bit
+    /// stuffed after it and that padding, 0x2A.
+    pub(crate) fn ends_predictably(&self) -> bool {
+        // The segment's own bytes, before the 0xFF 0xFF that end it.
+        let len = self.data.len() - 2;
+        if self.ct == 0 && self.c == 0xFF {
+            return self.pos + 1 == len && self.data[self.pos] == 0x2A;
+        }
+        let padding = 0x55 >> (8 - self.ct);
+        self.pos == len && self.c & ((1 << self.ct) - 1) == padding
     }
 
     #[inline]
