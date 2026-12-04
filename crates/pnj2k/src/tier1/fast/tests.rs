@@ -278,6 +278,16 @@ fn a_context_holds_its_states_qe_and_what_follows_it() {
     assert_eq!(INITIAL_CX, INITIAL.map(Cx::of));
 }
 
+/// The typed zero coding contexts the passes read are the table's.
+#[test]
+fn typed_zero_contexts_are_the_table() {
+    for (typed, bytes) in ZERO.iter().zip(&ZC) {
+        for (window, (&t, &b)) in typed.iter().zip(bytes).enumerate() {
+            assert_eq!(t.index(), usize::from(b), "window {window:#x}");
+        }
+    }
+}
+
 /// Tables J.22 and J.23.
 #[test]
 fn the_worked_example_decodes_to_its_decisions() {
@@ -520,7 +530,7 @@ proptest! {
                 stride: w + 2,
                 stripes,
                 last: 0,
-                zc: &ZC[0],
+                zc: &ZERO[0],
                 mag: 0,
                 sig,
                 coded,
@@ -1142,7 +1152,7 @@ fn block_over<'b>(
     mags: &'b mut [u32],
     list: &'b mut [u16],
     (w, h): (usize, usize),
-    zc: &'static [u8; 512],
+    zc: &'static [Zero; 512],
     plane: u32,
 ) -> Block<'b> {
     let short = h % 4;
@@ -1214,7 +1224,7 @@ proptest! {
             let mut list = list.clone();
             let (mut mq, mut d) = Mq::new(&data);
             let mut cx = cx;
-            let mut b = block_over(&mut [], &mut mags, &mut list, (w, h), &ZC[0], plane);
+            let mut b = block_over(&mut [], &mut mags, &mut list, (w, h), &ZERO[0], plane);
             if by_runs {
                 b.refine_runs(&mut mq, &mut d, &mut cx, plane, n);
             } else {
@@ -1268,7 +1278,7 @@ proptest! {
             let (mut mq, mut d) = Mq::new(&data);
             let mut cx = INITIAL_CX;
             let mut counts = Vec::new();
-            let mut b = block_over(&mut words, &mut mags, &mut [], (w, h), &ZC[orient], 7);
+            let mut b = block_over(&mut words, &mut mags, &mut [], (w, h), &ZERO[orient], 7);
             for s in 0..b.stripes {
                 for x0 in (0..w).step_by(GROUP) {
                     let k = group(s, x0);

@@ -293,6 +293,15 @@ is all but certain and so are the rows it leaves to code. Elsewhere it
 takes a sample at a time, its row a variable, since a branch on each row
 would mispredict with the decision before it.
 
+Each group's decisions take the context words, the magnitudes and the
+zero coding table out of the block as the group begins (`Here`): read
+through the block, a slice's pointer and length would be read again after
+every word or magnitude a decision stores, since the compiler cannot tell
+that the store leaves the block's fields as they were. The zero coding
+table holds its contexts as a type of nine values (`Zero`), so that a
+decision reads its context's state with no check that the context lies
+among the 19.
+
 MQ registers remain local to each pass. The decoder reads up to six bytes
 ahead. Bytes that can carry into 0xFF wait until C.3's BYTEIN would consume
 them. Symbol decisions, context updates and renormalisation use branch-free

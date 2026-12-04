@@ -27,8 +27,8 @@
 use std::hint::select_unpredictable;
 
 use super::{
-    CTX_RUN, CTX_SIGN, CTX_UNIFORM, INITIAL_CX, Kind, MAX_SIDE, Mq, SC, Segment, holds_marker,
-    pass, sig, sign_entry, sign_shift, window_shift,
+    CTX_RUN, CTX_SIGN, CTX_UNIFORM, INITIAL_CX, Kind, MAX_SIDE, Mq, SC, Segment, Zero,
+    holds_marker, pass, sig, sign_entry, sign_shift, window_shift,
 };
 use crate::tier1::{SIG_N, SIG_S, ZERO_CODING};
 
@@ -427,7 +427,7 @@ fn mark(cw: &mut [u32; UNITS], i: usize, stride: usize, r: u32, n: u32) {
 
 /// Decodes the passes of a block `W` samples wide (2 or 4) and `h` high
 /// as [`one`] does. `zc` is the subband's zero coding contexts by a
-/// context word's window ([`super::ZC`]).
+/// context word's window ([`super::ZERO`]).
 ///
 /// The block's samples are taken in the order of a pass from words of a
 /// bit for each sample in that order ([`scan`]): a stripe's columns in
@@ -440,7 +440,7 @@ fn mark(cw: &mut [u32; UNITS], i: usize, stride: usize, r: u32, n: u32) {
 /// and a shift.
 #[inline(always)]
 pub(super) fn few<const W: usize>(
-    zc: &[u8; 512],
+    zc: &[Zero; 512],
     mags: &mut [u32],
     h: usize,
     data: &[u8],
@@ -516,7 +516,7 @@ pub(super) fn few<const W: usize>(
                             let i = word(u);
                             let f = cw[i];
                             let ctx = zc[(f >> (3 * r) & 0x1FF) as usize];
-                            if mq.decode(&mut d, &mut cx[usize::from(ctx)]) != 0 {
+                            if mq.decode(&mut d, &mut cx[ctx.index()]) != 0 {
                                 let t = sign_entry(f, cw[i - 1], cw[i + 1], r);
                                 let n = mq.decode(&mut d, &mut cx[CTX_SIGN + (t & 7) as usize])
                                     ^ (t >> 3);
@@ -647,7 +647,7 @@ pub(super) fn few<const W: usize>(
                             let r = p & 3;
                             let f = cw[i];
                             let ctx = zc[(f >> (3 * r) & 0x1FF) as usize];
-                            if mq.decode(&mut d, &mut cx[usize::from(ctx)]) != 0 {
+                            if mq.decode(&mut d, &mut cx[ctx.index()]) != 0 {
                                 let t = sign_entry(f, cw[i - 1], cw[i + 1], r);
                                 let n = mq.decode(&mut d, &mut cx[CTX_SIGN + (t & 7) as usize])
                                     ^ (t >> 3);

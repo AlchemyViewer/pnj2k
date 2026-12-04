@@ -181,6 +181,60 @@ pub(crate) const NEIGHBOURS: u32 = 0x1EF;
 /// HL, and HH subbands.
 pub(crate) static ZC: [[u8; 512]; 3] = window_tables();
 
+/// A zero coding context, one of the first nine of the decoder's.
+///
+/// The passes take a sample's context from [`ZERO`] and a context's state
+/// by it. Read as a byte, it could be any of 256, and every decision would
+/// first check that it lies among the 19 states; read as this type, the
+/// compiler knows it is under nine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum Zero {
+    C0,
+    C1,
+    C2,
+    C3,
+    C4,
+    C5,
+    C6,
+    C7,
+    C8,
+}
+
+impl Zero {
+    /// The context's index among the decoder's.
+    #[inline(always)]
+    pub(crate) const fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// [`ZC`] as [`Zero`] contexts.
+pub(crate) static ZERO: [[Zero; 512]; 3] = {
+    const ALL: [Zero; 9] = [
+        Zero::C0,
+        Zero::C1,
+        Zero::C2,
+        Zero::C3,
+        Zero::C4,
+        Zero::C5,
+        Zero::C6,
+        Zero::C7,
+        Zero::C8,
+    ];
+    let mut t = [[Zero::C0; 512]; 3];
+    let mut o = 0;
+    while o < 3 {
+        let mut i = 0;
+        while i < 512 {
+            t[o][i] = ALL[ZC[o][i] as usize];
+            i += 1;
+        }
+        o += 1;
+    }
+    t
+};
+
 const fn window_tables() -> [[u8; 512]; 3] {
     use super::{SIG_E, SIG_N, SIG_NE, SIG_NW, SIG_S, SIG_SE, SIG_SW, SIG_W};
     // Window bit to neighbour flag: NW N NE / W self E / SW S SE.
@@ -698,9 +752,9 @@ impl Fast {
             faults.too_many_passes = true;
         }
         let zc = match orient {
-            Orient::Ll | Orient::Lh => &ZC[0],
-            Orient::Hl => &ZC[1],
-            Orient::Hh => &ZC[2],
+            Orient::Ll | Orient::Lh => &ZERO[0],
+            Orient::Hl => &ZERO[1],
+            Orient::Hh => &ZERO[2],
         };
         if w == 1 && h == 1 {
             let (m, marker) = dispatch!(
@@ -815,7 +869,7 @@ impl Fast {
 /// been refined, its third.
 #[inline(always)]
 fn lone(
-    zc: &[u8; 512],
+    zc: &[Zero; 512],
     data: &[u8],
     segments: &[Segment],
     planes: u32,
@@ -823,7 +877,7 @@ fn lone(
     bypass: bool,
 ) -> (u32, bool) {
     let raw = |k: u32| raw_pass(bypass, k);
-    let alone = usize::from(zc[0]);
+    let alone = zc[0].index();
     let sign = u32::from(SC[0]);
     let mut cx = INITIAL_CX;
     let mut k = 0u32;
@@ -1519,7 +1573,7 @@ struct Block<'b> {
     /// The rows of a last stripe that lie inside the block, in each column
     /// of a group.
     last: u64,
-    zc: &'static [u8; 512],
+    zc: &'static [Zero; 512],
     /// The magnitude a sample becoming significant in this plane takes.
     mag: u32,
     /// The significant samples.
@@ -1552,12 +1606,157 @@ struct Column {
     east: u32,
 }
 
+/// What a pass's decisions in a group read and write, taken out of the
+/// [`Block`] for the group ([`Block::here`]): the context words, the
+/// magnitudes, the subband's zero coding contexts, the block's width and
+/// stride, and the magnitude a sample made significant takes.
+///
+/// Read through the block, a slice's pointer and length are read again
+/// after every word or magnitude a decision stores, since the compiler
+/// cannot tell that the store leaves the block's fields as they were;
+/// taken out for the group, they stay in registers.
+struct Here<'h> {
+    words: &'h mut [u32],
+    mags: &'h mut [u32],
+    zc: &'static [Zero; 512],
+    w: usize,
+    stride: usize,
+    mag: u32,
+}
+
+impl Here<'_> {
+    /// Marks row `r` of the column at word `i` significant with sign `neg`,
+    /// telling the neighbouring columns and stripes; the column's own word
+    /// is `f`, held by the caller. There is no branch on the row: a row
+    /// inside the stripe gives the stripe below nothing new.
+    #[inline(always)]
+    fn set_significant(&mut self, f: &mut u32, i: usize, r: u32, neg: u32) {
+        let row = r as i32;
+        *f |= sig(r) | neg << sign_shift(row);
+        // The sample is the east neighbour of the column before and the
+        // west neighbour of the column after.
+        self.words[i - 1] |= 1 << window_shift(row, 1);
+        self.words[i + 1] |= 1 << window_shift(row, -1);
+        self.tell_stripes(i, r, neg);
+    }
+
+    /// Tells the stripes above and below the column at word `i` that its
+    /// row `r` has become significant with sign `neg`: a first row is the
+    /// row below the stripe above; a last row, the row above the stripe
+    /// below.
+    #[inline(always)]
+    fn tell_stripes(&mut self, i: usize, r: u32, neg: u32) {
+        let edge = u32::from(r == 0 || r == 3);
+        let first = r == 0;
+        let j = select_unpredictable(first, i - self.stride, i + self.stride);
+        let low = select_unpredictable(first, window_shift(4, -1), window_shift(-1, -1));
+        let sign = select_unpredictable(first, sign_shift(4), sign_shift(-1));
+        let far = &mut self.words[j - 1..j + 2];
+        far[0] |= edge << (low + 2);
+        far[1] |= edge << (low + 1) | (neg & edge) << sign;
+        far[2] |= edge << low;
+    }
+
+    /// The entry of [`SC`] for row `r` of the column at word `i`, whose
+    /// word is `f`.
+    #[inline(always)]
+    fn sign(&self, f: u32, i: usize, r: u32) -> u32 {
+        sign_entry(f, self.words[i - 1], self.words[i + 1], r)
+    }
+
+    /// Significance propagation of row `R` of the column at word `i`, whose
+    /// word is `f` and whose top sample is `m`: whether it became
+    /// significant.
+    #[inline(always)]
+    fn propagate<const R: u32>(
+        &mut self,
+        by: &mut impl Decisions,
+        f: &mut u32,
+        i: usize,
+        m: usize,
+    ) -> bool {
+        let ctx = self.zc[(*f >> (3 * R) & 0x1FF) as usize];
+        if by.significant(ctx) == 0 {
+            return false;
+        }
+        let neg = by.negative(self.sign(*f, i, R));
+        self.mags[m + R as usize * self.w] = self.mag | neg << 31;
+        self.set_significant(f, i, R, neg);
+        true
+    }
+
+    /// The words of the column at word `i`, whose own word is `f`, as
+    /// [`Block::cleanup`] holds them while it codes the column.
+    #[inline(always)]
+    fn column(&self, i: usize, f: u32) -> Column {
+        let words = &self.words[i - 1..i + 2];
+        Column {
+            own: f,
+            window: f,
+            west: words[0],
+            east: words[2],
+        }
+    }
+
+    /// Marks row `r` of the column at word `i`, whose words are `c`,
+    /// significant with sign `neg`, as
+    /// [`set_significant`](Self::set_significant) does.
+    #[inline(always)]
+    fn became(&mut self, c: &mut Column, i: usize, r: u32, neg: u32) {
+        let row = r as i32;
+        c.own |= sig(r) | neg << sign_shift(row);
+        c.window |= sig(r);
+        c.west |= 1 << window_shift(row, 1);
+        c.east |= 1 << window_shift(row, -1);
+        // A middle row tells the stripes nothing. Zero coding knows its
+        // row, and for a middle one this leaves out the bounds check of
+        // the words the row would have told.
+        if r == 0 || r == 3 {
+            self.tell_stripes(i, r, neg);
+        }
+    }
+
+    /// Zero coding of row `R` of the column at word `i`, whose words are
+    /// `c` and whose top sample is `m`, and where it becomes significant,
+    /// its sign: gives the row's bit of a group's first column where it
+    /// does.
+    #[inline(always)]
+    fn zero_code<const R: u32>(
+        &mut self,
+        mq: &mut Mq<'_>,
+        d: &mut Reg,
+        cx: &mut [Cx; 19],
+        c: &mut Column,
+        i: usize,
+        m: usize,
+    ) -> u64 {
+        let ctx = self.zc[(c.window >> (3 * R) & 0x1FF) as usize];
+        if mq.decode(d, &mut cx[ctx.index()]) == 0 {
+            return 0;
+        }
+        let t = sign_entry(c.own, c.west, c.east, R);
+        let neg = mq.decode(d, &mut cx[CTX_SIGN + (t & 7) as usize]) ^ (t >> 3);
+        self.mags[m + R as usize * self.w] = self.mag | neg << 31;
+        self.became(c, i, R, neg);
+        sample(R)
+    }
+
+    /// The context word and the first magnitude of column `j` of a word of
+    /// a narrow block's maps whose first column's are `base` and `top`.
+    #[inline(always)]
+    fn narrow_column(&self, nw: Narrow, base: usize, top: usize, j: u32) -> (usize, usize) {
+        let l = nw.l;
+        let (s, x) = ((j >> l) as usize, (j & ((1 << l) - 1)) as usize);
+        (base + s * self.stride + x, top + 4 * s * self.w + x)
+    }
+}
+
 /// What decides a significance propagation pass's samples: the arithmetic
 /// decoder, in the context each is given, or raw bits, which take no
 /// context.
 trait Decisions {
     /// Whether a sample becomes significant, its zero coding context `ctx`.
-    fn significant(&mut self, ctx: u8) -> u32;
+    fn significant(&mut self, ctx: Zero) -> u32;
     /// A sample's sign, from its entry `t` of [`SC`].
     fn negative(&mut self, t: u32) -> u32;
 }
@@ -1572,8 +1771,8 @@ struct Arithmetic<'a, 'd> {
 
 impl Decisions for Arithmetic<'_, '_> {
     #[inline(always)]
-    fn significant(&mut self, ctx: u8) -> u32 {
-        self.mq.decode(self.d, &mut self.cx[usize::from(ctx)])
+    fn significant(&mut self, ctx: Zero) -> u32 {
+        self.mq.decode(self.d, &mut self.cx[ctx.index()])
     }
 
     #[inline(always)]
@@ -1586,7 +1785,7 @@ impl Decisions for Arithmetic<'_, '_> {
 
 impl Decisions for Raw<'_> {
     #[inline(always)]
-    fn significant(&mut self, _: u8) -> u32 {
+    fn significant(&mut self, _: Zero) -> u32 {
         self.bit()
     }
 
@@ -2191,6 +2390,7 @@ impl Block<'_> {
     /// hands its context on where the two are one.
     #[inline(always)]
     fn refine(&mut self, mq: &mut Mq<'_>, d: &mut Reg, cx: &mut [Cx; 19], plane: u32, n: usize) {
+        let mags = &mut *self.mags;
         let mut entries = self.list[..=n].iter().rev();
         let Some(&first) = entries.next() else {
             return;
@@ -2204,7 +2404,7 @@ impl Block<'_> {
             let (bit, now) = mq.decide(d, was);
             cx[ctx] = now;
             let m = usize::from(entry & PLACE);
-            self.mags[m] = self.mags[m].wrapping_add(bit << (plane + 1)) - (1 << plane);
+            mags[m] = mags[m].wrapping_add(bit << (plane + 1)) - (1 << plane);
             was = select_unpredictable(next == ctx, now, stored);
             ctx = next;
             entry = after;
@@ -2313,6 +2513,20 @@ impl Block<'_> {
         found
     }
 
+    /// The block's words, magnitudes and what reads them, for a group's
+    /// decisions ([`Here`]).
+    #[inline(always)]
+    fn here(&mut self) -> Here<'_> {
+        Here {
+            words: &mut *self.words,
+            mags: &mut *self.mags,
+            zc: self.zc,
+            w: self.w,
+            stride: self.stride,
+            mag: self.mag,
+        }
+    }
+
     /// The samples inside the block of the group from column `x0` of stripe
     /// `s`.
     #[inline(always)]
@@ -2323,45 +2537,6 @@ impl Block<'_> {
         } else {
             columns
         }
-    }
-
-    /// Marks row `r` of the column at word `i` significant with sign `neg`,
-    /// telling the neighbouring columns and stripes; the column's own word
-    /// is `f`, held by the caller. There is no branch on the row: a row
-    /// inside the stripe gives the stripe below nothing new.
-    #[inline(always)]
-    fn set_significant(&mut self, f: &mut u32, i: usize, r: u32, neg: u32) {
-        let row = r as i32;
-        *f |= sig(r) | neg << sign_shift(row);
-        // The sample is the east neighbour of the column before and the
-        // west neighbour of the column after.
-        self.words[i - 1] |= 1 << window_shift(row, 1);
-        self.words[i + 1] |= 1 << window_shift(row, -1);
-        self.tell_stripes(i, r, neg);
-    }
-
-    /// Tells the stripes above and below the column at word `i` that its
-    /// row `r` has become significant with sign `neg`: a first row is the
-    /// row below the stripe above; a last row, the row above the stripe
-    /// below.
-    #[inline(always)]
-    fn tell_stripes(&mut self, i: usize, r: u32, neg: u32) {
-        let edge = u32::from(r == 0 || r == 3);
-        let first = r == 0;
-        let j = select_unpredictable(first, i - self.stride, i + self.stride);
-        let low = select_unpredictable(first, window_shift(4, -1), window_shift(-1, -1));
-        let sign = select_unpredictable(first, sign_shift(4), sign_shift(-1));
-        let far = &mut self.words[j - 1..j + 2];
-        far[0] |= edge << (low + 2);
-        far[1] |= edge << (low + 1) | (neg & edge) << sign;
-        far[2] |= edge << low;
-    }
-
-    /// The entry of [`SC`] for row `r` of the column at word `i`, whose
-    /// word is `f`.
-    #[inline(always)]
-    fn sign(&self, f: u32, i: usize, r: u32) -> u32 {
-        sign_entry(f, self.words[i - 1], self.words[i + 1], r)
     }
 
     /// Significance propagation of the 16 columns from `x0` of stripe `s`.
@@ -2382,18 +2557,19 @@ impl Block<'_> {
         let mut rest = around(&self.sig, k) & free;
         let mut coded = rest;
         let mut new = 0;
+        let mut h = self.here();
         while rest != 0 {
             let p = rest.leading_zeros();
             rest &= !sample(p);
             let (x, r) = ((p >> 2) as usize, p & 3);
             let i = base + x;
-            let mut f = self.words[i];
-            let ctx = self.zc[(f >> (3 * r) & 0x1FF) as usize];
+            let mut f = h.words[i];
+            let ctx = h.zc[(f >> (3 * r) & 0x1FF) as usize];
             if by.significant(ctx) != 0 {
-                let neg = by.negative(self.sign(f, i, r));
-                self.mags[top + x + r as usize * self.w] = self.mag | neg << 31;
-                self.set_significant(&mut f, i, r, neg);
-                self.words[i] = f;
+                let neg = by.negative(h.sign(f, i, r));
+                h.mags[top + x + r as usize * h.w] = h.mag | neg << 31;
+                h.set_significant(&mut f, i, r, neg);
+                h.words[i] = f;
                 new |= sample(p);
                 // A sample ahead of the pass is as free as it was when the
                 // group began.
@@ -2413,7 +2589,7 @@ impl Block<'_> {
     /// Significance propagation of the 16 columns from `x0` of stripe `s`
     /// as [`significance`](Self::significance) decodes them, a column at a
     /// time: each of a column's rows the pass is to code is coded in turn
-    /// ([`Self::propagate`]), a row made significant adding the row below
+    /// ([`Here::propagate`]), a row made significant adding the row below
     /// it before that is looked at. The samples are coded in the same
     /// order, since what one adds lies after it.
     #[inline(always)]
@@ -2426,16 +2602,17 @@ impl Block<'_> {
         let mut rest = around(&self.sig, k) & free;
         let mut coded = rest;
         let mut new = 0;
+        let mut h = self.here();
         while rest != 0 {
             // The column's first row.
             let p = rest.leading_zeros() & !3;
             let x = (p >> 2) as usize;
             let i = base + x;
             let m = top + x;
-            let mut f = self.words[i];
+            let mut f = h.words[i];
             macro_rules! row {
                 ($r:literal) => {
-                    if rest & sample(p + $r) != 0 && self.propagate::<$r>(by, &mut f, i, m) {
+                    if rest & sample(p + $r) != 0 && h.propagate::<$r>(by, &mut f, i, m) {
                         new |= sample(p + $r);
                         let gained = GAINS[$r] >> p & free;
                         rest |= gained;
@@ -2448,7 +2625,7 @@ impl Block<'_> {
             row!(2);
             row!(3);
             rest &= !(COLUMN >> p);
-            self.words[i] = f;
+            h.words[i] = f;
         }
         self.sig[k] = sig | new;
         self.coded[k] = coded;
@@ -2456,27 +2633,6 @@ impl Block<'_> {
             coded: coded.count_ones(),
             made: new.count_ones(),
         }
-    }
-
-    /// Significance propagation of row `R` of the column at word `i`, whose
-    /// word is `f` and whose top sample is `m`: whether it became
-    /// significant.
-    #[inline(always)]
-    fn propagate<const R: u32>(
-        &mut self,
-        by: &mut impl Decisions,
-        f: &mut u32,
-        i: usize,
-        m: usize,
-    ) -> bool {
-        let ctx = self.zc[(*f >> (3 * R) & 0x1FF) as usize];
-        if by.significant(ctx) == 0 {
-            return false;
-        }
-        let neg = by.negative(self.sign(*f, i, R));
-        self.mags[m + R as usize * self.w] = self.mag | neg << 31;
-        self.set_significant(f, i, R, neg);
-        true
     }
 
     /// Magnitude refinement of the 16 columns from `x0` of stripe `s`, in
@@ -2506,7 +2662,7 @@ impl Block<'_> {
         if rest == 0 {
             return;
         }
-        let words = &*self.words;
+        let (words, mags, w) = (&*self.words, &mut *self.mags, self.w);
         // The refinement context of the group's sample `p`: 14 for a first
         // refinement with no significant neighbour, 15 with one, and 16 for
         // a later refinement.
@@ -2529,8 +2685,8 @@ impl Block<'_> {
             let stored = cx[next];
             let (bit, now) = mq.decide(d, was);
             cx[ctx] = now;
-            let m = top + (p >> 2) as usize + (p & 3) as usize * self.w;
-            self.mags[m] = self.mags[m].wrapping_add(bit << (plane + 1)) - (1 << plane);
+            let m = top + (p >> 2) as usize + (p & 3) as usize * w;
+            mags[m] = mags[m].wrapping_add(bit << (plane + 1)) - (1 << plane);
             if after == u64::BITS {
                 break;
             }
@@ -2548,11 +2704,12 @@ impl Block<'_> {
         let top = 4 * s * self.w + x0;
         let mut rest = self.sig[k] & !self.coded[k];
         self.refined[k] |= rest;
+        let (mags, w) = (&mut *self.mags, self.w);
         while rest != 0 {
             let p = rest.leading_zeros();
             rest &= !sample(p);
-            let m = top + (p >> 2) as usize + (p & 3) as usize * self.w;
-            self.mags[m] = self.mags[m].wrapping_add(bits.bit() << (plane + 1)) - (1 << plane);
+            let m = top + (p >> 2) as usize + (p & 3) as usize * w;
+            mags[m] = mags[m].wrapping_add(bits.bit() << (plane + 1)) - (1 << plane);
         }
     }
 
@@ -2589,13 +2746,14 @@ impl Block<'_> {
         }
         // The samples made significant.
         let mut new = 0;
+        let mut h = self.here();
         while rest != 0 {
             // The column's first row.
             let p = rest.leading_zeros() & !3;
             let x = (p >> 2) as usize;
             let i = base + x;
             let m = top + x;
-            let f = self.words[i];
+            let f = h.words[i];
             let mut c;
             if f == 0 {
                 // Run-length mode: four rows with nothing significant
@@ -2620,102 +2778,46 @@ impl Block<'_> {
                 // Every neighbour is insignificant: the first sign context,
                 // no flip.
                 let neg = mq.decode(d, &mut cx[CTX_SIGN]);
-                self.mags[m + r as usize * self.w] = self.mag | neg << 31;
-                c = self.column(i, f);
-                self.became(&mut c, i, r, neg);
+                h.mags[m + r as usize * h.w] = h.mag | neg << 31;
+                c = h.column(i, f);
+                h.became(&mut c, i, r, neg);
                 new |= sample(p + r);
                 // The rows after the first significant one are coded as in
                 // any column.
                 if r < 1 {
-                    new |= self.zero_code::<1>(mq, d, cx, &mut c, i, m) >> p;
+                    new |= h.zero_code::<1>(mq, d, cx, &mut c, i, m) >> p;
                 }
                 if r < 2 {
-                    new |= self.zero_code::<2>(mq, d, cx, &mut c, i, m) >> p;
+                    new |= h.zero_code::<2>(mq, d, cx, &mut c, i, m) >> p;
                 }
                 if r < 3 {
-                    new |= self.zero_code::<3>(mq, d, cx, &mut c, i, m) >> p;
+                    new |= h.zero_code::<3>(mq, d, cx, &mut c, i, m) >> p;
                 }
             } else {
                 // The column's rows to code, as a group's first column.
                 let rows = rest << p;
                 rest &= !(COLUMN >> p);
-                c = self.column(i, f);
+                c = h.column(i, f);
                 if rows & sample(0) != 0 {
-                    new |= self.zero_code::<0>(mq, d, cx, &mut c, i, m) >> p;
+                    new |= h.zero_code::<0>(mq, d, cx, &mut c, i, m) >> p;
                 }
                 if rows & sample(1) != 0 {
-                    new |= self.zero_code::<1>(mq, d, cx, &mut c, i, m) >> p;
+                    new |= h.zero_code::<1>(mq, d, cx, &mut c, i, m) >> p;
                 }
                 if rows & sample(2) != 0 {
-                    new |= self.zero_code::<2>(mq, d, cx, &mut c, i, m) >> p;
+                    new |= h.zero_code::<2>(mq, d, cx, &mut c, i, m) >> p;
                 }
                 if rows & sample(3) != 0 {
-                    new |= self.zero_code::<3>(mq, d, cx, &mut c, i, m) >> p;
+                    new |= h.zero_code::<3>(mq, d, cx, &mut c, i, m) >> p;
                 }
             }
-            let words = &mut self.words[i - 1..i + 2];
+            let words = &mut h.words[i - 1..i + 2];
             words[0] = c.west;
             words[1] = c.own;
             words[2] = c.east;
         }
         self.sig[k] |= new;
         from
-    }
-
-    /// The words of the column at word `i`, whose own word is `f`, as
-    /// [`cleanup`](Self::cleanup) holds them while it codes the column.
-    #[inline(always)]
-    fn column(&self, i: usize, f: u32) -> Column {
-        let words = &self.words[i - 1..i + 2];
-        Column {
-            own: f,
-            window: f,
-            west: words[0],
-            east: words[2],
-        }
-    }
-
-    /// Marks row `r` of the column at word `i`, whose words are `c`,
-    /// significant with sign `neg`, as
-    /// [`set_significant`](Self::set_significant) does.
-    #[inline(always)]
-    fn became(&mut self, c: &mut Column, i: usize, r: u32, neg: u32) {
-        let row = r as i32;
-        c.own |= sig(r) | neg << sign_shift(row);
-        c.window |= sig(r);
-        c.west |= 1 << window_shift(row, 1);
-        c.east |= 1 << window_shift(row, -1);
-        // A middle row tells the stripes nothing. Zero coding knows its
-        // row, and for a middle one this leaves out the bounds check of
-        // the words the row would have told.
-        if r == 0 || r == 3 {
-            self.tell_stripes(i, r, neg);
-        }
-    }
-
-    /// Zero coding of row `R` of the column at word `i`, whose words are
-    /// `c` and whose top sample is `m`, and where it becomes significant,
-    /// its sign: gives the row's bit of a group's first column where it
-    /// does.
-    #[inline(always)]
-    fn zero_code<const R: u32>(
-        &mut self,
-        mq: &mut Mq<'_>,
-        d: &mut Reg,
-        cx: &mut [Cx; 19],
-        c: &mut Column,
-        i: usize,
-        m: usize,
-    ) -> u64 {
-        let ctx = self.zc[(c.window >> (3 * R) & 0x1FF) as usize];
-        if mq.decode(d, &mut cx[usize::from(ctx)]) == 0 {
-            return 0;
-        }
-        let t = sign_entry(c.own, c.west, c.east, R);
-        let neg = mq.decode(d, &mut cx[CTX_SIGN + (t & 7) as usize]) ^ (t >> 3);
-        self.mags[m + R as usize * self.w] = self.mag | neg << 31;
-        self.became(c, i, R, neg);
-        sample(R)
     }
 
     /// The context word and the first magnitude of the first column of
@@ -2725,15 +2827,6 @@ impl Block<'_> {
     fn narrow_origin(&self, nw: Narrow, k: usize) -> (usize, usize) {
         let s = (k - 1) * stripes_per_word(nw.l);
         ((s + 1) * self.stride + 1, 4 * s * self.w)
-    }
-
-    /// The context word and the first magnitude of column `j` of a word of
-    /// a narrow block's maps whose first column's are `base` and `top`.
-    #[inline(always)]
-    fn narrow_column(&self, nw: Narrow, base: usize, top: usize, j: u32) -> (usize, usize) {
-        let l = nw.l;
-        let (s, x) = ((j >> l) as usize, (j & ((1 << l) - 1)) as usize);
-        (base + s * self.stride + x, top + 4 * s * self.w + x)
     }
 
     /// Significance propagation of word `k` of a narrow block's maps, as
@@ -2748,18 +2841,19 @@ impl Block<'_> {
         let mut rest = nw.around(&self.sig, k) & free;
         let mut coded = rest;
         let mut new = 0;
+        let mut h = self.here();
         while rest != 0 {
             let p = rest.leading_zeros();
             rest &= !sample(p);
             let r = p & 3;
-            let (i, m) = self.narrow_column(nw, base, top, p >> 2);
-            let mut f = self.words[i];
-            let ctx = self.zc[(f >> (3 * r) & 0x1FF) as usize];
+            let (i, m) = h.narrow_column(nw, base, top, p >> 2);
+            let mut f = h.words[i];
+            let ctx = h.zc[(f >> (3 * r) & 0x1FF) as usize];
             if by.significant(ctx) != 0 {
-                let neg = by.negative(self.sign(f, i, r));
-                self.mags[m + r as usize * self.w] = self.mag | neg << 31;
-                self.set_significant(&mut f, i, r, neg);
-                self.words[i] = f;
+                let neg = by.negative(h.sign(f, i, r));
+                h.mags[m + r as usize * h.w] = h.mag | neg << 31;
+                h.set_significant(&mut f, i, r, neg);
+                h.words[i] = f;
                 new |= sample(p);
                 // A sample ahead of the pass is as free as it was when the
                 // word began.
@@ -2793,6 +2887,7 @@ impl Block<'_> {
         }
         let (l, stride, w) = (nw.l, self.stride, self.w);
         let words = &*self.words;
+        let mags = &mut *self.mags;
         // The context word of the word's sample `p`, and its magnitude.
         let at = move |p: u32| {
             let j = p >> 2;
@@ -2825,7 +2920,7 @@ impl Block<'_> {
             let (bit, now) = mq.decide(d, was);
             cx[ctx] = now;
             let m = at(p).1;
-            self.mags[m] = self.mags[m].wrapping_add(bit << (plane + 1)) - (1 << plane);
+            mags[m] = mags[m].wrapping_add(bit << (plane + 1)) - (1 << plane);
             if after == u64::BITS {
                 break;
             }
@@ -2842,12 +2937,13 @@ impl Block<'_> {
         let (base, top) = self.narrow_origin(nw, k);
         let mut rest = self.sig[k] & !self.coded[k];
         self.refined[k] |= rest;
+        let h = self.here();
         while rest != 0 {
             let p = rest.leading_zeros();
             rest &= !sample(p);
-            let (_, m) = self.narrow_column(nw, base, top, p >> 2);
-            let m = m + (p & 3) as usize * self.w;
-            self.mags[m] = self.mags[m].wrapping_add(bits.bit() << (plane + 1)) - (1 << plane);
+            let (_, m) = h.narrow_column(nw, base, top, p >> 2);
+            let m = m + (p & 3) as usize * h.w;
+            h.mags[m] = h.mags[m].wrapping_add(bits.bit() << (plane + 1)) - (1 << plane);
         }
     }
 
@@ -2872,18 +2968,19 @@ impl Block<'_> {
         let (base, top) = self.narrow_origin(nw, k);
         let mut rest = !(self.sig[k] | self.coded[k]) & nw.inside(k);
         let mut new = 0;
+        let mut h = self.here();
         while rest != 0 {
             // The column's first row.
             let p = rest.leading_zeros() & !3;
-            let (i, m) = self.narrow_column(nw, base, top, p >> 2);
-            let f = self.words[i];
+            let (i, m) = h.narrow_column(nw, base, top, p >> 2);
+            let f = h.words[i];
             let mut c;
             if f == 0 {
                 // The empty columns from this one to its stripe's last in
                 // the block.
                 let x = (p >> 2 & ((1 << nw.l) - 1)) as usize;
                 let mut run = 1;
-                while x + run < self.w && self.words[i + run] == 0 {
+                while x + run < h.w && h.words[i + run] == 0 {
                     run += 1;
                 }
                 let n = d.run(cx[CTX_RUN], run as u32);
@@ -2901,40 +2998,40 @@ impl Block<'_> {
                 // Every neighbour is insignificant: the first sign context,
                 // no flip.
                 let neg = mq.decode(d, &mut cx[CTX_SIGN]);
-                self.mags[m + r as usize * self.w] = self.mag | neg << 31;
-                c = self.column(i, f);
-                self.became(&mut c, i, r, neg);
+                h.mags[m + r as usize * h.w] = h.mag | neg << 31;
+                c = h.column(i, f);
+                h.became(&mut c, i, r, neg);
                 new |= sample(p + r);
                 // The rows after the first significant one are coded as in
                 // any column.
                 if r < 1 {
-                    new |= self.zero_code::<1>(mq, d, cx, &mut c, i, m) >> p;
+                    new |= h.zero_code::<1>(mq, d, cx, &mut c, i, m) >> p;
                 }
                 if r < 2 {
-                    new |= self.zero_code::<2>(mq, d, cx, &mut c, i, m) >> p;
+                    new |= h.zero_code::<2>(mq, d, cx, &mut c, i, m) >> p;
                 }
                 if r < 3 {
-                    new |= self.zero_code::<3>(mq, d, cx, &mut c, i, m) >> p;
+                    new |= h.zero_code::<3>(mq, d, cx, &mut c, i, m) >> p;
                 }
             } else {
                 // The column's rows to code, as a word's first column.
                 let rows = rest << p;
                 rest &= !(COLUMN >> p);
-                c = self.column(i, f);
+                c = h.column(i, f);
                 if rows & sample(0) != 0 {
-                    new |= self.zero_code::<0>(mq, d, cx, &mut c, i, m) >> p;
+                    new |= h.zero_code::<0>(mq, d, cx, &mut c, i, m) >> p;
                 }
                 if rows & sample(1) != 0 {
-                    new |= self.zero_code::<1>(mq, d, cx, &mut c, i, m) >> p;
+                    new |= h.zero_code::<1>(mq, d, cx, &mut c, i, m) >> p;
                 }
                 if rows & sample(2) != 0 {
-                    new |= self.zero_code::<2>(mq, d, cx, &mut c, i, m) >> p;
+                    new |= h.zero_code::<2>(mq, d, cx, &mut c, i, m) >> p;
                 }
                 if rows & sample(3) != 0 {
-                    new |= self.zero_code::<3>(mq, d, cx, &mut c, i, m) >> p;
+                    new |= h.zero_code::<3>(mq, d, cx, &mut c, i, m) >> p;
                 }
             }
-            let words = &mut self.words[i - 1..i + 2];
+            let words = &mut h.words[i - 1..i + 2];
             words[0] = c.west;
             words[1] = c.own;
             words[2] = c.east;
