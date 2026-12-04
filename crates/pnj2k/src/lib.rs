@@ -24,6 +24,9 @@ mod tile;
 mod transcoder;
 mod transform;
 
+#[cfg(feature = "markers")]
+#[doc(inline)]
+pub use codestream::MarkerCount;
 #[doc(inline)]
 pub use codestream::{Codestream, Comment, Component, Info, Progression, probe, probe_with_limits};
 #[doc(inline)]

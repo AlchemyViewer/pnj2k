@@ -19,7 +19,7 @@ doc = false
 
 [dependencies]
 clap = { workspace = true, features = ["default", "derive"] }
-pnj2k.workspace = true
+pnj2k = { workspace = true, features = ["markers"] }
 png.workspace = true
 
 [lints]

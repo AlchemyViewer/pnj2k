@@ -4089,3 +4089,203 @@ proptest::proptest! {
         parse_each_again(&inputs);
     }
 }
+
+/// The markers of `cs`, parsed from `data`, as (code, count) pairs.
+#[cfg(feature = "markers")]
+fn marker_counts(cs: &Codestream, data: &[u8]) -> Vec<(u16, u32)> {
+    cs.markers(data)
+        .unwrap()
+        .iter()
+        .map(|m| (m.code, m.count))
+        .collect()
+}
+
+/// The parse's markers are those it meets outside packet data, in the order
+/// each is first met: the main header's, each tile-part's SOT, header
+/// segments and SOD, the codes 0xFF30 to 0xFF3F, which carry no segment,
+/// and EOC.
+#[cfg(feature = "markers")]
+#[test]
+fn markers_are_those_the_parse_meets() {
+    let base = tiny_codestream();
+    assert_eq!(
+        marker_counts(&lenient(&base), &base),
+        [
+            (SOC, 1),
+            (SIZ, 1),
+            (markers::COD, 1),
+            (markers::QCD, 1),
+            (SOT, 1),
+            (SOD, 1),
+            (EOC, 1)
+        ]
+    );
+    // 0xFF30 before the main header's COD and 0xFF3F before the tile-part's
+    // SOD, its length counting it.
+    let (sot, sod) = (base.len() - 18, base.len() - 6);
+    let mut d = base.clone();
+    d.splice(sod..sod, [0xFF, 0x3F]);
+    d[sot + 6..sot + 10].copy_from_slice(&18u32.to_be_bytes());
+    d.splice(45..45, [0xFF, 0x30]);
+    let codes: Vec<u16> = marker_counts(&lenient(&d), &d)
+        .iter()
+        .map(|&(c, _)| c)
+        .collect();
+    assert_eq!(
+        codes,
+        [
+            SOC,
+            SIZ,
+            0xFF30,
+            markers::COD,
+            markers::QCD,
+            SOT,
+            0xFF3F,
+            SOD,
+            EOC
+        ]
+    );
+
+    // Three tile-parts, one with a COM in its header: each counted.
+    let mut com = Vec::new();
+    seg(&mut com, markers::COM, &[0, 1, b'x']);
+    let b = eoc([
+        main_header(3),
+        tile_part(0, &[], &[1, 2], None),
+        tile_part(1, &com, &[3], None),
+        tile_part(2, &[], &[4], None),
+    ]
+    .concat());
+    assert_eq!(
+        marker_counts(&lenient(&b), &b),
+        [
+            (SOC, 1),
+            (SIZ, 1),
+            (markers::COD, 1),
+            (markers::QCD, 1),
+            (SOT, 3),
+            (SOD, 3),
+            (markers::COM, 1),
+            (EOC, 1)
+        ]
+    );
+}
+
+/// Where a tile-part's length lands on no marker, the parse searches on to
+/// the next tile-part and warns, and its markers are those it met there:
+/// every tile-part's, as an undamaged codestream gives them. A walk that
+/// followed the lengths alone would stop at the first.
+#[cfg(feature = "markers")]
+#[test]
+fn markers_after_a_length_searched_past_are_the_parses() {
+    let parts = [
+        tile_part(0, &[], &[1, 2, 3, 4], None),
+        tile_part(1, &[], &[5, 6], None),
+        tile_part(2, &[], &[7], None),
+    ];
+    let whole = eoc([main_header(3), parts.concat()].concat());
+    let want = marker_counts(&lenient(&whole), &whole);
+    let mut first = parts[0].clone();
+    let psot = first.len() as u32 + 3;
+    first[6..10].copy_from_slice(&psot.to_be_bytes());
+    let b = eoc([main_header(3), first, parts[1].clone(), parts[2].clone()].concat());
+    let cs = lenient(&b);
+    assert!(
+        cs.warnings()
+            .iter()
+            .any(|w| matches!(w, Warning::LengthMismatch { .. })),
+        "{:?}",
+        cs.warnings()
+    );
+    assert_eq!(marker_counts(&cs, &b), want);
+}
+
+/// A prefix gives the markers its bytes hold, a JP2 file its codestream's,
+/// and a codestream extended or parsed again the markers of a parse of the
+/// same data; data that does not begin with the bytes parsed is refused.
+#[cfg(feature = "markers")]
+#[test]
+fn markers_follow_the_data_parsed() {
+    let base = tiny_codestream();
+    let sod = base.len() - 6;
+    let prefix = &base[..sod + 3];
+    assert_eq!(
+        marker_counts(&lenient(prefix), &base),
+        [
+            (SOC, 1),
+            (SIZ, 1),
+            (markers::COD, 1),
+            (markers::QCD, 1),
+            (SOT, 1),
+            (SOD, 1)
+        ]
+    );
+
+    let mut jp2 = jp2::SIGNATURE.to_vec();
+    let mut box_ = |kind: &[u8; 4], body: &[u8]| {
+        jp2.extend_from_slice(&((body.len() + 8) as u32).to_be_bytes());
+        jp2.extend_from_slice(kind);
+        jp2.extend_from_slice(body);
+    };
+    box_(b"ftyp", b"jp2 \0\0\0\0jp2 ");
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&8u32.to_be_bytes());
+    ihdr.extend_from_slice(&8u32.to_be_bytes());
+    ihdr.extend_from_slice(&[0, 1, 7, 7, 0, 0]);
+    let mut header = Vec::new();
+    header.extend_from_slice(&((ihdr.len() + 8) as u32).to_be_bytes());
+    header.extend_from_slice(b"ihdr");
+    header.extend_from_slice(&ihdr);
+    header.extend_from_slice(&15u32.to_be_bytes());
+    header.extend_from_slice(b"colr");
+    header.extend_from_slice(&[1, 0, 0, 0, 0, 0, 17]);
+    box_(b"jp2h", &header);
+    box_(b"jp2c", &base);
+    let cs = lenient(&jp2);
+    assert_eq!(
+        marker_counts(&cs, &jp2),
+        marker_counts(&lenient(&base), &base)
+    );
+
+    let mut grown = lenient(prefix);
+    grown.extend(&base).unwrap();
+    assert_eq!(
+        marker_counts(&grown, &base),
+        marker_counts(&lenient(&base), &base)
+    );
+    let mut again = lenient(&base);
+    again.parse_again(prefix).unwrap();
+    assert_eq!(
+        marker_counts(&again, prefix),
+        marker_counts(&lenient(prefix), prefix)
+    );
+
+    let mut other = base.clone();
+    other[sod + 2] ^= 1;
+    assert!(matches!(
+        lenient(&base).markers(&other),
+        Err(Error::DataMismatch)
+    ));
+}
+
+/// Tile-parts whose lengths end at their headers' ends, with no SOD, each
+/// holding a comment: every one is met once, its SOT and its comment
+/// counted, however many there are.
+#[cfg(feature = "markers")]
+#[test]
+fn markers_of_many_short_tile_parts_are_each_counted() {
+    let base = tiny_codestream();
+    let main = &base[..base.len() - 18];
+    for repeats in [1000u32, 4000] {
+        let mut d = main.to_vec();
+        for _ in 0..repeats {
+            d.extend_from_slice(&[0xFF, 0x90, 0, 10, 0, 0, 0, 0, 0, 18, 0, 0]);
+            d.extend_from_slice(&[0xFF, 0x64, 0, 4, 0, 1]);
+        }
+        d.extend_from_slice(&[0xFF, 0x93, 0xFF, 0xD9]);
+        let counts = marker_counts(&lenient(&d), &d);
+        let count = |code: u16| counts.iter().find(|m| m.0 == code).map_or(0, |m| m.1);
+        assert_eq!(count(SOT), repeats);
+        assert_eq!(count(markers::COM), repeats, "{repeats} tile-parts");
+    }
+}

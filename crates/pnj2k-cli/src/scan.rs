@@ -1,16 +1,17 @@
 //! A walk over a codestream's marker segments, for what `info` reports
-//! beyond the library's summary: which markers the headers hold, the
-//! code-block style, precincts, quantisation, packet markers and each
-//! component's decomposition levels in the main header.
+//! beyond the library's summary: the code-block style, precincts,
+//! quantisation, packet markers and each component's decomposition levels
+//! in the main header. The markers and the tile-parts it counts are the
+//! library's own ([`pnj2k::Codestream::markers`]).
 //!
 //! It runs only on data the library has parsed, reads every byte through a
 //! bounds check, steps over the codes 0xFF30 to 0xFF3F, which carry no
 //! segment (T.800 A.1.3), and follows the lengths the headers give. It
-//! stops where they lead to no marker, and says at which byte
-//! ([`Scan::stopped`]): the library reads on past such damage, searching
-//! for the next marker, and its warnings say how, so the walk's counts are
-//! of what lies before that byte. A tile-part header segment that runs past
-//! its tile-part ends the header there, as the library ends it; one that
+//! stops where they lead to no marker, where the library searches on: the
+//! main header's coding style and quantisation come before any such
+//! damage, and only packet markers a later tile-part's coding style turns
+//! on go unseen past it. A tile-part header segment that runs past its
+//! tile-part ends the header there, as the library ends it; one that
 //! cannot be read ends the walk's reading of the header; either way the
 //! walk goes on at the next tile-part, as the library does.
 
@@ -67,11 +68,6 @@ pub(crate) struct Quantisation {
 /// What the walk found.
 #[derive(Debug, Default)]
 pub(crate) struct Scan {
-    /// Every marker the main and tile-part headers hold, in the order each
-    /// first appears, with how many times it appears.
-    pub(crate) markers: Vec<(u16, u32)>,
-    /// Tile-parts found.
-    pub(crate) tile_parts: u32,
     /// The main header's coding style.
     pub(crate) cod: Option<Style>,
     /// The main header's coding style for each component, COC over COD.
@@ -83,20 +79,9 @@ pub(crate) struct Scan {
     pub(crate) sop: bool,
     /// Whether any coding style puts EPH markers after packet headers.
     pub(crate) eph: bool,
-    /// Where the walk stopped with data left, a byte of the file: the
-    /// lengths led there to bytes that are not a marker it can read on
-    /// from. `None` where it reached the EOC marker or the end of the data.
-    pub(crate) stopped: Option<usize>,
 }
 
 impl Scan {
-    fn count(&mut self, marker: u16) {
-        match self.markers.iter_mut().find(|(m, _)| *m == marker) {
-            Some((_, n)) => *n = n.saturating_add(1),
-            None => self.markers.push((marker, 1)),
-        }
-    }
-
     /// Reads a main header marker segment's body.
     fn main_segment(&mut self, marker: u16, body: &[u8], components: usize) {
         match marker {
@@ -181,78 +166,61 @@ pub(crate) fn scan(data: &[u8], components: usize) -> Scan {
         component_styles: vec![None; components],
         ..Scan::default()
     };
-    if let Some(range) = codestream_range(data)
-        && let Some(d) = data.get(range.clone())
-        && let Err(at) = walk(d, components, &mut s)
-    {
-        s.stopped = Some(range.start + at);
+    if let Some(d) = codestream_range(data).and_then(|range| data.get(range)) {
+        walk(d, components, &mut s);
     }
     s
 }
 
-/// Walks the codestream `d` into `s`, failing with where it stopped with
-/// data left: where a length, or a tile-part's, leads to bytes that are not
-/// a marker, or a marker segment's length is below 2. Data that runs out
-/// ends the walk without failing.
-fn walk(d: &[u8], components: usize, s: &mut Scan) -> Result<(), usize> {
+/// Walks the codestream `d` into `s`, stopping where a length, or a
+/// tile-part's, leads to bytes that are not a marker, where a marker
+/// segment's length is below 2, or where the data runs out.
+fn walk(d: &[u8], components: usize, s: &mut Scan) {
     if u16_at(d, 0) != Some(SOC) {
-        return Err(0);
+        return;
     }
-    s.count(SOC);
     let mut pos = 2;
     // The main header, up to the first tile-part.
     loop {
         let Some(marker) = u16_at(d, pos) else {
-            return Ok(());
+            return;
         };
         match marker {
             SOT => break,
-            EOC => {
-                s.count(EOC);
-                return Ok(());
-            }
+            EOC => return,
             _ if lengthless(marker) => {
-                s.count(marker);
                 pos += 2;
                 continue;
             }
             _ => {}
         }
         let Some((body, next)) = segment(d, pos) else {
-            return if runs_out(d, pos) { Ok(()) } else { Err(pos) };
+            return;
         };
-        s.count(marker);
         s.main_segment(marker, body, components);
         pos = next;
     }
     // Tile-parts, each followed to the next by its length.
     loop {
         let sot = pos;
-        match u16_at(d, pos) {
-            Some(SOT) => {}
-            Some(EOC) => {
-                s.count(EOC);
-                return Ok(());
-            }
-            // The data ends where the next tile-part would begin.
-            None => return Ok(()),
-            Some(_) => return Err(pos),
+        if u16_at(d, pos) != Some(SOT) {
+            return;
         }
         let Some((body, next)) = segment(d, pos) else {
-            return if runs_out(d, pos) { Ok(()) } else { Err(pos) };
+            return;
         };
-        let psot = u32_at(body, 2).ok_or(pos)?;
-        s.count(SOT);
-        s.tile_parts = s.tile_parts.saturating_add(1);
+        let Some(psot) = u32_at(body, 2) else {
+            return;
+        };
         pos = next;
         // Psot counts from the SOT marker's first byte (T.800 A.4.2); a
         // length of zero runs to the end of the data.
         let end = match psot {
             0 => d.len(),
-            p => usize::try_from(p)
-                .ok()
-                .and_then(|p| sot.checked_add(p))
-                .ok_or(sot)?,
+            p => match usize::try_from(p).ok().and_then(|p| sot.checked_add(p)) {
+                Some(end) => end,
+                None => return,
+            },
         };
         // The tile-part's header, no further than the tile-part: a header
         // that runs past its length ends there, as the library ends it, so
@@ -261,42 +229,29 @@ fn walk(d: &[u8], components: usize, s: &mut Scan) -> Result<(), usize> {
         // before it.
         while pos < end {
             let Some(marker) = u16_at(d, pos) else {
-                return Ok(());
+                return;
             };
             if marker == SOD {
-                s.count(SOD);
                 break;
             }
             if lengthless(marker) {
-                s.count(marker);
                 pos += 2;
                 continue;
             }
             let Some((body, next)) = segment(d, pos).filter(|&(_, next)| next <= end) else {
                 break;
             };
-            s.count(marker);
             if marker == COD {
                 let _ = s.cod_segment(body);
             }
             pos = next;
         }
         if psot == 0 {
-            // The last tile-part, running to the EOC marker at the end.
-            if d.ends_with(&EOC.to_be_bytes()) {
-                s.count(EOC);
-            }
-            return Ok(());
+            // The last tile-part, running to the end of the data.
+            return;
         }
         pos = end;
     }
-}
-
-/// Whether the marker segment at `pos` runs past the end of the data, as
-/// one cut short does: its length leads past `d`, or `d` ends inside it.
-fn runs_out(d: &[u8], pos: usize) -> bool {
-    u16_at(d, pos).is_some_and(|marker| marker >= 0xFF01)
-        && u16_at(d, pos + 2).is_none_or(|len| len >= 2 && pos + 2 + usize::from(len) > d.len())
 }
 
 /// Whether `marker` is one of the codes 0xFF30 to 0xFF3F, which carry no
@@ -446,7 +401,7 @@ mod tests {
 
     /// Codes 0xFF30 to 0xFF3F carry no segment (T.800 A.1.3), so the walk
     /// steps over each, in a main header and in a tile-part header, to the
-    /// markers after it.
+    /// segments after it.
     #[test]
     fn markers_without_segments_are_stepped_over() {
         let base = tiny_codestream();
@@ -458,113 +413,30 @@ mod tests {
         // Before the main header's COD.
         d.splice(45..45, [0xFF, 0x30]);
         let s = scan(&d, 1);
-        let names: Vec<String> = s.markers.iter().map(|&(m, _)| marker_name(m)).collect();
-        assert_eq!(
-            names,
-            [
-                "SOC", "SIZ", "0xFF30", "COD", "QCD", "SOT", "0xFF3F", "SOD", "EOC"
-            ]
-        );
-        assert_eq!(s.tile_parts, 1);
         assert_eq!(s.cod.map(|c| c.levels), Some(1));
+        assert!(s.quantisation.is_some());
     }
 
-    /// Tile-parts whose lengths end before their headers do, each header
-    /// running on through every tile-part after it, are walked through
-    /// their own bytes: every segment is read once, not once for each
-    /// tile-part before it.
+    /// A coding style in a tile-part header turns its packet markers on
+    /// for `info`, as the main header's does.
     #[test]
-    fn overlapping_tile_parts_are_walked_once() {
-        const COM: u16 = 0xFF64;
-        let base = tiny_codestream();
-        let main = &base[..base.len() - 18];
-        for repeats in [1000u32, 2000, 4000] {
-            let mut d = main.to_vec();
-            for _ in 0..repeats {
-                // An SOT whose tile-part ends with the comment after it,
-                // and no SOD before the next.
-                d.extend_from_slice(&[0xFF, 0x90, 0, 10, 0, 0, 0, 0, 0, 18, 0, 0]);
-                d.extend_from_slice(&[0xFF, 0x64, 0, 4, 0, 1]);
-            }
-            d.extend_from_slice(&[0xFF, 0x93, 0xFF, 0xD9]);
-            let s = scan(&d, 1);
-            let count = |code: u16| {
-                s.markers
-                    .iter()
-                    .find(|&&(m, _)| m == code)
-                    .map_or(0, |&(_, n)| n)
-            };
-            assert_eq!(s.tile_parts, repeats);
-            assert_eq!(count(SOT), repeats);
-            assert_eq!(count(COM), repeats, "{repeats} tile-parts");
-        }
-    }
-
-    /// A tile-part header segment that runs past its tile-part ends the
-    /// header there, and the walk goes on at the next tile-part.
-    #[test]
-    fn a_header_ends_with_its_tile_part() {
+    fn a_tile_part_coding_style_gives_packet_markers() {
         let base = tiny_codestream();
         let sot = base.len() - 18;
         let mut d = base[..sot].to_vec();
-        // A tile-part of 16 bytes whose comment claims four more.
-        d.extend_from_slice(&[0xFF, 0x90, 0, 10, 0, 0, 0, 0, 0, 16, 0, 0]);
-        d.extend_from_slice(&[0xFF, 0x64, 0, 6]);
-        d.extend_from_slice(&base[sot..]);
+        // A tile-part header COD with SOP and EPH (Scod 0x06).
+        let cod = [0xFF, 0x52, 0, 12, 0x06, 0, 0, 1, 0, 1, 4, 4, 0, 1];
+        d.extend_from_slice(&[0xFF, 0x90, 0, 10, 0, 0, 0, 0, 0, 30, 0, 1]);
+        d.extend_from_slice(&cod);
+        d.extend_from_slice(&[0xFF, 0x93, 0, 0, 0xFF, 0xD9]);
         let s = scan(&d, 1);
-        let names: Vec<String> = s.markers.iter().map(|&(m, _)| marker_name(m)).collect();
-        assert_eq!(names, ["SOC", "SIZ", "COD", "QCD", "SOT", "SOD", "EOC"]);
-        assert_eq!(s.tile_parts, 2);
-    }
-
-    /// The count of tile-parts stops at the most it holds, as each
-    /// marker's does.
-    #[test]
-    fn the_count_of_tile_parts_saturates() {
-        let mut s = Scan {
-            tile_parts: u32::MAX,
-            component_styles: vec![None],
-            ..Scan::default()
-        };
-        walk(&tiny_codestream(), 1, &mut s).unwrap();
-        assert_eq!(s.tile_parts, u32::MAX);
-    }
-
-    /// A tile-part length that leads to no marker stops the walk there,
-    /// and the scan says where, in the file's bytes; a codestream cut short
-    /// does not stop it.
-    #[test]
-    fn a_walk_says_where_it_stopped() {
-        let base = tiny_codestream();
-        let sot = base.len() - 18;
-        let mut d = base.clone();
-        // A tile-part whose length is three bytes too long, ending inside
-        // the SOT marker segment of a tile-part after it.
-        d[sot + 9] += 3;
-        d.splice(
-            base.len() - 2..base.len() - 2,
-            base[sot..base.len() - 2].to_vec(),
-        );
-        let s = scan(&d, 1);
-        assert_eq!((s.tile_parts, s.stopped), (1, Some(sot + 19)));
-        // In a JP2 file, at the same byte of its codestream box's contents.
-        let mut jp2 = JP2_SIGNATURE.to_vec();
-        jp2.extend_from_slice(&((d.len() + 8) as u32).to_be_bytes());
-        jp2.extend_from_slice(b"jp2c");
-        jp2.extend_from_slice(&d);
-        assert_eq!(scan(&jp2, 1).stopped, Some(12 + 8 + sot + 19));
-        for n in sot..=base.len() {
-            assert_eq!(scan(&base[..n], 1).stopped, None, "{n} bytes");
-        }
-        assert_eq!(scan(&base, 1).stopped, None);
+        assert!(s.sop && s.eph);
+        assert!(!scan(&base, 1).sop);
     }
 
     #[test]
-    fn the_sample_holds_its_markers() {
+    fn the_sample_holds_its_coding_style() {
         let s = scan(&tiny_codestream(), 1);
-        let names: Vec<String> = s.markers.iter().map(|&(m, _)| marker_name(m)).collect();
-        assert_eq!(names, ["SOC", "SIZ", "COD", "QCD", "SOT", "SOD", "EOC"]);
-        assert_eq!(s.tile_parts, 1);
         assert_eq!(s.cod.map(|c| c.levels), Some(1));
         assert_eq!(s.component_styles[0].as_ref().map(|c| c.levels), Some(1));
     }

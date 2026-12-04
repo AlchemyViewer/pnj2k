@@ -14,9 +14,11 @@ transcoder from Part 1 to HTJ2K in [`transcode`], and the metadata of JP2
 and JPH files in [`jp2`].
 
 Version 0.1.0 is a beta. The API may change in 0.2. The `parallel` feature
-implements [`Executor`] for rayon thread pools. `unstable-measure` exposes
-measurement hooks used by this repository's tools and is outside semantic
-versioning.
+implements [`Executor`] for rayon thread pools. The `markers` feature adds
+`Codestream::markers`, the markers a parse meets, for tools that describe
+a codestream; without it no other parse carries its code.
+`unstable-measure` exposes measurement hooks used by this repository's
+tools and is outside semantic versioning.
 
 # Decoding
 

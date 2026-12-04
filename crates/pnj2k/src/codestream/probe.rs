@@ -170,7 +170,7 @@ fn main_header_info(
             });
         }
     }
-    let mut header = MainHeader::new(data, data.len(), pos, whole);
+    let mut header = MainHeader::new(data, data.len(), pos, whole, ());
     let (body, _) = header.segment()?;
     let siz = check_siz(body, pos, limits)?;
     let (mut components, mut precision, mut signed, mut subsampled) = (0, 0, false, false);

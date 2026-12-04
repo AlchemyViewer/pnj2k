@@ -27,8 +27,11 @@ the metadata of JP2 and JPH files in `jp2`.
 
 Rust 1.89 or later is required. The `parallel` feature implements
 `Executor`, which a decode, an encode or a transcode spreads over threads
-on, for rayon thread pools. `unstable-measure` exposes measurement
-hooks used by this repository's tools and is outside semantic versioning.
+on, for rayon thread pools. The `markers` feature adds
+`Codestream::markers`, the markers a parse meets, for tools that describe
+a codestream; without it no other parse carries its code.
+`unstable-measure` exposes measurement hooks used by this repository's
+tools and is outside semantic versioning.
 
 ## Decoding
 

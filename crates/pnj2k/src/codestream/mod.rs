@@ -204,6 +204,50 @@ impl Comment {
     }
 }
 
+/// A marker a codestream holds outside its packet data, and how many times
+/// the parse met it: an entry of [`Codestream::markers`].
+#[cfg(feature = "markers")]
+#[cfg_attr(docsrs, doc(cfg(feature = "markers")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct MarkerCount {
+    /// The marker's code (T.800 Table A.2): 0xFF4F for SOC, 0xFF90 for SOT.
+    pub code: u16,
+    /// How many times the parse met it.
+    pub count: u32,
+}
+
+/// What a parse notes of the markers it meets outside packet data: nothing,
+/// as every parse but `Codestream::markers`'s does (`()`, which compiles to
+/// no code), or each of them (`Markers`, with the `markers` feature).
+trait MarkerLog: Default {
+    /// Notes a marker met.
+    fn met(&mut self, code: u16);
+}
+
+impl MarkerLog for () {
+    #[inline(always)]
+    fn met(&mut self, _: u16) {}
+}
+
+/// Each marker a parse meets, in the order each is first met, with how many
+/// times.
+#[cfg(feature = "markers")]
+#[derive(Default)]
+struct Markers(Vec<MarkerCount>);
+
+#[cfg(feature = "markers")]
+impl MarkerLog for Markers {
+    fn met(&mut self, code: u16) {
+        // A codestream's headers hold some tens of kinds of marker at
+        // most, however many tile-parts it has.
+        match self.0.iter_mut().find(|m| m.code == code) {
+            Some(m) => m.count = m.count.saturating_add(1),
+            None => self.0.push(MarkerCount { code, count: 1 }),
+        }
+    }
+}
+
 /// A parsed codestream: its headers, and where its packet data lies.
 ///
 /// It holds no reference to the data it was parsed from: every decode is
@@ -470,7 +514,7 @@ impl Codestream {
     ///
     /// As [`parse`](Self::parse).
     pub fn parse_with_limits(data: &[u8], mode: Mode, limits: Limits) -> Result<Self, Error> {
-        Parser::new(data, mode, limits)?.run(None)
+        Parser::<()>::new(data, mode, limits)?.run(None)
     }
 
     /// A summary of the main header.
@@ -690,7 +734,7 @@ impl Codestream {
             unreachable!("a main header kept holds QCD")
         };
         let spare = std::mem::take(&mut again.spare);
-        let mut parser = Parser::past(data, self, &again.head, spare);
+        let mut parser = Parser::<()>::past(data, self, &again.head, spare);
         let main = Main {
             siz: &self.siz,
             params: &again.head.params,
@@ -723,7 +767,7 @@ impl Codestream {
     /// `again` where it can be taken again; changes nothing where that
     /// fails.
     fn parse_whole(&mut self, data: &[u8], again: &mut Again) -> Result<(), Error> {
-        let mut parser = Parser::new(data, self.mode, self.limits)?;
+        let mut parser = Parser::<()>::new(data, self.mode, self.limits)?;
         parser.spare = std::mem::take(&mut again.spare);
         let next = parser.run(Some(&mut again.head))?;
         again.spare.keep(self);
@@ -778,6 +822,52 @@ impl Codestream {
     /// As [`reach`](Self::reach).
     pub fn layer_ends(&self, data: &[u8]) -> Result<Vec<u64>, Error> {
         crate::decoder::layer_ends(self, data)
+    }
+
+    /// The markers the codestream holds outside its packet data, as the
+    /// parse met them, each in the order it was first met with how many
+    /// times. That is SOC, SIZ and the main header's marker segments; each
+    /// tile-part's SOT, header segments and SOD; the codes 0xFF30 to
+    /// 0xFF3F, which carry no segment; markers a header may not hold; and
+    /// EOC. A codestream of four tile-parts holds SOT and SOD four times.
+    ///
+    /// Where damage leads the parse past bytes, as a length that lands on
+    /// no marker does, the list is of the markers the parse met, as its
+    /// [`warnings`](Self::warnings) describe what it passed over. A prefix
+    /// gives those its bytes hold.
+    ///
+    /// A parse keeps no such list: this parses `data` again, as far as the
+    /// codestream was parsed, noting each marker. It costs a parse. It
+    /// comes with the `markers` feature: that parse is a second
+    /// instantiation of the parser, and without the feature every other
+    /// parse and decode compiles as though it did not exist.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let grey = vec![128u8; 8 * 8];
+    /// let bytes = pnj2k::Encoder::new(pnj2k::EncodeParams::second_life())
+    ///     .encode(&pnj2k::ImageRef::new(&grey, 8, 8, 8, 1))?;
+    /// let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Lenient)?;
+    /// let markers = cs.markers(&bytes)?;
+    /// assert_eq!(markers[0].code, 0xFF4F); // SOC
+    /// let sot = markers.iter().find(|m| m.code == 0xFF90).unwrap();
+    /// assert_eq!(sot.count, 1); // one tile-part
+    /// # Ok::<(), pnj2k::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`Error::DataMismatch`] where `data` does not begin with the data
+    /// the codestream was parsed from.
+    #[cfg(feature = "markers")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "markers")))]
+    pub fn markers(&self, data: &[u8]) -> Result<Vec<MarkerCount>, Error> {
+        self.check_data(data)?;
+        let data = &data[..self.data_len];
+        let mut log = Markers::default();
+        Parser::new(data, self.mode, self.limits)?.logged(None, &mut log)?;
+        Ok(log.0)
     }
 
     /// The pixel format, width and height a decode of `req` gives.
@@ -1103,8 +1193,9 @@ fn skip_unexpected(
 
 /// A main header's markers, walked from SIZ to its end without allocating:
 /// as a parse reads them and as a probe does, so that the two find the
-/// same marker segments in a damaged header.
-struct MainHeader<'a> {
+/// same marker segments in a damaged header. It notes each marker past SIZ
+/// it meets in `log`.
+struct MainHeader<'a, L: MarkerLog = ()> {
     data: &'a [u8],
     end: usize,
     /// Whether the codestream lies in a codestream box that is whole, and
@@ -1115,6 +1206,7 @@ struct MainHeader<'a> {
     whole: bool,
     /// Where the next marker starts.
     pos: usize,
+    log: L,
 }
 
 /// What a main header's walk meets next.
@@ -1139,15 +1231,17 @@ enum Marker<'a> {
     Out,
 }
 
-impl<'a> MainHeader<'a> {
+impl<'a, L: MarkerLog> MainHeader<'a, L> {
     /// The walk of the main header that starts at `pos` and ends by
-    /// `end`, the end of a codestream box that is whole where `whole`.
-    fn new(data: &'a [u8], end: usize, pos: usize, whole: bool) -> Self {
+    /// `end`, the end of a codestream box that is whole where `whole`,
+    /// noting the markers it meets in `log`.
+    fn new(data: &'a [u8], end: usize, pos: usize, whole: bool, log: L) -> Self {
         Self {
             data,
             end,
             whole,
             pos,
+            log,
         }
     }
 
@@ -1176,11 +1270,13 @@ impl<'a> MainHeader<'a> {
                 return Ok(Marker::End);
             }
             if is_lengthless(code) {
+                self.log.met(code);
                 self.pos += 2;
                 continue;
             }
             if is_main_header_segment(code) {
                 let (body, bad_length) = self.segment()?;
+                self.log.met(code);
                 return Ok(Marker::Segment {
                     code,
                     pos,
@@ -1193,6 +1289,7 @@ impl<'a> MainHeader<'a> {
             if code >= 0xFF00 && self.runs_past(pos) && !self.ends_whole(pos) {
                 return Err(Error::Truncated);
             }
+            self.log.met(code);
             self.pos = skip_unexpected(self.data, pos, self.end, code, met_in_main_header);
             return Ok(Marker::Unexpected { code, pos });
         }
@@ -1413,7 +1510,10 @@ struct Rest {
     main_params: Option<TileParams>,
 }
 
-struct Parser<'a> {
+/// A parse of a codestream, noting the markers it meets outside packet
+/// data in `log` ([`MarkerLog`]): `()` for every parse but
+/// [`Codestream::markers`]'s.
+struct Parser<'a, L: MarkerLog = ()> {
     data: &'a [u8],
     start: usize,
     end: usize,
@@ -1472,9 +1572,10 @@ struct Parser<'a> {
     /// Storage of earlier parses for the parse to take before it allocates
     /// any ([`Codestream::parse_again`]).
     spare: Spare,
+    log: L,
 }
 
-impl<'a> Parser<'a> {
+impl<'a, L: MarkerLog> Parser<'a, L> {
     fn new(data: &'a [u8], mode: Mode, limits: Limits) -> Result<Self, Error> {
         let mut w = Warnings::new(mode);
         let (range, jp2, whole) = if data.starts_with(jp2::SIGNATURE) {
@@ -1526,6 +1627,7 @@ impl<'a> Parser<'a> {
             rsiz: 0,
             ht: false,
             spare,
+            log: L::default(),
         }
     }
 
@@ -1555,11 +1657,18 @@ impl<'a> Parser<'a> {
     /// Parses the data, setting `keep`, where it is given, to what the walk
     /// past the main header read of it ([`Head`]) once the parse is done.
     fn run(self, keep: Option<&mut Head>) -> Result<Codestream, Error> {
-        let (whole, start) = (self.whole, self.start);
-        self.walk(keep).map_err(|e| unextendable(e, whole, start))
+        self.logged(keep, &mut L::default())
     }
 
-    fn walk(mut self, keep: Option<&mut Head>) -> Result<Codestream, Error> {
+    /// As [`run`](Self::run), leaving the markers the parse noted in
+    /// `log`.
+    fn logged(self, keep: Option<&mut Head>, log: &mut L) -> Result<Codestream, Error> {
+        let (whole, start) = (self.whole, self.start);
+        self.walk(keep, log)
+            .map_err(|e| unextendable(e, whole, start))
+    }
+
+    fn walk(mut self, keep: Option<&mut Head>, log: &mut L) -> Result<Codestream, Error> {
         let data = self.data;
         let (siz, params, cod, qcd, main_end) = self.main_header()?;
         // What the walk past the main header reads of it beside the
@@ -1586,6 +1695,7 @@ impl<'a> Parser<'a> {
                 plain,
             };
         }
+        *log = std::mem::take(&mut self.log);
         Ok(Codestream {
             cache_identity: new_identity(),
             main_params,
@@ -1618,7 +1728,7 @@ impl<'a> Parser<'a> {
         let data = self.data;
         let end = self.end;
         match self.code(self.start) {
-            Some(SOC) => {}
+            Some(SOC) => self.log.met(SOC),
             None => return Err(Error::Truncated),
             Some(_) => return Err(Error::NotJpeg2000),
         }
@@ -1633,8 +1743,10 @@ impl<'a> Parser<'a> {
                 });
             }
         }
-        let mut header = MainHeader::new(data, end, pos, self.whole);
+        let log = std::mem::take(&mut self.log);
+        let mut header = MainHeader::new(data, end, pos, self.whole, log);
         let (body, bad_length) = header.segment()?;
+        header.log.met(SIZ);
         if bad_length {
             self.w.push(Warning::BadSegmentLength {
                 code: SIZ,
@@ -1691,6 +1803,7 @@ impl<'a> Parser<'a> {
                 Marker::Out => return Err(Error::Truncated),
             }
         }
+        self.log = std::mem::take(&mut header.log);
         self.repeated_components()?;
         let main_end = header.pos;
         let Some(cod) = main.cod else {
@@ -1729,6 +1842,7 @@ impl<'a> Parser<'a> {
         // code is met here.
         while let Some(code) = self.code(pos) {
             if code == EOC {
+                self.log.met(EOC);
                 eoc = true;
                 if pos + 2 < end {
                     self.w.push(Warning::TrailingData { offset: pos + 2 })?;
@@ -2199,6 +2313,7 @@ impl<'a> Parser<'a> {
     ) -> Result<usize, Error> {
         let data = self.data;
         let end = self.end;
+        self.log.met(SOT);
         if !self.ppm.is_empty() {
             self.sots.push(None);
         }
@@ -2280,10 +2395,12 @@ impl<'a> Parser<'a> {
             }
             let code = u16_at(data, pos).unwrap_or(0);
             if code == SOD {
+                self.log.met(SOD);
                 sod = Some(pos + 2);
                 break;
             }
             if is_lengthless(code) {
+                self.log.met(code);
                 last = None;
                 pos += 2;
                 continue;
@@ -2294,6 +2411,7 @@ impl<'a> Parser<'a> {
                 break;
             }
             if is_tile_part_segment(code) {
+                self.log.met(code);
                 let len = u16_at(data, pos + 2)
                     .filter(|_| pos + 4 <= limit)
                     .map(usize::from);
@@ -2338,9 +2456,11 @@ impl<'a> Parser<'a> {
                 self.w
                     .push(Warning::BadSegmentLength { code: last, offset })?;
             } else if is_part1(code) {
+                self.log.met(code);
                 self.w
                     .push(Warning::MisplacedMarker { code, offset: pos })?;
             } else {
+                self.log.met(code);
                 self.w.push(Warning::UnknownMarker {
                     code,
                     offset: pos,

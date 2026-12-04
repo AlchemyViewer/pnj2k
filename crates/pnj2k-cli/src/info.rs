@@ -4,7 +4,7 @@ use std::fmt::{Display, Write};
 use std::path::{Path, PathBuf};
 
 use pnj2k::{
-    Codestream, Comment, Component, Info, Mode,
+    Codestream, Comment, Component, Info, MarkerCount, Mode,
     decode::Reach,
     jp2::{Colour, Jp2Header, Resolution},
 };
@@ -42,6 +42,9 @@ struct Facts {
     components: Vec<Component>,
     min_levels: u8,
     scan: Scan,
+    /// The markers the parse met outside packet data
+    /// ([`Codestream::markers`]).
+    markers: Vec<MarkerCount>,
     comments: Vec<Comment>,
     jp2: Option<Jp2Header>,
     reach: Reach,
@@ -99,12 +102,16 @@ fn facts(data: &[u8], mode: Mode, want_ends: bool) -> Result<Facts, String> {
         .reach(data)
         .map_err(|e| format!("cannot read the packet headers: {e}"))?;
     let components = cs.components().to_vec();
+    let markers = cs
+        .markers(data)
+        .map_err(|e| format!("cannot list the markers: {e}"))?;
     Ok(Facts {
         bytes: data.len(),
         mode: cs.mode(),
         info: cs.info(),
         min_levels: cs.min_levels(),
         scan: scan::scan(data, components.len()),
+        markers,
         components,
         comments: cs.comments().to_vec(),
         jp2: cs.jp2_header().cloned(),
@@ -112,6 +119,19 @@ fn facts(data: &[u8], mode: Mode, want_ends: bool) -> Result<Facts, String> {
         warnings: cs.warnings().iter().map(ToString::to_string).collect(),
         layer_ends: want_ends.then(|| layer_ends(data)),
     })
+}
+
+/// SOT marker's code (T.800 Table A.2).
+const SOT: u16 = 0xFF90;
+
+impl Facts {
+    /// The tile-parts the parse met: its SOT markers.
+    fn tile_parts(&self) -> u32 {
+        self.markers
+            .iter()
+            .find(|m| m.code == SOT)
+            .map_or(0, |m| m.count)
+    }
 }
 
 /// What the capabilities field (Rsiz) says.
@@ -271,15 +291,11 @@ fn text(path: &Path, f: &Facts) -> String {
         2,
         "tiles",
         format_args!(
-            "{} of {}x{}, in {}{}",
+            "{} of {}x{}, in {}",
             i.tiles,
             i.tile_width,
             i.tile_height,
-            count(f.scan.tile_parts, "tile-part"),
-            f.scan
-                .stopped
-                .map(|at| format!(" up to byte {at}"))
-                .unwrap_or_default()
+            count(f.tile_parts(), "tile-part"),
         ),
     );
     line(
@@ -353,24 +369,14 @@ fn text(path: &Path, f: &Facts) -> String {
         format_args!("SOP {}, EPH {}", yes_no(f.scan.sop), yes_no(f.scan.eph)),
     );
     let markers: Vec<String> = f
-        .scan
         .markers
         .iter()
-        .map(|&(m, n)| match n {
-            1 => scan::marker_name(m),
-            n => format!("{}({n})", scan::marker_name(m)),
+        .map(|m| match m.count {
+            1 => scan::marker_name(m.code),
+            n => format!("{}({n})", scan::marker_name(m.code)),
         })
         .collect();
-    let markers = markers.join(" ");
-    match f.scan.stopped {
-        None => line(o, 2, "markers", markers),
-        Some(at) => line(
-            o,
-            2,
-            "markers",
-            format_args!("{markers}, up to byte {at}, where a length leads to no marker"),
-        ),
-    }
+    line(o, 2, "markers", markers.join(" "));
     for c in &f.comments {
         let value = match c.text() {
             Some(t) => format!("{t:?}"),
@@ -606,13 +612,12 @@ fn json(path: &Path, facts: &Result<Facts, String>) -> Value {
         ])
     });
     let markers = f
-        .scan
         .markers
         .iter()
-        .map(|&(m, n)| {
+        .map(|m| {
             Value::Object(vec![
-                ("name", scan::marker_name(m).into()),
-                ("count", n.into()),
+                ("name", scan::marker_name(m.code).into()),
+                ("count", m.count.into()),
             ])
         })
         .collect();
@@ -668,7 +673,7 @@ fn json(path: &Path, facts: &Result<Facts, String>) -> Value {
                 ("count", i.tiles.into()),
                 ("width", i.tile_width.into()),
                 ("height", i.tile_height.into()),
-                ("parts", f.scan.tile_parts.into()),
+                ("parts", f.tile_parts().into()),
             ]),
         ),
         ("levels", i.levels.into()),
@@ -693,10 +698,6 @@ fn json(path: &Path, facts: &Result<Facts, String>) -> Value {
         ("sop", f.scan.sop.into()),
         ("eph", f.scan.eph.into()),
         ("markers", Value::Array(markers)),
-        (
-            "markers_stopped",
-            f.scan.stopped.map_or(Value::Null, Value::from),
-        ),
         ("comments", Value::Array(comments)),
         ("jp2", f.jp2.as_ref().map_or(Value::Null, json_jp2)),
         (
@@ -850,12 +851,11 @@ mod tests {
         }
     }
 
-    /// Where a tile-part's length leads to no marker, the parse reads on
-    /// and warns, and the walk of the markers stops: the report says so,
-    /// and at which byte, beside the warning, rather than give the walk's
-    /// counts as the codestream's.
+    /// Where a tile-part's length leads to no marker, the parse searches on
+    /// and warns, and the tile-parts and markers the report counts are the
+    /// parse's own: those of the undamaged file, beside the warning.
     #[test]
-    fn a_walk_that_stops_says_where() {
+    fn a_length_that_leads_to_no_marker_counts_as_the_parse_does() {
         let pixels: Vec<u8> = (0..128 * 96).map(|i| (i * 7 % 251) as u8).collect();
         let image = pnj2k::ImageRef::new(&pixels, 128, 96, 128, 1);
         let params = pnj2k::EncodeParams::builder()
@@ -864,24 +864,35 @@ mod tests {
             .unwrap();
         let mut data = pnj2k::Encoder::new(params).encode(&image).unwrap();
         let whole = facts(&data, Mode::Lenient, false).unwrap();
-        assert_eq!((whole.scan.tile_parts, whole.scan.stopped), (4, None));
+        assert_eq!(whole.tile_parts(), 4);
         let sot = data.windows(2).position(|w| w == [0xFF, 0x90]).unwrap();
         let psot = u32::from_be_bytes(data[sot + 6..sot + 10].try_into().unwrap());
         data[sot + 6..sot + 10].copy_from_slice(&(psot + 3).to_be_bytes());
         let f = facts(&data, Mode::Lenient, false).unwrap();
-        let at = sot + psot as usize + 3;
-        assert_eq!((f.scan.tile_parts, f.scan.stopped), (1, Some(at)));
+        assert_eq!(f.tile_parts(), 4);
+        assert_eq!(f.markers, whole.markers);
         let t = text(Path::new("t.j2c"), &f);
-        let want = format!("  tiles             4 of 64x64, in 1 tile-part up to byte {at}\n");
-        assert!(t.contains(&want), "{t}");
-        let want = format!("SOT SOD, up to byte {at}, where a length leads to no marker\n");
-        assert!(t.contains(&want), "{t}");
+        assert!(
+            t.contains(
+                "  tiles             4 of 64x64, in 4 tile-parts
+"
+            ),
+            "{t}"
+        );
+        assert!(
+            t.contains(
+                "SOT(4) SOD(4) EOC
+"
+            ),
+            "{t}"
+        );
         assert!(
             t.contains(&format!("the tile-part at byte {sot} has a length")),
             "{t}"
         );
         let j = json(Path::new("t.j2c"), &Ok(f)).to_pretty();
-        assert!(j.contains(&format!("\"markers_stopped\": {at}")), "{j}");
+        assert!(j.contains("\"parts\": 4"), "{j}");
+        assert!(!j.contains("markers_stopped"), "{j}");
     }
 
     #[test]

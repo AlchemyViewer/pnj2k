@@ -21,6 +21,11 @@ unstable-measure = []
 # An Executor on rayon's thread pools, for decodes and encodes spread over
 # threads.
 parallel = ["dep:rayon"]
+# Codestream::markers, the markers a parse meets, for tools such as
+# `pnj2k info`. Its parse is a second instantiation of the parser, which
+# moves the compiler's inlining of the one every decode runs, so it is
+# left out unless asked for.
+markers = []
 
 [dependencies]
 fearless_simd.workspace = true
