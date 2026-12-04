@@ -874,9 +874,10 @@ from the wavelet into them in one pass: the packer reads each component's
 line where its chain holds it, runs the colour transform on the pixels
 of a register and stores them from it: sixteen pixels of four channels as
 the words they are, a channel in each byte, of three channels by a
-shuffle that closes each four pixels up to their twelve bytes, and of one
-or two channels as the words narrowed to their low bytes or halves, in
-one store. Channels in floating point among channels in 16-bit fixed
+shuffle that closes each four pixels up to their twelve bytes, the last
+twelve stored from the register as eight and four, not copied through
+the stack, and of one or two channels as the words narrowed to their low
+bytes or halves, in one store. Channels in floating point among channels in 16-bit fixed
 point, as an alpha always is and as any component is where no colour
 transform joins them and each is judged alone, go with them in fixed
 point: each such line is made the fixed point's samples that pack to the
@@ -894,7 +895,13 @@ and the rest go into the pixels under one call (`vector::pack_level`, or
 the order the level lays them out, even lines then odd: on such short
 lines the packer's call, its constants and the checks for a line's tail,
 with each chain's check of where it stands, cost more than packing the
-line.
+line. A line goes 32 samples at a time and then 16, so that a line of a
+32 by 32 texture's level is one pass with no loop: two passes of 16 had a
+loop whose exit, taken every other pass, the one packing a decode makes
+paid for in mispredictions wherever the predictor's entries for it had
+not lasted the rest of the decode, which moved with where the code lay.
+Channels in floating point among them go through a packer of their own,
+so that the others pay nothing for them.
 
 Where every channel's chain has no level of synthesis, as where a decode
 keeps a texture's lowest subband alone, a strip's row of code-blocks holds

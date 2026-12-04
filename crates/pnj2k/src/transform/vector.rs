@@ -32,7 +32,7 @@
 
 use fearless_simd::prelude::*;
 use fearless_simd::{
-    Level, dispatch, f32x16, i16x16, i16x32, i32x8, i32x16, mask32x16, u8x16, u8x64, u32x16,
+    Level, dispatch, f32x16, i16x16, i16x32, i32x8, i32x16, mask32x16, u8x16, u8x64, u32x16, u64x2,
 };
 
 use super::kernels::{self, ALPHA, Across, BETA, DELTA, GAMMA, Groups};
@@ -545,7 +545,7 @@ pub(crate) fn ict_f32(level: Level, y: &mut [f32], cb: &mut [f32], cr: &mut [f32
 /// Pixels of three and four channels, which most are, go from the register
 /// to `out` where a word's bytes lie low byte first: of four channels as
 /// the words stand, in one store, and of three by a shuffle that closes
-/// each four pixels up to their twelve bytes, in four. Pixels of one and
+/// each four pixels up to their twelve bytes, in five. Pixels of one and
 /// two channels are the words narrowed to their low halves, as
 /// [`spread_pairs`] writes them.
 #[inline(always)]
@@ -561,13 +561,17 @@ fn spread<S: Simd>(simd: S, out: &mut [u8], words: i32x16<S>, n: usize) {
         let (low, high) = closed.split();
         let (a, b) = low.split();
         let (c, d) = high.split();
-        // Each store but the last runs four bytes into the pixels after
-        // its own, which the next then writes.
+        // Each store but the last two runs four bytes into the pixels
+        // after its own, which the next then writes. The last twelve bytes
+        // go out from the register as eight and four, not through a copy
+        // of the block on the stack, a store and two loads more.
         let out = &mut out[..3 * N];
         a.store_slice(&mut out[..16]);
         b.store_slice(&mut out[12..28]);
         c.store_slice(&mut out[24..40]);
-        out[36..].copy_from_slice(&d.as_slice()[..12]);
+        let [low, high]: [u64; 2] = d.bitcast::<u64x2<S>>().into();
+        out[36..44].copy_from_slice(&low.to_le_bytes());
+        out[44..].copy_from_slice(&(high as u32).to_le_bytes());
     } else if n <= 2 {
         let (low, high) = words.split();
         spread_pairs(out, low.narrow(high), n);
@@ -2414,6 +2418,10 @@ pub(crate) const LEVEL_WIDTH: usize = 256;
 /// it: the dispatch, the vectors of constants it loads and the checks for
 /// its tail. Here they come once for all the lines, which are read in the
 /// order they lie and are of whole vectors, with no tail.
+///
+/// Channels in floating point ([`Packer::FixFloat`]) go through a packer of
+/// their own, so that the others pay nothing for them: no buffer for their
+/// lines made the fixed point's, and no test of each channel a line.
 pub(crate) fn pack_level(
     level: Level,
     (packer, mct): (Packer, bool),
@@ -2423,6 +2431,15 @@ pub(crate) fn pack_level(
     from: u32,
 ) {
     let place = (first, step);
+    if packer == Packer::FixFloat {
+        dispatch!(level, simd => match lines.channels {
+            1 => level16_floats::<_, 1>(simd, mct, out, place, lines, from),
+            2 => level16_floats::<_, 2>(simd, mct, out, place, lines, from),
+            3 => level16_floats::<_, 3>(simd, mct, out, place, lines, from),
+            _ => level16_floats::<_, 4>(simd, mct, out, place, lines, from),
+        });
+        return;
+    }
     dispatch!(level, simd => match lines.channels {
         1 => level16::<_, 1>(simd, (packer, mct), out, place, lines, from),
         2 => level16::<_, 2>(simd, (packer, mct), out, place, lines, from),
@@ -2431,6 +2448,7 @@ pub(crate) fn pack_level(
     });
 }
 
+/// [`pack_level`] of lines in fixed point or integers alone.
 #[inline(always)]
 fn level16<S: Simd, const C: usize>(
     simd: S,
@@ -2441,11 +2459,73 @@ fn level16<S: Simd, const C: usize>(
     from: u32,
 ) {
     let (width, y0) = (lines.width, lines.y0);
-    let float = if packer == Packer::FixFloat {
-        lines.float
+    let fits = width.is_multiple_of(N) && width <= LEVEL_WIDTH && lines.channels == C;
+    assert!(
+        fits,
+        "lines of {width} pixels packed by whole vectors: {lines:?}"
+    );
+    assert!(!mct || C >= 3, "{C} rows for a colour transform of three");
+    for i in 0..lines.lines {
+        let y = level_line(i, y0, lines.evens);
+        if y < from {
+            continue;
+        }
+        let start = first.wrapping_add_signed(step * (y - from) as isize);
+        let out = &mut out[start..start + width * C];
+        let at = i * width;
+        let mut rows: [&[i16]; C] = [&[]; C];
+        for (r, channel) in rows.iter_mut().zip(&lines.rows[..C]) {
+            *r = &channel[at..at + width];
+        }
+        // A vector of `W` lanes at a time, then one of `N` for what is
+        // left: a line of 32 samples, a 32 by 32 texture's, is one pass
+        // with no loop to leave, where its two passes of `N` had a loop
+        // whose exit, taken every other pass, a decode's one packing of
+        // such a level paid for in mispredictions, more or less as the
+        // code lay.
+        let wide = width / W * W;
+        for x0 in (0..wide).step_by(W) {
+            level16_lanes::<S, i16x32<S>>(simd, (packer, mct), out, &rows, x0);
+        }
+        if wide < width {
+            level16_lanes::<S, i16x16<S>>(simd, (packer, mct), out, &rows, wide);
+        }
+    }
+}
+
+/// A vector's pixels of a line from `x0` on, as `packer` packs them.
+///
+/// Inlined only without debug assertions: an unoptimised build inlines
+/// it too, a frame of its own for each width of vector in each of
+/// [`pack_level`]'s instantiations, and they took a decode past a main
+/// thread's stack.
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn level16_lanes<S: Simd, V: Lanes<S>>(
+    simd: S,
+    (packer, mct): (Packer, bool),
+    out: &mut [u8],
+    rows: &[&[i16]],
+    x0: usize,
+) {
+    if packer == Packer::Int {
+        pack16_lanes::<S, V>(simd, mct, out, rows, x0);
     } else {
-        0
-    };
+        pack_fix_lanes::<S, V>(simd, mct, out, rows, x0);
+    }
+}
+
+/// [`pack_level`] of lines in fixed point and the channels
+/// [`Level16::float`] names in floating point ([`Packer::FixFloat`]).
+#[inline(always)]
+fn level16_floats<S: Simd, const C: usize>(
+    simd: S,
+    mct: bool,
+    out: &mut [u8],
+    (first, step): (usize, isize),
+    lines: &Level16<'_>,
+    from: u32,
+) {
+    let (width, y0, float) = (lines.width, lines.y0, lines.float);
     let fits = width.is_multiple_of(N) && width <= LEVEL_WIDTH && lines.channels == C;
     assert!(
         fits,
@@ -2475,11 +2555,7 @@ fn level16<S: Simd, const C: usize>(
             };
         }
         for x0 in (0..width).step_by(N) {
-            if packer == Packer::Int {
-                pack16_lanes::<S, i16x16<S>>(simd, mct, out, &rows, x0);
-            } else {
-                pack_fix_lanes::<S, i16x16<S>>(simd, mct, out, &rows, x0);
-            }
+            pack_fix_lanes::<S, i16x16<S>>(simd, mct, out, &rows, x0);
         }
     }
 }
