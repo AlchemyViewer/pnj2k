@@ -520,7 +520,9 @@ In lenient mode:
   its refinement pass or under termination on every pass its one, and
   ends with 0xFF, which D.6 forbids, is decoded as it would be without
   that byte, which the 0xFF a decoder supplies past a segment's end
-  (D.4.1) stands in for, and warned of (`Warning::BadTermination`).
+  (D.4.1) stands in for, and warned of (`Warning::BadTermination`). So
+  is, by a strict decode alone, a packet's bytes for a code-block it
+  decodes that end with 0xFF, which B.10.7 says they must not.
   Under predictable termination, a segment that holds its last pass as
   Table D.8 or D.9 ends it, or the code-block's last, and ends otherwise
   than D.4.2's procedure ends an arithmetic one, or D.6's alternating

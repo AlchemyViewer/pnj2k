@@ -159,7 +159,9 @@ pub(crate) struct Faults {
     /// A raw segment ended with 0xFF where it holds its last pass, which
     /// T.800 D.6 forbids, or in a strict decode a segment of a block under
     /// predictable termination ended otherwise than D.4.2 or D.6 has it
-    /// end; and was decoded all the same.
+    /// end, or a packet gave the block bytes that end with 0xFF, which
+    /// B.10.7 says they must not (the pipeline looks); and was decoded all
+    /// the same.
     pub(crate) termination: bool,
     /// An HT code-block's segments were not as T.814 has them, and its
     /// coefficients are all zero.

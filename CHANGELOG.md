@@ -211,7 +211,8 @@ as written.
   `PNJ2K_WARNING_BAD_TERMINATION`), which strict mode fails on; and,
   which strict mode alone looks for, a segment of a code-block under
   predictable termination that ends otherwise than D.4.2's procedure or
-  D.6's padding of alternating bits ends one.
+  D.6's padding of alternating bits ends one, or bytes a packet gives a
+  code-block that end with 0xFF (B.10.7).
 - A tile-part whose length (Psot) lands on a later SOT or EOC marker past
   another, which packet data cannot hold, ends at the first
   (`Warning::LengthMismatch`), which strict mode fails on: the tile-parts

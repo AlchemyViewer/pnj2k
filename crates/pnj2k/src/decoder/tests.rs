@@ -299,11 +299,16 @@ fn roi_sample(sample: u8, shift: u8, region: bool, reversible: bool) -> Vec<u8> 
     let (mut lblock, mut taken) = (3, 0);
     for layer in 0..layers {
         let n = (passes - 164 * layer).min(164);
-        let len = if layer + 1 == layers {
+        let mut len = if layer + 1 == layers {
             body.len() as u32 - taken
         } else {
             share
         };
+        // A layer's bytes do not end with 0xFF, which moves to the next
+        // (T.800 B.10.7).
+        while layer + 1 < layers && len > 0 && body[(taken + len - 1) as usize] == 0xFF {
+            len -= 1;
+        }
         let mut w = BitWriter::new();
         w.bits(0b11, 2);
         if layer == 0 {
@@ -5295,6 +5300,42 @@ fn a_segment_not_terminated_predictably_fails_strict_mode() {
         assert_eq!(planes.warnings(), [], "style {style:#x}");
         assert_eq!(integers(planes.planes()[0].samples()), [219]);
     }
+}
+
+/// A packet must not give a code-block bytes that end with 0xFF (T.800
+/// B.10.7): a strict decode refuses a codestream whose packet does, and a
+/// lenient decode, which does not look, decodes it as without the byte,
+/// which the 0xFF a decoder supplies past a segment's end stands in for.
+#[test]
+fn a_contribution_ending_with_ff_fails_strict_mode() {
+    let passes = lone_passes(91, false, false);
+    let planes = (passes.len() as u32).div_ceil(3);
+    let mut segments = code_passes(&passes, 0);
+    assert_ne!(segments[0].1.last(), Some(&0xFF));
+    segments[0].1.push(0xFF);
+    let data = Single {
+        width: 1,
+        height: 1,
+        ssiz: 7,
+        layers: 1,
+        levels: 0,
+        style: 0,
+        qcd: &[1 << 5, 8 << 3],
+        rgn: None,
+        ht: None,
+    }
+    .codestream(&first_packet(8 - planes, &segments));
+    let decode = |mode| {
+        let cs = Codestream::parse(&data, mode)?;
+        Decoder::new().decode_planes(&cs, &data, &DecodeRequest::new())
+    };
+    assert_eq!(
+        decode(Mode::Strict).err(),
+        Some(Error::Strict(Warning::BadTermination { tile: 0 }))
+    );
+    let planes = decode(Mode::Lenient).unwrap();
+    assert_eq!(planes.warnings(), []);
+    assert_eq!(integers(planes.planes()[0].samples()), [219]);
 }
 
 /// A code-block whose style terminates every coding pass gives each its

@@ -411,7 +411,9 @@ pub enum Warning {
     /// under predictable termination ends otherwise than D.4.2's procedure
     /// ends an arithmetic one, or D.6's padding of alternating bits a raw
     /// one: one that holds its last pass as Tables D.8 and D.9 end it, or
-    /// the code-block's last.
+    /// the code-block's last; or a packet gives a code-block bytes that
+    /// end with 0xFF, which B.10.7 says they must not, decoded as without
+    /// it.
     BadTermination {
         /// The tile.
         tile: u32,

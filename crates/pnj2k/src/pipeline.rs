@@ -630,13 +630,27 @@ fn decode_gathered(
         contributions: gather,
         strict: strict(input, band, cb, planes),
     };
-    let faults = t1.decode(input.data, &blk);
+    let mut faults = t1.decode(input.data, &blk);
     #[cfg(test)]
     BLOCKS_DECODED.with(|n| n.set(n.get() + 1));
     if cb.kind == Kind::Either && faults.damaged {
-        return decode_as_part1(t1, gather, input, band, cb, planes, style);
+        faults = decode_as_part1(t1, gather, input, band, cb, planes, style);
+    }
+    if input.strict {
+        faults.termination |= ends_with_ff(input.data, gather);
     }
     faults
+}
+
+/// Whether a packet gives code-block of contributions `gather` bytes that
+/// end with 0xFF, which T.800 B.10.7 says they must not: a strict decode
+/// alone looks, the bytes decoding as they would without that 0xFF, which
+/// the 0xFF bytes a decoder supplies past a segment's end stand in for
+/// (D.4.1).
+#[cold]
+#[inline(never)]
+fn ends_with_ff(data: &[u8], gather: &[Contribution]) -> bool {
+    gather.iter().any(|c| data[c.range()].last() == Some(&0xFF))
 }
 
 /// Decodes again, as T.800's passes, a code-block of [either](Kind::Either)

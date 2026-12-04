@@ -16,8 +16,8 @@
 //!
 //! A second test reads every file's headers against the dumps OpenJPEG's
 //! own tests keep of them; others pin what strict mode refuses of two
-//! JP2 files, and take one file's packet header with a 1 where a 0
-//! bit is stuffed for damage.
+//! JP2 files and three codestreams, and take one file's packet header
+//! with a 1 where a 0 bit is stuffed for damage.
 //!
 //! The files and the dumps are fetched by `cargo xtask testdata`;
 //! `PNJ2K_CONFORMANCE` names the directory. Run the tests in release: the
@@ -583,6 +583,36 @@ fn jp2_box_departures_fail_strict_mode() {
         assert_eq!(
             Codestream::parse(&data, Mode::Strict).err(),
             Some(Error::Strict(warning)),
+            "{name}"
+        );
+    }
+}
+
+/// Codestreams OpenJPEG 1.x wrote give code-blocks bytes in a packet that
+/// end with 0xFF, which T.800 B.10.7 says they must not: a lenient decode,
+/// which does not look, decodes them with no warning, and a strict decode
+/// refuses them. The JP2 files `orb-blue10-lin-jp2.jp2` and
+/// `orb-blue10-win-jp2.jp2`, which hold the same codestreams, fail a
+/// strict parse before that, on their colour specification boxes.
+#[test]
+#[ignore = "needs the test data: set PNJ2K_CONFORMANCE (cargo xtask testdata)"]
+fn contributions_ending_with_ff_fail_strict_mode() {
+    let dir = data_dir().join("input").join("nonregression");
+    let mut decoder = Decoder::new();
+    for name in [
+        "j2k32.j2k",
+        "orb-blue10-lin-j2k.j2k",
+        "orb-blue10-win-j2k.j2k",
+    ] {
+        let data = fs::read(dir.join(name)).unwrap();
+        let req = DecodeRequest::new();
+        let cs = Codestream::parse(&data, Mode::Lenient).unwrap();
+        let planes = decoder.decode_planes(&cs, &data, &req).unwrap();
+        assert_eq!(planes.warnings(), [], "{name}");
+        let cs = Codestream::parse(&data, Mode::Strict).unwrap();
+        assert_eq!(
+            decoder.decode_planes(&cs, &data, &req).err(),
+            Some(Error::Strict(Warning::BadTermination { tile: 0 })),
             "{name}"
         );
     }

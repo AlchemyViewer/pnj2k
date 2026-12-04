@@ -590,9 +590,18 @@ bytes after a tile-part's last packet that its length counts, and the
 data of a tile-part whose packets' headers PPM or PPT does not hold.
 Among the OpenJPEG data, `issue726.j2k`, written by OpenJPEG 1.2.0,
 holds such bytes and fails strict mode. B.10.7's "must not end in a
-0xFF", of the bytes a packet gives a code-block, is a "must", and is not
-held: OpenJPEG 1.x wrote such bytes (`j2k32.j2k` and the `orb-blue10`
-files), which decode as they stand.
+0xFF", of the bytes a packet gives a code-block, is held in strict mode
+too (`Warning::BadTermination`, one warning where a raw segment's last
+byte breaks D.6's rule as well), for each code-block a decode decodes;
+lenient mode does not look, and decodes the bytes as without that 0xFF,
+which a decoder supplies past a segment's end. OpenJPEG 1.x wrote such
+bytes: `j2k32.j2k`, `orb-blue10-lin-j2k.j2k` and
+`orb-blue10-win-j2k.j2k` fail strict mode on them, and the two JP2
+files of the same codestreams fail it before, on their colour
+specification boxes (`contributions_ending_with_ff_fail_strict_mode`,
+in `crates/pnj2k/tests/nonregression.rs`, and
+`a_contribution_ending_with_ff_fails_strict_mode`, in
+`crates/pnj2k/src/decoder/tests.rs`).
 `strict_mode_holds_sop_segments_to_their_length_and_number` and
 `bytes_past_a_tiles_packets_are_warned_of`, in
 `crates/pnj2k/src/tier2/mod.rs`, read each case in both modes.
