@@ -804,11 +804,16 @@ of a register and stores them from it: sixteen pixels of four channels as
 the words they are, a channel in each byte, of three channels by a
 shuffle that closes each four pixels up to their twelve bytes, and of one
 or two channels as the words narrowed to their low bytes or halves, in
-one store. Otherwise,
-as for channels on different paths, for one channel
-decoded without the others its colour transform joins, and for planes,
-the lines are copied out of the chains and the transform runs on the
-copies in place.
+one store. Channels in floating point among channels in 16-bit fixed
+point, as an alpha always is and as any component is where no colour
+transform joins them and each is judged alone, go with them in fixed
+point: each such line is made the fixed point's samples that pack to the
+bytes it packs to alone (`vector::f32_as_fix`), a part of the line at a
+time (`vector::pack_fix_floats`), or a level at a time where the levels
+are held whole. Otherwise, as for channels on other mixes of paths, for
+one channel decoded without the others its colour transform joins, and
+for planes, the lines are copied out of the chains and the transform
+runs on the copies in place.
 
 Where every channel's chain hands out the lines of a level held whole,
 of whole vectors and up to 128 samples, the first line synthesises them

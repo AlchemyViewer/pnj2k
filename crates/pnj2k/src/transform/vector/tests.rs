@@ -956,39 +956,66 @@ fn floating_point_as_fixed_point_packs_as_it_did() {
     }
 }
 
+/// Four rows of `width` floating-point samples, each with ties between code
+/// values every third sample.
+fn float_rows(width: usize) -> impl Strategy<Value = Vec<Vec<f32>>> {
+    rows(-300.0f32..300.0, width).prop_map(|rows| {
+        rows.into_iter()
+            .map(|r| {
+                r.into_iter()
+                    .enumerate()
+                    .map(|(x, v)| if x % 3 == 0 { v.round() + 0.5 } else { v })
+                    .collect()
+            })
+            .collect()
+    })
+}
+
 proptest! {
-    /// A last channel in floating point packed a part of the line at a
-    /// time, through the colour transform and not, gives the bytes of the
-    /// fixed point's samples made of the whole line and packed with the
-    /// others': on lines of several parts and a part's tail.
+    /// Channels in floating point among channels in fixed point, any of
+    /// them, packed a part of the line at a time, through the colour
+    /// transform and not, give the bytes of the fixed point's samples made
+    /// of each whole line and packed with the others': on lines of several
+    /// parts and a part's tail.
     #[test]
-    fn a_floating_point_channel_packed_in_parts_packs_as_its_line(
+    fn channels_in_floating_point_packed_in_parts_pack_as_their_lines(
         channels in 1usize..=4,
+        float in 0u32..16,
         mct in any::<bool>(),
         width in prop_oneof![0usize..70, 200usize..800],
         fixed in rows(-6000i16..6000, 800),
-        alpha in proptest::collection::vec(-300.0f32..300.0, 800),
+        floats in float_rows(800),
     ) {
         let mct = mct && channels >= 3;
-        let alpha: Vec<f32> = alpha[..width]
+        let made: Vec<Vec<i16>> = floats
             .iter()
-            .enumerate()
-            .map(|(x, &v)| v + 0.5 * (x % 3) as f32)
+            .map(|v| {
+                let mut out = vec![0i16; width];
+                kernels::f32_as_fix(&mut out, &v[..width]);
+                out
+            })
             .collect();
-        let rows: Vec<&[i16]> = fixed[..channels - 1].iter().map(|r| &r[..width]).collect();
-        let mut last = vec![0i16; width];
-        kernels::f32_as_fix(&mut last, &alpha);
-        let mut all = rows.clone();
-        all.push(&last);
+        let all: Vec<&[i16]> = (0..channels)
+            .map(|k| if float >> k & 1 == 0 { &fixed[k][..width] } else { &*made[k] })
+            .collect();
         let mut want = vec![0u8; width * channels];
         if mct {
             kernels::ict_pack_fix(&mut want, &all, width);
         } else {
             kernels::pack_fix(&mut want, &all, width);
         }
+        let lines: Vec<Line<'_>> = (0..channels)
+            .map(|k| {
+                if float >> k & 1 == 0 {
+                    Line::Fix(&fixed[k][..width])
+                } else {
+                    Line::Float(&floats[k][..width])
+                }
+            })
+            .collect();
         for level in levels() {
             let mut got = vec![0u8; width * channels];
-            pack_fix_alpha(level, mct, &mut got, &rows, &alpha, width);
+            pack_fix_floats(level, mct, &mut got, &lines, width);
             prop_assert_eq!(&got, &want, "{:?}", level);
         }
     }
@@ -1142,25 +1169,26 @@ proptest! {
 
     /// A level's lines packed under one call give each line's bytes as
     /// its packer gives them alone: of integers, of fixed point, and of
-    /// fixed point and a last channel in floating point, which the colour
-    /// transform takes as one of its three where there are three; even
-    /// lines then odd, from a line on, rows written last first.
+    /// fixed point with any of its channels in floating point, which the
+    /// colour transform takes as one of its three where it is among them;
+    /// even lines then odd, from a line on, rows written last first.
     #[test]
     fn a_level_packed_at_once_packs_as_each_line(
         channels in 1usize..=4,
         kind in 0usize..3,
+        float in 0u32..16,
         mct in any::<bool>(),
         sixteens in 1usize..=8,
         (y0, count) in (0u32..4, 1usize..9),
         skip in 0usize..3,
         flip in any::<bool>(),
         samples in rows(-6000i16..6000, 8 * 128),
-        alpha in proptest::collection::vec(-300.0f32..300.0, 8 * 128),
+        floats in float_rows(8 * 128),
     ) {
-        let packer = [Packer::Int, Packer::Fix, Packer::FixAlpha][kind];
+        let packer = [Packer::Int, Packer::Fix, Packer::FixFloat][kind];
         let mct = mct && channels >= 3;
         let width = 16 * sixteens;
-        let fixed = channels - usize::from(packer == Packer::FixAlpha);
+        let float = if packer == Packer::FixFloat { float & ((1 << channels) - 1) } else { 0 };
         let lines = y0..y0 + count as u32;
         let evens = lines.clone().filter(|y| y.is_multiple_of(2)).count();
         // The slot of line `y`: the even lines first, then the odd.
@@ -1179,12 +1207,11 @@ proptest! {
         } else {
             (0, row as isize)
         };
-        let alpha = &alpha[..count * width];
         let mut want = vec![0u8; written * row];
         let best = Level::new();
         for y in from..lines.end {
             let at = slot(y) * width;
-            let rows: Vec<&[i16]> = samples[..fixed].iter().map(|r| &r[at..at + width]).collect();
+            let rows: Vec<&[i16]> = samples[..channels].iter().map(|r| &r[at..at + width]).collect();
             let start = first.wrapping_add_signed(step * (y - from) as isize);
             let out = &mut want[start..start + row];
             match (packer, mct) {
@@ -1192,19 +1219,34 @@ proptest! {
                 (Packer::Int, true) => rct_pack_i16(best, out, &rows, width),
                 (Packer::Fix, false) => pack_fix(best, out, &rows, width),
                 (Packer::Fix, true) => ict_pack_fix(best, out, &rows, width),
-                (Packer::FixAlpha, _) => {
-                    pack_fix_alpha(best, mct, out, &rows, &alpha[at..at + width], width);
+                (Packer::FixFloat, _) => {
+                    let mixed: Vec<Line<'_>> = (0..channels)
+                        .map(|k| {
+                            if float >> k & 1 == 0 {
+                                Line::Fix(rows[k])
+                            } else {
+                                Line::Float(&floats[k][at..at + width])
+                            }
+                        })
+                        .collect();
+                    pack_fix_floats(best, mct, out, &mixed, width);
                 }
             }
         }
         let mut level_rows: [&[i16]; 4] = [&[]; 4];
-        for (r, s) in level_rows.iter_mut().zip(&samples[..fixed]) {
-            *r = &s[..count * width];
+        let mut level_floats: [&[f32]; 4] = [&[]; 4];
+        for k in 0..channels {
+            if float >> k & 1 == 0 {
+                level_rows[k] = &samples[k][..count * width];
+            } else {
+                level_floats[k] = &floats[k][..count * width];
+            }
         }
         let held = Level16 {
             rows: level_rows,
-            fixed,
-            alpha: if packer == Packer::FixAlpha { alpha } else { &[] },
+            floats: level_floats,
+            float,
+            channels,
             width,
             y0,
             lines: count,

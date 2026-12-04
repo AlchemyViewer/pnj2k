@@ -2190,47 +2190,59 @@ pub(crate) fn f32_as_fix(level: Level, out: &mut [i16], v: &[f32]) {
     dispatch!(level, simd => as_fix(simd, out, v));
 }
 
-/// The samples of a line [`pack_fix_alpha`] makes the fixed point's at a
+/// The samples of a line [`pack_fix_floats`] makes the fixed point's at a
 /// time: whole vectors of either width, in a buffer of its own.
 const PART: usize = 256;
 
-/// Rows of 16-bit fixed-point samples and a last channel in floating point,
-/// `alpha`, to interleaved bytes, as [`f32_as_fix`] and then [`pack_fix`]
-/// give them, or [`ict_pack_fix`] where `mct`: the last channel is made
-/// the fixed point's a part of the line at a time, under the one dispatch,
-/// and each part packed with the others' from there. Each pixel is packed
+/// A channel's line packed beside others in fixed point: its samples in
+/// 16-bit fixed point, or in floating point, which [`pack_fix_floats`]
+/// makes the fixed point's.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Line<'a> {
+    Fix(&'a [i16]),
+    Float(&'a [f32]),
+}
+
+/// Lines of 16-bit fixed-point samples and of floating-point samples, a
+/// channel's each in any order, to interleaved bytes, as [`f32_as_fix`]
+/// on each line in floating point and then [`pack_fix`] give them, or
+/// [`ict_pack_fix`] where `mct`: the lines in floating point are made the
+/// fixed point's a part of the line at a time, under the one dispatch, and
+/// each part packed with the others' from there. Each pixel is packed
 /// alone, so the parts give the bytes the whole line gives.
-pub(crate) fn pack_fix_alpha(
+pub(crate) fn pack_fix_floats(
     level: Level,
     mct: bool,
     out: &mut [u8],
-    rows: &[&[i16]],
-    alpha: &[f32],
+    lines: &[Line<'_>],
     width: usize,
 ) {
-    dispatch!(level, simd => pack_fix_alpha16(simd, mct, out, rows, alpha, width));
+    dispatch!(level, simd => pack_fix_floats16(simd, mct, out, lines, width));
 }
 
 #[inline(always)]
-fn pack_fix_alpha16<S: Simd>(
+fn pack_fix_floats16<S: Simd>(
     simd: S,
     mct: bool,
     out: &mut [u8],
-    rows: &[&[i16]],
-    alpha: &[f32],
+    lines: &[Line<'_>],
     width: usize,
 ) {
-    let n = rows.len() + 1;
+    let n = lines.len();
     assert!(n <= 4, "{n} channels packed into pixels of at most 4");
-    let mut last = [0i16; PART];
+    let mut made = [[0i16; PART]; 4];
     for x0 in (0..width).step_by(PART) {
         let len = PART.min(width - x0);
-        as_fix(simd, &mut last[..len], &alpha[x0..x0 + len]);
         let mut part: [&[i16]; 4] = [&[]; 4];
-        for (p, r) in part.iter_mut().zip(rows) {
-            *p = &r[x0..x0 + len];
+        for ((p, line), made) in part.iter_mut().zip(lines).zip(&mut made) {
+            *p = match *line {
+                Line::Fix(r) => &r[x0..x0 + len],
+                Line::Float(v) => {
+                    as_fix(simd, &mut made[..len], &v[x0..x0 + len]);
+                    &made[..len]
+                }
+            };
         }
-        part[n - 1] = &last[..len];
         pack_fix16(simd, mct, &mut out[x0 * n..(x0 + len) * n], &part[..n], len);
     }
 }
@@ -2247,9 +2259,9 @@ pub(crate) enum Packer {
     /// Fixed point, as [`pack_fix`] packs it, or [`ict_pack_fix`] through
     /// the colour transform.
     Fix,
-    /// Fixed point and a last channel in floating point, as
-    /// [`pack_fix_alpha`] packs it.
-    FixAlpha,
+    /// Fixed point and the channels [`Level16::float`] names in floating
+    /// point, as [`pack_fix_floats`] packs them.
+    FixFloat,
     /// Integers, as [`pack_i16`] packs it, or [`rct_pack_i16`] through the
     /// colour transform.
     Int,
@@ -2261,13 +2273,15 @@ pub(crate) enum Packer {
 /// number; the lines of `lines` from `y0`, of which `evens` are even.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Level16<'r> {
-    /// The lines of each channel in fixed point or integers, the first
-    /// [`fixed`](Self::fixed).
+    /// The lines of each of the [`channels`](Self::channels) in fixed
+    /// point or integers, but those [`float`](Self::float) names.
     pub(crate) rows: [&'r [i16]; 4],
-    pub(crate) fixed: usize,
-    /// The lines of a last channel in floating point, after those, for
-    /// [`Packer::FixAlpha`].
-    pub(crate) alpha: &'r [f32],
+    /// The lines of the channels [`float`](Self::float) names, in floating
+    /// point, for [`Packer::FixFloat`].
+    pub(crate) floats: [&'r [f32]; 4],
+    /// The channels in floating point, bit `k` for channel `k`.
+    pub(crate) float: u32,
+    pub(crate) channels: usize,
     pub(crate) width: usize,
     pub(crate) y0: u32,
     pub(crate) lines: usize,
@@ -2295,7 +2309,7 @@ pub(crate) fn pack_level(
     from: u32,
 ) {
     let place = (first, step);
-    dispatch!(level, simd => match lines.fixed + usize::from(packer == Packer::FixAlpha) {
+    dispatch!(level, simd => match lines.channels {
         1 => level16::<_, 1>(simd, (packer, mct), out, place, lines, from),
         2 => level16::<_, 2>(simd, (packer, mct), out, place, lines, from),
         3 => level16::<_, 3>(simd, (packer, mct), out, place, lines, from),
@@ -2313,18 +2327,21 @@ fn level16<S: Simd, const C: usize>(
     from: u32,
 ) {
     let (width, y0) = (lines.width, lines.y0);
-    let alpha = packer == Packer::FixAlpha;
-    let fixed = C - usize::from(alpha);
-    let fits = width.is_multiple_of(N) && width <= LEVEL_WIDTH && lines.fixed == fixed;
+    let float = if packer == Packer::FixFloat {
+        lines.float
+    } else {
+        0
+    };
+    let fits = width.is_multiple_of(N) && width <= LEVEL_WIDTH && lines.channels == C;
     assert!(
         fits,
         "lines of {width} pixels packed by whole vectors: {lines:?}"
     );
-    // A last channel in floating point, made fixed point, is one of the
-    // three the colour transform takes where there are three, as
-    // [`pack_fix_alpha`] takes it.
+    // A channel in floating point, made fixed point, is one of the three
+    // the colour transform takes where it is among them, as
+    // [`pack_fix_floats`] takes it.
     assert!(!mct || C >= 3, "{C} rows for a colour transform of three");
-    let mut last = [0i16; LEVEL_WIDTH];
+    let mut made = [[0i16; LEVEL_WIDTH]; C];
     for i in 0..lines.lines {
         let y = level_line(i, y0, lines.evens);
         if y < from {
@@ -2334,12 +2351,14 @@ fn level16<S: Simd, const C: usize>(
         let out = &mut out[start..start + width * C];
         let at = i * width;
         let mut rows: [&[i16]; C] = [&[]; C];
-        for (r, channel) in rows.iter_mut().zip(&lines.rows[..fixed]) {
-            *r = &channel[at..at + width];
-        }
-        if alpha {
-            as_fix_whole(simd, &mut last[..width], &lines.alpha[at..at + width]);
-            rows[C - 1] = &last[..width];
+        let channels = lines.rows.iter().zip(&lines.floats).zip(&mut made);
+        for (k, (r, ((fixed, floating), made))) in rows.iter_mut().zip(channels).enumerate() {
+            *r = if float >> k & 1 == 0 {
+                &fixed[at..at + width]
+            } else {
+                as_fix_whole(simd, &mut made[..width], &floating[at..at + width]);
+                &made[..width]
+            };
         }
         for x0 in (0..width).step_by(N) {
             if packer == Packer::Int {

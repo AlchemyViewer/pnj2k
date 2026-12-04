@@ -1211,6 +1211,74 @@ fn a_prefix_is_judged_by_the_data_it_holds() {
     );
 }
 
+/// Prefixes of textures coded as data, with no colour transform, judge
+/// each component alone, and so mix components in fixed point and in
+/// floating point in any order. Their pixels go from the chains into the
+/// pixels in fixed point, the components in floating point made the fixed
+/// point's (`vector::pack_fix_floats`, `Packer::FixFloat`), and give the
+/// pixels, reach and warnings of each line copied out of its chain and
+/// each component packed on its own path ([`super::COPIED`]): a level held
+/// whole, lines wider than that, and a lowest subband alone.
+#[test]
+fn components_mixed_in_fixed_and_floating_point_pack_as_copied() {
+    use super::COPIED;
+    use super::Path::{Irr16, Irr32};
+    use crate::encode::Content;
+    use crate::{EncodeParams, Encoder, ImageRef};
+
+    let mut decoder = Decoder::new();
+    let mut mixed = 0;
+    for (side, channels, seed) in [(128u32, 3u8, 3u32), (128, 4, 5), (256, 3, 7), (256, 4, 11)] {
+        // Smooth channels, coded finely in a few bytes, between busy ones,
+        // which a prefix leaves coarse.
+        let busy = busy_image(side, side, channels, seed);
+        let px: Vec<u8> = busy
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| {
+                let (c, at) = (i % usize::from(channels), i / usize::from(channels));
+                let (x, y) = (at as u32 % side, at as u32 / side);
+                if (c + seed as usize).is_multiple_of(2) {
+                    ((x + y) * 255 / (2 * side)) as u8
+                } else {
+                    v
+                }
+            })
+            .collect();
+        let stride = side as usize * usize::from(channels);
+        let image = ImageRef::new(&px, side, side, stride, channels);
+        let params = EncodeParams::second_life()
+            .into_builder()
+            .content(Content::Data)
+            .build()
+            .unwrap();
+        let bytes = Encoder::new(params).encode(&image).unwrap();
+        for len in (300..bytes.len().min(9000)).step_by(150) {
+            let cut = &bytes[..len];
+            let Ok(cs) = Codestream::parse(cut, Mode::Lenient) else {
+                continue;
+            };
+            for reduce in [0, 1, 5] {
+                let req = DecodeRequest::new().reduce(reduce);
+                COPIED.with(|s| s.set(true));
+                let copied = decoder.decode(&cs, cut, &req);
+                COPIED.with(|s| s.set(false));
+                let straight = decoder.decode(&cs, cut, &req);
+                let paths = &decoder.paths[..usize::from(channels)];
+                let among = (0..paths.len() - 1).any(|c| paths[c] == Irr32);
+                if among && paths.contains(&Irr16) {
+                    mixed += 1;
+                }
+                assert!(
+                    straight == copied,
+                    "{side} px, {channels} channels, {len} bytes, reduce {reduce}: {paths:?}"
+                );
+            }
+        }
+    }
+    assert!(mixed > 0, "no decode mixed the two");
+}
+
 /// The synthesis norms the estimate of a decode's quantisation error takes
 /// are the transform's own: a coefficient of 1 in one band of a line,
 /// synthesised through the levels above it in `f64`, comes to a line of

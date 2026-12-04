@@ -3668,6 +3668,23 @@ fn start(
     Ok((comps, area, w))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Whether decodes on this thread copy each line of pixels out of its
+    /// chains and pack it through [`Parts::pixels`], for tests that hold
+    /// the packers that read the lines where the chains hold them to that.
+    pub(crate) static COPIED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether decodes copy each line of pixels out of its chains ([`COPIED`]):
+/// never outside tests.
+fn copied() -> bool {
+    #[cfg(test)]
+    return COPIED.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    false
+}
+
 /// Pulls a tile's lines through the chains of `parts` into `target`.
 fn pull_lines(
     parts: &mut Parts<'_>,
@@ -3690,7 +3707,7 @@ fn pull_lines(
                 usize::from(comps.end)
             };
             let rect = rect_of(parts, usize::from(comps.start));
-            let straight = parts.straight(comps, mct);
+            let straight = parts.straight(comps, mct).filter(|_| !copied());
             if let Some(path) = straight
                 && parts.runs(path, comps, ctx, held)
             {
@@ -4203,7 +4220,8 @@ fn pull_line<'d, T: Lane>(
 /// chain holds it or its pipe's tap does: `slots` gives each channel's
 /// pipe, which rise with the channels. `held` keeps the chains read in
 /// place for as long as the lines are, and from one line to the next
-/// ([`Held`]).
+/// ([`Held`]). The channels of `skip`, bit `k` for channel `k`, are left
+/// as they are: those whose lines are of the other type.
 #[expect(
     clippy::too_many_arguments,
     reason = "a line's sources for each channel, grouped by no other call"
@@ -4218,10 +4236,14 @@ fn straight_rows<'h, 'g: 'h, T: Lane>(
     ops: &Ops<T>,
     y: u32,
     ctx: &mut Ctx<'_>,
+    skip: u32,
 ) -> Result<(), Error> {
     let mut taps = taps.iter_mut().enumerate();
     let channels = rows.iter_mut().zip(held).zip(chains.iter().zip(slots));
-    for ((row, held), (chain, &slot)) in channels {
+    for (k, ((row, held), (chain, &slot))) in channels.enumerate() {
+        if skip >> k & 1 != 0 {
+            continue;
+        }
         *row = if slot == NO_PIPE {
             let chain = held.get_or_insert_with(|| lock(chain));
             // A line of a level held whole, once synthesised, is read where
@@ -4246,7 +4268,8 @@ fn straight_rows<'h, 'g: 'h, T: Lane>(
 /// lines no pipe gives, a channel's each, as [`Chain::lines`] gives them:
 /// `held` keeps the chains read in place for as long as the lines are, and
 /// from one line to the next ([`Held`]). Gives how many lines every channel
-/// has from `y` on.
+/// has from `y` on. The channels of `skip` are left as they are, as
+/// [`straight_rows`] leaves them.
 fn run_lines<'h, 'g: 'h, T: Lane>(
     lines: &mut [Lines<'h, T>],
     held: &'h mut [Option<MutexGuard<'g, Chain<T>>>],
@@ -4254,9 +4277,13 @@ fn run_lines<'h, 'g: 'h, T: Lane>(
     ops: &Ops<T>,
     y: u32,
     ctx: &mut Ctx<'_>,
+    skip: u32,
 ) -> Result<u32, Error> {
     let mut count = u32::MAX;
-    for ((lines, held), chain) in lines.iter_mut().zip(held).zip(chains) {
+    for (k, ((lines, held), chain)) in lines.iter_mut().zip(held).zip(chains).enumerate() {
+        if skip >> k & 1 != 0 {
+            continue;
+        }
         *lines = held.get_or_insert_with(|| lock(chain)).lines(y, ops, ctx)?;
         count = count.min(lines.count());
     }
@@ -4300,21 +4327,29 @@ impl PixelLines {
     }
 }
 
-/// Makes the first `count` lines of each of `lines`, of `width` samples, one
-/// line of them all, where each channel's follow one another with nothing
-/// between ([`Lines::joined`]); gives whether they were, and so made.
-/// Packed as one, the lines of a texture's lowest subband take a vector's
-/// work where each took a vector's and a line's.
-fn join<T>(lines: &mut [Lines<'_, T>], count: u32, width: usize) -> bool {
-    if !lines.iter().all(|l| l.joined(count, width).is_some()) {
-        return false;
-    }
-    for l in lines {
-        if let Some(joined) = l.joined(count, width) {
+/// Whether the first `count` lines of each of `lines` but those of `skip`,
+/// of `width` samples, follow one another with nothing between
+/// ([`Lines::joined`]), so that [`join`] makes them one line.
+fn joinable<T>(lines: &[Lines<'_, T>], count: u32, width: usize, skip: u32) -> bool {
+    let mut each = lines
+        .iter()
+        .enumerate()
+        .filter(|&(k, _)| skip >> k & 1 == 0);
+    each.all(|(_, l)| l.joined(count, width).is_some())
+}
+
+/// Makes the first `count` lines of each of `lines` but those of `skip`,
+/// of `width` samples, one line of them all, where they are
+/// [`joinable`]. Packed as one, the lines of a texture's lowest subband
+/// take a vector's work where each took a vector's and a line's.
+fn join<T>(lines: &mut [Lines<'_, T>], count: u32, width: usize, skip: u32) {
+    for (k, l) in lines.iter_mut().enumerate() {
+        if skip >> k & 1 == 0
+            && let Some(joined) = l.joined(count, width)
+        {
             *l = Lines::one(joined);
         }
     }
-    true
 }
 
 /// Lines `y` to `y + count` of `rect` in a target of pixels, `channels` to
@@ -4468,27 +4503,47 @@ impl<'d> Parts<'d> {
     ///
     /// That is where one vector packer takes every channel, and the colour
     /// transform, where there is one, joins the first three of them and no
-    /// component besides. An alpha in floating point after channels in
-    /// fixed point ([`path_of`]) goes with them, as [`Self::float_last`]
-    /// says.
+    /// component besides. Channels in floating point beside channels in
+    /// fixed point ([`path_of`]) go with them in fixed point, as
+    /// [`Self::floats`] says: an alpha after the three the colour transform
+    /// joins, and where none joins them, any of them, which is how a
+    /// component judged alone ([`Decoder::float_where_fine`]) mixes them.
     fn straight(&self, comps: &Range<u16>, mct: bool) -> Option<Path> {
         let (first, last) = (usize::from(comps.start), usize::from(comps.end));
         let channels = self.paths.get(first..last)?;
-        let path = *channels.first()?;
+        if channels.len() > MAX_CHANNELS {
+            return None;
+        }
+        let irr = channels
+            .iter()
+            .all(|p| matches!(p, Path::Irr16 | Path::Irr32));
+        let path = if !mct && irr && channels.contains(&Path::Irr16) {
+            Path::Irr16
+        } else {
+            *channels.first()?
+        };
         let packed = matches!(path, Path::Irr32 | Path::Irr16 | Path::Rev16);
-        let fixed = &channels[..channels.len() - usize::from(self.float_last(path, last))];
-        let shared = fixed.iter().all(|&p| p == path);
+        let floats = self.floats(path, first, last);
+        let shared = (0..channels.len()).all(|k| channels[k] == path || floats >> k & 1 != 0);
+        // Through the colour transform, the last channel alone.
+        let alone = !mct || floats >> (channels.len() - 1) << (channels.len() - 1) == floats;
         let joined = !mct || (first == 0 && channels.len() >= 3);
-        (packed && shared && joined && channels.len() <= MAX_CHANNELS).then_some(path)
+        (packed && shared && alone && joined).then_some(path)
     }
 
-    /// Whether the channel before `last`, of a run whose first is in
-    /// `path`, is in floating point after channels in fixed point: its line
-    /// is then made the fixed point's ([`vector::f32_as_fix`]) to be packed
-    /// with theirs, which gives the bytes it gives on its own.
-    fn float_last(&self, path: Path, last: usize) -> bool {
-        let before = last.checked_sub(1).and_then(|c| self.paths.get(c));
-        path == Path::Irr16 && before == Some(&Path::Irr32)
+    /// The channels `first` to `last`, of a run packed along `path`, that
+    /// are in floating point among channels in fixed point, bit `k` for
+    /// channel `first + k`: their lines are made the fixed point's
+    /// ([`vector::f32_as_fix`]) to be packed with theirs, which gives the
+    /// bytes each gives on its own.
+    fn floats(&self, path: Path, first: usize, last: usize) -> u32 {
+        if path != Path::Irr16 || last - first > MAX_CHANNELS {
+            return 0;
+        }
+        let channels = self.paths[first..last].iter().enumerate();
+        channels
+            .filter(|&(_, &p)| p == Path::Irr32)
+            .fold(0, |m, (k, _)| m | 1 << k)
     }
 
     /// Pulls line `y` of each channel and writes the lines into the pixels
@@ -4528,6 +4583,7 @@ impl<'d> Parts<'d> {
                 &pipeline::IRR_F32,
                 y,
                 ctx,
+                0,
             )?;
             let Some(dst) = pixel_row(target, channels, rect, y) else {
                 return Ok(());
@@ -4540,37 +4596,42 @@ impl<'d> Parts<'d> {
             return Ok(());
         }
         let ops = self.ops16(first);
-        let fixed = channels - usize::from(self.float_last(path, last));
+        let floats = self.floats(path, first, last);
         let mut rows: [&[i16]; MAX_CHANNELS] = [&[]; MAX_CHANNELS];
         straight_rows(
-            &mut rows[..fixed],
-            &mut held.i16[..fixed],
-            &chains16[first..first + fixed],
-            &slots[..fixed],
+            &mut rows[..channels],
+            &mut held.i16[..channels],
+            &chains16[first..last],
+            slots,
             self.pipes16,
             self.taps16,
             ops,
             y,
             ctx,
+            floats,
         )?;
-        if fixed < channels {
-            let mut float: [&[f32]; 1] = [&[]];
+        if floats != 0 {
+            let mut float: [&[f32]; MAX_CHANNELS] = [&[]; MAX_CHANNELS];
             straight_rows(
-                &mut float,
-                &mut held.f32[fixed..=fixed],
-                &chains_f[last - 1..last],
-                &slots[fixed..],
+                &mut float[..channels],
+                &mut held.f32[..channels],
+                &chains_f[first..last],
+                slots,
                 self.pipes_f,
                 self.taps_f,
                 &pipeline::IRR_F32,
                 y,
                 ctx,
+                !floats,
             )?;
-            let line = &mut self.lines16[last - 1];
-            clear_for(line, width)?;
-            line.resize(width, 0);
-            vector::f32_as_fix(level, line, &float[0][..width]);
-            rows[fixed] = line;
+            for (k, line) in self.lines16[first..last].iter_mut().enumerate() {
+                if floats >> k & 1 != 0 {
+                    clear_for(line, width)?;
+                    line.resize(width, 0);
+                    vector::f32_as_fix(level, line, &float[k][..width]);
+                    rows[k] = line;
+                }
+            }
         }
         let Some(dst) = pixel_row(target, channels, rect, y) else {
             return Ok(());
@@ -4622,29 +4683,35 @@ impl<'d> Parts<'d> {
         if path == Path::Irr32 {
             return self.pixels_held_f32(target, channels, mct, (rect, y, end), held);
         }
-        let fixed = channels - usize::from(self.float_last(path, last));
+        let floats = self.floats(path, first, last);
         // Each channel's lines as its level lays them out, every channel's
         // alike: rows of whole vectors, one after another.
         let mut evens = None;
         let mut lines = vector::Level16 {
             rows: [&[]; MAX_CHANNELS],
-            fixed,
-            alpha: &[],
+            floats: [&[]; MAX_CHANNELS],
+            float: floats,
+            channels,
             width,
             y0: rect.y0,
             lines: rect.height() as usize,
             evens: 0,
         };
-        for (r, chain) in lines.rows.iter_mut().zip(&held.i16[..fixed]) {
-            match chain.as_ref().and_then(|c| c.held_rows()) {
-                Some(rows) if laid_alike(&rows, rect, &mut evens) => *r = rows.samples,
-                _ => return false,
-            }
-        }
-        if fixed < channels {
-            match held.f32[fixed].as_ref().and_then(|c| c.held_rows()) {
-                Some(rows) if laid_alike(&rows, rect, &mut evens) => lines.alpha = rows.samples,
-                _ => return false,
+        for k in 0..channels {
+            if floats >> k & 1 == 0 {
+                match held.i16[k].as_ref().and_then(|c| c.held_rows()) {
+                    Some(rows) if laid_alike(&rows, rect, &mut evens) => {
+                        lines.rows[k] = rows.samples;
+                    }
+                    _ => return false,
+                }
+            } else {
+                match held.f32[k].as_ref().and_then(|c| c.held_rows()) {
+                    Some(rows) if laid_alike(&rows, rect, &mut evens) => {
+                        lines.floats[k] = rows.samples;
+                    }
+                    _ => return false,
+                }
             }
         }
         lines.evens = evens.unwrap_or(0);
@@ -4652,7 +4719,7 @@ impl<'d> Parts<'d> {
             return false;
         };
         let packer = match path {
-            Path::Irr16 if fixed < channels => vector::Packer::FixAlpha,
+            Path::Irr16 if floats != 0 => vector::Packer::FixFloat,
             Path::Irr16 => vector::Packer::Fix,
             _ => vector::Packer::Int,
         };
@@ -4726,8 +4793,14 @@ impl<'d> Parts<'d> {
         if path == Path::Irr32 {
             return (0..channels).all(|k| none_f(k, first + k, held));
         }
-        let fixed = channels - usize::from(self.float_last(path, last));
-        (0..fixed).all(|k| none16(k, held)) && (fixed == channels || none_f(fixed, last - 1, held))
+        let floats = self.floats(path, first, last);
+        (0..channels).all(|k| {
+            if floats >> k & 1 == 0 {
+                none16(k, held)
+            } else {
+                none_f(k, first + k, held)
+            }
+        })
     }
 
     /// Pulls line `y` of each channel and writes the lines into the pixels,
@@ -4773,12 +4846,14 @@ impl<'d> Parts<'d> {
                 ops,
                 y,
                 ctx,
+                0,
             )?
             .min(end - y);
             let Some((out, mut at)) = pixel_lines(target, channels, rect, y, count) else {
                 return Ok(count);
             };
-            if at.joins() && join(&mut lines[..channels], count, width) {
+            if at.joins() && joinable(&lines[..channels], count, width, 0) {
+                join(&mut lines[..channels], count, width, 0);
                 at = at.joined();
             }
             for k in 0..at.count {
@@ -4796,48 +4871,63 @@ impl<'d> Parts<'d> {
             return Ok(count);
         }
         let ops = self.ops16(first);
-        let fixed = channels - usize::from(self.float_last(path, last));
+        let floats = self.floats(path, first, last);
         let mut lines = [Lines::one(&[]); MAX_CHANNELS];
-        let held16 = &mut held.i16[..fixed];
-        let chains = &chains16[first..first + fixed];
-        let mut count = run_lines(&mut lines[..fixed], held16, chains, ops, y, ctx)?;
-        let mut float = [Lines::one(&[])];
-        if fixed < channels {
-            let held = &mut held.f32[fixed..=fixed];
-            let chains = &chains_f[last - 1..last];
+        let held16 = &mut held.i16[..channels];
+        let chains = &chains16[first..last];
+        let mut count = run_lines(&mut lines[..channels], held16, chains, ops, y, ctx, floats)?;
+        let mut float = [Lines::one(&[]); MAX_CHANNELS];
+        if floats != 0 {
+            let held = &mut held.f32[..channels];
+            let chains = &chains_f[first..last];
             let ops = &pipeline::IRR_F32;
-            count = count.min(run_lines(&mut float, held, chains, ops, y, ctx)?);
-            // The line the alpha is made the fixed point's in a line at a
-            // time ([`pixels_straight`](Self::pixels_straight)), which the
-            // packer of runs makes it in itself: kept at the line's width
+            let floated = run_lines(&mut float[..channels], held, chains, ops, y, ctx, !floats)?;
+            count = count.min(floated);
+            // The lines the channels in floating point are made the fixed
+            // point's in a line at a time
+            // ([`pixels_straight`](Self::pixels_straight)), which the
+            // packer of runs makes them in itself: kept at the line's width
             // as there, so that what the decoder keeps, and its later
             // decodes count, is the same either way.
-            let kept = &mut self.lines16[last - 1];
-            clear_for(kept, width)?;
-            kept.resize(width, 0);
+            for (k, kept) in self.lines16[first..last].iter_mut().enumerate() {
+                if floats >> k & 1 != 0 {
+                    clear_for(kept, width)?;
+                    kept.resize(width, 0);
+                }
+            }
         }
         let count = count.min(end - y);
         let Some((out, mut at)) = pixel_lines(target, channels, rect, y, count) else {
             return Ok(count);
         };
         if at.joins()
-            && (fixed == channels || float[0].joined(count, width).is_some())
-            && join(&mut lines[..fixed], count, width)
+            && joinable(&lines[..channels], count, width, floats)
+            && joinable(&float[..channels], count, width, !floats)
         {
-            join(&mut float[..channels - fixed], count, width);
+            join(&mut lines[..channels], count, width, floats);
+            join(&mut float[..channels], count, width, !floats);
             at = at.joined();
         }
         for k in 0..at.count {
+            let dst = at.of(out, k);
+            if floats != 0 {
+                let mut mixed = [vector::Line::Fix(&[]); MAX_CHANNELS];
+                for (c, m) in mixed[..channels].iter_mut().enumerate() {
+                    *m = if floats >> c & 1 == 0 {
+                        vector::Line::Fix(lines[c].line(k))
+                    } else {
+                        vector::Line::Float(&float[c].line(k)[..at.width])
+                    };
+                }
+                vector::pack_fix_floats(level, mct, dst, &mixed[..channels], at.width);
+                continue;
+            }
             let mut rows: [&[i16]; MAX_CHANNELS] = [&[]; MAX_CHANNELS];
-            for (r, channel) in rows.iter_mut().zip(&lines[..fixed]) {
+            for (r, channel) in rows.iter_mut().zip(&lines[..channels]) {
                 *r = channel.line(k);
             }
-            let (dst, rows) = (at.of(out, k), &rows[..fixed]);
+            let rows = &rows[..channels];
             match (path, mct) {
-                (Path::Irr16, _) if fixed < channels => {
-                    let alpha = &float[0].line(k)[..at.width];
-                    vector::pack_fix_alpha(level, mct, dst, rows, alpha, at.width);
-                }
                 (Path::Irr16, true) => vector::ict_pack_fix(level, dst, rows, at.width),
                 (Path::Irr16, false) => vector::pack_fix(level, dst, rows, at.width),
                 (_, true) => vector::rct_pack_i16(level, dst, rows, at.width),
