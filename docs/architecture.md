@@ -415,10 +415,11 @@ bit-planes its subband declares) holds them instead as Tier-1 gives them,
 in 16 bits, the sign in the top bit (`HELD_I16`), and dequantises a line
 as it copies it into a level's halves (`Ops::unhold`): the same
 conversion, the same product by the same factor and the same sign, so the
-same bits, from half the bytes, written once and read once. Rows decoded
-ahead on other threads, a chain of no level's strip, whose rows are handed
-out where they lie, and levels decoded straight into their halves keep
-samples dequantised as Tier-1 gives them.
+same bits, from half the bytes, written once and read once. Rows of such
+a strip decoded ahead on other threads lie in cells of such integers too,
+so that half the bytes move between cores. A chain of no level's strip,
+whose rows are handed out where they lie, and levels decoded straight
+into their halves keep samples dequantised as Tier-1 gives them.
 
 A `Level` synthesises one resolution from the level below and three
 subbands. Horizontal lifting operates on separate low-pass and high-pass

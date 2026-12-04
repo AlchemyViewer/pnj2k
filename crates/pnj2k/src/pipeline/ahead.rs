@@ -59,7 +59,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::Duration;
 
-use super::{Ctx, Input, Lane, Needs, Ops, block_planes, decode_block, store_block, taken};
+use super::{
+    Ctx, HELD_I16, Input, Lane, Needs, Ops, block_planes, decode_block, store_block, taken,
+};
 use crate::limits::{clear_for, grow_exact};
 use crate::tier1::{self, Faults, Room};
 use crate::tile::{Band, Contribution};
@@ -330,13 +332,28 @@ impl Cells {
         cols: Range<usize>,
         out: &mut [T],
     ) {
+        self.gather_by(cells, line, cols, out, <[T]>::copy_from_slice);
+    }
+
+    /// Gives `copy` each run of line `line` of the row `cells` hold that
+    /// lies in one cell, its columns `cols` from the subband's first, which
+    /// the cells cover, with the samples of `out` it goes to.
+    #[inline]
+    pub(crate) fn gather_by<S, T>(
+        &self,
+        cells: &[Vec<S>],
+        line: usize,
+        cols: Range<usize>,
+        out: &mut [T],
+        copy: impl Fn(&mut [T], &[S]),
+    ) {
         let mut x = cols.start;
         while x < cols.end {
             let c = ((x as i64 - self.origin) / i64::from(self.pitch)) as usize;
             let (at, width) = self.span(c);
             let n = (at + width).min(cols.end) - x;
             let from = line * width + (x - at);
-            out[x - cols.start..][..n].copy_from_slice(&cells[c][from..from + n]);
+            copy(&mut out[x - cols.start..][..n], &cells[c][from..from + n]);
             x += n;
         }
     }
@@ -346,6 +363,9 @@ impl Cells {
 #[derive(Debug)]
 struct Cell<T> {
     samples: Vec<T>,
+    /// Its samples as Tier-1 gives them, where its feed holds them so
+    /// ([`Feed::integers`]).
+    ints: Vec<i16>,
     /// What went wrong in each of its blocks.
     faults: Vec<Faults>,
 }
@@ -354,7 +374,30 @@ impl<T> Default for Cell<T> {
     fn default() -> Self {
         Self {
             samples: Vec::new(),
+            ints: Vec::new(),
             faults: Vec::new(),
+        }
+    }
+}
+
+impl<T: Copy> Cell<T> {
+    /// Swaps the cell's samples with a strip's cell `mine`, or where
+    /// `integers` its samples as Tier-1 gives them with `ints`.
+    fn swap(&mut self, mine: &mut Vec<T>, ints: &mut Vec<i16>, integers: bool) {
+        if integers {
+            std::mem::swap(&mut self.ints, ints);
+        } else {
+            std::mem::swap(&mut self.samples, mine);
+        }
+    }
+
+    /// Copies the cell's first `n` samples to a strip's cell `mine`, or
+    /// where `integers` its samples as Tier-1 gives them to `ints`.
+    fn copy(&self, n: usize, mine: &mut [T], ints: &mut [i16], integers: bool) {
+        if integers {
+            ints[..n].copy_from_slice(&self.ints[..n]);
+        } else {
+            mine[..n].copy_from_slice(&self.samples[..n]);
         }
     }
 }
@@ -449,6 +492,9 @@ pub(crate) struct Feed<T: 'static> {
     style: u8,
     factor: f32,
     ops: Option<&'static Ops<T>>,
+    /// Whether its cells hold samples as Tier-1 gives them, in 16 bits,
+    /// its strip's ([`Strip::integers`](super::Strip::integers)).
+    integers: bool,
     /// The code-block columns and rows the decode needs.
     cols: (u32, u32),
     rows: (u32, u32),
@@ -487,6 +533,7 @@ impl<T: Lane> Default for Feed<T> {
             style: 0,
             factor: 0.0,
             ops: None,
+            integers: false,
             cols: (0, 0),
             rows: (0, 0),
             cut: Cells::default(),
@@ -718,7 +765,10 @@ impl Ahead {
                                 .iter_mut()
                                 .map(|cell| {
                                     let cell = own(cell);
-                                    held(&cell.samples) + held(&cell.faults) + LOCK_BYTES
+                                    held(&cell.samples)
+                                        + held(&cell.ints)
+                                        + held(&cell.faults)
+                                        + LOCK_BYTES
                                 })
                                 .sum::<u64>()
                     })
@@ -782,7 +832,7 @@ impl Ahead {
         roi: u32,
         style: u8,
         factor: f32,
-        ops: &'static Ops<T>,
+        (ops, integers): (&'static Ops<T>, bool),
         cols: (u32, u32),
         rows: (u32, u32),
         cut: Cells,
@@ -813,6 +863,7 @@ impl Ahead {
         feed.style = style;
         feed.factor = factor;
         feed.ops = Some(ops);
+        feed.integers = integers;
         feed.cols = cols;
         feed.cut = cut;
         feed.batch = batch(&band);
@@ -854,6 +905,7 @@ impl Ahead {
         // The last rows of the band above and the first of the band
         // below, of the same code-blocks, cut into the same cells.
         let fits = rows <= EDGE
+            && feeds[a].integers == feeds[b].integers
             && edge.1 == ra.1
             && edge.0 == rb.0
             && feeds[a].cols == feeds[b].cols
@@ -1425,7 +1477,7 @@ impl Ahead {
         &self,
         feed: u32,
         k: u32,
-        cells: &mut [Vec<T>],
+        (cells, ints): (&mut [Vec<T>], &mut [Vec<i16>]),
         ctx: &mut Ctx<'_>,
     ) -> Result<bool, Error> {
         let Some(fd) = T::feeds(self).get(feed as usize) else {
@@ -1446,7 +1498,7 @@ impl Ahead {
         };
         // A row both bands need is taken from the feed that keeps it.
         if k >= fd.edge.0 && k < fd.edge.1 {
-            return self.take_edge(fd, k, cells, ctx, &shared);
+            return self.take_edge(fd, k, (cells, ints), ctx, &shared);
         }
         let at = fd.at as usize;
         let place = fd.places[(k - fd.rows.0) as usize] as usize;
@@ -1500,14 +1552,19 @@ impl Ahead {
                 // the slot's cells, or comes to before the slot is given
                 // another row, which the list's lock keeps from it here.
                 let count = fd.cut.count();
+                let laid = if fd.integers { ints.len() } else { cells.len() };
                 assert!(
-                    cells.len() >= count,
-                    "a strip decoded ahead holds {} cells of its row's {count}",
-                    cells.len()
+                    laid >= count,
+                    "a strip decoded ahead holds {laid} cells of its row's {count}"
                 );
-                for (mine, held) in cells.iter_mut().zip(&fd.held[s * count..][..count]) {
+                for (c, held) in fd.held[s * count..][..count].iter().enumerate() {
                     let mut held = lock(held);
-                    std::mem::swap(&mut held.samples, mine);
+                    let (mine, int) = (cells.get_mut(c), ints.get_mut(c));
+                    held.swap(
+                        mine.unwrap_or(&mut Vec::new()),
+                        int.unwrap_or(&mut Vec::new()),
+                        fd.integers,
+                    );
                     // What went wrong in each block, in order, as decoding
                     // it here would have reported it.
                     if slot.faulty {
@@ -1575,7 +1632,7 @@ impl Ahead {
         &self,
         fd: &Feed<T>,
         k: u32,
-        cells: &mut [Vec<T>],
+        (cells, ints): (&mut [Vec<T>], &mut [Vec<i16>]),
         ctx: &mut Ctx<'_>,
         shared: &Shared<'_>,
     ) -> Result<bool, Error> {
@@ -1589,10 +1646,11 @@ impl Ahead {
         let place = keeper.places[(k - keeper.rows.0) as usize] as usize;
         let s = SLOTS + (k - keeper.edge.0) as usize;
         let count = keeper.cut.count();
+        let integers = keeper.integers;
+        let laid = if integers { ints.len() } else { cells.len() };
         assert!(
-            cells.len() >= count,
-            "a strip decoded ahead holds {} cells of its row's {count}",
-            cells.len()
+            laid >= count,
+            "a strip decoded ahead holds {laid} cells of its row's {count}"
         );
         let kept = &keeper.held[s * count..][..count];
         let mut sched = lock(&self.sched);
@@ -1619,9 +1677,14 @@ impl Ahead {
                 if !fd.keeps && slot.taken && !slot.read {
                     // The band below has it, and is not reading it again:
                     // the row leaves its slot, as from any other.
-                    for (mine, held) in cells.iter_mut().zip(kept) {
+                    for (c, held) in kept.iter().enumerate() {
                         let mut held = lock(held);
-                        std::mem::swap(&mut held.samples, mine);
+                        let (mine, int) = (cells.get_mut(c), ints.get_mut(c));
+                        held.swap(
+                            mine.unwrap_or(&mut Vec::new()),
+                            int.unwrap_or(&mut Vec::new()),
+                            integers,
+                        );
                         if slot.faulty {
                             for faults in &held.faults {
                                 ctx.report(*faults)?;
@@ -1637,10 +1700,12 @@ impl Ahead {
                 sched.feeds[at].slots[s].read |= fd.keeps;
                 self.release(sched);
                 let mut reported = Ok(());
-                for (c, (mine, held)) in cells.iter_mut().zip(kept).enumerate() {
+                for (c, held) in kept.iter().enumerate() {
                     let held = lock(held);
                     let n = keeper.cut.samples(c);
-                    mine[..n].copy_from_slice(&held.samples[..n]);
+                    let mine = cells.get_mut(c).map_or(&mut [][..], |m| &mut **m);
+                    let int = ints.get_mut(c).map_or(&mut [][..], |m| &mut **m);
+                    held.copy(n, mine, int, integers);
                     if slot.faulty && reported.is_ok() {
                         reported = held.faults.iter().try_for_each(|f| ctx.report(*f));
                     }
@@ -1841,7 +1906,11 @@ impl<T: Lane> Feed<T> {
         for (i, cell) in laid.iter_mut().enumerate() {
             let cell = cell.get_mut().unwrap_or_else(PoisonError::into_inner);
             let c = i % count;
-            grow_exact(&mut cell.samples, cut.samples(c), T::default())?;
+            if self.integers {
+                grow_exact(&mut cell.ints, cut.samples(c), 0)?;
+            } else {
+                grow_exact(&mut cell.samples, cut.samples(c), T::default())?;
+            }
             clear_for(&mut cell.faults, cut.blocks_in(c))?;
             cell.faults.resize(cut.blocks_in(c), Faults::default());
         }
@@ -1877,7 +1946,19 @@ impl<T: Lane> Feed<T> {
             );
             // Other threads store the cell's other blocks, each briefly.
             let mut held = lock_soon(held);
-            if let Some(ops) = self.ops {
+            if self.integers {
+                store_block(
+                    &mut held.ints,
+                    width,
+                    place,
+                    faults.is_some(),
+                    t1,
+                    self.roi,
+                    self.factor,
+                    &HELD_I16,
+                    shared.level,
+                );
+            } else if let Some(ops) = self.ops {
                 store_block(
                     &mut held.samples,
                     width,

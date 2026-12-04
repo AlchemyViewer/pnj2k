@@ -342,7 +342,7 @@ fn a_passed_row_a_worker_began_frees_its_slot() {
     lock(&ahead.sched).feeds[0].passed = 2;
 
     let mut samples = Vec::new();
-    let taken = with_ctx(|ctx| ahead.take::<i16>(0, 0, &mut samples, ctx));
+    let taken = with_ctx(|ctx| ahead.take::<i16>(0, 0, (&mut samples, &mut []), ctx));
     assert!(!taken.unwrap());
     assert_eq!(lock(&ahead.sched).next[0], 2, "row 0 left to be claimed");
     // Row 1 is passed over too, and row 2 takes the slot row 0 held.
@@ -364,7 +364,7 @@ fn a_row_gone_past_gives_its_slot_to_the_row_asked_for() {
         let ahead = Arc::clone(&ahead);
         move || {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                with_ctx(|ctx| ahead.take::<i16>(0, 2, &mut Vec::new(), ctx))
+                with_ctx(|ctx| ahead.take::<i16>(0, 2, (&mut Vec::new(), &mut []), ctx))
             }))
             .is_err()
         }
@@ -401,7 +401,7 @@ fn the_transform_wakes_when_the_row_it_waits_for_is_whole() {
     std::thread::spawn({
         let ahead = Arc::clone(&ahead);
         move || {
-            let taken = with_ctx(|ctx| ahead.take::<i16>(0, 0, &mut Vec::new(), ctx));
+            let taken = with_ctx(|ctx| ahead.take::<i16>(0, 0, (&mut Vec::new(), &mut []), ctx));
             let _ = done.send(taken);
         }
     });
@@ -466,7 +466,7 @@ fn a_waiting_worker_wakes_for_a_slot_the_transform_frees() {
         );
         std::thread::yield_now();
     }
-    let taken = with_ctx(|ctx| ahead.take::<i16>(0, 0, &mut Vec::new(), ctx));
+    let taken = with_ctx(|ctx| ahead.take::<i16>(0, 0, (&mut Vec::new(), &mut []), ctx));
     assert!(taken.unwrap());
     let (done, finished) = mpsc::channel();
     std::thread::spawn(move || done.send(worker.join().is_err()));
@@ -503,7 +503,7 @@ fn the_transform_claims_of_another_row_while_it_waits_for_its_own() {
     let transform = within_seconds("the transform", {
         let ahead = Arc::clone(&ahead);
         move || {
-            let _ = with_ctx(|ctx| ahead.take::<i16>(0, 0, &mut Vec::new(), ctx));
+            let _ = with_ctx(|ctx| ahead.take::<i16>(0, 0, (&mut Vec::new(), &mut []), ctx));
         }
     });
     assert!(
@@ -547,7 +547,7 @@ fn a_worker_that_panics_unblocks_the_transform() {
     assert!(worker.is_err(), "the worker's decode should panic");
     assert!(lock(&ahead.sched).failed);
     let transform = within_seconds("the transform", move || {
-        let _ = with_ctx(|ctx| ahead.take::<i16>(0, 0, &mut Vec::new(), ctx));
+        let _ = with_ctx(|ctx| ahead.take::<i16>(0, 0, (&mut Vec::new(), &mut []), ctx));
     });
     assert!(transform.is_err(), "the transform should unwind");
 }
@@ -563,7 +563,7 @@ fn a_worker_that_panics_wakes_the_waiting_transform() {
         let ahead = Arc::clone(&ahead);
         move || {
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                with_ctx(|ctx| ahead.take::<i16>(0, 0, &mut Vec::new(), ctx))
+                with_ctx(|ctx| ahead.take::<i16>(0, 0, (&mut Vec::new(), &mut []), ctx))
             }));
             let _ = done.send(r.is_err());
         }
@@ -713,7 +713,7 @@ fn a_row_at_the_bands_edge_is_listed_once_and_each_job_claims_its_own_band_first
 fn a_row_at_the_bands_edge_is_kept_until_both_bands_have_it() {
     let edge = SLOTS;
     let take = |ahead: &Ahead, feed: u32| {
-        with_ctx(|ctx| ahead.take::<i16>(feed, 2, &mut Vec::new(), ctx)).unwrap()
+        with_ctx(|ctx| ahead.take::<i16>(feed, 2, (&mut Vec::new(), &mut []), ctx)).unwrap()
     };
     let whole = || {
         let ahead = two_bands(3, 2, 5, 1);
@@ -761,7 +761,8 @@ fn both_bands_wake_when_the_row_at_their_edge_is_whole() {
         std::thread::spawn({
             let (ahead, done) = (Arc::clone(&ahead), done.clone());
             move || {
-                let taken = with_ctx(|ctx| ahead.take::<i16>(feed, 2, &mut Vec::new(), ctx));
+                let taken =
+                    with_ctx(|ctx| ahead.take::<i16>(feed, 2, (&mut Vec::new(), &mut []), ctx));
                 let _ = done.send(taken);
             }
         });
@@ -807,7 +808,7 @@ fn a_worker_that_panics_wakes_both_bands_waiting_at_their_edge() {
             let (ahead, done) = (Arc::clone(&ahead), done.clone());
             move || {
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    with_ctx(|ctx| ahead.take::<i16>(feed, 2, &mut Vec::new(), ctx))
+                    with_ctx(|ctx| ahead.take::<i16>(feed, 2, (&mut Vec::new(), &mut []), ctx))
                 }));
                 let _ = done.send(r.is_err());
             }

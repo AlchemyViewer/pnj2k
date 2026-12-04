@@ -997,13 +997,15 @@ struct Strip<T> {
     /// The row held, decoded here; decoded ahead, only the line a chain of
     /// no level hands out.
     samples: Vec<T>,
-    /// Whether the row held decoded here lies in `ints` as Tier-1 gave it,
-    /// dequantised as its lines are copied out ([`holds_as_they_come`]):
-    /// half the bytes of `f32` samples, written and read once each.
-    integers: bool,
-    /// The row held, decoded here, where the strip holds it as Tier-1
-    /// gave it ([`HELD_I16`]).
-    ints: Vec<i16>,
+    /// Whether the row held lies in `ints` as Tier-1 gave it, dequantised
+    /// as its lines are copied out ([`holds_as_they_come`]): half the bytes
+    /// of `f32` samples, written once and read once, and on threads moved
+    /// between cores.
+    pub(crate) integers: bool,
+    /// The row held where the strip holds it as Tier-1 gave it
+    /// ([`HELD_I16`]): decoded here, in the first; decoded ahead, a cell's
+    /// samples each, as `cells`.
+    ints: Vec<Vec<i16>>,
     /// The row held, decoded ahead: a cell's samples each, swapped with
     /// those of its feed's rows.
     cells: Vec<Vec<T>>,
@@ -1159,10 +1161,7 @@ impl<T: Lane> Strip<T> {
 
     /// Row `i` of the row of code-blocks held, whole.
     fn row_at(&mut self, i: usize) -> &[T] {
-        debug_assert!(
-            self.celled || !self.integers,
-            "a row held as Tier-1 gave it read where it lies"
-        );
+        debug_assert!(!self.integers, "a row held as Tier-1 gave it read whole");
         if !self.celled {
             self.written();
             return &self.samples[i * self.stride..i * self.stride + self.width];
@@ -1190,15 +1189,17 @@ impl<T: Lane> Strip<T> {
         let i = self.reach(v, ops, ctx)?;
         if self.zero {
             out.fill(T::default());
+        } else if let (true, Some(unhold)) = (self.integers, ops.unhold) {
+            let (level, factor) = (ctx.level, self.factor);
+            if self.celled {
+                self.cut.gather_by(&self.ints, i, cols, out, |out, held| {
+                    unhold(level, held, out, factor);
+                });
+            } else {
+                unhold(level, &self.ints[0][i * self.stride..][cols], out, factor);
+            }
         } else if self.celled {
             self.cut.gather(&self.cells, i, cols, out);
-        } else if let (true, Some(unhold)) = (self.integers, ops.unhold) {
-            unhold(
-                ctx.level,
-                &self.ints[i * self.stride..][cols],
-                out,
-                self.factor,
-            );
         } else {
             out.copy_from_slice(&self.samples[i * self.stride..][cols]);
         }
@@ -1310,12 +1311,17 @@ impl<T: Lane> Strip<T> {
         // the strip swaps with its feed's.
         self.celled = ctx.ahead.is_some();
         self.zero = false;
-        // Held as Tier-1 gives them, the samples lie in `ints`.
-        let integers = self.integers && !self.celled;
+        // Held as Tier-1 gives them, the samples lie in `ints`: decoded
+        // here, in the first.
+        let integers = self.integers;
         if !self.celled {
             let len = (y1 - y0) as usize * self.stride;
             if integers {
-                grow_exact(&mut self.ints, len, 0)?;
+                if self.ints.is_empty() {
+                    self.ints.try_reserve_exact(1)?;
+                    self.ints.push(Vec::new());
+                }
+                grow_exact(&mut self.ints[0], len, 0)?;
             } else {
                 grow_exact(&mut self.samples, len, T::default())?;
             }
@@ -1335,7 +1341,7 @@ impl<T: Lane> Strip<T> {
                 .iter()
                 .all(|cb| cb.passes == 0 || block_planes(&band, cb, self.roi).is_none());
         if let Some(ahead) = ctx.ahead
-            && ahead.take::<T>(self.feed, k, &mut self.cells, ctx)?
+            && ahead.take::<T>(self.feed, k, (&mut self.cells, &mut self.ints), ctx)?
         {
             self.zero = empty;
             return Ok(());
@@ -1359,16 +1365,24 @@ impl<T: Lane> Strip<T> {
                     let oy = (cb.rect.y0 - y0) as usize;
                     let (bw, bh) = (cb.rect.width() as usize, cb.rect.height() as usize);
                     if integers {
-                        zero_block(&mut self.ints, self.stride, (ox, oy, bw, bh));
+                        zero_block(&mut self.ints[0], self.stride, (ox, oy, bw, bh));
                     } else {
                         zero_block(&mut self.samples, self.stride, (ox, oy, bw, bh));
                     }
                 }
             }
             if integers {
+                // Into the row whole, or into the block's cell of it.
+                let (ints, stride, ox) = if self.celled {
+                    let cell = self.cut.of_block(i as u32);
+                    let (at, width) = self.cut.span(cell);
+                    (&mut self.ints[cell], width, ox - at)
+                } else {
+                    (&mut self.ints[0], self.stride, ox)
+                };
                 store_block(
-                    &mut self.ints,
-                    self.stride,
+                    ints,
+                    stride,
                     (ox, oy, bw, bh),
                     decoded,
                     ctx.t1,
@@ -2020,9 +2034,10 @@ impl<T: Lane> Chain<T> {
                 .iter()
                 .map(|s| {
                     held(&s.samples)
-                        + held(&s.ints)
                         + held(&s.cells)
                         + s.cells.iter().map(held).sum::<u64>()
+                        + held(&s.ints)
+                        + s.ints.iter().map(held).sum::<u64>()
                 })
                 .sum::<u64>()
     }
@@ -2316,7 +2331,11 @@ impl<T: Lane> Chain<T> {
         {
             let (c0, c1) = strip.block_cols();
             strip.cut = Cells::new(&strip.band, (c0, c1));
-            strip.cut.lay(&mut strip.cells)?;
+            if strip.integers {
+                strip.cut.lay(&mut strip.ints)?;
+            } else {
+                strip.cut.lay(&mut strip.cells)?;
+            }
             if whole {
                 grow_exact(&mut strip.samples, strip.width, T::default())?;
             }
@@ -2326,7 +2345,7 @@ impl<T: Lane> Chain<T> {
                 strip.roi,
                 strip.style,
                 strip.factor,
-                ops,
+                (ops, strip.integers),
                 (c0, c1),
                 strip.rows,
                 strip.cut,
