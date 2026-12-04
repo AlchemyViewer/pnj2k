@@ -3241,10 +3241,12 @@ pub(crate) fn read_packets(
         !crate::codestream::PANIC_IN_READ.replace(false),
         "the test's panic inside a packet read"
     );
+    // The working memory of the read of the shorter prefix.
+    let mut spare = std::mem::take(&mut packets.spare);
+    let scratch = &mut spare.scratch;
     // The limit bounds every tile's layout together: those kept from the
     // read of a shorter prefix count from the start, each until it is read
     // or laid out again.
-    let mut scratch = tier2::Scratch::default();
     let kept = |k: &Option<Box<TilePackets>>| k.as_deref().map_or(0, |k| k.tile.layout_bytes());
     scratch.hold(packets.tiles.iter().map(kept));
     let limit = cs.limits.max_layout_bytes;
@@ -3254,14 +3256,12 @@ pub(crate) fn read_packets(
             scratch.release(t);
             continue;
         };
-        let parts: Vec<(usize, usize)> = ct
-            .parts
-            .iter()
-            .map(|&i| {
-                let tp = &cs.tile_parts[i as usize];
-                (tp.data_start, tp.claimed_end)
-            })
-            .collect();
+        let parts = &mut spare.parts;
+        parts.clear();
+        parts.extend(ct.parts.iter().map(|&i| {
+            let tp = &cs.tile_parts[i as usize];
+            (tp.data_start, tp.claimed_end)
+        }));
         let p = cs.tile_params(t as u32);
         let same = |k: &TilePackets| {
             old.tiles.get(t).is_some_and(Option::is_some)
@@ -3288,11 +3288,15 @@ pub(crate) fn read_packets(
         let state = slot
             .as_deref_mut()
             .expect("a tile's packets were just ensured");
-        state.parts = parts;
-        let all: Vec<Option<u8>> = p.comps.iter().map(|c| Some(c.style.levels)).collect();
-        let styles: Vec<u8> = p.comps.iter().map(|c| c.style.block_style).collect();
+        state.parts.clone_from(parts);
+        let all = &mut spare.resolutions;
+        all.clear();
+        all.extend(p.comps.iter().map(|c| Some(c.style.levels)));
+        let styles = &mut spare.styles;
+        styles.clear();
+        styles.extend(p.comps.iter().map(|c| c.style.block_style));
         let keep = Keep {
-            resolutions: &all,
+            resolutions: all,
             layers: u16::MAX,
             stop: None,
         };
@@ -3308,13 +3312,14 @@ pub(crate) fn read_packets(
             p,
             &mut state.tile,
             &keep,
-            &styles,
+            styles,
             &mut w,
-            &mut scratch,
+            scratch,
             Some(&mut state.resume),
         )?;
         state.warnings = w.into_vec();
     }
+    packets.spare = spare;
     Ok(())
 }
 

@@ -633,6 +633,9 @@ impl Codestream {
     /// `data` parsed afresh: samples, reach and warnings alike, whatever the
     /// decode discards.
     ///
+    /// Beside the packets, the codestream keeps the working memory of their
+    /// reading for the next extension; a clone takes none of it.
+    ///
     /// # Examples
     ///
     /// ```
@@ -661,9 +664,9 @@ impl Codestream {
         // catches, leaves a codestream whose decodes read its packets again
         // (`tests::a_panic_inside_extend_keeps_the_headers_it_had`).
         self.cache_identity = new_identity();
-        let mut packets = self.packets.take().map(|p| *p).unwrap_or_default();
+        let mut packets = self.packets.take().unwrap_or_default();
         crate::decoder::read_packets(&next, data, self, &mut packets)?;
-        next.packets = Some(Box::new(packets));
+        next.packets = Some(packets);
         *self = next;
         Ok(())
     }

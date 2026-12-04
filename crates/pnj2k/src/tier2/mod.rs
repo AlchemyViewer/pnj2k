@@ -386,6 +386,30 @@ pub(crate) struct Packets {
     pub(crate) len: usize,
     /// Each tile's, by index, where the tile has a tile-part.
     pub(crate) tiles: Vec<Option<Box<TilePackets>>>,
+    /// The working memory the read left, for the next.
+    pub(crate) spare: Spare,
+}
+
+/// Working memory a read of every tile's packets leaves for the next, as a
+/// codestream is extended prefix by prefix: the packet reader's, and the
+/// lists made for each tile. A read takes it in place of allocating its
+/// own and holds nothing in it that the read before left; a clone of the
+/// packets takes none of it.
+#[derive(Debug, Default)]
+pub(crate) struct Spare {
+    pub(crate) scratch: Scratch,
+    /// The start and claimed end of each of a tile's tile-parts.
+    pub(crate) parts: Vec<(usize, usize)>,
+    /// Each component's resolutions to keep, all of them.
+    pub(crate) resolutions: Vec<Option<u8>>,
+    /// Each component's code-block style.
+    pub(crate) styles: Vec<u8>,
+}
+
+impl Clone for Spare {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
 }
 
 /// One tile's packets: its code-blocks' contributions from every layer and
