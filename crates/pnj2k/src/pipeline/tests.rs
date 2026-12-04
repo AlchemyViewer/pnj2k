@@ -354,6 +354,95 @@ proptest! {
     }
 }
 
+/// The lines a chain laid out for `setup` with `ops` gives from `value`'s
+/// subbands, its levels holding a ring each where `ring`, but for the
+/// strips `zeros` names, of zeros: held as zeros ([`Strip::zero`]) where
+/// `held`, their samples left as `junk` as an unwritten row's are, and
+/// otherwise zeros written out.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a chain's layout, its subbands and how its zeros are held"
+)]
+fn lines_with_zeros<T: Lane>(
+    tile: &Tile,
+    setup: &Setup<'_>,
+    ops: &Ops<T>,
+    fixed: bool,
+    ring: bool,
+    value: &impl Fn(usize, usize) -> T,
+    zeros: u64,
+    (held, junk): (bool, T),
+) -> Vec<Vec<T>> {
+    RING_ONLY.with(|r| r.set(ring));
+    let mut c = Chain::default();
+    let laid = c.setup(setup, ops, fixed);
+    RING_ONLY.with(|r| r.set(false));
+    laid.unwrap();
+    let zero = |k: usize| k < 64 && zeros >> k & 1 == 1;
+    let fill_with = if held { junk } else { T::default() };
+    fill(
+        &mut c,
+        0.5,
+        |k, i, _| if zero(k) { fill_with } else { value(k, i) },
+    );
+    if held {
+        let count = 1 + 3 * c.level_count;
+        for (k, s) in c.strips[..count].iter_mut().enumerate() {
+            s.zero = zero(k);
+        }
+    }
+    let mut lines = Vec::new();
+    run(tile, &mut c, ops, |_, line| lines.push(line.to_vec()));
+    lines
+}
+
+/// Whether strips held as zeros give the lines their zeros written out
+/// give, in a ring of lines and in levels held whole.
+fn zeros_held_as_written<T: Lane + PartialEq>(
+    tile: &Tile,
+    setup: &Setup<'_>,
+    ops: &Ops<T>,
+    fixed: bool,
+    value: impl Fn(usize, usize) -> T,
+    zeros: u64,
+    junk: T,
+) -> bool {
+    [true, false].into_iter().all(|ring| {
+        lines_with_zeros(tile, setup, ops, fixed, ring, &value, zeros, (true, junk))
+            == lines_with_zeros(tile, setup, ops, fixed, ring, &value, zeros, (false, junk))
+    })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(300))]
+
+    /// Subbands of zeros, as a short prefix's finer ones are, held so and
+    /// never written: copied out as zeros, an odd line of two of them
+    /// written as zeros where it lies, and a row read where it lies
+    /// written first; the lines are those of the zeros written out, in
+    /// every sample type.
+    #[test]
+    fn subbands_held_as_zeros_give_the_lines_of_zeros(case in cases(), zeros in any::<u64>(), all in any::<bool>()) {
+        // Half the cases, every subband above the lowest resolution's.
+        let zeros = if all { !1 } else { zeros };
+        for reversible in [true, false] {
+            let tile = layout(&case, reversible);
+            let top = case.levels - case.reduce;
+            let window = tile.comp_resolutions(0)[usize::from(top)].rect;
+            let setup = Setup { tile: &tile, comp: 0, top, window, precision: 8, roi: 0, style: 0 };
+            let (bands, _) = reference::<i32>(&tile, usize::from(top), case.seed, 300, |v| v);
+            let v = |k: usize, i: usize| bands[k][i];
+            if reversible {
+                prop_assert!(zeros_held_as_written(&tile, &setup, &REV_I16, false, |k, i| v(k, i) as i16, zeros, 1234), "{case:?}");
+                prop_assert!(zeros_held_as_written(&tile, &setup, &REV_I32, false, v, zeros, 1234), "{case:?}");
+            } else {
+                prop_assert!(zeros_held_as_written(&tile, &setup, &IRR_I16, true, |k, i| (v(k, i) * 40) as i16, zeros, 1234), "{case:?}");
+                prop_assert!(zeros_held_as_written(&tile, &setup, &IRR_F32, false, |k, i| v(k, i) as f32, zeros, 1234.5), "{case:?}");
+            }
+        }
+    }
+}
+
 /// An 8-bit image, centred on zero, over a case's area: noise, or a smooth
 /// picture with a full-contrast checkerboard in one corner.
 fn picture(case: &Case, noise: bool) -> Vec<f64> {

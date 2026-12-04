@@ -975,6 +975,12 @@ struct Strip<T> {
     cut: Cells,
     /// Whether the row held lies in `cells`.
     celled: bool,
+    /// Whether the row held, decoded here, is all zeros and its samples
+    /// are yet to be written: no code-block of it the decode needs was
+    /// decoded, as of a short prefix's finer subbands none is. Its rows
+    /// are copied out as zeros, and its samples zeroed only where a row is
+    /// read where it lies ([`row_at`](Self::row_at)).
+    zero: bool,
     /// The subband rows the strip holds.
     y0: u32,
     y1: u32,
@@ -1015,6 +1021,7 @@ impl<T: Lane> Strip<T> {
         self.y0 = self.band.rect.y0;
         self.y1 = self.band.rect.y0;
         self.celled = false;
+        self.zero = false;
         self.held = u32::MAX;
         self.feed = u32::MAX;
     }
@@ -1078,12 +1085,36 @@ impl<T: Lane> Strip<T> {
         let count = self.y1 - v;
         let start = i * self.stride;
         let end = start + (count as usize - 1) * self.stride + self.width;
+        self.written();
         Ok((&self.samples[start..end], self.stride, count))
+    }
+
+    /// Writes the zeros of a row held all zeros ([`zero`](Self::zero))
+    /// into its samples, where it is read where it lies.
+    fn written(&mut self) {
+        if self.zero {
+            let len = (self.y1 - self.y0) as usize * self.stride;
+            self.samples[..len].fill(T::default());
+            self.zero = false;
+        }
+    }
+
+    /// Whether subband row `v`, its row of code-blocks decoded where the
+    /// strip holds another, is all zeros, no code-block of it decoded
+    /// ([`zero`](Self::zero)); or for a subband of no column, which gives a
+    /// line's half no sample.
+    fn zero_at(&mut self, v: u32, ops: &Ops<T>, ctx: &mut Ctx<'_>) -> Result<bool, Error> {
+        if self.width == 0 {
+            return Ok(true);
+        }
+        self.reach(v, ops, ctx)?;
+        Ok(self.zero)
     }
 
     /// Row `i` of the row of code-blocks held, whole.
     fn row_at(&mut self, i: usize) -> &[T] {
         if !self.celled {
+            self.written();
             return &self.samples[i * self.stride..i * self.stride + self.width];
         }
         let cols = self.cut.cols();
@@ -1109,6 +1140,8 @@ impl<T: Lane> Strip<T> {
         let i = self.reach(v, ops, ctx)?;
         if self.celled {
             self.cut.gather(&self.cells, i, cols, out);
+        } else if self.zero {
+            out.fill(T::default());
         } else {
             out.copy_from_slice(&self.samples[i * self.stride..][cols]);
         }
@@ -1134,6 +1167,7 @@ impl<T: Lane> Strip<T> {
             .min(band.bh.saturating_sub(1));
         if (v < self.y0 || v >= self.y1) && self.held != k {
             self.held_row(k);
+            self.zero = false;
             let first = (band.blocks + k * band.bw) as usize;
             let tile = ctx.tile;
             for cb in &tile.blocks[first..first + band.bw as usize] {
@@ -1194,6 +1228,7 @@ impl<T: Lane> Strip<T> {
         // Decoded ahead, the row lies in the cells laid out for it, which
         // the strip swaps with its feed's.
         self.celled = ctx.ahead.is_some();
+        self.zero = false;
         if !self.celled {
             let len = (y1 - y0) as usize * self.stride;
             grow_exact(&mut self.samples, len, T::default())?;
@@ -1210,11 +1245,37 @@ impl<T: Lane> Strip<T> {
         let first = (band.blocks + k * band.bw) as usize;
         let tile = ctx.tile;
         let blocks = &tile.blocks[first + c0 as usize..first + c1 as usize];
+        // Decoded here, the undecoded blocks before the first decoded are
+        // zeroed only when one is: a row with none stays unwritten, as
+        // all zeros ([`zero`](Self::zero)).
+        let mut none = !self.celled;
         for (i, cb) in blocks.iter().enumerate() {
             let ox = (cb.rect.x0 - band.rect.x0) as usize;
             let oy = (cb.rect.y0 - y0) as usize;
             let (bw, bh) = (cb.rect.width() as usize, cb.rect.height() as usize);
             let decoded = ctx.decode_block(&band, cb, self.roi, self.style)?;
+            if none {
+                if !decoded {
+                    continue;
+                }
+                none = false;
+                for cb in &blocks[..i] {
+                    let ox = (cb.rect.x0 - band.rect.x0) as usize;
+                    let oy = (cb.rect.y0 - y0) as usize;
+                    let (bw, bh) = (cb.rect.width() as usize, cb.rect.height() as usize);
+                    store_block(
+                        &mut self.samples,
+                        self.stride,
+                        (ox, oy, bw, bh),
+                        false,
+                        ctx.t1,
+                        self.roi,
+                        self.factor,
+                        ops,
+                        ctx.level,
+                    );
+                }
+            }
             // Into the row whole, or into the block's cell of it.
             let (samples, stride, ox) = if self.celled {
                 let cell = self.cut.of_block(i as u32);
@@ -1235,6 +1296,7 @@ impl<T: Lane> Strip<T> {
                 ctx.level,
             );
         }
+        self.zero = none;
         Ok(())
     }
 }
@@ -2572,6 +2634,15 @@ fn load<T: Lane>(
         }
         own[0].copy(v, hw, &mut lv.hi[hi], ops, ctx)?;
     } else {
+        // An odd line of two subbands of zeros, as a short prefix's finer
+        // levels have, is zeros, which every step keeps as they are: it is
+        // written so, its halves neither gathered nor synthesised. The
+        // strips are reached in the order the copies reach them.
+        if own[1].zero_at(v, ops, ctx)? && own[2].zero_at(v, ops, ctx)? {
+            let (at, span) = (lv.at(slot), lv.span());
+            lv.ring[at + span.start..at + span.end].fill(T::default());
+            return Ok(());
+        }
         own[1].copy(v, lw, &mut lv.lo[lo], ops, ctx)?;
         own[2].copy(v, hw, &mut lv.hi[hi], ops, ctx)?;
     }
