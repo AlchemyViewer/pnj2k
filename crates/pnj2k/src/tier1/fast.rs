@@ -128,7 +128,9 @@
 
 mod column;
 
+use std::cell::Cell;
 use std::hint::select_unpredictable;
+use std::num::NonZeroU64;
 
 use fearless_simd::prelude::*;
 use fearless_simd::{Level, dispatch, mask32x16, u8x16, u8x32, u16x8, u16x16, u32x16, u64x4};
@@ -1614,9 +1616,11 @@ struct Column {
 /// Read through the block, a slice's pointer and length are read again
 /// after every word or magnitude a decision stores, since the compiler
 /// cannot tell that the store leaves the block's fields as they were;
-/// taken out for the group, they stay in registers.
+/// taken out for the group, they stay in registers. The words are held as
+/// cells, so that the rows of a group ([`Rows`]) can be taken from them
+/// while the magnitudes are written.
 struct Here<'h> {
-    words: &'h mut [u32],
+    words: &'h [Cell<u32>],
     mags: &'h mut [u32],
     zc: &'static [Zero; 512],
     w: usize,
@@ -1624,110 +1628,169 @@ struct Here<'h> {
     mag: u32,
 }
 
-impl Here<'_> {
-    /// Marks row `r` of the column at word `i` significant with sign `neg`,
-    /// telling the neighbouring columns and stripes; the column's own word
-    /// is `f`, held by the caller. There is no branch on the row: a row
-    /// inside the stripe gives the stripe below nothing new.
+/// The words of a row of [`Rows`]: a group's 16 columns and one either
+/// side.
+const SPAN: usize = GROUP + 2;
+
+/// The context words a group's samples read and mark: the group's
+/// stripe's, from the column before its first to the one after its last,
+/// and the same columns' in the stripes above and below.
+///
+/// A sample's column in the group indexes each row. It comes from a count
+/// of leading zeros of a map word that is not zero, so it is under 16 and
+/// the index needs no check: the words' bounds are checked once, as the
+/// rows are taken for the group, and not at each read and mark of each
+/// sample. A narrow block's sample takes rows from its own column.
+#[derive(Clone, Copy)]
+struct Rows<'r> {
+    above: &'r [Cell<u32>; SPAN],
+    own: &'r [Cell<u32>; SPAN],
+    below: &'r [Cell<u32>; SPAN],
+}
+
+impl<'r> Rows<'r> {
+    /// The rows from the column at word `i` of `words`, whose stripes lie
+    /// `stride` words apart.
     #[inline(always)]
-    fn set_significant(&mut self, f: &mut u32, i: usize, r: u32, neg: u32) {
+    fn at(words: &'r [Cell<u32>], i: usize, stride: usize) -> Self {
+        let row = |at: usize| -> &'r [Cell<u32>; SPAN] {
+            words[at - 1..]
+                .first_chunk()
+                .expect("the words of a block reach a group's past its last column")
+        };
+        Self {
+            above: row(i - stride),
+            own: row(i),
+            below: row(i + stride),
+        }
+    }
+
+    /// The word of column `x`.
+    #[inline(always)]
+    fn word(self, x: usize) -> u32 {
+        self.own[x + 1].get()
+    }
+
+    /// The words of column `x` and the columns either side of it, as
+    /// [`Block::cleanup`] holds them while it codes the column.
+    #[inline(always)]
+    fn column(self, x: usize, f: u32) -> Column {
+        Column {
+            own: f,
+            window: f,
+            west: self.own[x].get(),
+            east: self.own[x + 2].get(),
+        }
+    }
+
+    /// Stores the words of column `x` that [`column`](Self::column) gave,
+    /// as they are after it is coded.
+    #[inline(always)]
+    fn put(self, x: usize, c: Column) {
+        self.own[x].set(c.west);
+        self.own[x + 1].set(c.own);
+        self.own[x + 2].set(c.east);
+    }
+
+    /// Marks row `r` of column `x` significant with sign `neg`, telling
+    /// the neighbouring columns and stripes; the column's own word is `f`,
+    /// held by the caller. There is no branch on the row: a row inside the
+    /// stripe gives the stripe below nothing new.
+    #[inline(always)]
+    fn set_significant(self, f: &mut u32, x: usize, r: u32, neg: u32) {
         let row = r as i32;
         *f |= sig(r) | neg << sign_shift(row);
         // The sample is the east neighbour of the column before and the
         // west neighbour of the column after.
-        self.words[i - 1] |= 1 << window_shift(row, 1);
-        self.words[i + 1] |= 1 << window_shift(row, -1);
-        self.tell_stripes(i, r, neg);
+        let (west, east) = (&self.own[x], &self.own[x + 2]);
+        west.set(west.get() | 1 << window_shift(row, 1));
+        east.set(east.get() | 1 << window_shift(row, -1));
+        self.tell_stripes(x, r, neg);
     }
 
-    /// Tells the stripes above and below the column at word `i` that its
-    /// row `r` has become significant with sign `neg`: a first row is the
-    /// row below the stripe above; a last row, the row above the stripe
-    /// below.
+    /// Tells the stripes above and below column `x` that its row `r` has
+    /// become significant with sign `neg`: a first row is the row below
+    /// the stripe above; a last row, the row above the stripe below.
     #[inline(always)]
-    fn tell_stripes(&mut self, i: usize, r: u32, neg: u32) {
+    fn tell_stripes(self, x: usize, r: u32, neg: u32) {
         let edge = u32::from(r == 0 || r == 3);
         let first = r == 0;
-        let j = select_unpredictable(first, i - self.stride, i + self.stride);
+        let far = select_unpredictable(first, self.above, self.below);
         let low = select_unpredictable(first, window_shift(4, -1), window_shift(-1, -1));
         let sign = select_unpredictable(first, sign_shift(4), sign_shift(-1));
-        let far = &mut self.words[j - 1..j + 2];
-        far[0] |= edge << (low + 2);
-        far[1] |= edge << (low + 1) | (neg & edge) << sign;
-        far[2] |= edge << low;
+        let (west, own, east) = (&far[x], &far[x + 1], &far[x + 2]);
+        west.set(west.get() | edge << (low + 2));
+        own.set(own.get() | edge << (low + 1) | (neg & edge) << sign);
+        east.set(east.get() | edge << low);
     }
 
-    /// The entry of [`SC`] for row `r` of the column at word `i`, whose
-    /// word is `f`.
+    /// The entry of [`SC`] for row `r` of column `x`, whose word is `f`.
     #[inline(always)]
-    fn sign(&self, f: u32, i: usize, r: u32) -> u32 {
-        sign_entry(f, self.words[i - 1], self.words[i + 1], r)
+    fn sign(self, f: u32, x: usize, r: u32) -> u32 {
+        sign_entry(f, self.own[x].get(), self.own[x + 2].get(), r)
     }
 
-    /// Significance propagation of row `R` of the column at word `i`, whose
+    /// Marks row `r` of column `x`, whose words are `c`, significant with
+    /// sign `neg`, as [`set_significant`](Self::set_significant) does.
+    #[inline(always)]
+    fn became(self, c: &mut Column, x: usize, r: u32, neg: u32) {
+        let row = r as i32;
+        c.own |= sig(r) | neg << sign_shift(row);
+        c.window |= sig(r);
+        c.west |= 1 << window_shift(row, 1);
+        c.east |= 1 << window_shift(row, -1);
+        // A middle row tells the stripes nothing.
+        if r == 0 || r == 3 {
+            self.tell_stripes(x, r, neg);
+        }
+    }
+}
+
+impl<'h> Here<'h> {
+    /// The rows of the group whose first column is at word `base`.
+    #[inline(always)]
+    fn rows(&self, base: usize) -> Rows<'h> {
+        Rows::at(self.words, base, self.stride)
+    }
+
+    /// Significance propagation of row `R` of column `x` of `rows`, whose
     /// word is `f` and whose top sample is `m`: whether it became
     /// significant.
     #[inline(always)]
     fn propagate<const R: u32>(
         &mut self,
         by: &mut impl Decisions,
+        rows: Rows<'_>,
         f: &mut u32,
-        i: usize,
+        x: usize,
         m: usize,
     ) -> bool {
         let ctx = self.zc[(*f >> (3 * R) & 0x1FF) as usize];
         if by.significant(ctx) == 0 {
             return false;
         }
-        let neg = by.negative(self.sign(*f, i, R));
+        let neg = by.negative(rows.sign(*f, x, R));
         self.mags[m + R as usize * self.w] = self.mag | neg << 31;
-        self.set_significant(f, i, R, neg);
+        rows.set_significant(f, x, R, neg);
         true
     }
 
-    /// The words of the column at word `i`, whose own word is `f`, as
-    /// [`Block::cleanup`] holds them while it codes the column.
+    /// Zero coding of row `R` of column `x` of `rows`, whose words are `c`
+    /// and whose top sample is `m`, and where it becomes significant, its
+    /// sign: gives the row's bit of a group's first column where it does.
     #[inline(always)]
-    fn column(&self, i: usize, f: u32) -> Column {
-        let words = &self.words[i - 1..i + 2];
-        Column {
-            own: f,
-            window: f,
-            west: words[0],
-            east: words[2],
-        }
-    }
-
-    /// Marks row `r` of the column at word `i`, whose words are `c`,
-    /// significant with sign `neg`, as
-    /// [`set_significant`](Self::set_significant) does.
-    #[inline(always)]
-    fn became(&mut self, c: &mut Column, i: usize, r: u32, neg: u32) {
-        let row = r as i32;
-        c.own |= sig(r) | neg << sign_shift(row);
-        c.window |= sig(r);
-        c.west |= 1 << window_shift(row, 1);
-        c.east |= 1 << window_shift(row, -1);
-        // A middle row tells the stripes nothing. Zero coding knows its
-        // row, and for a middle one this leaves out the bounds check of
-        // the words the row would have told.
-        if r == 0 || r == 3 {
-            self.tell_stripes(i, r, neg);
-        }
-    }
-
-    /// Zero coding of row `R` of the column at word `i`, whose words are
-    /// `c` and whose top sample is `m`, and where it becomes significant,
-    /// its sign: gives the row's bit of a group's first column where it
-    /// does.
-    #[inline(always)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the pass's registers, which the caller keeps in locals for the optimiser"
+    )]
     fn zero_code<const R: u32>(
         &mut self,
         mq: &mut Mq<'_>,
         d: &mut Reg,
         cx: &mut [Cx; 19],
+        rows: Rows<'_>,
         c: &mut Column,
-        i: usize,
+        x: usize,
         m: usize,
     ) -> u64 {
         let ctx = self.zc[(c.window >> (3 * R) & 0x1FF) as usize];
@@ -1737,7 +1800,7 @@ impl Here<'_> {
         let t = sign_entry(c.own, c.west, c.east, R);
         let neg = mq.decode(d, &mut cx[CTX_SIGN + (t & 7) as usize]) ^ (t >> 3);
         self.mags[m + R as usize * self.w] = self.mag | neg << 31;
-        self.became(c, i, R, neg);
+        rows.became(c, x, R, neg);
         sample(R)
     }
 
@@ -2518,7 +2581,7 @@ impl Block<'_> {
     #[inline(always)]
     fn here(&mut self) -> Here<'_> {
         Here {
-            words: &mut *self.words,
+            words: Cell::from_mut(&mut *self.words).as_slice_of_cells(),
             mags: &mut *self.mags,
             zc: self.zc,
             w: self.w,
@@ -2557,19 +2620,19 @@ impl Block<'_> {
         let mut rest = around(&self.sig, k) & free;
         let mut coded = rest;
         let mut new = 0;
-        let mut h = self.here();
-        while rest != 0 {
-            let p = rest.leading_zeros();
+        let h = self.here();
+        let rows = h.rows(base);
+        while let Some(left) = NonZeroU64::new(rest) {
+            let p = left.leading_zeros();
             rest &= !sample(p);
             let (x, r) = ((p >> 2) as usize, p & 3);
-            let i = base + x;
-            let mut f = h.words[i];
+            let mut f = rows.word(x);
             let ctx = h.zc[(f >> (3 * r) & 0x1FF) as usize];
             if by.significant(ctx) != 0 {
-                let neg = by.negative(h.sign(f, i, r));
+                let neg = by.negative(rows.sign(f, x, r));
                 h.mags[top + x + r as usize * h.w] = h.mag | neg << 31;
-                h.set_significant(&mut f, i, r, neg);
-                h.words[i] = f;
+                rows.set_significant(&mut f, x, r, neg);
+                rows.own[x + 1].set(f);
                 new |= sample(p);
                 // A sample ahead of the pass is as free as it was when the
                 // group began.
@@ -2603,16 +2666,16 @@ impl Block<'_> {
         let mut coded = rest;
         let mut new = 0;
         let mut h = self.here();
-        while rest != 0 {
+        let rows = h.rows(base);
+        while let Some(left) = NonZeroU64::new(rest) {
             // The column's first row.
-            let p = rest.leading_zeros() & !3;
+            let p = left.leading_zeros() & !3;
             let x = (p >> 2) as usize;
-            let i = base + x;
             let m = top + x;
-            let mut f = h.words[i];
+            let mut f = rows.word(x);
             macro_rules! row {
                 ($r:literal) => {
-                    if rest & sample(p + $r) != 0 && h.propagate::<$r>(by, &mut f, i, m) {
+                    if rest & sample(p + $r) != 0 && h.propagate::<$r>(by, rows, &mut f, x, m) {
                         new |= sample(p + $r);
                         let gained = GAINS[$r] >> p & free;
                         rest |= gained;
@@ -2625,7 +2688,7 @@ impl Block<'_> {
             row!(2);
             row!(3);
             rest &= !(COLUMN >> p);
-            h.words[i] = f;
+            rows.own[x + 1].set(f);
         }
         self.sig[k] = sig | new;
         self.coded[k] = coded;
@@ -2747,13 +2810,13 @@ impl Block<'_> {
         // The samples made significant.
         let mut new = 0;
         let mut h = self.here();
-        while rest != 0 {
+        let rows = h.rows(base);
+        while let Some(left) = NonZeroU64::new(rest) {
             // The column's first row.
-            let p = rest.leading_zeros() & !3;
+            let p = left.leading_zeros() & !3;
             let x = (p >> 2) as usize;
-            let i = base + x;
             let m = top + x;
-            let f = h.words[i];
+            let f = rows.word(x);
             let mut c;
             if f == 0 {
                 // Run-length mode: four rows with nothing significant
@@ -2779,42 +2842,39 @@ impl Block<'_> {
                 // no flip.
                 let neg = mq.decode(d, &mut cx[CTX_SIGN]);
                 h.mags[m + r as usize * h.w] = h.mag | neg << 31;
-                c = h.column(i, f);
-                h.became(&mut c, i, r, neg);
+                c = rows.column(x, f);
+                rows.became(&mut c, x, r, neg);
                 new |= sample(p + r);
                 // The rows after the first significant one are coded as in
                 // any column.
                 if r < 1 {
-                    new |= h.zero_code::<1>(mq, d, cx, &mut c, i, m) >> p;
+                    new |= h.zero_code::<1>(mq, d, cx, rows, &mut c, x, m) >> p;
                 }
                 if r < 2 {
-                    new |= h.zero_code::<2>(mq, d, cx, &mut c, i, m) >> p;
+                    new |= h.zero_code::<2>(mq, d, cx, rows, &mut c, x, m) >> p;
                 }
                 if r < 3 {
-                    new |= h.zero_code::<3>(mq, d, cx, &mut c, i, m) >> p;
+                    new |= h.zero_code::<3>(mq, d, cx, rows, &mut c, x, m) >> p;
                 }
             } else {
                 // The column's rows to code, as a group's first column.
-                let rows = rest << p;
+                let to_code = rest << p;
                 rest &= !(COLUMN >> p);
-                c = h.column(i, f);
-                if rows & sample(0) != 0 {
-                    new |= h.zero_code::<0>(mq, d, cx, &mut c, i, m) >> p;
+                c = rows.column(x, f);
+                if to_code & sample(0) != 0 {
+                    new |= h.zero_code::<0>(mq, d, cx, rows, &mut c, x, m) >> p;
                 }
-                if rows & sample(1) != 0 {
-                    new |= h.zero_code::<1>(mq, d, cx, &mut c, i, m) >> p;
+                if to_code & sample(1) != 0 {
+                    new |= h.zero_code::<1>(mq, d, cx, rows, &mut c, x, m) >> p;
                 }
-                if rows & sample(2) != 0 {
-                    new |= h.zero_code::<2>(mq, d, cx, &mut c, i, m) >> p;
+                if to_code & sample(2) != 0 {
+                    new |= h.zero_code::<2>(mq, d, cx, rows, &mut c, x, m) >> p;
                 }
-                if rows & sample(3) != 0 {
-                    new |= h.zero_code::<3>(mq, d, cx, &mut c, i, m) >> p;
+                if to_code & sample(3) != 0 {
+                    new |= h.zero_code::<3>(mq, d, cx, rows, &mut c, x, m) >> p;
                 }
             }
-            let words = &mut h.words[i - 1..i + 2];
-            words[0] = c.west;
-            words[1] = c.own;
-            words[2] = c.east;
+            rows.put(x, c);
         }
         self.sig[k] |= new;
         from
@@ -2841,19 +2901,20 @@ impl Block<'_> {
         let mut rest = nw.around(&self.sig, k) & free;
         let mut coded = rest;
         let mut new = 0;
-        let mut h = self.here();
+        let h = self.here();
         while rest != 0 {
             let p = rest.leading_zeros();
             rest &= !sample(p);
             let r = p & 3;
             let (i, m) = h.narrow_column(nw, base, top, p >> 2);
-            let mut f = h.words[i];
+            let mut f = h.words[i].get();
             let ctx = h.zc[(f >> (3 * r) & 0x1FF) as usize];
             if by.significant(ctx) != 0 {
-                let neg = by.negative(h.sign(f, i, r));
+                let rows = h.rows(i);
+                let neg = by.negative(rows.sign(f, 0, r));
                 h.mags[m + r as usize * h.w] = h.mag | neg << 31;
-                h.set_significant(&mut f, i, r, neg);
-                h.words[i] = f;
+                rows.set_significant(&mut f, 0, r, neg);
+                rows.own[1].set(f);
                 new |= sample(p);
                 // A sample ahead of the pass is as free as it was when the
                 // word began.
@@ -2973,14 +3034,15 @@ impl Block<'_> {
             // The column's first row.
             let p = rest.leading_zeros() & !3;
             let (i, m) = h.narrow_column(nw, base, top, p >> 2);
-            let f = h.words[i];
+            let f = h.words[i].get();
             let mut c;
+            let rows;
             if f == 0 {
                 // The empty columns from this one to its stripe's last in
                 // the block.
                 let x = (p >> 2 & ((1 << nw.l) - 1)) as usize;
                 let mut run = 1;
-                while x + run < h.w && h.words[i + run] == 0 {
+                while x + run < h.w && h.words[i + run].get() == 0 {
                     run += 1;
                 }
                 let n = d.run(cx[CTX_RUN], run as u32);
@@ -2999,42 +3061,41 @@ impl Block<'_> {
                 // no flip.
                 let neg = mq.decode(d, &mut cx[CTX_SIGN]);
                 h.mags[m + r as usize * h.w] = h.mag | neg << 31;
-                c = h.column(i, f);
-                h.became(&mut c, i, r, neg);
+                rows = h.rows(i);
+                c = rows.column(0, f);
+                rows.became(&mut c, 0, r, neg);
                 new |= sample(p + r);
                 // The rows after the first significant one are coded as in
                 // any column.
                 if r < 1 {
-                    new |= h.zero_code::<1>(mq, d, cx, &mut c, i, m) >> p;
+                    new |= h.zero_code::<1>(mq, d, cx, rows, &mut c, 0, m) >> p;
                 }
                 if r < 2 {
-                    new |= h.zero_code::<2>(mq, d, cx, &mut c, i, m) >> p;
+                    new |= h.zero_code::<2>(mq, d, cx, rows, &mut c, 0, m) >> p;
                 }
                 if r < 3 {
-                    new |= h.zero_code::<3>(mq, d, cx, &mut c, i, m) >> p;
+                    new |= h.zero_code::<3>(mq, d, cx, rows, &mut c, 0, m) >> p;
                 }
             } else {
                 // The column's rows to code, as a word's first column.
-                let rows = rest << p;
+                let to_code = rest << p;
                 rest &= !(COLUMN >> p);
-                c = h.column(i, f);
-                if rows & sample(0) != 0 {
-                    new |= h.zero_code::<0>(mq, d, cx, &mut c, i, m) >> p;
+                rows = h.rows(i);
+                c = rows.column(0, f);
+                if to_code & sample(0) != 0 {
+                    new |= h.zero_code::<0>(mq, d, cx, rows, &mut c, 0, m) >> p;
                 }
-                if rows & sample(1) != 0 {
-                    new |= h.zero_code::<1>(mq, d, cx, &mut c, i, m) >> p;
+                if to_code & sample(1) != 0 {
+                    new |= h.zero_code::<1>(mq, d, cx, rows, &mut c, 0, m) >> p;
                 }
-                if rows & sample(2) != 0 {
-                    new |= h.zero_code::<2>(mq, d, cx, &mut c, i, m) >> p;
+                if to_code & sample(2) != 0 {
+                    new |= h.zero_code::<2>(mq, d, cx, rows, &mut c, 0, m) >> p;
                 }
-                if rows & sample(3) != 0 {
-                    new |= h.zero_code::<3>(mq, d, cx, &mut c, i, m) >> p;
+                if to_code & sample(3) != 0 {
+                    new |= h.zero_code::<3>(mq, d, cx, rows, &mut c, 0, m) >> p;
                 }
             }
-            let words = &mut h.words[i - 1..i + 2];
-            words[0] = c.west;
-            words[1] = c.own;
-            words[2] = c.east;
+            rows.put(0, c);
         }
         self.sig[k] |= new;
     }

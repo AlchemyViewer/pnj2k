@@ -300,7 +300,13 @@ every word or magnitude a decision stores, since the compiler cannot tell
 that the store leaves the block's fields as they were. The zero coding
 table holds its contexts as a type of nine values (`Zero`), so that a
 decision reads its context's state with no check that the context lies
-among the 19.
+among the 19. A group takes its context words as three rows (`Rows`): its
+stripe's, from the column before its first to the one after its last, and
+the same columns' in the stripes above and below. A sample's column comes
+from a count of leading zeros of a map word that is not zero, which the
+compiler knows is under 16, so it indexes each row with no check: the
+words' bounds are checked once a group, as the rows are taken, and not at
+each read and mark of each sample.
 
 MQ registers remain local to each pass. The decoder reads up to six bytes
 ahead. Bytes that can carry into 0xFF wait until C.3's BYTEIN would consume
