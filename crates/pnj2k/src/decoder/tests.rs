@@ -1279,6 +1279,78 @@ fn components_mixed_in_fixed_and_floating_point_pack_as_copied() {
     assert!(mixed > 0, "no decode mixed the two");
 }
 
+/// Planes written a line at a time give what writing each sample alone
+/// gives ([`super::A_SAMPLE_AT_A_TIME`]): of the 5/3 in 32 bits, of
+/// components of 9 to 24 bits, signed and not, whole and cut short, where
+/// samples fall past the range and are clamped, at two reductions; and of
+/// the 5/3 in 16 bits beside them.
+#[test]
+fn planes_written_a_line_at_a_time_are_those_written_a_sample_at_a_time() {
+    use super::A_SAMPLE_AT_A_TIME;
+    use super::Path::{Rev16, Rev32};
+    use crate::encode::{ComponentRef, Components};
+    use crate::{EncodeParams, Encoder};
+
+    let (w, h) = (80u32, 48u32);
+    let mut decoder = Decoder::new();
+    let mut paths = Vec::new();
+    for (bits, signed) in [
+        (8u8, false),
+        (9, true),
+        (10, false),
+        (12, true),
+        (16, false),
+        (24, true),
+    ] {
+        let busy = busy_image(w, h, 2, u32::from(bits));
+        let offset = if signed { 1 << (bits - 1) } else { 0 };
+        let samples: Vec<Vec<i32>> = (0..2)
+            .map(|c| {
+                let at = busy.iter().skip(c).step_by(2);
+                at.map(|&v| (i32::from(v) << (bits - 8)) - offset).collect()
+            })
+            .collect();
+        let comps: Vec<ComponentRef<'_>> = samples
+            .iter()
+            .map(|s| ComponentRef::new(&**s, w, h, w as usize).precision(bits, signed))
+            .collect();
+        let params = EncodeParams::builder()
+            .reversible(true)
+            .colour_transform(Some(false))
+            .build()
+            .unwrap();
+        let bytes = Encoder::new(params)
+            .encode_components(&Components::new(w, h, &comps))
+            .unwrap();
+        for share in [1, 2, 3, 6] {
+            let cut = &bytes[..bytes.len() * share / 6];
+            let cs = Codestream::parse(cut, Mode::Lenient).unwrap();
+            for reduce in [0, 1] {
+                let req = DecodeRequest::new().reduce(reduce);
+                A_SAMPLE_AT_A_TIME.with(|s| s.set(true));
+                let alone = decoder.decode_planes(&cs, cut, &req);
+                A_SAMPLE_AT_A_TIME.with(|s| s.set(false));
+                let at_once = decoder.decode_planes(&cs, cut, &req);
+                paths.push(decoder.paths[0]);
+                assert!(
+                    at_once == alone,
+                    "{bits} bits, signed {signed}, {share}/6 of the bytes, reduce {reduce}"
+                );
+                if share == 6 && reduce == 0 {
+                    let planes = at_once.unwrap();
+                    for (plane, want) in planes.planes().iter().zip(&samples) {
+                        assert_eq!(plane.as_i32(), Some(&**want), "{bits} bits, whole");
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        paths.contains(&Rev32) && paths.contains(&Rev16),
+        "{paths:?}"
+    );
+}
+
 /// The synthesis norms the estimate of a decode's quantisation error takes
 /// are the transform's own: a coefficient of 1 in one band of a line,
 /// synthesised through the levels above it in `f64`, comes to a line of

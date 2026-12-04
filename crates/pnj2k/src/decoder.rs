@@ -5034,7 +5034,9 @@ impl<'d> Parts<'d> {
         let width = rect.width() as usize;
         let base = (y - plane.y0) as usize * pw + (rect.x0 - plane.x0) as usize;
         let precision = u32::from(plane.precision);
-        if self.plane_line_at_once(plane, c, base..base + width, (dc, lo, hi)) {
+        if !a_sample_at_a_time()
+            && self.plane_line_at_once(plane, c, base..base + width, (dc, lo, hi))
+        {
             return;
         }
         let put_int = |plane: &mut Plane, x: usize, v: i64| {
@@ -5106,11 +5108,12 @@ impl<'d> Parts<'d> {
     /// shift and range `(dc, lo, hi)`, as [`plane_line`](Self::plane_line)
     /// writes it a sample at a time, where the plane and the line's samples
     /// are of the usual kinds: an integer plane of up to 24 bits from the
-    /// 9/7 in floating point or 16-bit fixed point or the 5/3 in 16 bits,
-    /// or a floating-point plane from the 9/7 in floating point. The kind of
-    /// each is taken once a line, rather than once a sample, and the line
-    /// goes in a loop of its own, or in floating point to integers, which
-    /// rounds, through a vector kernel. Gives whether it wrote the line.
+    /// 9/7 in floating point or 16-bit fixed point or the 5/3 in 16 or 32
+    /// bits, or a floating-point plane from the 9/7 in floating point. The
+    /// kind of each is taken once a line, rather than once a sample, and the
+    /// line goes in a loop of its own, or in floating point to integers,
+    /// which rounds, through a vector kernel. Gives whether it wrote the
+    /// line.
     fn plane_line_at_once(
         &self,
         plane: &mut Plane,
@@ -5154,10 +5157,37 @@ impl<'d> Parts<'d> {
                     *o = (i32::from(v) + dc32).clamp(lo32, hi32);
                 }
             }
+            (Path::Rev32, Samples::I32(s)) => {
+                // Clamped to the range less the shift and then shifted,
+                // which is the shift added and the sum clamped, in 32
+                // bits for any sample: no sum passes the range's ends.
+                let (least, most) = (lo32 - dc32, hi32 - dc32);
+                for (o, &v) in s[at].iter_mut().zip(&self.lines32[c][..width]) {
+                    *o = v.clamp(least, most) + dc32;
+                }
+            }
             _ => return false,
         }
         true
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Whether decodes on this thread write each line of a plane a sample
+    /// at a time, for tests that hold
+    /// [`plane_line_at_once`](Parts::plane_line_at_once) to that.
+    pub(crate) static A_SAMPLE_AT_A_TIME: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Whether decodes write planes a sample at a time
+/// ([`A_SAMPLE_AT_A_TIME`]): never outside tests.
+fn a_sample_at_a_time() -> bool {
+    #[cfg(test)]
+    return A_SAMPLE_AT_A_TIME.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    false
 }
 
 /// `v` shifted down by `shift`, rounding half to even.
