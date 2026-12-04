@@ -1802,6 +1802,15 @@ impl Decoder {
     /// defined as red, green and blue decodes as RGB. A request for
     /// [sRGB](DecodeRequest::srgb) then converts the colours.
     ///
+    /// Each decode allocates its image's pixels, which the caller frees. A
+    /// program that decodes texture after texture, as a viewer streams
+    /// them, decodes into a buffer it keeps with
+    /// [`decode_into`](Self::decode_into) instead: an allocator may hand a
+    /// freed image's pages back to the system and take new ones for the
+    /// next, which the Windows heap did once enough of it lay free. A
+    /// 512 by 512 texture's 600-byte prefix then took 169 page faults a
+    /// decode and a third more time, and into one buffer none.
+    ///
     /// # Errors
     ///
     /// [`Error::InvalidRequest`] where the request does not fit the
