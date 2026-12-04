@@ -247,13 +247,15 @@ mispredict, is read with no branch on a MEL symbol. Its second sweep
 takes four quads to a vector, one to each 128 bits: the sixteen bytes
 from a quad's first bit hold its four samples, a byte shuffle picks each
 sample's out, and the magnitudes, the signs and the exponents the next
-row of quads predicts from are made sixteen samples at once. A strict
+row of quads predicts from are made sixteen samples at once; whether a
+magnitude is wider than the rows or the sub-band allow is looked at once
+a block, from the largest value each of eight lanes took. A strict
 decode takes a copy of the second sweep that also holds each quad with a
 residual to T.814's rule that one of its samples reaches the quad's
-exponent bound (7.3.2, 7.3.7): the OR of each quad's four values,
-gathered into a lane a quad from the upper and lower samples' lanes,
-shifted down by one less than the bound and tested, four quads at once;
-a lenient decode's copy does not look. The two passes after the
+exponent bound (7.3.2, 7.3.7): the OR of each quad's four values, from
+the upper and lower samples' lanes and then the quad's two columns', is
+compared with the bound's top bit, four quads at once; a lenient
+decode's copy does not look. The two passes after the
 cleanup pass (`fast/passes.rs`), a kernel of their own so that their
 code leaves the sweeps' as it is, touch no sample as they read: which
 samples are significant is a word of bits for each row, the passes read

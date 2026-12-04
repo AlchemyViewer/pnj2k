@@ -28,12 +28,13 @@ const TOLD: u32 = 0xFF << (PATTERN + 4);
 /// `h` block, at bit-plane `plane`, with `change` made to the quads' words
 /// between them: the rows, the words, and whether the strict second sweep
 /// found each quad's bound reached; or nothing where the specialised
-/// decoder does not take the segment so changed.
+/// decoder does not take the segment so changed, or a magnitude has more
+/// than `widest` bits.
 fn swept(
     level: Level,
     cup: &[u8],
     (w, h): (usize, usize),
-    plane: u32,
+    (plane, widest): (u32, u32),
     change: impl FnOnce(&mut [u32]),
 ) -> Option<(Vec<u32>, Vec<u32>, bool)> {
     let len = cup.len();
@@ -60,7 +61,7 @@ fn swept(
     let (limit, bits, _, _) = unstuff_forward(&d[..prefix], true, unstuffed);
     let mut rows = vec![0; w * h];
     let (used, reached) = fearless_simd::dispatch!(level, simd => second_sweep::<_, true>(
-        simd, &mut rows, &quads, unstuffed, limit, w, h, plane, u32::MAX
+        simd, &mut rows, &quads, unstuffed, limit, w, h, plane, widest
     ))?;
     (used <= bits).then_some((rows, quads, reached))
 }
@@ -99,7 +100,7 @@ fn the_strict_sweep_finds_the_bounds_t814_finds() {
         let plane = planes - 1 - index as u32;
         let (qw, qh) = (w.div_ceil(2), h.div_ceil(2));
         let at = format!("round {round}, {w}x{h}, plane {plane}");
-        let (_, quads, _) = swept(Level::new(), cup, (w, h), plane, |_| {}).expect(&at);
+        let (_, quads, _) = swept(Level::new(), cup, (w, h), (plane, u32::MAX), |_| {}).expect(&at);
         let last = quads.iter().rposition(|q| q >> RESIDUAL != 0);
         // Mostly one of a lone significant sample.
         let significant = |i: usize| (quads[i] >> PATTERN & 15).count_ones();
@@ -123,7 +124,8 @@ fn the_strict_sweep_finds_the_bounds_t814_finds() {
         for (n, level) in levels().into_iter().enumerate() {
             let at = format!("{at}, {level:?}");
             // As coded, every bound is reached.
-            let (rows, quads, ok) = swept(level, cup, (w, h), plane, |_| {}).expect(&at);
+            let (rows, quads, ok) =
+                swept(level, cup, (w, h), (plane, u32::MAX), |_| {}).expect(&at);
             assert!(ok, "{at}");
             assert!(bounds_reached(&rows, &quads, w, h, plane), "{at}");
             let Some((i, by, told)) = raise else {
@@ -131,7 +133,8 @@ fn the_strict_sweep_finds_the_bounds_t814_finds() {
             };
             let raised =
                 |quads: &mut [u32]| quads[i] = (quads[i] & !TOLD | told) + (by << RESIDUAL);
-            let Some((rows, quads, ok)) = swept(level, cup, (w, h), plane, raised) else {
+            let Some((rows, quads, ok)) = swept(level, cup, (w, h), (plane, u32::MAX), raised)
+            else {
                 continue;
             };
             let want = bounds_reached(&rows, &quads, w, h, plane);
@@ -155,6 +158,67 @@ fn the_strict_sweep_finds_the_bounds_t814_finds() {
     assert!(
         short > 200 && reached > 20 && first_row > 30 && edge > 30,
         "{tally}"
+    );
+}
+
+/// The second sweep leaves a block to the generic decoder where one of its
+/// magnitudes has more bits than a sub-band or a strict decode allows,
+/// `widest`, and takes it where none has, at every level: over blocks of
+/// every shape up to 64 by 64 and of up to 14 bit-planes, each set's
+/// cleanup pass, with `widest` from none to two past the most bits a
+/// magnitude of the set has, which the rows the sweep gives with no bound
+/// tell.
+#[test]
+fn the_second_sweep_refuses_magnitudes_past_the_widest() {
+    let mut rng = Rng(0x5eed_0b17);
+    let (mut refused, mut taken) = (0, 0);
+    for round in 0..300 {
+        let w = 1 + rng.below(64) as usize;
+        let h = 1 + rng.below(64) as usize;
+        let bits = 1 + rng.below(14) as u32;
+        let sparse = [1, 2, 3, 8][rng.below(4) as usize];
+        let data = samples(&mut rng, w, h, bits, sparse);
+        let planes = planes_of(&data);
+        if planes == 0 {
+            continue;
+        }
+        let (out, values) = code(&data, (w, h), planes, false);
+        let index = rng.below(u64::from(planes)) as usize;
+        let v = &values[SET_VALUES * index..][..SET_VALUES];
+        let cup = &out[v[0] as usize..][..v[1] as usize];
+        let plane = planes - 1 - index as u32;
+        let at = format!("round {round}, {w}x{h}, plane {plane}");
+        let all = (plane, u32::MAX);
+        let (rows, _, _) = swept(Level::new(), cup, (w, h), all, |_| {}).expect(&at);
+        // The most bits of a magnitude, which a row holds at twice its
+        // value and one at the plane.
+        let most = rows
+            .iter()
+            .map(|&r| 32 - ((r & 0x7FFF_FFFF) >> (plane + 1)).leading_zeros())
+            .max()
+            .unwrap_or(0);
+        for widest in 0..most + 3 {
+            for level in levels() {
+                let got = swept(level, cup, (w, h), (plane, widest), |_| {});
+                assert_eq!(
+                    got.is_none(),
+                    most > widest,
+                    "{at}, {widest} of {most}, {level:?}"
+                );
+                if let Some((got, _, _)) = got {
+                    assert_eq!(got, rows, "{at}, {widest}, {level:?}");
+                }
+            }
+            if most > widest {
+                refused += 1;
+            } else {
+                taken += 1;
+            }
+        }
+    }
+    assert!(
+        refused > 500 && taken > 500,
+        "{refused} refused, {taken} taken"
     );
 }
 

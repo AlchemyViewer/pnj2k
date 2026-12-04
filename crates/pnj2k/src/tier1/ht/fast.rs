@@ -30,7 +30,9 @@
 //! sixteen samples at once.
 
 use fearless_simd::prelude::*;
-use fearless_simd::{Level, dispatch, f32x8, i32x8, u8x16, u8x64, u32x4, u32x8, u32x16};
+use fearless_simd::{
+    Level, dispatch, f32x8, i32x8, mask32x8, u8x16, u8x64, u32x4, u32x8, u32x16, u64x4,
+};
 
 use super::tables::DECODE;
 use super::{Mel, suffix_len};
@@ -906,13 +908,15 @@ fn second_sweep<S: Simd, const STRICT: bool>(
     // A lane's low byte in each of its four, and the four bytes from it.
     let spread = u8x64::from_fn(simd, |i| ((i % 16) & !3) as u8);
     let step = u8x64::from_fn(simd, |i| (i % 4) as u8);
-    // The largest bound of any quad, and the bits of any magnitude above
-    // those a row's samples hold.
+    // The largest bound of any quad, and the largest value of any sample
+    // in each of eight lanes, twice its magnitude less one: whether a
+    // magnitude has bits above those a row's samples hold is looked at
+    // once, of the largest.
     let mut widest = none;
-    let mut wide = zero;
-    // In a strict decode, the residual of each quad that has one and no
-    // sample whose exponent reaches its bound.
-    let mut short = none;
+    let mut largest = u32x8::splat(simd, 0);
+    // In a strict decode, each quad that has a residual and no sample
+    // whose exponent reaches its bound.
+    let mut short = mask32x8::splat(simd, false);
     // The exponents of the row of samples above a row of quads and of its
     // own lower samples, a column of none before the first and after the
     // last.
@@ -957,8 +961,20 @@ fn second_sweep<S: Simd, const STRICT: bool>(
             let (even, odd) = left.deinterleave(right);
             let most = even.max(odd).max(u32x4::splat(simd, 2)) - 1;
             let several = (rho & (rho - 1)).simd_ne(none);
-            let bound = several.select(most, u32x4::splat(simd, 1)) + (q >> RESIDUAL);
+            let residual = q >> RESIDUAL;
+            let bound = several.select(most, u32x4::splat(simd, 1)) + residual;
             widest = widest.max(bound);
+            // In a strict decode, what the OR of a quad's values is to
+            // reach where it has a residual, its bound's top bit, and
+            // where it has none, nothing; a quad a pair of lanes, the
+            // second none, as the values of its two columns are ORed.
+            let reach = if STRICT {
+                let one = u32x4::splat(simd, 1);
+                let reach = residual.min(one) << (bound - one);
+                reach.zip_low(none).combine(reach.zip_high(none))
+            } else {
+                u32x8::splat(simd, 0)
+            };
             // The bits a quad's samples have: the bound for each that is
             // significant, less one where the codeword told its top bit.
             let bits = bound * count(ones, rho) - count(ones, (q >> (PATTERN + 4)) & rho);
@@ -1010,9 +1026,6 @@ fn second_sweep<S: Simd, const STRICT: bool>(
             let v = read | (((p >> told_one) & one) << taken);
             // Twice the magnitude and one.
             let doubled = (v | one) + u32x16::splat(simd, 2);
-            // A magnitude wider than a row's samples hold, the 29 planes
-            // of the specialised decoder's, or than a strict decode allows.
-            wide |= (doubled >> cap) & on;
             let sample = ((doubled << plane) | ((v & one) << 31)) & on;
             // A quad's samples run down its first column and then its
             // second: the even ones are the upper row's, the odd ones the
@@ -1026,18 +1039,20 @@ fn second_sweep<S: Simd, const STRICT: bool>(
             let values = (v | one) & on;
             let (left, right) = values.split();
             let value = left.unzip_high(right);
+            largest = largest.max(left.max(right));
             if STRICT {
                 // The largest exponent of a quad's samples, the bits of the
                 // OR of their values, is at most its bound, and reaches it
-                // where that OR shifted down by one less than the bound is
-                // not zero: looked at a quad a lane, as the bound is made,
-                // from the OR of the upper samples' values and the lower
-                // ones', then of a quad's two columns.
+                // where that OR reaches the bound's top bit: looked at from
+                // the OR of the upper samples' values and the lower ones',
+                // a column a lane, and of a quad's two columns, in the
+                // first lane of each pair. Values are below 2^25.
                 let column = left.unzip_low(right) | value;
-                let (first, second) = column.split();
-                let any = first.unzip_low(second) | first.unzip_high(second);
-                let reached = any >> (bound - 1);
-                short |= (q >> RESIDUAL) & (reached - 1);
+                let pairs: u64x4<S> = column.bitcast();
+                let next: u32x8<S> = (pairs >> 32).bitcast();
+                let any: i32x8<S> = (column | next).bitcast();
+                let reach: i32x8<S> = reach.bitcast();
+                short |= reach.simd_gt(any);
             }
             let top: i32x8<S> = (value & !(value >> 1)).bitcast();
             let float: u32x8<S> = f32x8::float_from(top).bitcast();
@@ -1059,8 +1074,13 @@ fn second_sweep<S: Simd, const STRICT: bool>(
             }
         }
     }
-    let over =
-        widest.simd_gt(u32x4::splat(simd, MAX_BOUND)).any_true() || wide.simd_ne(zero).any_true();
-    let reached = !STRICT || !short.simd_ne(none).any_true();
+    // A magnitude wider than a row's samples hold, the 29 planes of the
+    // specialised decoder's, or than a strict decode allows: twice it and
+    // one has a bit from `cap` on, so that its value, odd, is 2^cap - 1 or
+    // more.
+    let wide = (largest + u32x8::splat(simd, 1)) >> cap;
+    let over = widest.simd_gt(u32x4::splat(simd, MAX_BOUND)).any_true()
+        || wide.simd_ne(u32x8::splat(simd, 0)).any_true();
+    let reached = !STRICT || !short.any_true();
     (!over).then_some((pos[0] as usize, reached))
 }
