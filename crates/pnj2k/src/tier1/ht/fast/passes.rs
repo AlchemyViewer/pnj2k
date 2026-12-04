@@ -51,6 +51,30 @@ const fn deposit() -> [[u8; 16]; 16] {
     table
 }
 
+/// [`DEPOSIT`]'s bits each in a byte of its own, the first row's the
+/// lowest: a column's bits as they go into the bytes of four rows.
+static SPREAD: [[u32; 16]; 16] = spread();
+
+const fn spread() -> [[u32; 16]; 16] {
+    let deposit = deposit();
+    let mut table = [[0u32; 16]; 16];
+    let mut pattern = 0;
+    while pattern < 16 {
+        let mut bits = 0;
+        while bits < 16 {
+            let placed = deposit[pattern][bits] as u32;
+            let mut row = 0;
+            while row < 4 {
+                table[pattern][bits] |= (placed >> row & 1) << (8 * row);
+                row += 1;
+            }
+            bits += 1;
+        }
+        pattern += 1;
+    }
+    table
+}
+
 /// What the significance propagation pass finds in a column of a stripe,
 /// by the column's samples it is to visit before it reads (bits 0 to 3,
 /// the first row's the lowest), those of them not yet significant (bits
@@ -170,17 +194,6 @@ fn significance(
     vcausal: bool,
 ) -> usize {
     let columns = u64::MAX >> (64 - w);
-    // The signs of the samples found in a group of four columns, in the
-    // order they were found: `finds` has a bit for each, four to a column.
-    let signs = |bits: &mut Bits<'_>, mut finds: u32, group: u32, negative: &mut [u64; 4]| {
-        bits.fill();
-        while finds != 0 {
-            let at = finds.trailing_zeros();
-            finds &= finds - 1;
-            let sign = u64::from(bits.take(1));
-            negative[(at & 3) as usize] |= sign << (4 * group + (at >> 2));
-        }
-    };
     for y in (0..h).step_by(4) {
         let rows = (h - y).min(4);
         // The stripe's rows, of those that are in the block.
@@ -255,6 +268,39 @@ fn significance(
         negative[y..y + rows].copy_from_slice(&signed[..rows]);
     }
     bits.read()
+}
+
+/// The signs of the samples the significance propagation pass found in
+/// group `group` of four columns, in the order it found them, into the
+/// stripe's rows of `negative`: `finds` has a bit for each, four to a
+/// column, the first row's the lowest. The word holds them all, since a
+/// column read before them leaves 52 bits or more and a group has 16
+/// samples. The sign of a lone sample is put in place alone; more are
+/// read in one take and put in place a column at a time, each column's
+/// from the bits the columns before it took, into a byte for each row and
+/// from those into the rows. A function, which a closure is not always, so
+/// that it is compiled in line.
+#[inline(always)]
+pub(super) fn signs(bits: &mut Bits<'_>, finds: u32, group: u32, negative: &mut [u64; 4]) {
+    if finds & finds.wrapping_sub(1) == 0 {
+        if finds != 0 {
+            // Its place by `ilog2`, a `leading_zeros`, which unlike
+            // `trailing_zeros` waits for nothing on some processors.
+            let at = finds.ilog2();
+            negative[(at & 3) as usize] |= u64::from(bits.take(1)) << (4 * group + (at >> 2));
+        }
+        return;
+    }
+    let read = bits.take(finds.count_ones());
+    let mut rows = 0;
+    for column in 0..4 {
+        let pattern = finds >> (4 * column) & 15;
+        let before = (finds & ((1 << (4 * column)) - 1)).count_ones();
+        rows |= SPREAD[pattern as usize][(read >> before & 15) as usize] << column;
+    }
+    for (row, word) in negative.iter_mut().enumerate() {
+        *word |= u64::from(rows >> (8 * row) & 15) << (4 * group);
+    }
 }
 
 /// The magnitude refinement pass (T.814 7.5): a bit for each of the

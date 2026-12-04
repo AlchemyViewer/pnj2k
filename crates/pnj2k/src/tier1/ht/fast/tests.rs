@@ -237,6 +237,42 @@ fn a_marker_anywhere_in_a_cleanup_segment_is_found() {
     );
 }
 
+/// The significance propagation pass's signs of a group of four columns,
+/// read at once and put in place a column at a time, go where reading them
+/// a sample at a time, as the pass did before, puts them: for every set of
+/// samples found in a group, at any group of a row, from any bit of a
+/// word, into rows that already hold signs of other groups.
+#[test]
+fn a_group_s_signs_go_where_a_sample_at_a_time_puts_them() {
+    let mut rng = Rng(0x0074_5167);
+    for finds in 0..1u32 << 16 {
+        let group = rng.below(16) as u32;
+        let mut bytes = [0u8; 8 + PAD];
+        bytes[..8].copy_from_slice(&rng.next().to_le_bytes());
+        let skip = rng.below(40) as u32;
+        let held: [u64; 4] = std::array::from_fn(|_| rng.next() & !(15 << (4 * group)));
+        let start = || {
+            let mut bits = Bits::new(&bytes, 8);
+            bits.fill();
+            bits.skip(skip);
+            bits
+        };
+        let (mut want, mut before) = (held, start());
+        before.fill();
+        let mut rest = finds;
+        while rest != 0 {
+            let at = rest.trailing_zeros();
+            rest &= rest - 1;
+            want[(at & 3) as usize] |= u64::from(before.take(1)) << (4 * group + (at >> 2));
+        }
+        let (mut got, mut bits) = (held, start());
+        passes::signs(&mut bits, finds, group, &mut got);
+        let at = format!("finds {finds:016b}, group {group}, from bit {skip}");
+        assert_eq!(got, want, "{at}");
+        assert_eq!(bits.read(), before.read(), "{at}");
+    }
+}
+
 /// The significance propagation pass's column table gives what the pass
 /// read a sample at a time, as it did before the table: for every set of
 /// samples to visit, of samples not yet significant and of next four bits

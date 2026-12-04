@@ -262,10 +262,12 @@ before it reads a stripe, from the words of the stripe's rows and of the
 rows either side, and goes from one column that has any to the next,
 where a table gives the samples it finds and the bits it reads from the
 column's samples to visit, those not yet significant and the next four
-bits of its bit-stream. The decoder gives what `ht.rs` gives or nothing:
-damage, a magnitude wider than the rows hold, or a sample of more than
-25 bits in the MagSgn bit-stream sends the block to `ht.rs`, which reads
-the segments again.
+bits of its bit-stream; the signs of a group of four columns where it
+found more than one sample are read in one take and put in place a
+column at a time from a table. The decoder gives what `ht.rs` gives or
+nothing: damage, a magnitude wider than the rows hold, or a sample of
+more than 25 bits in the MagSgn bit-stream sends the block to `ht.rs`,
+which reads the segments again.
 
 The CxtVLC code's tables (Annex C) are in `tier1/ht/tables.rs`, as Annex C
 lists them, with the decoding and encoding lookups made of them at
