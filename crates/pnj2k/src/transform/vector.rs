@@ -1790,30 +1790,49 @@ fn fix_step<S: Simd>(simd: S, lift: Lift, x: &mut [i16], a: &[i16], b: &[i16]) {
 /// A step of the 9/7 in 16 bits on the lanes `v`, updated from the two
 /// lines `a` and `b`. Their sum saturates, and so does what `v` becomes,
 /// as the scalar kernels' do.
+///
+/// Every function between here and the vector operations is a generic
+/// `#[inline(always)]` one, never a closure bound with `let`: a closure
+/// the compiler leaves out of line has no target features, and each
+/// vector operation in it becomes a call (the third step did this at
+/// AVX2 and SSE4.2).
 #[inline(always)]
 fn fix_lanes<S: Simd, V: Lanes<S>>(simd: S, lift: Lift, v: V, a: V, b: V) -> V {
-    let sum = || a.saturating_add(b);
-    // The third step's term at 8 times its value, each line's product
-    // summed, and rounded by the sample's last bit: as the scalar kernels
-    // take it.
-    let beta = |q: i16| {
-        let term = a.mulhrs(simd, q).saturating_add(b.mulhrs(simd, q));
-        v.saturating_add(term.saturating_add((v & 1) + 3) >> 3)
-    };
     match lift {
-        Lift::Delta => v.saturating_sub(sum().mulhrs(simd, kernels::Q_DELTA)),
-        Lift::Gamma => v.saturating_sub(sum().mulhrs(simd, kernels::Q_GAMMA)),
-        Lift::Beta => beta(kernels::Q_BETA),
-        Lift::Alpha => v.saturating_add(sum().mulhrs(simd, kernels::Q_ALPHA)),
-        Lift::DeltaWhole => v.saturating_sub(sum().mulhrs(simd, kernels::Q_DELTA_WHOLE)),
-        Lift::GammaWhole => v.saturating_sub(sum().mulhrs(simd, kernels::Q_GAMMA_WHOLE)),
-        Lift::BetaWhole => beta(kernels::Q_BETA_WHOLE),
+        Lift::Delta => v.saturating_sub(fix_sum(a, b).mulhrs(simd, kernels::Q_DELTA)),
+        Lift::Gamma => v.saturating_sub(fix_sum(a, b).mulhrs(simd, kernels::Q_GAMMA)),
+        Lift::Beta => fix_beta(simd, v, a, b, kernels::Q_BETA),
+        Lift::Alpha => v.saturating_add(fix_sum(a, b).mulhrs(simd, kernels::Q_ALPHA)),
+        Lift::DeltaWhole => v.saturating_sub(fix_sum(a, b).mulhrs(simd, kernels::Q_DELTA_WHOLE)),
+        Lift::GammaWhole => v.saturating_sub(fix_sum(a, b).mulhrs(simd, kernels::Q_GAMMA_WHOLE)),
+        Lift::BetaWhole => fix_beta(simd, v, a, b, kernels::Q_BETA_WHOLE),
         Lift::AlphaWhole => {
-            let s = sum();
+            let s = fix_sum(a, b);
             v.saturating_add(s.mulhrs(simd, kernels::Q_ALPHA_WHOLE))
                 .saturating_add(s)
         }
     }
+}
+
+/// The two neighbours' sum, saturated.
+///
+/// Inlined only where debug assertions are off, as in release builds: an
+/// unoptimised build gives each inlined copy stack of its own, and copies
+/// of this and [`fix_beta`] in every step of [`lift_fix`] took its frame
+/// at AVX-512 from 0.6 MB to 1.1 MB, past the 1 MB a Windows main thread
+/// has.
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn fix_sum<S: Simd, V: Lanes<S>>(a: V, b: V) -> V {
+    a.saturating_add(b)
+}
+
+/// The third step: its term at 8 times its value, each line's product
+/// summed, and rounded by the sample's last bit, as the scalar kernels
+/// take it. Inlined only where debug assertions are off, as [`fix_sum`].
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn fix_beta<S: Simd, V: Lanes<S>>(simd: S, v: V, a: V, b: V, q: i16) -> V {
+    let term = a.mulhrs(simd, q).saturating_add(b.mulhrs(simd, q));
+    v.saturating_add(term.saturating_add((v & 1) + 3) >> 3)
 }
 
 #[cfg(test)]
