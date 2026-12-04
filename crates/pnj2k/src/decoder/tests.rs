@@ -6660,6 +6660,39 @@ mod into_whole_levels {
             assert!(got == want, "fixed {fixed}");
         }
     }
+
+    /// The odd lines of zeros of a level held whole whose first lifting
+    /// step is skipped, which its second step writes rather than reads
+    /// (`Ops::second_from_zeros`), are that step's own where a busy texture
+    /// of the size decoded before left its samples: short prefixes of a
+    /// texture of 256 by 256, whose finer levels' LH and HH code-blocks
+    /// code nothing, decode as on a decoder of their own, in fixed and
+    /// floating point.
+    #[test]
+    fn second_step_odd_lines_ignore_another_textures_samples() {
+        let (width, height, channels) = (256u32, 256u32, 3u8);
+        let stride = width as usize * usize::from(channels);
+        let px = busy_image(width, height, channels, 7);
+        let image = ImageRef::new(&px, width, height, stride, channels);
+        let busy = Encoder::new(EncodeParams::second_life())
+            .encode(&image)
+            .unwrap();
+        for fixed in [true, false] {
+            let req = DecodeRequest::new().fixed_point(fixed);
+            let decode = |decoder: &mut Decoder, bytes: &[u8]| {
+                let cs = Codestream::parse(bytes, Mode::Lenient).unwrap();
+                decoder.decode(&cs, bytes, &req).unwrap()
+            };
+            for len in [600, 1500, 4000] {
+                let prefix = &busy[..len.min(busy.len())];
+                let want = decode(&mut Decoder::new(), prefix);
+                let mut decoder = Decoder::new();
+                decode(&mut decoder, &busy);
+                let got = decode(&mut decoder, prefix);
+                assert!(got == want, "fixed {fixed}, {len} bytes");
+            }
+        }
+    }
 }
 
 mod lines_together {

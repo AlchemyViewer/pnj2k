@@ -130,6 +130,12 @@ pub(crate) struct Ops<T: 'static> {
     pub(crate) odd_half: bool,
     /// Whether this is the reversible wavelet.
     pub(crate) reversible: bool,
+    /// The second of [`steps`](Self::steps) on odd lines of zeros, which it
+    /// writes rather than reads, giving what the step gives them, where the
+    /// sample type has such a kernel: a level held whole whose odd lines are
+    /// zeros and whose first step is skipped ([`lift_whole`]) then never
+    /// writes those zeros.
+    pub(crate) second_from_zeros: Option<Step<T>>,
     /// Where strips may hold Tier-1's samples as they come, in 16 bits
     /// ([`HELD_I16`]), rather than dequantised: what dequantises a line of
     /// them as it is copied out of the strip, by the strip's factor.
@@ -191,6 +197,7 @@ pub(crate) static REV_I16: Ops<i16> = Ops {
     lone: halve_i16,
     odd_half: false,
     reversible: true,
+    second_from_zeros: None,
     unhold: None,
 };
 
@@ -209,6 +216,7 @@ pub(crate) static REV_I32: Ops<i32> = Ops {
     lone: halve_i32,
     odd_half: false,
     reversible: true,
+    second_from_zeros: None,
     unhold: None,
 };
 
@@ -229,6 +237,7 @@ pub(crate) static IRR_I16: Ops<i16> = Ops {
     lone: same,
     odd_half: true,
     reversible: false,
+    second_from_zeros: Some(vector::strips::gamma_whole_zeros_i16),
     unhold: None,
 };
 
@@ -249,6 +258,7 @@ pub(crate) static IRR_F32: Ops<f32> = Ops {
     lone: same,
     odd_half: false,
     reversible: false,
+    second_from_zeros: Some(vector::strips::gamma_zeros_f32),
     unhold: Some(vector::strips::unhold_f32),
 };
 
@@ -270,6 +280,7 @@ pub(crate) static HELD_I16: Ops<i16> = Ops {
     lone: halve_i16,
     odd_half: false,
     reversible: true,
+    second_from_zeros: None,
     unhold: None,
 };
 
@@ -1791,6 +1802,14 @@ impl<T: Lane> Level<T> {
         &mut self.held[SWEEP_AT + 1 + s]
     }
 
+    /// Whether [`lift_whole`] skips the level's first lifting step: held
+    /// whole and synthesised by lines, its odd lines zeros
+    /// ([`odd_zeros`](Self::odd_zeros)), and its even lines of
+    /// [`FIRST_STEP_SKIPPED`] samples at least.
+    fn first_step_skipped(&self) -> bool {
+        self.by_lines() && self.odd_zeros && self.evens * self.stride >= FIRST_STEP_SKIPPED
+    }
+
     /// Whether a level held whole is synthesised horizontally all its lines
     /// at once: those of two samples and more, two lines and more.
     fn by_lines(&self) -> bool {
@@ -1872,10 +1891,14 @@ impl<T: Lane> Level<T> {
             return;
         }
         // Odd lines of zeros are written so, and the even lines, which lie
-        // first, synthesised alone.
+        // first, synthesised alone. Where the first lifting step is skipped
+        // and the second writes such lines ([`Ops::second_from_zeros`]),
+        // they are left as they are, for it.
         let lines = if self.odd_zeros && self.evens > 0 {
-            self.ring[self.base + self.evens * self.stride..self.base + lines * self.stride]
-                .fill(T::default());
+            if ops.second_from_zeros.is_none() || !self.first_step_skipped() {
+                self.ring[self.base + self.evens * self.stride..self.base + lines * self.stride]
+                    .fill(T::default());
+            }
             self.evens
         } else {
             lines
@@ -2860,7 +2883,7 @@ fn lift_whole<T: Lane>(lv: &mut Level<T>, ops: &Ops<T>, level: Isa) {
     // Every sample of the lines' stride: those between the lines' are
     // stepped as theirs are, and never read as theirs.
     let s = lv.stride;
-    let zeros = lv.by_lines() && lv.odd_zeros && evens * s >= FIRST_STEP_SKIPPED;
+    let zeros = lv.first_step_skipped();
     let lines = &mut lv.ring[lv.base..lv.base + (evens + odds) * s];
     let (even, odd) = lines.split_at_mut(evens * s);
     let even_first = y0.is_multiple_of(2);
@@ -2871,12 +2894,21 @@ fn lift_whole<T: Lane>(lv: &mut Level<T>, ops: &Ops<T>, level: Isa) {
         // `x - DELTA * (0.0 + 0.0)`, `x - 0.0`, the bits of `x` whatever
         // they are, -0.0 included, for DELTA is positive; in 16 bits a
         // rounded product of zero, and of the 5/3's `(0 + 0 + 2) >> 2`,
-        // zero. The steps after it go a call each.
-        kernels::lift_lines(even, odd, s, even_first, ops.steps.len(), |k, x, a, b| {
-            if k > 0 {
-                (ops.steps[k])(level, x, a, b);
-            }
-        });
+        // zero. The steps after it go a call each, the second, where it can,
+        // writing the odd lines rather than reading the zeros
+        // [`Level::horizontal_lines`] then leaves unwritten.
+        kernels::lift_lines(
+            even,
+            odd,
+            s,
+            even_first,
+            ops.steps.len(),
+            |k, x, a, b| match (k, ops.second_from_zeros) {
+                (0, _) => {}
+                (1, Some(write)) => write(level, x, a, b),
+                _ => (ops.steps[k])(level, x, a, b),
+            },
+        );
         return;
     }
     (ops.lift)(level, even, odd, s, even_first);
