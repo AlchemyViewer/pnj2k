@@ -81,6 +81,13 @@ impl Jp2 {
     /// instead, is refused. A profile is written as method 2, a JPH file's
     /// too: one a JPH file read gave by method 3 is written so where it is
     /// a restricted one, and refused where it is not.
+    ///
+    /// H.273's code points are written as given, any of its values T.814
+    /// Table D.3 takes, high dynamic range ones such as BT.2100's PQ and
+    /// HLG among them: a decode to sRGB
+    /// ([`DecodeRequest::srgb`](crate::DecodeRequest::srgb)) converts
+    /// those it knows and is refused the others, which other decodes read
+    /// as they are.
     #[must_use]
     pub fn colour(mut self, colour: Colour) -> Self {
         self.colour = Some(colour);
@@ -457,11 +464,21 @@ impl Jp2 {
                 h.channels.push(def);
             }
         }
-        let conversion = Conversion::of(Some(&h), n).map_err(|e| match e {
-            Error::Unsupported(what) => invalid(format!("a JP2 colour specification of {what}")),
-            _ => invalid("a JP2 ICC profile that cannot be read (T.800 I.3.2)".to_owned()),
-        })?;
-        let colours = conversion.colours();
+        // An enumerated space and an ICC profile are held to the set T.800
+        // restricts them to (Table I.10, I.3.2), which the conversion to
+        // sRGB reads. H.273's code points are written as given: T.814
+        // Table D.3 takes any of its enumerated values, and a decode to
+        // sRGB, not the file, refuses those it does not convert. The
+        // colours are counted alike either way.
+        if !parameterised {
+            Conversion::of(Some(&h), n).map_err(|e| match e {
+                Error::Unsupported(what) => {
+                    invalid(format!("a JP2 colour specification of {what}"))
+                }
+                _ => invalid("a JP2 ICC profile that cannot be read (T.800 I.3.2)".to_owned()),
+            })?;
+        }
+        let colours = crate::colour::colours(&h, n);
         if channels < colours {
             return Err(invalid(format!(
                 "a colour space of {colours} colours over {channels} channels (T.800 I.5.3.3)"

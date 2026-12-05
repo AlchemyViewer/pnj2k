@@ -191,6 +191,52 @@ fn a_parameterised_grey_needs_only_its_opacity_defined() {
     assert_eq!(conversion.colours(), 1);
 }
 
+/// T.814 Table D.3 takes any of H.273's enumerated code points, and a JPH
+/// file is written of those its conversion to sRGB does not know too:
+/// BT.2100's PQ and HLG, unspecified ones, and XYZ's primaries, over three
+/// channels or one. The header reads back as asked for in strict mode; a
+/// decode gives the samples, and one to sRGB is refused (`Unsupported`).
+#[test]
+fn code_points_an_srgb_decode_does_not_convert_are_written() {
+    let (w, h) = (16u32, 12u32);
+    for (primaries, transfer, matrix, full_range) in [
+        (9, 16, 9, false),
+        (9, 18, 9, false),
+        (2, 2, 2, true),
+        (10, 17, 0, true),
+    ] {
+        let colour = Colour::Parameterised {
+            primaries,
+            transfer,
+            matrix,
+            full_range,
+        };
+        for channels in [3u8, 1] {
+            let px = texture(w, h, channels, 5);
+            let image = ImageRef::new(&px, w, h, (w * u32::from(channels)) as usize, channels);
+            let params = EncodeParams::builder()
+                .reversible(true)
+                .colour_transform(Some(false))
+                .block_style(BlockStyle::HT)
+                .jp2(Jp2::new().colour(colour.clone()))
+                .build()
+                .unwrap();
+            let bytes = Encoder::new(params).encode(&image).unwrap();
+            assert_eq!(
+                header_of(&bytes).colour,
+                std::slice::from_ref(&colour),
+                "{colour:?}"
+            );
+            let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+            let mut decoder = Decoder::new();
+            let plain = decoder.decode(&cs, &bytes, &DecodeRequest::new()).unwrap();
+            assert_eq!(plain.as_u8().unwrap(), px, "{colour:?}");
+            let srgb = decoder.decode(&cs, &bytes, &DecodeRequest::new().srgb(true));
+            assert!(matches!(srgb, Err(Error::Unsupported(_))), "{colour:?}");
+        }
+    }
+}
+
 #[test]
 fn every_header_box_reads_back_as_written() {
     // Components of 12 and 8 bits, the second signed, on a grid off the
