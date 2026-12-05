@@ -557,6 +557,7 @@ mod tests {
     use crate::tile::{Precinct, Res, component_rect, precinct_counts, rect_at_level};
     use crate::{Codestream, Mode};
     use proptest::prelude::*;
+    use std::cell::Cell;
 
     fn segment(b: &mut Vec<u8>, code: u16, body: &[u8]) {
         b.extend_from_slice(&code.to_be_bytes());
@@ -1242,7 +1243,9 @@ mod tests {
                 .collect::<Vec<_>>();
             (Just(dx), Just(dy), Just(levels), pp)
         });
-        let poc = (0u8..4, 0u16..3, 0u16..5, 0u8..5, 0u16..4, progression()).prop_map(
+        // A volume of each field drawn alone, often empty or past the
+        // tile's resolutions or components.
+        let loose = (0u8..4, 0u16..3, 0u16..5, 0u8..5, 0u16..4, progression()).prop_map(
             |(res_start, comp_start, layer_end, res_end, comp_end, progression)| Poc {
                 res_start,
                 comp_start,
@@ -1252,12 +1255,27 @@ mod tests {
                 progression,
             },
         );
+        // Most volumes start at the first resolution or component, or
+        // near it, run on for one or more, and give a layer or more: so
+        // most walks give packets, and many of them from several volumes.
+        let start = || prop_oneof![2 => Just(0u8), 1 => 1u8..3];
+        let ordered = (start(), 1u8..4, start(), 1u16..4, 1u16..5, progression()).prop_map(
+            |(res_start, res_more, comp_start, comp_more, layer_end, progression)| Poc {
+                res_start,
+                comp_start: u16::from(comp_start),
+                layer_end,
+                res_end: res_start + res_more,
+                comp_end: u16::from(comp_start) + comp_more,
+                progression,
+            },
+        );
+        let poc = prop_oneof![4 => ordered, 1 => loose];
         (
             (0u32..20, 0u32..20, 1u32..24, 1u32..24),
             proptest::collection::vec(comp, 1..4),
             1u16..4,
             progression(),
-            proptest::collection::vec(poc, 0..4),
+            proptest::collection::vec(poc, 0..5),
         )
             .prop_map(|((x0, y0, w, h), comps, layers, order, pocs)| Geometry {
                 rect: Rect {
@@ -1523,15 +1541,43 @@ mod tests {
             }
         }
 
-        /// The walk gives the packets in the order B.12's loops do, also
-        /// where it stops at packets it gives back and is begun again.
-        #[test]
-        fn the_walk_keeps_the_order_b12_writes(
+    }
+
+    /// The walk gives the packets in the order B.12's loops do, also where
+    /// it stops at packets it gives back and is begun again. Of the cases
+    /// with POC volumes, two in three at the least give packets, and one in
+    /// five gives them from two volumes or more, the later taking only what
+    /// the earlier left.
+    #[test]
+    fn the_walk_keeps_the_order_b12_writes() {
+        // Cases with POC volumes, those whose walk gives a packet, and those
+        // two of whose volumes each give one.
+        let (with_pocs, giving, from_several) = (Cell::new(0u32), Cell::new(0u32), Cell::new(0u32));
+        proptest!(ProptestConfig::with_cases(512), |(
             g in geometry(),
             stops in proptest::collection::btree_set(0usize..60, 0..4),
-        ) {
+        )| {
             let mut want = Vec::new();
             literal(&g, &mut tile_of(&g), |p| want.push(p));
+            if !g.pocs.is_empty() {
+                // The packets the first k volumes give, for each k.
+                let given = |k: usize| {
+                    let first = Geometry {
+                        pocs: g.pocs[..k].to_vec(),
+                        ..g.clone()
+                    };
+                    let mut n = 0;
+                    if k > 0 {
+                        literal(&first, &mut tile_of(&first), |_| n += 1);
+                    }
+                    n
+                };
+                let counts: Vec<usize> = (0..=g.pocs.len()).map(given).collect();
+                let volumes = counts.windows(2).filter(|w| w[1] > w[0]).count();
+                with_pocs.set(with_pocs.get() + 1);
+                giving.set(giving.get() + u32::from(!want.is_empty()));
+                from_several.set(from_several.get() + u32::from(volumes >= 2));
+            }
             let mut t = tile_of(&g);
             let mut walk = Walk::default();
             let mut got = Vec::new();
@@ -1553,6 +1599,12 @@ mod tests {
                 stops.remove(0);
             }
             prop_assert_eq!(got, want);
-        }
+        });
+        let (pocs, walked, several) = (with_pocs.get(), giving.get(), from_several.get());
+        assert!(
+            walked * 3 >= pocs * 2 && several * 5 >= pocs,
+            "of {pocs} cases with POC volumes, {walked} give packets and {several} \
+             give them from two volumes or more"
+        );
     }
 }
