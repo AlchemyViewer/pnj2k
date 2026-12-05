@@ -4,7 +4,7 @@ use std::io::Cursor;
 
 use png::{BitDepth, ColorType, Transformations};
 
-use crate::raster::{Input, InputSamples, Raster, Samples, room_for};
+use crate::raster::{Input, InputSamples, MAX_SIDE, Raster, Samples, room_for};
 
 /// The eight bytes every PNG file starts with.
 const SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
@@ -28,9 +28,6 @@ fn expanded_limit(len: usize) -> usize {
     len.saturating_mul(MAX_EXPANSION)
         .saturating_add(FREE_EXPANSION)
 }
-
-/// The widest and tallest image the encoder takes.
-const MAX_SIDE: u32 = 1 << 15;
 
 /// Whether `data` starts like a PNG file.
 pub(crate) fn is_png(data: &[u8]) -> bool {
@@ -158,7 +155,9 @@ pub(crate) fn decode(data: &[u8]) -> Result<Input, String> {
     let mut reader = reader(data)?;
     let info = reader.info();
     if info.width > MAX_SIDE || info.height > MAX_SIDE {
-        return Err("an image wider or taller than 32,768, which the encoder refuses".to_owned());
+        return Err(format!(
+            "an image wider or taller than {MAX_SIDE}, which the encoder refuses"
+        ));
     }
     // The scanlines as the file holds them, a filter byte and packed
     // samples each, which deflate expands its data to.

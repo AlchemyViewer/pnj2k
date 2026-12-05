@@ -19,11 +19,8 @@ use crate::failure::{Failure, not_an_input, print, read_file, warn, write_file};
 use crate::info::count;
 use crate::layers::layer_ends;
 use crate::pgx::{self, Pgx};
-use crate::raster::{self, Input, InputSamples};
+use crate::raster::{self, Input, InputSamples, MAX_SIDE};
 use crate::scan::BLOCK_STYLES;
-
-/// The most samples per side the encoder takes.
-const MAX_SIDE: u32 = 32768;
 
 /// Arguments of `pnj2k encode`.
 #[derive(clap::Args)]
@@ -1103,6 +1100,22 @@ mod tests {
         for bad in ["0", "65", "inf", "NaN"] {
             parse_alpha_weight(bad).unwrap_err();
         }
+    }
+
+    /// The tool's bound on a side, which the library does not export, is
+    /// the library's: an image `MAX_SIDE` samples across encodes, and one
+    /// a sample wider is refused as a request.
+    #[test]
+    fn the_side_bound_is_the_encoders() {
+        let row = vec![128u8; MAX_SIDE as usize + 1];
+        let across =
+            |width: u32| ImageRef::new(&row[..width as usize], width, 1, width as usize, 1);
+        let mut encoder = Encoder::new(EncodeParams::new());
+        encoder.encode(&across(MAX_SIDE)).unwrap();
+        assert!(matches!(
+            encoder.encode(&across(MAX_SIDE + 1)),
+            Err(pnj2k::Error::InvalidRequest(_))
+        ));
     }
 
     #[test]

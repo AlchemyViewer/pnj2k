@@ -38,6 +38,11 @@ impl Raster<'_> {
     }
 }
 
+/// The most samples per side the encoder takes from an interleaved image,
+/// as the library bounds it: the tool refuses a larger PNG before
+/// inflating it, and a larger size to resize to.
+pub(crate) const MAX_SIDE: u32 = 1 << 15;
+
 /// An image read for encoding: samples interleaved, row after row with no
 /// padding.
 #[derive(Debug)]

@@ -1982,5 +1982,5 @@ fn encode_reads_one_bit_pngs_and_refuses_sides_past_the_encoders() {
     one_bit(&big, 40_000);
     let out = pnj2k(["encode", path_str(&big), "-o", path_str(&j2c)]);
     assert_exit(&out, 1);
-    assert!(stderr(&out).contains("32,768"), "{}", stderr(&out));
+    assert!(stderr(&out).contains("32768"), "{}", stderr(&out));
 }
