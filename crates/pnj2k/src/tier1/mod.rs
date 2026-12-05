@@ -445,6 +445,9 @@ pub(crate) struct Decoder {
     fast_used: bool,
     /// The bit-planes of the last block below those it decoded.
     dropped: u32,
+    /// The passes of the last block that a wrong segmentation symbol ended
+    /// its decode after, where one did ([`Faults::segmentation`]).
+    segmented: u32,
     /// The machine's best instruction set level, which the specialised
     /// decoder's passes run at or below ([`passes_level`]).
     level: fearless_simd::Level,
@@ -545,6 +548,7 @@ impl Decoder {
             fast: fast::Fast::default(),
             fast_used: false,
             dropped: 0,
+            segmented: 0,
             level,
         }
     }
@@ -595,6 +599,14 @@ impl Decoder {
     /// are held that many bits smaller than they are.
     pub(crate) fn dropped_planes(&self) -> u32 {
         self.dropped
+    }
+
+    /// The passes the last block was decoded to, where a wrong segmentation
+    /// symbol ended its decode ([`Faults::segmentation`]): those up to the
+    /// cleanup pass the symbol follows. A transcode, which codes a damaged
+    /// block's coefficients again, ends the block there.
+    pub(crate) fn segmented_passes(&self) -> u32 {
+        self.segmented
     }
 
     /// Cuts each background coefficient of the last block, decoded under a
@@ -813,6 +825,7 @@ impl Decoder {
                             let symbol = (0..4).fold(0, |v, _| v << 1 | mq.decode(u));
                             if symbol != 0xA {
                                 faults.segmentation = true;
+                                self.segmented = k + 1;
                                 break 'segments;
                             }
                         }

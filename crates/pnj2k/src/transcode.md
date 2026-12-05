@@ -59,12 +59,15 @@ lenient mode is refused what a lenient decode works around, but for what
 the output mends so that it conforms and decodes to the same samples:
 what a lenient decode does not look for, as codeword segments that end
 otherwise than the predictable termination their style declares, is
-written again conforming, and a colour transform that a decode skips, as
-one named for a single component, is written as none. A colour transform
-of components of other bit depths, which a lenient decode applies all the
-same, is refused in either mode, and so is a code-block that gives a
-coefficient of the background bits past Mb under a region-of-interest
-shift, which a decode cuts and the block coded again would carry.
+written again conforming; a colour transform that a decode skips, as one
+named for a single component, is written as none; and a damaged
+code-block is coded again from what a lenient decode recovers of it, its
+background bits past Mb under a region-of-interest shift cut as the
+decode cuts them. A colour transform of components of other bit depths,
+which a lenient decode applies all the same and no other marker segment
+says, is carried into the output, which a strict decode then refuses.
+The [`TranscodeReport`] says what a lenient decode of the input warns of,
+and what the transcode repaired or carried.
 
 A JP2 file gives a JPH file (T.814 Annex D): its codestream transcoded,
 in a file of the JPH brand whose header box says what the input's does,

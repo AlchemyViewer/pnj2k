@@ -202,6 +202,17 @@ impl Repairs {
     /// output keeps: a lenient decode of the output applies it as one of
     /// the input does, and a strict decode refuses it.
     pub const COLOUR_TRANSFORM_DEPTH: Self = Self(1 << 5);
+    /// Code-blocks coded again from what a lenient decode recovers of
+    /// them, conforming: of data that holds a marker
+    /// ([`Warning::MarkerInCodeBlock`]) or a raw segment that ends with
+    /// 0xFF ([`Warning::BadTermination`]), as the decode reads them; of more
+    /// passes than their bit-planes allow ([`Warning::TooManyPasses`]), or a
+    /// wrong segmentation symbol ([`Warning::BadSegmentationSymbol`]), ended
+    /// where the decode ends them, and a block of no bit-plane left out;
+    /// and of background coefficients with bits from 2^Mb under a
+    /// region-of-interest shift ([`Warning::BackgroundPastMb`]), those bits
+    /// cut, as the decode cuts them (T.800 H.1).
+    pub const CODE_BLOCKS: Self = Self(1 << 3);
 
     /// What is carried rather than repaired.
     const CARRIED: u32 = Self::COLOUR_TRANSFORM_DEPTH.0;
@@ -331,6 +342,13 @@ fn mended(w: &Warning, truncated: bool) -> bool {
         Warning::LengthPastEnd { .. } => truncated,
         _ => false,
     }
+}
+
+/// Whether a lenient transcode takes a tile whose packets a lenient read
+/// warns of `w`: a code-block given more passes than its bit-planes allow,
+/// which the block's transcode ends where a decode ends it.
+fn read_through(w: &Warning) -> bool {
+    matches!(w, Warning::TooManyPasses { .. })
 }
 
 /// Why a codestream with an RGN marker segment of SPrgn past T.814 A.5's 37
@@ -481,12 +499,25 @@ impl Transcoder {
     ///   the reference grid or in their wavelets, which T.800 G.2 and G.3 do
     ///   not allow. The output's COD names none: the main header's, where
     ///   every tile that takes it skips it, and a tile's own.
+    /// - Damaged code-blocks, which are coded again from what a lenient
+    ///   decode recovers of them ([`Repairs::CODE_BLOCKS`]): data that
+    ///   holds a marker or a raw segment that ends with 0xFF, read as the
+    ///   decode reads it; more passes than a block's bit-planes allow, or a
+    ///   wrong segmentation symbol, the block ended where the decode ends
+    ///   it, and a block of no bit-plane left out; and background
+    ///   coefficients with bits from 2^Mb under a region-of-interest shift
+    ///   past Mb, those bits cut as the decode cuts them (T.800 H.1).
     ///
     /// A colour transform of three components of other bit depths, which G.2
     /// and G.3 do not allow either and a lenient decode applies all the same
-    /// ([`Warning::ColourTransformDepth`]), is refused in either mode: an
-    /// output that names it keeps the flaw, and one that names none decodes
-    /// otherwise.
+    /// ([`Warning::ColourTransformDepth`]), has no repair that keeps the
+    /// samples: a lenient transcode carries it, the output's COD naming it
+    /// as the input's does ([`Repairs::COLOUR_TRANSFORM_DEPTH`]), so that a
+    /// lenient decode of the output applies it as one of the input does, and
+    /// a strict decode refuses it. A strict transcode refuses it.
+    ///
+    /// The [`TranscodeReport`] gives what a lenient decode of the input
+    /// warns of and what the transcode repaired or carried.
     ///
     /// A JP2 file, or a prefix of one, gives a JPH file (T.814 Annex D):
     /// its codestream transcoded, after the boxes the JP2 file writer
@@ -517,15 +548,11 @@ impl Transcoder {
     /// - [`Error::Strict`], with the warning a decode gives, for anything a
     ///   decode in the codestream's mode would fail at, or work around and
     ///   the transcode does not mend (above): a transcode copies only what
-    ///   it can read whole. Among it, in a lenient transcode, a code-block
-    ///   that gives a coefficient of the background bits from 2^Mb under a
-    ///   region-of-interest shift past Mb ([`Warning::BackgroundPastMb`]),
-    ///   which a decode cuts (T.800 H.1) and the block coded again would
-    ///   carry; a colour transform of components of other bit depths
-    ///   ([`Warning::ColourTransformDepth`], above); and one in the main
-    ///   header that some tiles apply and others skip: no one COD says
-    ///   both, and the transcoder adds no COD to a tile-part header, which
-    ///   T.814 8.8 does not let a transcoding introduce.
+    ///   it can read whole. Among it, in a lenient transcode, a colour
+    ///   transform in the main header that some tiles apply and others
+    ///   skip: no one COD says both, and the transcoder adds no COD to a
+    ///   tile-part header, which T.814 8.8 does not let a transcoding
+    ///   introduce.
     /// - [`Error::InvalidRequest`] for a prefix that holds no layer whole,
     ///   and on an executor that does not run every job it is given.
     /// - [`Error::InvalidParameter`] for a magnitude bound outside 8 to 74,
@@ -716,8 +743,11 @@ impl Transcoder {
             let colour = colour_transform(&cs.siz, p, t);
             match &colour {
                 Some(w) if mode == Mode::Strict => return Err(Error::Strict(w.clone())),
-                Some(w @ Warning::ColourTransformDepth { .. }) => {
-                    return Err(Error::Strict(w.clone()));
+                // Carried: the output keeps the COD that names it, of which a
+                // lenient decode applies it as one of the input does.
+                Some(Warning::ColourTransformDepth { .. }) => {
+                    repairs |= Repairs::COLOUR_TRANSFORM_DEPTH;
+                    main_applied |= !own;
                 }
                 Some(Warning::ColourTransformSkipped { .. }) if own => {
                     for &i in &self.at {
@@ -729,7 +759,7 @@ impl Transcoder {
                 }
                 _ => main_applied |= p.mct && !own,
             }
-            if colour.is_some() {
+            if matches!(colour, Some(Warning::ColourTransformSkipped { .. })) {
                 repairs |= Repairs::COLOUR_TRANSFORM;
             }
             // A decode warns of a colour transform of fewer than three
@@ -785,8 +815,14 @@ impl Transcoder {
             );
             self.record = self.t2.record.take().unwrap_or_default();
             read?;
-            if let Some(w) = w.since(before).first() {
+            let read = w.since(before);
+            if let Some(w) = read.iter().find(|w| !read_through(w)) {
                 return Err(Error::Strict(w.clone()));
+            }
+            // The passes a read keeps of a block given too many are those a
+            // decode decodes, which the block's transcode ends at.
+            if !read.is_empty() {
+                repairs |= Repairs::CODE_BLOCKS;
             }
             if let Some(w) = colour_after {
                 warned.push(w)?;
@@ -840,8 +876,23 @@ impl Transcoder {
                 limit,
                 ht_bytes: AtomicU64::new(0),
             };
+            let faulty = tally.faulty;
             self.crew
                 .run(&sweep, &mut self.outs, &mut tally, executor, limit)?;
+            // What a lenient decode warns of the tile's code-blocks, each kind
+            // the first time a block has it, the blocks in the tile's order:
+            // looked for only where a block was damaged.
+            if tally.faulty > faulty {
+                for (_, _, bi) in sweep.places(0, sweep.blocks) {
+                    let faults = self.outs[bi].faults;
+                    if faults != 0 {
+                        repairs |= Repairs::CODE_BLOCKS;
+                        for w in block::warnings(faults, t) {
+                            warned.push(w)?;
+                        }
+                    }
+                }
+            }
             let ht_bytes = sweep.ht_bytes.into_inner();
 
             // The tile's packets, into the tile-parts that held them; their

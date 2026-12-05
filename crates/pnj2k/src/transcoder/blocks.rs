@@ -96,6 +96,9 @@ pub(super) struct Tally {
     pub(super) code_blocks_dropping: u64,
     pub(super) extra_ht_sets: u64,
     pub(super) code_blocks_inexact: u64,
+    /// The code-blocks a lenient transcode found damaged and coded again
+    /// ([`Out::faults`]).
+    pub(super) faulty: u64,
     /// Whether any block takes two HT sets.
     pub(super) multi: bool,
     /// The widest cleanup pass of each kind of subband, by bit-planes
@@ -135,6 +138,7 @@ impl Tally {
         self.code_blocks_dropping += other.code_blocks_dropping;
         self.extra_ht_sets += other.extra_ht_sets;
         self.code_blocks_inexact += other.code_blocks_inexact;
+        self.faulty += other.faulty;
         self.multi |= other.multi;
         for &(planes, bits, reversible, level) in &other.widest {
             self.widen(planes, bits, reversible, level);
@@ -148,6 +152,7 @@ impl Tally {
         self.code_blocks_dropping = 0;
         self.extra_ht_sets = 0;
         self.code_blocks_inexact = 0;
+        self.faulty = 0;
         self.multi = false;
         self.widest.clear();
     }
@@ -427,7 +432,11 @@ impl Sweep<'_> {
 
     /// Each of the sweep's places from `from` to `to`, with its lane and
     /// its block's index in the tile.
-    fn places(&self, from: usize, to: usize) -> impl Iterator<Item = (usize, &Lane, usize)> {
+    pub(super) fn places(
+        &self,
+        from: usize,
+        to: usize,
+    ) -> impl Iterator<Item = (usize, &Lane, usize)> {
         let mut l = self
             .lanes
             .partition_point(|lane| lane.first <= from)
@@ -472,8 +481,18 @@ impl Sweep<'_> {
         }
         let band = &lane.band;
         let planes = band.mb + i32::from(lane.roi_shift) - i32::from(cb.zero_planes);
+        // Zero bit-planes that reach Mb and the shift leave the block none,
+        // and its passes too many (T.800 B.10.5), of which a lenient decode
+        // decodes none: the block is left out, as zeros.
         let Ok(planes @ 1..) = u32::try_from(planes) else {
-            return Err(Error::Strict(Warning::TooManyPasses { tile: self.t }));
+            if self.strict {
+                return Err(Error::Strict(Warning::TooManyPasses { tile: self.t }));
+            }
+            w.tally.faulty += 1;
+            return Ok(Some(Out {
+                faults: block::TOO_MANY_PASSES,
+                ..Out::empty()
+            }));
         };
         let blk = BlockIn {
             width: cb.rect.width(),
@@ -506,6 +525,7 @@ impl Sweep<'_> {
             &mut w.lists,
         )?;
         w.tally.add(&stats, lane.reversible, lane.level);
+        w.tally.faulty += u64::from(o.faults != 0);
         Ok(Some(o))
     }
 }

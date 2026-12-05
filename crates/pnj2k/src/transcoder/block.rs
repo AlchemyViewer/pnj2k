@@ -86,6 +86,9 @@ pub(super) struct Out {
     /// While its packets are written: its next contribution and its Lblock.
     pub(super) next: u32,
     pub(super) lblock: u32,
+    /// What a lenient transcode found wrong in its decode and coded it again
+    /// past: a set of the fault bits ([`MARKER`] and the rest).
+    pub(super) faults: u8,
 }
 
 impl Out {
@@ -237,6 +240,49 @@ struct SetBytes {
     magref: (u32, u32),
 }
 
+/// A code-block's data held a marker ([`Warning::MarkerInCodeBlock`]):
+/// its passes were decoded from the 0xFF bytes a decoder supplies past it.
+pub(super) const MARKER: u8 = 1;
+/// Its headers gave it more passes than its bit-planes allow
+/// ([`Warning::TooManyPasses`]): those past the last are not decoded, or
+/// none where it has no bit-plane.
+pub(super) const TOO_MANY_PASSES: u8 = 1 << 1;
+/// A wrong segmentation symbol ended its decode
+/// ([`Warning::BadSegmentationSymbol`]).
+pub(super) const SEGMENTATION: u8 = 1 << 2;
+/// A raw segment ended with 0xFF ([`Warning::BadTermination`]), decoded as
+/// without it.
+pub(super) const TERMINATION: u8 = 1 << 3;
+/// A background coefficient had bits from 2^Mb under a region-of-interest
+/// shift past Mb ([`Warning::BackgroundPastMb`]), which were cut.
+pub(super) const BACKGROUND: u8 = 1 << 4;
+
+/// The fault bits of what a decode of a Part 1 code-block found, as
+/// [`fault`] orders them.
+fn fault_bits(faults: Faults) -> u8 {
+    let bit = |b: bool, bit: u8| if b { bit } else { 0 };
+    bit(faults.marker, MARKER)
+        | bit(faults.too_many_passes, TOO_MANY_PASSES)
+        | bit(faults.segmentation, SEGMENTATION)
+        | bit(faults.termination, TERMINATION)
+        | bit(faults.background, BACKGROUND)
+}
+
+/// The warnings of a block's fault bits `faults`, in tile `tile`, in the
+/// order a decode gives them for one code-block.
+pub(super) fn warnings(faults: u8, tile: u32) -> impl Iterator<Item = Warning> {
+    [
+        (MARKER, Warning::MarkerInCodeBlock { tile }),
+        (TOO_MANY_PASSES, Warning::TooManyPasses { tile }),
+        (SEGMENTATION, Warning::BadSegmentationSymbol { tile }),
+        (TERMINATION, Warning::BadTermination { tile }),
+        (BACKGROUND, Warning::BackgroundPastMb { tile }),
+    ]
+    .into_iter()
+    .filter(move |(bit, _)| faults & bit != 0)
+    .map(|(_, w)| w)
+}
+
 fn fault(faults: Faults, tile: u32) -> Option<Warning> {
     if faults.marker {
         Some(Warning::MarkerInCodeBlock { tile })
@@ -274,16 +320,36 @@ pub(super) fn transcode(
     s: &mut Scratch,
     coded: &mut Lists,
 ) -> Result<(Out, Stats), Error> {
-    let total = s.passes.last().copied().unwrap_or(0);
+    let mut total = s.passes.last().copied().unwrap_or(0);
     if total == 0 {
         return Ok((Out::empty(), Stats::default()));
     }
     let mut stats = Stats::default();
-    if total > 3 * blk.planes - 2 {
-        return Err(Error::Strict(Warning::TooManyPasses { tile: blk.tile }));
+    // A lenient transcode codes a damaged block again from what a lenient
+    // decode recovers of it, which is what that decode gives: passes past
+    // those its bit-planes allow are not decoded, and those after a wrong
+    // segmentation symbol neither, so that the block ends before them.
+    let max = 3 * blk.planes - 2;
+    let mut faults = 0;
+    if total > max {
+        if blk.strict {
+            return Err(Error::Strict(Warning::TooManyPasses { tile: blk.tile }));
+        }
+        faults |= TOO_MANY_PASSES;
+        total = end_at(&mut s.passes, max);
     }
     let all = s.contributions.len();
-    decode(blk, data, t1, s, all, true)?;
+    faults |= decode(blk, data, t1, s, all, true)?;
+    if faults & SEGMENTATION != 0 {
+        total = end_at(&mut s.passes, t1.segmented_passes());
+    }
+    let empty = Out {
+        faults,
+        ..Out::empty()
+    };
+    if total == 0 {
+        return Ok((empty, stats));
+    }
 
     // The passes kept: as few dropped as the bound takes. A cleanup pass
     // at set k lies zero_planes + k + 1 bit-planes below Mb.
@@ -299,7 +365,7 @@ pub(super) fn transcode(
         }
     }
     if keep == 0 {
-        return Ok((Out::empty(), stats));
+        return Ok((empty, stats));
     }
     let last_set = (keep - 1) / 3;
     stats.cleanup_planes = blk.zero_planes + last_set + 1;
@@ -511,9 +577,19 @@ pub(super) fn transcode(
             contribs: contribs_start..coded.contribs.len() as u32,
             next: contribs_start,
             lblock: 3,
+            faults,
         },
         stats,
     ))
+}
+
+/// Ends a block whose Part 1 passes after each output layer `passes`
+/// holds after its first `most`: the passes it then has.
+fn end_at(passes: &mut [u32], most: u32) -> u32 {
+    for n in passes.iter_mut() {
+        *n = (*n).min(most);
+    }
+    passes.last().copied().unwrap_or(0)
 }
 
 /// The block's contributions that a decode of its layers up to `l` reads,
@@ -543,8 +619,9 @@ fn cut(contributions: &[Contribution], l: usize) -> usize {
 /// coefficient's magnitude bits, as far as they were decoded, in the HT
 /// coder's input: the decoder holds a magnitude doubled with the half bit of
 /// its last plane decoded set, which `m & (m - 1)` clears, and the sign goes
-/// in the top bit. Faults are refused where `check` says, and otherwise
-/// decoded through as a lenient decode does.
+/// in the top bit. Every fault is decoded through as a lenient decode does;
+/// those of the decode that `check` says are refused in a strict transcode,
+/// and given as fault bits ([`MARKER`] and the rest) in a lenient one.
 ///
 /// A strict transcode holds the decode that `check` says, of every
 /// contribution, to what a strict decode does: a block under predictable
@@ -553,11 +630,13 @@ fn cut(contributions: &[Contribution], l: usize) -> usize {
 /// its contributions to bytes that do not end with 0xFF (B.10.7), as the
 /// decoder's pipeline looks.
 ///
-/// Under a region-of-interest shift past Mb, the decode that `check` says
-/// is held, in either mode, to background coefficients without bits from
-/// 2^Mb ([`tier1::Decoder::keep_background`]), which T.800 H.1 discards and
-/// a decode cuts and warns of ([`Warning::BackgroundPastMb`]): coded again
-/// as they are, an HT block would carry them into the output.
+/// Under a region-of-interest shift past Mb, every decode cuts a background
+/// coefficient's bits from 2^Mb ([`tier1::Decoder::keep_background`]), which
+/// T.800 H.1 discards, as a decode of the input does and warns of
+/// ([`Warning::BackgroundPastMb`]): coded again as they were, an HT block
+/// would carry them into the output, and coded cut, it gives H.1's
+/// coefficients and conforms. A strict transcode refuses a block that has
+/// such bits, as a strict decode does.
 fn decode(
     blk: &BlockIn,
     data: &[u8],
@@ -565,7 +644,7 @@ fn decode(
     s: &mut Scratch,
     upto: usize,
     check: bool,
-) -> Result<(), Error> {
+) -> Result<u8, Error> {
     let (w, h) = (blk.width as usize, blk.height as usize);
     let contributions = &s.contributions[..upto];
     let strict = check && blk.strict;
@@ -599,12 +678,13 @@ fn decode(
     // A shift that passes Mb leaves a background coefficient room for bits
     // from 2^Mb. Without one, the compare, once a block, is all it costs.
     let mb = i64::from(tb.top) - i64::from(blk.roi_shift);
-    if check && i64::from(blk.roi_shift) > mb {
+    if i64::from(blk.roi_shift) > mb {
         faults.background = t1.keep_background(blk.roi_shift, mb.max(0) as u32);
     }
-    if let Some(w) = fault(faults, blk.tile).filter(|_| check) {
+    if strict && let Some(w) = fault(faults, blk.tile) {
         return Err(Error::Strict(w));
     }
+    let found = if check { fault_bits(faults) } else { 0 };
     if t1.dropped_planes() > 0 {
         return Err(Error::Unsupported(
             "a code-block of more bit-planes than the decoder holds",
@@ -637,7 +717,7 @@ fn decode(
             }
         }
     }
-    Ok(())
+    Ok(found)
 }
 
 /// Codes HT set `k` of the block onto `arena`, with its refinement passes

@@ -3,12 +3,15 @@
 //! does at every resolution and every layer it keeps, conforming where
 //! nothing is carried.
 
-use super::tests::{FORMS, encode, main_mct, on_every, put_together, take_apart};
+use super::tests::{
+    Apart, FORMS, OneBlock, encode, in_layers, main_mct, marker_of, on_every, one_block,
+    put_together, region_over_a_flat_background, take_apart, texture, tile_cod, transcode,
+};
 use super::{Layers, Repairs, TranscodeParams, TranscodeReport, Transcoder};
 use crate::decode::Samples;
-use crate::encode::Layer;
+use crate::encode::{BlockStyle, ComponentRef, Components, Layer, Tiles};
 use crate::executor::ScopedThreads;
-use crate::{Codestream, DecodeRequest, Decoder, EncodeParams, Mode, Warning};
+use crate::{Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, Error, Mode, Warning};
 
 /// Each component's samples, unrounded, of a decode of `data` parsed in
 /// `mode` at `reduce` levels discarded and `layers` layers, and what the
@@ -159,4 +162,337 @@ fn a_transcode_reports_what_a_lenient_decode_warns_of() {
         Repairs::COLOUR_TRANSFORM,
     );
     assert_eq!(warned, [Warning::ColourTransformSkipped { tile: 0 }]);
+}
+
+/// The refusal a strict decode and a strict transcode, in every form,
+/// alone and on threads, give `data`: each the same, which is given.
+fn strict_refusal(data: &[u8], what: &str) -> Error {
+    let cs = Codestream::parse(data, Mode::Strict).unwrap();
+    let refused = Decoder::new()
+        .decode_planes(&cs, data, &DecodeRequest::new())
+        .err()
+        .unwrap_or_else(|| panic!("{what}: a strict decode succeeds"));
+    let threads = ScopedThreads::new(3);
+    for form in FORMS {
+        let mut transcoder = Transcoder::new(TranscodeParams::new().layers(form));
+        let alone = transcoder.transcode(&cs, data).err();
+        assert_eq!(alone.as_ref(), Some(&refused), "{what}, {form:?}");
+        let spread = transcoder.on(&threads).transcode(&cs, data).err();
+        assert_eq!(spread.as_ref(), Some(&refused), "{what}, {form:?}, threads");
+    }
+    refused
+}
+
+/// One code-block of 32 by 32 samples, coded losslessly with no
+/// decomposition level in `style`: its codestream taken apart, and the
+/// block.
+fn lone_block(style: BlockStyle, seed: u32) -> (Apart, OneBlock) {
+    let a = lone(style, seed);
+    let blk = one_block(&a);
+    (a, blk)
+}
+
+/// A codestream of one code-block of 32 by 32 samples, coded losslessly
+/// with no decomposition level in `style`, taken apart.
+fn lone(style: BlockStyle, seed: u32) -> Apart {
+    let params = EncodeParams::builder()
+        .reversible(true)
+        .levels(0)
+        .code_blocks(32, 32)
+        .block_style(style)
+        .build()
+        .unwrap();
+    take_apart(&encode(params, 32, 32, 1, seed))
+}
+
+/// `blk`'s passes and its codeword `codeword` in three layers of a third of
+/// each.
+fn thirds(a: &Apart, blk: &OneBlock, codeword: &[u8]) -> Vec<u8> {
+    let (p, n) = (blk.passes, codeword.len());
+    let (p0, p1) = (p / 3, 2 * p / 3);
+    let (l0, l1) = (n / 3, 2 * n / 3);
+    let layers = [
+        (p0, &codeword[..l0]),
+        (p1 - p0, &codeword[l0..l1]),
+        (p - p1, &codeword[l1..]),
+    ];
+    in_layers(a, blk, &layers)
+}
+
+/// A code-block whose data holds a marker, which ends Part 1's data there
+/// (its passes decoded from the 0xFF a decoder supplies past it), in the
+/// first of three layers and in the last: a lenient transcode codes it
+/// again from what a lenient decode makes of it, to a conforming block
+/// that decodes, at every layer, as the input's does. A strict decode and
+/// transcode refuse it.
+#[test]
+fn a_code_block_whose_data_holds_a_marker_is_coded_again() {
+    let (a, blk) = lone_block(BlockStyle::NONE, 7);
+    let n = blk.codeword.len();
+    for at in [n / 6, n - n / 6] {
+        let mut codeword = blk.codeword.clone();
+        codeword[at] = 0xFF;
+        codeword[at + 1] = 0xA0;
+        let data = thirds(&a, &blk, &codeword);
+        let what = format!("a marker at {at} of {n}");
+        let warning = Warning::MarkerInCodeBlock { tile: 0 };
+        assert_eq!(strict_refusal(&data, &what), Error::Strict(warning.clone()));
+        let warned = assert_repaired(&data, &what, Repairs::CODE_BLOCKS);
+        assert_eq!(warned, [warning], "{what}");
+    }
+}
+
+/// A code-block whose headers give it more passes than its bit-planes
+/// allow: four past its last in its last layer, of which a decode decodes
+/// none, and passes where its zero bit-planes leave it no bit-plane at
+/// all, which a decode leaves as zeros. A lenient transcode ends the block
+/// where the decode does, or leaves it out.
+#[test]
+fn a_code_block_of_too_many_passes_ends_where_a_decode_ends_it() {
+    let (a, blk) = lone_block(BlockStyle::NONE, 8);
+    let warning = Warning::TooManyPasses { tile: 0 };
+    // Four passes more, and bytes for them.
+    let mut codeword = blk.codeword.clone();
+    codeword.extend_from_slice(&[0x55; 6]);
+    let n = codeword.len();
+    let layers = [
+        (blk.passes / 2, &codeword[..n / 2]),
+        (blk.passes - blk.passes / 2 + 4, &codeword[n / 2..]),
+    ];
+    let past = in_layers(&a, &blk, &layers);
+    // No bit-plane: zero bit-planes past the subband's Mb.
+    let none = OneBlock {
+        zero_planes: 40,
+        passes: blk.passes,
+        codeword: blk.codeword.clone(),
+    };
+    let none = thirds(&a, &none, &blk.codeword);
+    for (what, data) in [("past the last", past), ("no bit-plane", none)] {
+        assert_eq!(strict_refusal(&data, what), Error::Strict(warning.clone()));
+        let warned = assert_repaired(&data, what, Repairs::CODE_BLOCKS);
+        assert_eq!(warned, std::slice::from_ref(&warning), "{what}");
+    }
+}
+
+/// A code-block of segmentation symbols, one of which decodes wrong where
+/// a byte of its data is damaged: a decode ends the block's passes at the
+/// cleanup pass before the symbol, and a lenient transcode ends the block
+/// there too, at every layer.
+#[test]
+fn a_wrong_segmentation_symbol_ends_a_code_block_where_a_decode_ends_it() {
+    let (a, blk) = lone_block(BlockStyle::SEGMENTATION, 9);
+    let warning = Warning::BadSegmentationSymbol { tile: 0 };
+    let n = blk.codeword.len();
+    let mut found = 0;
+    for at in (n / 4..n - 2).step_by(5) {
+        let mut codeword = blk.codeword.clone();
+        codeword[at] ^= 0x5A;
+        if codeword.windows(2).any(|w| w[0] == 0xFF && w[1] > 0x8F) {
+            continue;
+        }
+        let data = thirds(&a, &blk, &codeword);
+        let (_, warned) = decode(&data, Mode::Lenient, 0, 3);
+        if warned != [warning.clone()] {
+            continue;
+        }
+        let what = format!("a byte damaged at {at} of {n}");
+        assert_eq!(strict_refusal(&data, &what), Error::Strict(warning.clone()));
+        assert_repaired(&data, &what, Repairs::CODE_BLOCKS);
+        found += 1;
+        if found == 3 {
+            break;
+        }
+    }
+    assert_eq!(found, 3, "damage that a segmentation symbol finds");
+}
+
+/// The codeword segments of the one code-block of a codestream of one
+/// layer coded with selective arithmetic coding bypass (T.800 Table D.9):
+/// the first ten passes, then each plane's significance and refinement
+/// passes raw and its cleanup pass, each with its bytes; and the block's
+/// zero bit-planes.
+fn bypass_segments(a: &Apart) -> (u32, Vec<(u32, Vec<u8>)>) {
+    let body = &a.parts[0].body;
+    let mut bits = Vec::new();
+    for (i, &b) in body.iter().enumerate() {
+        let n = if i > 0 && body[i - 1] == 0xFF { 7 } else { 8 };
+        bits.extend((0..n).rev().map(|k| (u32::from(b >> k & 1), i)));
+    }
+    let mut at = 0;
+    let mut read = |n: u32| {
+        let v = bits[at..at + n as usize]
+            .iter()
+            .fold(0, |v, &(b, _)| v << 1 | b);
+        at += n as usize;
+        v
+    };
+    assert_eq!(read(2), 0b11);
+    let mut zero_planes = 0;
+    while read(1) == 0 {
+        zero_planes += 1;
+    }
+    let passes = match read(1) {
+        0 => 1,
+        _ => match read(1) {
+            0 => 2,
+            _ => match read(2) {
+                3 => match read(5) {
+                    31 => 37 + read(7),
+                    v => 6 + v,
+                },
+                v => 3 + v,
+            },
+        },
+    };
+    let mut lblock = 3;
+    while read(1) == 1 {
+        lblock += 1;
+    }
+    let mut counts = vec![passes.min(10)];
+    let mut left = passes.saturating_sub(10);
+    let mut raw = true;
+    while left > 0 {
+        let n = left.min(if raw { 2 } else { 1 });
+        counts.push(n);
+        left -= n;
+        raw = !raw;
+    }
+    let lens: Vec<usize> = counts
+        .iter()
+        .map(|&n| read(lblock + n.ilog2()) as usize)
+        .collect();
+    let mut end = bits[at - 1].1 + 1;
+    if body[end - 1] == 0xFF {
+        end += 1;
+    }
+    let mut segments = Vec::new();
+    for (&n, &len) in counts.iter().zip(&lens) {
+        segments.push((n, body[end..end + len].to_vec()));
+        end += len;
+    }
+    assert_eq!(end, body.len(), "one packet");
+    (zero_planes, segments)
+}
+
+/// A raw segment of selective arithmetic coding bypass that ends with
+/// 0xFF, which T.800 D.6 forbids, decodes as without it, and a lenient
+/// decode warns of it: a lenient transcode codes the block again, to one
+/// that conforms. The block's codeword segments in a layer each.
+#[test]
+fn a_raw_segment_ending_with_ff_is_coded_again() {
+    let a = lone(BlockStyle::BYPASS, 10);
+    let (zero_planes, mut segments) = bypass_segments(&a);
+    assert!(segments.len() >= 3, "{} segments", segments.len());
+    segments[1].1.push(0xFF);
+    let passes = segments.iter().map(|s| s.0).sum();
+    let blk = OneBlock {
+        zero_planes,
+        passes,
+        codeword: Vec::new(),
+    };
+    let layers: Vec<(u32, &[u8])> = segments.iter().map(|(n, b)| (*n, b.as_slice())).collect();
+    let data = in_layers(&a, &blk, &layers);
+    let warning = Warning::BadTermination { tile: 0 };
+    let what = "a raw segment ending with 0xFF";
+    assert_eq!(strict_refusal(&data, what), Error::Strict(warning.clone()));
+    let warned = assert_repaired(&data, what, Repairs::CODE_BLOCKS);
+    assert_eq!(warned, [warning]);
+}
+
+/// Under a region-of-interest shift past Mb, which T.800 H.2.2 allows, a
+/// code-block's passes can give a coefficient of the background bits from
+/// 2^Mb, which no conforming encoder writes (E-2) and H.1 discards: a
+/// decode cuts them and warns. A lenient transcode cuts them too before it
+/// codes the block again, which gives H.1's coefficients and a conforming
+/// block; a strict one refuses the block, as a strict decode does. This is
+/// the reviewer's case: a background 5 above mid-grey, its RGN shift raised
+/// from 4 by Mb, so that every coefficient decodes 2^Mb times larger,
+/// reversibly and under the 9/7. The same image transcodes with no repair
+/// with its shift as written, raised to Mb, which leaves no room for such
+/// a bit, and raised past Mb by less than takes the background's three bits
+/// there.
+#[test]
+fn background_bits_past_mb_under_a_region_shift_are_cut() {
+    let warning = Warning::BackgroundPastMb { tile: 0 };
+    for reversible in [true, false] {
+        let (bytes, at, shift, mb) = region_over_a_flat_background(reversible);
+        // The background's coefficient, 5, has three bits.
+        assert!(shift > 3 && shift < mb, "Mb {mb}, shift {shift}");
+        for (raised, past) in [
+            (shift, false),
+            (mb, false),
+            (shift + mb - 3, false),
+            (shift + mb, true),
+        ] {
+            let what =
+                format!("reversible {reversible}, Mb {mb}, shift {shift} raised to {raised}");
+            let mut bytes = bytes.clone();
+            bytes[at] = raised;
+            if past {
+                let refused = strict_refusal(&bytes, &what);
+                assert_eq!(refused, Error::Strict(warning.clone()), "{what}");
+                let warned = assert_repaired(&bytes, &what, Repairs::CODE_BLOCKS);
+                assert_eq!(warned, std::slice::from_ref(&warning), "{what}");
+            } else {
+                assert_eq!(assert_repaired(&bytes, &what, Repairs::NONE), [], "{what}");
+            }
+        }
+    }
+}
+
+/// A colour transform of three components of other bit depths, which
+/// T.800 G.2 and G.3 do not allow and a lenient decode applies all the
+/// same, has no pixel-free repair: a lenient transcode carries it, the
+/// output's COD naming it as the input's does, so that a lenient decode of
+/// the output applies it and warns as one of the input does; a strict
+/// transcode refuses it, as a strict decode does. In the main header's COD
+/// over one tile, and in the second of two tiles' own COD.
+#[test]
+fn a_colour_transform_over_other_bit_depths_is_carried() {
+    let (w, h) = (32u32, 16u32);
+    let px = texture(w, h, 3, 4);
+    let plane = |c: usize| -> Vec<u8> { px.iter().skip(c).step_by(3).copied().collect() };
+    let deep = [
+        plane(0),
+        plane(1),
+        plane(2).iter().map(|v| v >> 2).collect(),
+    ];
+    let comps = [
+        ComponentRef::new(&*deep[0], w, h, w as usize),
+        ComponentRef::new(&*deep[1], w, h, w as usize),
+        ComponentRef::new(&*deep[2], w, h, w as usize).precision(6, false),
+    ];
+    let lossless = || EncodeParams::builder().reversible(true).levels(2);
+    let encode_depths = |params: EncodeParams| {
+        Encoder::new(params)
+            .encode_components(&Components::new(w, h, &comps))
+            .unwrap()
+    };
+    let mut one = take_apart(&encode_depths(lossless().build().unwrap()));
+    main_mct(&mut one, 1);
+    let tiled = lossless().tiles(Tiles::new(16, 16)).build().unwrap();
+    let mut second = take_apart(&encode_depths(tiled));
+    main_mct(&mut second, 0);
+    let cod = tile_cod(&second, 1);
+    second.parts[1].header.insert(0, cod);
+    let mct = |segs: &[Vec<u8>]| segs.iter().find(|s| marker_of(s) == 0xFF52).map(|s| s[8]);
+    for (what, a, tile) in [("the main header's", &one, 0), ("a tile's own", &second, 1)] {
+        let bytes = put_together(a);
+        let warning = Warning::ColourTransformDepth { tile };
+        assert_eq!(strict_refusal(&bytes, what), Error::Strict(warning.clone()));
+        let warned = assert_repaired(&bytes, what, Repairs::COLOUR_TRANSFORM_DEPTH);
+        assert_eq!(warned, [warning], "{what}");
+        for form in FORMS {
+            let (ht, report) = transcode(&bytes, TranscodeParams::new().layers(form)).unwrap();
+            assert!(report.repairs.carried(), "{what}, {form:?}");
+            let out = take_apart(&ht);
+            let tiles: Vec<Option<u8>> = out.parts.iter().map(|p| mct(&p.header)).collect();
+            let want = if tile == 0 {
+                (Some(1), vec![None])
+            } else {
+                (Some(0), vec![None, Some(1)])
+            };
+            assert_eq!((mct(&out.main), tiles), want, "{what}, {form:?}");
+        }
+    }
 }
