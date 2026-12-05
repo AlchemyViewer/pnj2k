@@ -176,6 +176,9 @@ proptest! {
     /// Any valid combination of parameters encodes, its packets sized
     /// again only where they could have changed, to what it encodes to
     /// with every packet sized every time, or fails with the same error.
+    /// A case that fails is compared, then put aside and another drawn, so
+    /// that every case counted encodes: an error compared with itself
+    /// shows nothing of the sizing.
     #[test]
     fn any_parameters_size_as_every_packet_sized(c in encode_cases::case()) {
         let encode = |uncached: bool| {
@@ -187,5 +190,6 @@ proptest! {
         let (every, cached) = (encode(true), encode(false));
         prop_assert!(every.0 == cached.0, "{:?}", cached.0.map(|b| b.len()));
         prop_assert_eq!(every.1, cached.1);
+        prop_assume!(every.0.is_ok(), "fails with every packet sized");
     }
 }

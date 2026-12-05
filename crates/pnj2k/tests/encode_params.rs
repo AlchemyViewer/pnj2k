@@ -49,6 +49,58 @@ fn decode_everywhere(bytes: &[u8], layers: u16) -> Result<Vec<Vec<i64>>, TestCas
         .collect())
 }
 
+/// Most cases drawn are ones the encoder takes, of planar images as well
+/// as interleaved: a planar image is the only one with offsets,
+/// subsampling, signed samples and precisions other than 8, and the
+/// property tests put a refused case aside, so a strategy that has most
+/// planar images refused leaves those untested while every test passes.
+/// So it was while every planar image declared Profile 0 or 1. Of a fixed
+/// draw of cases, each kind of image must mostly encode, narrow planar
+/// images and planar images of several tiles among them.
+#[test]
+fn the_cases_drawn_mostly_encode() {
+    use encode_cases::Input;
+    use proptest::strategy::ValueTree;
+    use proptest::test_runner::TestRunner;
+    let mut runner = TestRunner::deterministic();
+    let strategy = case();
+    // Drawn and encoded, of interleaved and of planar images, of planar
+    // images narrower than 32 and of planar images of several tiles.
+    let mut tally = [[0u32; 2]; 4];
+    for _ in 0..200 {
+        let c = strategy.new_tree(&mut runner).unwrap().current();
+        let encoded = match c.encode_valid() {
+            Ok(_) => 1,
+            Err(TestCaseError::Reject(_)) => 0,
+            Err(e) => panic!("{e}: {c:?}"),
+        };
+        let mut count = |k: usize| {
+            tally[k][0] += 1;
+            tally[k][1] += encoded;
+        };
+        match &c.input {
+            Input::Interleaved { .. } => count(0),
+            Input::Planar(p) => {
+                count(1);
+                if p.width < 32 {
+                    count(2);
+                }
+                // The grid's origin lies within a tile of the image's.
+                let across = |gx, tw| p.x0 + p.width - gx > tw;
+                let down = |gy, th| p.y0 + p.height - gy > th;
+                if c.grid
+                    .is_some_and(|(tw, th, gx, gy)| across(gx, tw) || down(gy, th))
+                {
+                    count(3);
+                }
+            }
+        }
+    }
+    for (k, [drawn, encoded]) in tally.into_iter().enumerate() {
+        assert!(drawn >= 20 && encoded * 2 >= drawn, "{k}: {tally:?}");
+    }
+}
+
 proptest! {
     // Cases the layout or the coefficients rule out, or a decoder cannot
     // take, are rejected rather than drawn around.

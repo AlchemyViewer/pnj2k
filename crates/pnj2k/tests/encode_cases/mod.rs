@@ -53,7 +53,8 @@ pub(crate) enum Input {
     Planar(Planar),
 }
 
-/// A planar image: its area and components.
+/// A planar image: its area and components, and the seed they were
+/// generated from.
 #[derive(Clone, Debug)]
 pub(crate) struct Planar {
     pub(crate) width: u32,
@@ -61,6 +62,7 @@ pub(crate) struct Planar {
     pub(crate) x0: u32,
     pub(crate) y0: u32,
     pub(crate) comps: Vec<Plane>,
+    pub(crate) seed: u32,
 }
 
 /// One planar component and its samples, row after row.
@@ -138,8 +140,7 @@ impl Case {
     /// Rejections include too many tile-parts, coefficients needing more
     /// bit-planes than Part 1 permits, or an ROI shift exceeding 62 planes,
     /// a profile limit, the 37 an HTJ2K codestream allows or the passes
-    /// available in an all-pass layer, and a position-driven progression
-    /// over sample separations that are not powers of two.
+    /// available in an all-pass layer.
     pub(crate) fn encode_valid(&self) -> Result<Vec<u8>, TestCaseError> {
         match self.encode() {
             Ok(bytes) => Ok(bytes),
@@ -150,7 +151,6 @@ impl Case {
                     || m.contains("coefficients pass 62 bit-planes")
                     || m.contains("takes every pass only with more layers")
                     || m.contains("T.814 A.5")
-                    || m.contains("T.800 B.12.1.3")
                     || m.starts_with("Profile") =>
             {
                 Err(TestCaseError::reject(m))
@@ -389,6 +389,7 @@ fn input() -> impl Strategy<Value = Input> {
                     x0,
                     y0,
                     comps,
+                    seed,
                 })
             })
             // A component the area holds no sample of is invalid.
@@ -467,10 +468,13 @@ pub(crate) fn case() -> impl Strategy<Value = Case> {
                     markers |= Markers::TLM;
                 }
                 // SOP, EPH, PLM, and packet headers in the packets, PPT or
-                // PPM, from the seed's bits.
+                // PPM, from the seed's bits. (A planar image's were once its
+                // width and height, `width ^ height << 8`: with `<<` binding
+                // the tighter and widths under 64, its profile bits were 0
+                // or 1, and every planar image declared Profile 0 or 1.)
                 let bits = match &input {
                     Input::Interleaved { seed, .. } => *seed,
-                    Input::Planar(p) => p.width ^ p.height << 8,
+                    Input::Planar(p) => p.seed,
                 };
                 for (bit, marker) in [(1, Markers::SOP), (2, Markers::EPH), (4, Markers::PLM)] {
                     if bits & bit != 0 {
@@ -485,15 +489,36 @@ pub(crate) fn case() -> impl Strategy<Value = Case> {
                     .get((bits >> 5 & 7) as usize)
                     .copied()
                     .unwrap_or(Profile::Unrestricted);
+                // Under one, code-blocks of the sides it takes (T.800 Table
+                // A.45), so that the profile is more often kept to.
+                let side = |n: u32| match profile {
+                    Profile::Zero => n.clamp(32, 64),
+                    Profile::One => n.min(64),
+                    _ => n,
+                };
+                // RPCL and PCRL take sample separations that are powers of
+                // two (T.800 B.12.1.3, B.12.1.4): over others, CPRL, the
+                // order by position that takes any.
+                let odd = match &input {
+                    Input::Planar(p) => p
+                        .comps
+                        .iter()
+                        .any(|c| !c.dx.is_power_of_two() || !c.dy.is_power_of_two()),
+                    Input::Interleaved { .. } => false,
+                };
+                let order_of = |i: usize| match ORDERS[i] {
+                    Progression::Rpcl | Progression::Pcrl if odd => Progression::Cprl,
+                    o => o,
+                };
                 // One style in three is HT code-blocks (T.814), which take
                 // the vertically causal flag alone.
                 let ht = style >= 64;
                 let style = if ht { 0x40 | style & 8 } else { style };
                 let mut p = EncodeParams::builder()
                     .levels(levels)
-                    .code_blocks(bw, bh)
+                    .code_blocks(side(bw), side(bh))
                     .precincts(&pr)
-                    .progression(ORDERS[order])
+                    .progression(order_of(order))
                     .reversible(reversible)
                     .content(if data { Content::Data } else { Content::Colour })
                     .layers(&layers)
@@ -541,9 +566,9 @@ pub(crate) fn case() -> impl Strategy<Value = Case> {
                 if let Some((split, a, b)) = poc {
                     let n = u16::from(channels);
                     p = p.progression_changes(&[
-                        ProgressionChange::new(ORDERS[a], 0..split, 0..n, layers.len() as u16),
+                        ProgressionChange::new(order_of(a), 0..split, 0..n, layers.len() as u16),
                         ProgressionChange::new(
-                            ORDERS[b],
+                            order_of(b),
                             split.min(33)..33,
                             0..n,
                             layers.len() as u16,
@@ -561,7 +586,7 @@ pub(crate) fn case() -> impl Strategy<Value = Case> {
                         c,
                         ComponentParams::new()
                             .levels(cl)
-                            .code_blocks(cw, ch)
+                            .code_blocks(side(cw), side(ch))
                             .precincts(&cp)
                             .reversible(crev),
                     );
