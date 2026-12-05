@@ -42,34 +42,14 @@ pub(crate) mod hook {
     }
 }
 
+#[path = "../ctest/tiny.rs"]
+mod tiny;
+
 /// A tiny codestream, an 8x8 mid-grey image with `components` components:
-/// empty packets, one layer, one level.
+/// empty packets, one layer, one level, and a comment, "pnj2k", registered
+/// as text.
 fn sample(components: u16) -> Vec<u8> {
-    let mut b = vec![0xFF, 0x4F];
-    let siz_len = 38 + 3 * components;
-    b.extend_from_slice(&[0xFF, 0x51]);
-    b.extend_from_slice(&siz_len.to_be_bytes());
-    b.extend_from_slice(&[0, 0]);
-    for v in [8u32, 8, 0, 0, 8, 8, 0, 0] {
-        b.extend_from_slice(&v.to_be_bytes());
-    }
-    b.extend_from_slice(&components.to_be_bytes());
-    for _ in 0..components {
-        b.extend_from_slice(&[7, 1, 1]);
-    }
-    b.extend_from_slice(&[0xFF, 0x52, 0, 12, 0, 0, 0, 1, 0, 1, 4, 4, 0, 1]);
-    b.extend_from_slice(&[0xFF, 0x5C, 0, 7, 0x20, 8 << 3, 9 << 3, 9 << 3, 10 << 3]);
-    // A comment: "pnj2k", registered as text.
-    b.extend_from_slice(&[0xFF, 0x64, 0, 9, 0, 1]);
-    b.extend_from_slice(b"pnj2k");
-    let packets = 2 * usize::from(components);
-    let psot = (14 + packets) as u32;
-    b.extend_from_slice(&[0xFF, 0x90, 0, 10, 0, 0]);
-    b.extend_from_slice(&psot.to_be_bytes());
-    b.extend_from_slice(&[0, 1, 0xFF, 0x93]);
-    b.extend(std::iter::repeat_n(0, packets));
-    b.extend_from_slice(&[0xFF, 0xD9]);
-    b
+    tiny::tiny_codestream(components, Some(b"pnj2k"))
 }
 
 fn info() -> pnj2k_info {

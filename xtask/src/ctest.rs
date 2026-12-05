@@ -348,24 +348,13 @@ fn build_listing_libs(build: &mut Command) -> Result<Vec<String>, String> {
     native.ok_or_else(|| "rustc listed no native libraries for the static library".to_owned())
 }
 
-/// A tiny codestream: an 8x8 greyscale image whose packets are all empty,
-/// so that it decodes to mid-grey.
+#[path = "../../crates/pnj2k-capi/ctest/tiny.rs"]
+mod tiny;
+
+/// The C program's codestream: an 8x8 greyscale image whose packets are
+/// all empty, so that it decodes to mid-grey, with no comment.
 fn tiny_codestream() -> Vec<u8> {
-    let mut b = vec![0xFF, 0x4F];
-    // SIZ: 8x8, one tile, one 8-bit unsigned component.
-    b.extend_from_slice(&[0xFF, 0x51, 0, 41, 0, 0]);
-    for v in [8u32, 8, 0, 0, 8, 8, 0, 0] {
-        b.extend_from_slice(&v.to_be_bytes());
-    }
-    b.extend_from_slice(&[0, 1, 7, 1, 1]);
-    // COD: LRCP, one layer, one level, 64x64 code-blocks, 5/3.
-    b.extend_from_slice(&[0xFF, 0x52, 0, 12, 0, 0, 0, 1, 0, 1, 4, 4, 0, 1]);
-    // QCD: no quantisation, one guard bit.
-    b.extend_from_slice(&[0xFF, 0x5C, 0, 7, 0x20, 8 << 3, 9 << 3, 9 << 3, 10 << 3]);
-    // One tile-part holding two empty packets.
-    b.extend_from_slice(&[0xFF, 0x90, 0, 10, 0, 0, 0, 0, 0, 16, 0, 1]);
-    b.extend_from_slice(&[0xFF, 0x93, 0, 0, 0xFF, 0xD9]);
-    b
+    tiny::tiny_codestream(1, None)
 }
 
 #[cfg(test)]
