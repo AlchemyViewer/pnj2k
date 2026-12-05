@@ -253,7 +253,7 @@ hand:
 
 ```
 cargo test -p pnj2k --release --test conformance --test jp2_reader --test nonregression -- --include-ignored
-cargo test -p pnj2k-oracle --features openjpeg --release --test conformance --test nonregression -- --include-ignored
+cargo test -p pnj2k-oracle --features openjpeg --release --test conformance --test nonregression --test encoder_floor -- --include-ignored
 ```
 
 and with every variable set:

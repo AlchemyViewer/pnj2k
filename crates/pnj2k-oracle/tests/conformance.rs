@@ -108,7 +108,8 @@ fn openjpeg_heap_calls_are_counted() {
 /// pnj2k and OpenJPEG on every codestream and JP2 file in the conformance
 /// directory, the Profile 0 and 1 streams OpenJPEG refuses aside: reversible
 /// ones bit for bit, irreversible ones within 2, and a region's channels
-/// ([`REGIONS`]) against their reference. JP2 files are compared as their
+/// ([`REGIONS`]) against their reference, pnj2k decoding in floating point
+/// and as a decode does by default. JP2 files are compared as their
 /// channels, palettes and channel definitions applied, where those are all
 /// 8-bit and one size.
 #[test]
@@ -143,88 +144,98 @@ fn pnj2k_matches_openjpeg_on_every_file() {
             2
         };
         let cs = Codestream::parse(&data, Mode::Lenient).unwrap_or_else(|e| panic!("{name}: {e}"));
-        let req = DecodeRequest::new().fixed_point(false);
-        let eight_bit = theirs.iter().all(|p| p.precision == 8 && !p.signed);
-        let one_size = theirs
-            .iter()
-            .all(|p| (p.width, p.height) == (theirs[0].width, theirs[0].height));
-        // Each channel of each decode, as rows of samples.
-        let ours: Vec<(u32, u32, Vec<i64>)> =
-            // The conformance files' names are lower case.
-            if Path::new(name).extension() == Some("jp2".as_ref())
-                && one_size
-                && eight_bit
-                && theirs.len() <= 4
-            {
-                let image = decoder
-                    .decode(&cs, &data, &req)
-                    .unwrap_or_else(|e| panic!("{name}: {e}"));
-                let (w, h, n) = (image.width(), image.height(), image.format().channels());
-                let samples: Vec<i64> = match image.pixels() {
-                    pnj2k::decode::Pixels::U8(v) => v.iter().map(|&s| i64::from(s)).collect(),
-                    pnj2k::decode::Pixels::U16(v) => v.iter().map(|&s| i64::from(s)).collect(),
-                    _ => unreachable!(),
+        // Floating point, the arithmetic of the compliance claims, and the
+        // default, fixed point where the data is not fine.
+        let requests = [
+            ("floating point", DecodeRequest::new().fixed_point(false)),
+            ("the default", DecodeRequest::new()),
+        ];
+        for (arithmetic, req) in requests {
+            let eight_bit = theirs.iter().all(|p| p.precision == 8 && !p.signed);
+            let one_size = theirs
+                .iter()
+                .all(|p| (p.width, p.height) == (theirs[0].width, theirs[0].height));
+            // Each channel of each decode, as rows of samples.
+            let ours: Vec<(u32, u32, Vec<i64>)> =
+                // The conformance files' names are lower case.
+                if Path::new(name).extension() == Some("jp2".as_ref())
+                    && one_size
+                    && eight_bit
+                    && theirs.len() <= 4
+                {
+                    let image = decoder
+                        .decode(&cs, &data, &req)
+                        .unwrap_or_else(|e| panic!("{name}: {e}"));
+                    let (w, h, n) = (image.width(), image.height(), image.format().channels());
+                    let samples: Vec<i64> = match image.pixels() {
+                        pnj2k::decode::Pixels::U8(v) => v.iter().map(|&s| i64::from(s)).collect(),
+                        pnj2k::decode::Pixels::U16(v) => v.iter().map(|&s| i64::from(s)).collect(),
+                        _ => unreachable!(),
+                    };
+                    (0..n)
+                        .map(|c| (w, h, samples.iter().skip(c).step_by(n).copied().collect()))
+                        .collect()
+                } else {
+                    let planes = decoder
+                        .decode_planes(&cs, &data, &req)
+                        .unwrap_or_else(|e| panic!("{name}: {e}"));
+                    planes
+                        .planes()
+                        .iter()
+                        .map(|p| {
+                            let v = (0..p.height())
+                                .flat_map(|y| (0..p.width()).map(move |x| (x, y)))
+                                .map(|(x, y)| p.get(x, y))
+                                .collect();
+                            (p.width(), p.height(), v)
+                        })
+                        .collect()
                 };
-                (0..n)
-                    .map(|c| (w, h, samples.iter().skip(c).step_by(n).copied().collect()))
-                    .collect()
-            } else {
-                let planes = decoder
-                    .decode_planes(&cs, &data, &req)
-                    .unwrap_or_else(|e| panic!("{name}: {e}"));
-                planes
-                    .planes()
-                    .iter()
-                    .map(|p| {
-                        let v = (0..p.height())
-                            .flat_map(|y| (0..p.width()).map(move |x| (x, y)))
-                            .map(|(x, y)| p.get(x, y))
-                            .collect();
-                        (p.width(), p.height(), v)
-                    })
-                    .collect()
-            };
-        if ours.len() != theirs.len() {
-            failures.push(format!(
-                "{name}: {} channels, OpenJPEG {}",
-                ours.len(),
-                theirs.len()
-            ));
-            continue;
-        }
-        for (c, ((w, h, a), b)) in ours.iter().zip(&theirs).enumerate() {
-            if (*w, *h) != (b.width, b.height) {
-                failures.push(format!("{name} channel {c}: size differs"));
+            if ours.len() != theirs.len() {
+                failures.push(format!(
+                    "{name}, {arithmetic}: {} channels, OpenJPEG {}",
+                    ours.len(),
+                    theirs.len()
+                ));
                 continue;
             }
-            if let Some(&(.., file)) = REGIONS.iter().find(|r| (r.0, r.1) == (name.as_str(), c)) {
-                let reference = read_pgx(&dir.join("../../baseline/conformance").join(file));
-                assert_eq!(reference.len(), a.len(), "{file}");
-                let mse = |s: &mut dyn Iterator<Item = i64>| {
-                    s.zip(&reference)
-                        .map(|(x, &y)| ((x - y) as f64).powi(2))
-                        .sum::<f64>()
-                        / reference.len() as f64
-                };
-                let (ours, openjpeg) = (
-                    mse(&mut a.iter().copied()),
-                    mse(&mut b.samples.iter().map(|&s| i64::from(s))),
-                );
-                if ours > openjpeg {
+            for (c, ((w, h, a), b)) in ours.iter().zip(&theirs).enumerate() {
+                if (*w, *h) != (b.width, b.height) {
+                    failures.push(format!("{name} channel {c}, {arithmetic}: size differs"));
+                    continue;
+                }
+                if let Some(&(.., file)) = REGIONS.iter().find(|r| (r.0, r.1) == (name.as_str(), c))
+                {
+                    let reference = read_pgx(&dir.join("../../baseline/conformance").join(file));
+                    assert_eq!(reference.len(), a.len(), "{file}");
+                    let mse = |s: &mut dyn Iterator<Item = i64>| {
+                        s.zip(&reference)
+                            .map(|(x, &y)| ((x - y) as f64).powi(2))
+                            .sum::<f64>()
+                            / reference.len() as f64
+                    };
+                    let (ours, openjpeg) = (
+                        mse(&mut a.iter().copied()),
+                        mse(&mut b.samples.iter().map(|&s| i64::from(s))),
+                    );
+                    if ours > openjpeg {
+                        failures.push(format!(
+                            "{name} channel {c}, {arithmetic}: MSE {ours:.1} against {file}, OpenJPEG's {openjpeg:.1}"
+                        ));
+                    }
+                    continue;
+                }
+                let max = a
+                    .iter()
+                    .zip(&b.samples)
+                    .map(|(&x, &y)| (x - i64::from(y)).abs())
+                    .max()
+                    .unwrap_or(0);
+                if max > allowed {
                     failures.push(format!(
-                        "{name} channel {c}: MSE {ours:.1} against {file}, OpenJPEG's {openjpeg:.1}"
+                        "{name} channel {c}, {arithmetic}: differs by {max}"
                     ));
                 }
-                continue;
-            }
-            let max = a
-                .iter()
-                .zip(&b.samples)
-                .map(|(&x, &y)| (x - i64::from(y)).abs())
-                .max()
-                .unwrap_or(0);
-            if max > allowed {
-                failures.push(format!("{name} channel {c}: differs by {max}"));
             }
         }
     }

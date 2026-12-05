@@ -1,6 +1,7 @@
 //! pnj2k against OpenJPEG on OpenJPEG's nonregression files, both in
 //! their lenient modes, at full resolution, as the codestream's components
-//! (a JP2 file's palette and channel definitions unapplied).
+//! (a JP2 file's palette and channel definitions unapplied), pnj2k decoding
+//! in floating point and as a decode does by default.
 //!
 //! Where both decode, the samples must match: bit for bit where the main
 //! header names the reversible wavelet, and otherwise within 2 at 8 bits,
@@ -119,10 +120,11 @@ fn files(dir: &Path) -> Vec<String> {
     out
 }
 
-/// How the two decodes of a file compare, or `None` where they agree.
-fn compare(decoder: &mut Decoder, data: &[u8]) -> Option<String> {
+/// How pnj2k's decode of a file by `req` and OpenJPEG's compare, or `None`
+/// where they agree.
+fn compare(decoder: &mut Decoder, data: &[u8], req: &DecodeRequest<'_>) -> Option<String> {
     let ours = Codestream::parse(data, Mode::Lenient).and_then(|cs| {
-        let planes = decoder.decode_planes(&cs, data, &DecodeRequest::new().fixed_point(false))?;
+        let planes = decoder.decode_planes(&cs, data, req)?;
         Ok((cs.info().reversible, planes))
     });
     let theirs = openjpeg::decode_components(data, 0, false);
@@ -200,16 +202,25 @@ fn pnj2k_matches_openjpeg_on_nonregression_files() {
         let listed = DISAGREE
             .iter()
             .any(|(_, files)| files.contains(&name.as_str()));
-        match compare(&mut decoder, &data) {
-            Some(how) => {
-                disagreements += 1;
-                eprintln!("{name}: {how}");
+        // Floating point, the arithmetic of the compliance claims, and the
+        // default, fixed point where the data is not fine: a listed file
+        // disagrees in either, and any other agrees in both.
+        let mut disagreed = false;
+        for (arithmetic, req) in [
+            ("floating point", DecodeRequest::new().fixed_point(false)),
+            ("the default", DecodeRequest::new()),
+        ] {
+            if let Some(how) = compare(&mut decoder, &data, &req) {
+                disagreed = true;
+                eprintln!("{name}, {arithmetic}: {how}");
                 if !listed {
-                    failures.push(format!("{name}: {how}"));
+                    failures.push(format!("{name}, {arithmetic}: {how}"));
                 }
             }
-            None if listed => failures.push(format!("{name}: agrees now; take it out of DISAGREE")),
-            None => {}
+        }
+        disagreements += usize::from(disagreed);
+        if listed && !disagreed {
+            failures.push(format!("{name}: agrees now; take it out of DISAGREE"));
         }
     }
     eprintln!("{} files, {disagreements} disagreements", names.len());
