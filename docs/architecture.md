@@ -850,9 +850,12 @@ it stopped at; and a block no packet included as exact. It is the error
 of the data the decode holds, so a prefix, or a decode of fewer layers
 than the codestream has, is judged as the whole file is: what packets
 are still to come add to its error only as an estimate of the whole
-file's, which both arithmetics share. The colour transform's three go
-together, by the error the transform's red, green and blue take from
-theirs. So nearly every whole decode of a texture, and of its reduced
+file's, which both arithmetics share. Only the passes of the layers and
+resolutions the decode keeps count: a tile an extended codestream kept
+holds every layer's and resolution's, and is judged as a parse of the
+same data is. The colour transform's three go together, by the error
+the transform's red, green and blue take from theirs. So nearly every
+whole decode of a texture, and of its reduced
 resolutions, runs in `f32`, as do its later prefixes, and its first
 bytes, whose data is coarse, keep fixed point. The budget counts a
 component the

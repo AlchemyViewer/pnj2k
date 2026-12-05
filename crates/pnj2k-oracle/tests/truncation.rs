@@ -2,7 +2,8 @@
 //! Every prefix after the main header must decode. Reported reach must
 //! not fall as data grows, and recovery must match or exceed the resilience
 //! reference. Extending a codestream must decode each prefix like a fresh
-//! parse. Damage accepted in lenient mode must not fail decoding.
+//! parse, in floating point and in the arithmetic the data decides.
+//! Damage accepted in lenient mode must not fail decoding.
 //!
 //! These decode in floating point, which a reference is nearest to. One
 //! test holds 16-bit fixed point, a decode's default, to floating point on
@@ -362,7 +363,9 @@ fn every_prefix_decodes_as_the_reference_decodes_it() {
 
 /// Extending one codestream through successive prefixes must match a
 /// fresh parse of each prefix. Compare planes bit for bit, reach and
-/// warnings. Calling `reach` without decoding must report the same reach.
+/// warnings: in floating point at every discard, and in the arithmetic
+/// the data decides of every layer and of the first alone. Calling
+/// `reach` without decoding must report the same reach.
 #[test]
 #[ignore = "needs a corpus sample: set PNJ2K_CORPUS"]
 fn extended_prefixes_decode_as_fresh_ones() {
@@ -390,6 +393,22 @@ fn extended_prefixes_decode_as_fresh_ones() {
                 if a != b {
                     failures.push(format!(
                         "{} at {len} bytes, discard {reduce}: extended and fresh decodes differ",
+                        s.name
+                    ));
+                }
+            }
+            // In the arithmetic the data decides, which an extended
+            // codestream's tiles, holding every layer, must judge by the
+            // layers a decode takes.
+            for (what, req) in [
+                ("every layer", DecodeRequest::new()),
+                ("the first layer", DecodeRequest::new().layers(1)),
+            ] {
+                let a = decoder.decode_planes(&extended, prefix, &req).unwrap();
+                let b = decoder.decode_planes(&fresh, prefix, &req).unwrap();
+                if a != b {
+                    failures.push(format!(
+                        "{} at {len} bytes, {what}: extended and fresh decodes differ",
                         s.name
                     ));
                 }

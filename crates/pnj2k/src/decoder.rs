@@ -2885,8 +2885,9 @@ impl Decoder {
 
     /// Sends to floating point each component of tile `tile`, its packets
     /// read, that its headers gave 16-bit fixed point ([`Path::Irr16`])
-    /// and whose decoded data is fine enough for fixed point's own error to
-    /// count: where [`coded_error`] estimates the quantisation leaves under
+    /// and whose decoded data, of the layers and resolutions `req` keeps,
+    /// is fine enough for fixed point's own error to count: where
+    /// [`coded_error`] estimates the quantisation leaves under
     /// [`FINE_ERROR`]. The colour transform's three go together, judged by
     /// the error the transform's red, green and blue take from theirs
     /// (T.800 G-12 to G-14), each its own share of the mean. Data that is
@@ -2899,8 +2900,10 @@ impl Decoder {
         req: &DecodeRequest<'_>,
         mct: bool,
     ) {
-        let error =
-            |c: usize, cap: f64| coded_error(tile, c, req.reduce, p.comps[c].roi_shift, cap);
+        let layers = req.layers.unwrap_or(u16::MAX);
+        let error = |c: usize, cap: f64| {
+            coded_error(tile, c, req.reduce, layers, p.comps[c].roi_shift, cap)
+        };
         let mut first = 0;
         if mct && self.paths[0] == Path::Irr16 {
             // Over red, green and blue: luma once each, Cb and Cr by the
@@ -4445,11 +4448,11 @@ fn synthesis_norm(norms: &[f64; 11], l: usize) -> f64 {
 }
 
 /// An estimate of the error, in squared code values a sample, that the
-/// quantisation of what component `c`'s code-blocks of `tile` hold leaves
-/// in its samples at the resolution a decode discarding `reduce` levels
-/// gives, the component having the region-of-interest shift `roi`; or, as
-/// soon as it is known to be, some value at least `cap`. With it, whether
-/// any code-block holds data.
+/// quantisation of what component `c`'s code-blocks of `tile` hold in
+/// their first `layers` layers leaves in its samples at the resolution a
+/// decode discarding `reduce` levels gives, the component having the
+/// region-of-interest shift `roi`; or, as soon as it is known to be, some
+/// value at least `cap`. With it, whether any code-block holds data there.
 ///
 /// A code-block whose passes reach bit-plane `p` from the bottom leaves
 /// each of its significant coefficients within an interval of its
@@ -4476,7 +4479,14 @@ fn synthesis_norm(norms: &[f64; 11], l: usize) -> f64 {
 /// 1.4 dB), 8 of 100 at 2000, 7 of 81 at 8000 and 20 of 118 at half the
 /// file. With the shift, a block's planes are its subband's and the
 /// shift's, and the background's lowest is the bound.
-fn coded_error(tile: &Tile, c: usize, reduce: u8, roi: u8, cap: f64) -> (f64, bool) {
+///
+/// Only the layers and resolutions a decode keeps count, which are all a
+/// tile read for it holds: a tile an extended codestream kept
+/// ([`Codestream::extend`]) holds every layer's passes and every
+/// resolution's, and a decode of it gives what a decode of a parse of the
+/// same data does. Its later layers once counted, and a decode of its
+/// first layer ran in floating point where the parse's kept fixed point.
+fn coded_error(tile: &Tile, c: usize, reduce: u8, layers: u16, roi: u8, cap: f64) -> (f64, bool) {
     let res = tile.comp_resolutions(c);
     let Some(top) = tile.comps[c].levels.checked_sub(reduce) else {
         return (f64::INFINITY, false);
@@ -4507,14 +4517,23 @@ fn coded_error(tile: &Tile, c: usize, reduce: u8, roi: u8, cap: f64) -> (f64, bo
                 if block.passes == 0 {
                     continue;
                 }
+                // The passes and bytes of the layers kept, as the block's
+                // decode takes them ([`pipeline::taken`]).
+                let (mut passes, mut bytes) = (0u32, 0u64);
+                for k in tile
+                    .block_contributions(block)
+                    .take_while(|k| k.layer < layers)
+                {
+                    passes = passes.saturating_add(u32::from(k.passes));
+                    bytes += u64::from(k.len);
+                }
+                if passes == 0 {
+                    continue;
+                }
                 // The cleanup pass of the block's top plane, then three
                 // passes a plane.
                 let top = planes - 1 - i32::from(block.zero_planes);
-                let lowest = (top - (block.passes - 1).div_ceil(3) as i32).max(0);
-                let bytes: u64 = tile
-                    .block_contributions(block)
-                    .map(|k| u64::from(k.len))
-                    .sum();
+                let lowest = (top - (passes - 1).div_ceil(3) as i32).max(0);
                 let significant = block.rect.area().min(SIGNIFICANT_PER_BYTE * bytes);
                 error += unit * 4f64.powi(lowest) * significant as f64;
                 held = true;

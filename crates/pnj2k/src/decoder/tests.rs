@@ -1979,6 +1979,73 @@ fn a_block_with_no_pass_in_the_layers_taken_is_not_decoded() {
     );
 }
 
+/// An extended codestream decoded to fewer layers than it holds gives
+/// what a parse of the same data does, over threads too, its tiles spread
+/// however little they hold and split into two bands: the code-blocks
+/// whose passes all lie in later layers decode to nothing on the threads
+/// that decode ahead as on the caller's, and into the strips that hold
+/// HT code-blocks' samples, and the 9/7 wavelet runs in the arithmetic
+/// the layers taken call for. Of the Part 1 coding, the first layer's
+/// data keeps fixed point and every layer's goes to floating point, so a
+/// judgement of the later layers too would show.
+#[test]
+fn an_extended_codestream_decodes_fewer_layers_over_threads_as_a_parse() {
+    use crate::encode::{BlockStyle, HtSets, Layer, Tiles};
+    use crate::{EncodeParams, Encoder, ImageRef};
+
+    let small = SmallBands::new();
+    let (w, h) = (130u32, 70u32);
+    let px = busy_image(w, h, 3, 7);
+    let image = ImageRef::new(&px, w, h, 3 * w as usize, 3);
+    let executors: Vec<_> = executors().into_iter().chain(grouped()).collect();
+    let mut decoder = Decoder::new();
+    for (style, sets) in [
+        (BlockStyle::NONE, HtSets::Single),
+        (BlockStyle::HT, HtSets::Single),
+        (BlockStyle::HT, HtSets::Multiple),
+    ] {
+        let params = EncodeParams::builder()
+            .levels(3)
+            .code_blocks(16, 16)
+            .tiles(Tiles::new(64, 64))
+            .layers(&[Layer::Psnr(28.0), Layer::Psnr(38.0), Layer::All])
+            .block_style(style)
+            .ht_sets(sets)
+            .build()
+            .unwrap();
+        let data = Encoder::new(params).encode(&image).unwrap();
+        let fresh = Codestream::parse(&data, Mode::Strict).unwrap();
+        let mut extended = Codestream::parse(&data[..data.len() / 2], Mode::Lenient).unwrap();
+        extended.extend(&data).unwrap();
+        if style == BlockStyle::NONE {
+            let mut float = |req: DecodeRequest<'_>| {
+                let fixed = decoder.decode(&fresh, &data, &req).unwrap();
+                let float = decoder.decode(&fresh, &data, &req.fixed_point(false));
+                fixed == float.unwrap()
+            };
+            assert!(float(DecodeRequest::new()), "all layers");
+            assert!(!float(DecodeRequest::new().layers(1)), "layer 1");
+        }
+        for req in [
+            DecodeRequest::new().layers(1),
+            DecodeRequest::new().layers(2),
+            DecodeRequest::new().layers(1).reduce(1),
+        ] {
+            let pixels = decoder.decode(&fresh, &data, &req).unwrap();
+            let planes = decoder.decode_planes(&fresh, &data, &req).unwrap();
+            for (e, executor) in executors.iter().enumerate() {
+                let threaded = req.clone().executor(executor.as_ref());
+                let at = format!("{style:?} {sets:?}, executor {e}, {req:?}");
+                let again = decoder.decode(&extended, &data, &threaded).unwrap();
+                assert!(again == pixels, "{at}: pixels");
+                let again = decoder.decode_planes(&extended, &data, &threaded);
+                assert!(again.unwrap() == planes, "{at}: planes");
+            }
+        }
+    }
+    assert!(small.split() > 0, "no tile was decoded in two bands");
+}
+
 /// Noise over a gradient, `channels` per pixel: every subband busy.
 fn busy_image(width: u32, height: u32, channels: u8, seed: u32) -> Vec<u8> {
     let mut state = seed.wrapping_mul(2_654_435_761).wrapping_add(1);

@@ -209,6 +209,8 @@ fn an_extended_codestream_decodes_as_a_parse_of_its_prefix() {
         DecodeRequest::new().reduce(3),
         DecodeRequest::new().reduce(1).components(1..2),
         DecodeRequest::new().reduce(2).layers(1),
+        DecodeRequest::new().layers(1),
+        DecodeRequest::new().layers(2),
         // The right-hand tiles, at half size.
         DecodeRequest::new().reduce(1).region(20, 4, 8, 16),
     ];
@@ -304,4 +306,99 @@ fn an_extended_codestream_decodes_as_a_parse_of_its_prefix() {
         cut_short > 0,
         "no reduced decode stopped before the data's end"
     );
+}
+
+/// A smooth ramp of `channels` channels with a little noise on it, of the
+/// kind whose last layer is fine enough for the 9/7 wavelet to run in
+/// floating point and whose first is not.
+fn ramp(w: u32, h: u32, channels: u32) -> Vec<u8> {
+    let mut s = 0x9E37_79B9u32;
+    let mut pixels = Vec::with_capacity((w * h * channels) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            for c in 0..channels {
+                s ^= s << 13;
+                s ^= s >> 17;
+                s ^= s << 5;
+                let base = (x * 3 + y * 5 + c * 40 + x * y / 7) as i32;
+                pixels.push((base + (s % 17) as i32 - 8).rem_euclid(256) as u8);
+            }
+        }
+    }
+    pixels
+}
+
+/// A codestream extended past the layers a decode asks for decodes as a
+/// parse of the same data does: the same samples, reach and warnings,
+/// though its tiles hold every layer's passes. The 9/7 wavelet runs in
+/// floating point where the data a decode holds is fine: every layer of
+/// these is and the first is not. An extended codestream's decode of the
+/// first layer once judged the later layers too, ran in floating point
+/// where a parse's keeps fixed point, and came out a code value off in a
+/// few samples in a hundred. Grey in one tile, and colour in tiles of 32
+/// by 32 with tile and image offsets, both larger than the 32 by 32 that
+/// always decodes in floating point.
+#[test]
+fn an_extended_codestream_decoded_to_fewer_layers_decodes_as_a_parse() {
+    let layers = [Layer::Psnr(28.0), Layer::Psnr(38.0), Layer::All];
+    let params = |tiles: Option<Tiles>| {
+        let builder = EncodeParams::builder()
+            .levels(3)
+            .code_blocks(16, 16)
+            .layers(&layers);
+        match tiles {
+            Some(tiles) => builder.tiles(tiles),
+            None => builder,
+        }
+        .build()
+        .unwrap()
+    };
+    let grey = ramp(61, 47, 1);
+    let colour = ramp(100, 90, 3);
+    let streams = [
+        Encoder::new(params(None))
+            .encode(&ImageRef::new(&grey, 61, 47, 61, 1))
+            .unwrap(),
+        Encoder::new(params(Some(Tiles::new(32, 32).offset(3, 5))))
+            .encode(&ImageRef::new(&colour, 100, 90, 300, 3).offset(7, 11))
+            .unwrap(),
+    ];
+    let requests = [
+        DecodeRequest::new().layers(1),
+        DecodeRequest::new().layers(2),
+        DecodeRequest::new().layers(1).reduce(1),
+        DecodeRequest::new().layers(1).region(20, 10, 40, 30),
+        DecodeRequest::new().layers(2).components(0..1),
+    ];
+    let mut decoder = Decoder::new();
+    for (s, data) in streams.iter().enumerate() {
+        let n = data.len();
+        // The first layer keeps fixed point and every layer goes to
+        // floating point: the decodes below would tell them apart.
+        let fresh = Codestream::parse(data, Mode::Strict).unwrap();
+        let mut float = |req: DecodeRequest<'_>| {
+            let fixed = decoder.decode(&fresh, data, &req).unwrap();
+            let float = decoder.decode(&fresh, data, &req.fixed_point(false));
+            fixed == float.unwrap()
+        };
+        assert!(float(DecodeRequest::new()), "stream {s}: all layers");
+        assert!(
+            !float(DecodeRequest::new().layers(1)),
+            "stream {s}: layer 1"
+        );
+        for (from, to) in [(n / 2, n), (n / 2, n * 3 / 4), (n * 3 / 4, n)] {
+            let data = &data[..to];
+            let fresh = Codestream::parse(data, Mode::Lenient).unwrap();
+            let mut extended = Codestream::parse(&data[..from], Mode::Lenient).unwrap();
+            extended.extend(data).unwrap();
+            for req in &requests {
+                let at = format!("stream {s}, {from} to {to} of {n} bytes, {req:?}");
+                let image = decoder.decode(&fresh, data, req).unwrap();
+                let again = decoder.decode(&extended, data, req).unwrap();
+                assert_eq!(again.reach(), image.reach(), "{at}");
+                assert_eq!(again.warnings(), image.warnings(), "{at}");
+                assert!(again == image, "{at}: the samples differ");
+            }
+        }
+    }
 }
