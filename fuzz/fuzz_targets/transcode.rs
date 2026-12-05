@@ -3,11 +3,15 @@
 //! of every layer it writes, to the samples the input decodes to of the
 //! layers it held whole, bit for bit in floating point, unless passes were
 //! dropped to a magnitude bound; and on threads it writes the bytes it
-//! writes on one.
+//! writes on one. A codestream parsed strictly transcodes strictly, refusing
+//! what a strict decode refuses: where it transcodes, it decodes strictly
+//! too, and it transcodes to the bytes it transcodes to parsed leniently,
+//! there being nothing to work around.
 //!
 //! The input's first byte chooses the layers written, a magnitude bound
-//! and the threads, and its second where the data is cut. The rest is the
-//! Part 1 codestream or JP2 file.
+//! and the threads, and its second where the data is cut: 254 keeps it
+//! whole, as 255 does, and parses it strictly, a strict parse refusing a
+//! prefix. The rest is the Part 1 codestream or JP2 file.
 
 #![no_main]
 
@@ -53,11 +57,13 @@ fuzz_target!(|input: &[u8]| {
     let bound = (a & 4 != 0).then_some(8 + ((a >> 3) & 7) * 4);
     let threads = usize::from(a >> 6) + 1;
     // Cut the data at a fraction of its length, or not at all.
-    let len = if *b == 255 {
+    let strict = *b == 254;
+    let len = if *b >= 254 {
         data.len()
     } else {
         data.len() * usize::from(*b) / 255
     };
+    let mode = if strict { Mode::Strict } else { Mode::Lenient };
     let data = &data[..len];
     let limits = Limits::default()
         .max_area(1 << 18)
@@ -65,7 +71,7 @@ fuzz_target!(|input: &[u8]| {
         .max_tiles(256)
         .max_code_blocks(1 << 12)
         .max_decoded_bytes(16 << 20);
-    let Ok(cs) = Codestream::parse_with_limits(data, Mode::Lenient, limits) else {
+    let Ok(cs) = Codestream::parse_with_limits(data, mode, limits) else {
         return;
     };
     let params = TranscodeParams::new().layers(layers).magnitude_bound(bound);
@@ -88,6 +94,23 @@ fuzz_target!(|input: &[u8]| {
         Err(error) => panic!("the output does not parse in strict mode: {error}"),
     };
     let before = planes(&cs, data, report.layers_held);
+    if let Err(error @ Error::Strict(_)) = &before {
+        assert!(
+            !strict,
+            "a strict transcode wrote what a strict decode refuses: {error}"
+        );
+    }
+    if strict {
+        let lenient = Codestream::parse_with_limits(data, Mode::Lenient, limits)
+            .expect("what parses strictly parses leniently");
+        let mut again = Vec::new();
+        let report_again = Transcoder::new(params).transcode_into(&lenient, data, &mut again);
+        assert_eq!(report_again, Ok(report.clone()));
+        assert!(
+            again == out,
+            "a strict transcode wrote other bytes than a lenient one"
+        );
+    }
     let after = planes(&ht, &out, report.layers);
     match (before, after) {
         (Ok(before), Ok(after)) => {
