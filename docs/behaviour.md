@@ -711,13 +711,20 @@ In lenient mode:
   within it (T.814 7.1.1), and bytes that give none are Part 1's passes,
   read and decoded as such from there on.
 
-  Bytes that do give one are decoded as an HT code-block, and where that
-  fails (the damage listed above), as Part 1's passes in one segment, with
-  no warning. Such a code-block's later packets are read as an HT
+  Bytes that do give one are decoded as an HT code-block, held in either
+  mode to every rule above that a strict decode holds one to; and as
+  Part 1's passes in one segment, with no warning, where that fails (the
+  damage listed above) or the bytes break a rule of T.814 that leaves
+  them decodable, as an HT code-block of a conforming codestream never
+  does: 0xFF at byte Pcup-1 (7.1.1), a quad whose exponent bound U_q
+  lies above every exponent of its samples (7.3.2), a magnitude past the
+  MAGBP bound Ccap15 declares (A.3.7), and the rest listed above. A
+  code-block that keeps to them all is decoded, and warned of, as any HT
+  code-block is. Such a code-block's later packets are read as an HT
   code-block's, which misreads Part 1's where one holds passes an HT
-  code-block has in two segments; and bytes of Part 1's that also decode
-  as an HT code-block are taken for one. T.814 gives no way to tell
-  either.
+  code-block has in two segments, which T.814 gives no way to tell; and
+  bytes of Part 1's that also decode as an HT code-block that keeps to
+  every rule are taken for one, which T.814 leaves open.
 
   Where passes follow what would be the cleanup pass, in the packet of
   the first bytes, the two readings are of different header bits there,

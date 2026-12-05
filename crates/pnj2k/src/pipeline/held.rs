@@ -7,7 +7,7 @@
 
 use super::{
     Band, CodeBlock, Contribution, Ctx, Error, Faults, Input, Kind, Mode, Needs, block_planes,
-    decode_as_part1, decode_gathered, ends_with_ff, strict, taken,
+    decode_as_part1, decode_gathered, ends_with_ff, rules, strict, taken,
 };
 use crate::codestream::block_style;
 use crate::tier1::{self, Block};
@@ -81,6 +81,9 @@ fn decode_gathered_held(
         let faults = decode_gathered(t1, gather, input, band, cb, planes, style);
         return (faults, false);
     }
+    // One that may be of either kind is decoded as `decode_gathered`
+    // decodes it; the rules it is held to keep its samples out of `held`.
+    let either = cb.kind == Kind::Either;
     let blk = Block {
         width: cb.rect.width(),
         height: cb.rect.height(),
@@ -90,12 +93,16 @@ fn decode_gathered_held(
         // The zero bit-planes and those coded: Mb and the shift.
         top: planes + u32::from(cb.zero_planes),
         contributions: gather,
-        strict: strict(input, band),
+        strict: if either {
+            Some(rules(input, band))
+        } else {
+            strict(input, band)
+        },
     };
     let (mut faults, mut wrote) = t1.decode_ht_held(input.data, &blk, Some(held));
     #[cfg(test)]
     super::BLOCKS_DECODED.with(|n| n.set(n.get() + 1));
-    if cb.kind == Kind::Either && faults.damaged {
+    if either && (faults.damaged || faults.irregular) {
         faults = decode_as_part1(t1, gather, input, band, cb, planes, style);
         wrote = false;
     }

@@ -680,10 +680,17 @@ pub(crate) fn decode_block(
 /// contributions `gather` holds of it.
 ///
 /// One that may be of [either](Kind::Either) kind is decoded as an HT
-/// code-block, and where its bytes are not one's, as T.800's passes in one
-/// codeword segment: what T.814 A.4's NOTE tells the two apart by. Its
-/// headers read the same either way, so the second decode is of the same
-/// passes and bytes.
+/// code-block, held in a decode of either mode to the rules a strict one
+/// holds HT code-blocks to ([`rules`]), and where its bytes are not one's
+/// as T.800's passes in one codeword segment: what T.814 A.4's NOTE tells
+/// the two apart by. They are not where they are damaged, or break a
+/// "shall" of T.814 that leaves them decodable, as no HT code-block of a
+/// conforming codestream does: such as 0xFF at byte Pcup-1 or a stuffed
+/// bit set (7.1.1, 7.1.2, 7.1.5), a quad's exponent bound above every
+/// exponent of its samples (7.3.2), or a magnitude past the MAGBP bound
+/// Ccap15 declares (A.3.7). Bytes that break none are taken for an HT
+/// code-block's, whatever else they read as. Its headers read the same
+/// either way, so the second decode is of the same passes and bytes.
 ///
 /// Under a region-of-interest shift past Mb, a background coefficient's
 /// bits from 2^Mb are cut ([`tier1::Decoder::keep_background`]).
@@ -698,6 +705,7 @@ fn decode_gathered(
 ) -> Faults {
     // The zero bit-planes and those coded: Mb and the shift.
     let top = planes + u32::from(cb.zero_planes);
+    let either = cb.kind == Kind::Either;
     let blk = Block {
         width: cb.rect.width(),
         height: cb.rect.height(),
@@ -706,12 +714,16 @@ fn decode_gathered(
         planes,
         top,
         contributions: gather,
-        strict: strict(input, band),
+        strict: if either {
+            Some(rules(input, band))
+        } else {
+            strict(input, band)
+        },
     };
     let mut faults = t1.decode(input.data, &blk);
     #[cfg(test)]
     BLOCKS_DECODED.with(|n| n.set(n.get() + 1));
-    if cb.kind == Kind::Either && faults.damaged {
+    if either && (faults.damaged || faults.irregular) {
         faults = decode_as_part1(t1, gather, input, band, cb, planes, style);
     }
     // A shift that passes Mb leaves a background coefficient room for bits
@@ -740,7 +752,7 @@ fn ends_with_ff(data: &[u8], gather: &[Contribution]) -> bool {
 }
 
 /// Decodes again, as T.800's passes, a code-block of [either](Kind::Either)
-/// kind whose bytes did not decode as an HT code-block.
+/// kind whose bytes are not an HT code-block's ([`decode_gathered`]).
 ///
 /// T.800's passes of such a tile-component are never terminated between
 /// (T.814 A.4): one codeword segment, whatever the HT reading began. Such
@@ -779,12 +791,21 @@ fn decode_as_part1(
 /// decoding it, where the decode is strict.
 #[inline]
 fn strict(input: &Input<'_>, band: &Band) -> Option<tier1::Strict> {
-    input.strict.then(|| tier1::Strict {
+    input.strict.then(|| rules(input, band))
+}
+
+/// What a strict decode of `input` holds a code-block of `band` to beyond
+/// decoding it ([`strict`]), which a decode of either mode holds the HT
+/// reading of one of [either](Kind::Either) kind to: a rule it breaks
+/// tells it for T.800's passes ([`decode_gathered`]).
+#[inline]
+fn rules(input: &Input<'_>, band: &Band) -> tier1::Strict {
+    tier1::Strict {
         magb: input
             .tile
             .magnitude_bound
             .map_or(u32::MAX, |b| magnitude_bits(b, band)),
-    })
+    }
 }
 
 /// The bit-planes code-block `cb` of `band` codes under a region-of-interest

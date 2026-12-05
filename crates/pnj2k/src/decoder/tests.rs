@@ -6584,6 +6584,147 @@ fn background_bits_past_mb_under_a_region_shift_are_cut() {
     }
 }
 
+/// An 8-bit image of 4 by 4 samples at no decomposition level, or of 8 by
+/// 8 at one, reversible or under the 9/7 at a step of 1, whose LL
+/// sub-band, of Mb 8, has one code-block of 7 zero bit-planes and one pass
+/// of `bytes`, its length written in `wider` bits more than it needs, and
+/// whose other sub-bands have none: of Part 1's code-blocks (`style` 0),
+/// HT ones (`HT`) or both kinds (`HT | MIXED`, T.814 A.4), the last two in
+/// an HTJ2K codestream that says so (Ccap15 HTONLY or HTMIXED, MAGB 8, and
+/// HTIRV where it is irreversible).
+fn one_pass(bytes: &[u8], wider: u32, (levels, reversible): (u8, bool), style: u8) -> Vec<u8> {
+    use crate::codestream::block_style::{HT, MIXED};
+    let len = bytes.len() as u32;
+    let fewest = (u32::BITS - len.leading_zeros()).saturating_sub(3);
+    let mut w = BitWriter::new();
+    w.bits(0b11, 2);
+    for _ in 0..7 {
+        w.bit(0);
+    }
+    w.bit(1);
+    pass_count(&mut w, 1);
+    for _ in 0..fewest + wider {
+        w.bit(1);
+    }
+    w.bit(0);
+    w.bits(len, 3 + fewest + wider);
+    let mut packets = w.finish();
+    packets.extend_from_slice(bytes);
+    // The empty packet of the level's three sub-bands.
+    if levels > 0 {
+        packets.push(0);
+    }
+    // Each sub-band's exponent; under the 9/7 a mantissa of 0 after it.
+    let mut qcd = vec![if reversible { 1 << 5 } else { 1 << 5 | 2 }];
+    for eps in [8u8, 9, 9, 10].iter().take(1 + 3 * usize::from(levels)) {
+        qcd.push(eps << 3);
+        if !reversible {
+            qcd.push(0);
+        }
+    }
+    let ccap15 = if style & MIXED != 0 { 3 << 14 } else { 0 } | u16::from(!reversible) << 5;
+    let mut data = Single {
+        width: 4 << levels,
+        height: 4 << levels,
+        ssiz: 7,
+        layers: 1,
+        levels,
+        style,
+        qcd: &qcd,
+        rgn: None,
+        ht: (style & HT != 0).then_some(ccap15),
+    }
+    .codestream(&packets);
+    if !reversible {
+        // COD's wavelet, its last byte: the 9/7.
+        let cod = data.windows(2).position(|w| w == [0xFF, 0x52]).unwrap();
+        data[cod + 13] = 0;
+    }
+    data
+}
+
+/// A code-block in a tile-component of both kinds (T.814 A.4) whose first
+/// length could be an HT code-block's, as T.800's written in more bits
+/// than it needs is (B.10.7.1), and whose bytes read as an HT cleanup
+/// segment, is an HT code-block only where that reading keeps to T.814:
+/// one that breaks a "shall" of it is no HT code-block of a conforming
+/// codestream, and A.4's NOTE takes it for T.800's. Here the reviewer's
+/// two blocks of 15 bytes, which read as an HT cleanup segment with 0xFF
+/// at byte Pcup-1 (7.1.1) and as one with a quad whose exponent bound U_q
+/// none of its samples reaches (7.3.2), decode in either mode to the
+/// samples their bytes give as T.800's passes in a Part 1 codestream, with
+/// no warning: the first came out other samples with
+/// `Warning::BadHtCodeBlock`, the second other samples with none, and a
+/// strict decode refused both. An HT cleanup segment the HT coder makes
+/// still decodes as an HT code-block. Reversibly and under the 9/7, at no
+/// level and at one, where an irreversible decode holds the LL sub-band
+/// as Tier-1 gives it ([`HELD_I16`](crate::pipeline::HELD_I16)), into which
+/// the HT decoder writes an HT code-block's samples itself.
+#[test]
+fn a_code_block_of_either_kind_that_breaks_t814_as_ht_is_part_1s() {
+    use crate::codestream::block_style::{HT, MIXED};
+    use crate::pipeline::STRIPS_ONLY;
+    let pcup_ff = [
+        0x00, 0xEE, 0x67, 0x5F, 0x0B, 0xA5, 0x1E, 0xC8, 0x25, 0xFF, 0x71, 0x48, 0x62, 0xE5, 0x00,
+    ];
+    let short_uq = [
+        0x05, 0x4D, 0x35, 0xDB, 0xB8, 0xD3, 0x1C, 0x16, 0x0E, 0x28, 0x9A, 0x89, 0x12, 0xD5, 0x00,
+    ];
+    // Magnitudes of one bit-plane, with the sign in bit 31.
+    let data: Vec<u32> = (0..16u32)
+        .map(|i| match i % 5 {
+            0 | 3 => 1,
+            1 => 1 | 1 << 31,
+            _ => 0,
+        })
+        .collect();
+    let ht = ht_cleanup(&data, (4, 4), 1);
+    // Each decoded straight into a level's lines, as a small image is, and
+    // from the strips, which hold a sub-band as Tier-1 gives it.
+    let decode = |bytes: &[u8], mode: Mode| {
+        let cs = Codestream::parse(bytes, mode).unwrap();
+        let [direct, strips] = [false, true].map(|strips| {
+            STRIPS_ONLY.with(|s| s.set(strips));
+            let image = Decoder::new().decode(&cs, bytes, &DecodeRequest::new());
+            STRIPS_ONLY.with(|s| s.set(false));
+            let image = image.unwrap_or_else(|e| panic!("{mode:?}: {e}"));
+            (image.as_u8().unwrap().to_vec(), image.warnings().to_vec())
+        });
+        assert_eq!(direct, strips, "{mode:?}");
+        direct
+    };
+    for shape in [(0, true), (1, true), (0, false), (1, false)] {
+        for (name, bytes) in [("Pcup-1", &pcup_ff[..]), ("U_q", &short_uq[..])] {
+            let at = format!("{name}, levels and reversible {shape:?}");
+            let want = decode(&one_pass(bytes, 0, shape, 0), Mode::Strict);
+            assert_eq!(want.1, [], "{at}");
+            // In the fewest bits, the length begins with a 1: T.800's.
+            let fewest = one_pass(bytes, 0, shape, HT | MIXED);
+            let wider = one_pass(bytes, 2, shape, HT | MIXED);
+            for mode in [Mode::Lenient, Mode::Strict] {
+                assert_eq!(decode(&fewest, mode), want, "{at}, fewest bits, {mode:?}");
+                assert_eq!(decode(&wider, mode), want, "{at}, wider, {mode:?}");
+            }
+        }
+        let at = format!("HT, levels and reversible {shape:?}");
+        let want = decode(&one_pass(&ht, 1, shape, HT), Mode::Strict);
+        assert_eq!(want.1, [], "{at}");
+        let as_part1 = decode(&one_pass(&ht, 1, shape, 0), Mode::Lenient);
+        assert_ne!(want.0, as_part1.0, "{at}");
+        let mixed = one_pass(&ht, 1, shape, HT | MIXED);
+        for mode in [Mode::Lenient, Mode::Strict] {
+            assert_eq!(decode(&mixed, mode), want, "{at}, {mode:?}");
+        }
+        if shape == (0, true) {
+            let samples: Vec<u8> = data
+                .iter()
+                .map(|&m| if m >> 31 != 0 { 127 } else { 128 + m as u8 })
+                .collect();
+            assert_eq!(want.0, samples, "{at}");
+        }
+    }
+}
+
 /// A 1x1 tile-component under one decomposition level has a resolution
 /// level 1 whose one precinct holds no code-block (T.800 Formulae B-14 to
 /// B-16), and whose packet is in every layer all the same, empty (B.6,

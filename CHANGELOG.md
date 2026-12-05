@@ -236,6 +236,14 @@ as written.
   H.1 has it (step 4), where its bits from 2^Mb, which no conforming
   encoder writes (E-2), were kept: `Warning::BackgroundPastMb`, which
   strict mode fails on, reports them.
+- In a tile-component of both kinds of code-block (T.814 A.4), a
+  code-block whose length and bytes could be an HT code-block's is held,
+  in either mode, to the rules a strict decode holds one to, and decodes
+  as Part 1's passes where it breaks one, as no HT code-block of a
+  conforming codestream does (0xFF at byte Pcup-1, a quad's U_q above
+  every exponent of its samples, a magnitude past Ccap15's MAGBP bound):
+  it was decoded as an HT code-block, with `Warning::BadHtCodeBlock` or
+  none, and a strict decode refused it.
 - A codestream that declares Profile 0 or Profile 1 is held to the
   profile's restrictions (T.800 Table A.45): each one it breaks is a
   `Warning::ProfileRestriction`, which strict mode fails on.
