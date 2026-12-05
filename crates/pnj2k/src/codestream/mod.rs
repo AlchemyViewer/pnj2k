@@ -2230,6 +2230,9 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
             }
             CAP => {
                 let (cap, extra) = segments::parse_cap(body, pos)?;
+                if cap.ccap15.is_some_and(segments::ccap15_reserved) {
+                    self.w.push(Warning::InvalidSegment { code, offset: pos })?;
+                }
                 if self.cap.is_some() {
                     self.w
                         .push(Warning::DuplicateSegment { code, offset: pos })?;
@@ -2368,8 +2371,9 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
         // Whether the segment holds bytes past its last field, and whether
         // it holds a value the standard does not allow that is read past:
         // a bit T.800 A.1.3 marks "x", which a codestream holds at zero and
-        // a decoder ignores, or a POC progression's bounds past Table A.32,
-        // which give the packets they cover.
+        // a decoder ignores, or one T.814 A.1 marks "r" in an HT code-block
+        // style, read as clear, or a POC progression's bounds past Table
+        // A.32, which give the packets they cover.
         let (extra, invalid) = match code {
             COD => {
                 let (cod, extra, x_bits) = segments::parse_cod(body, pos)?;

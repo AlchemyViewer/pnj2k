@@ -242,7 +242,13 @@ pub enum Warning {
     /// codestream holds at zero: one of the four high bits of a code-block
     /// exponent's byte (Table A.18) or of the three low bits of a
     /// reversible step's (Table A.29). The bit is ignored, as A.1.3 has a
-    /// decoder do, and nothing else changes.
+    /// decoder do, and nothing else changes. So is a bit T.814 A.1 marks
+    /// "r", which a codestream holds at zero: in a COD or COC marker
+    /// segment's code-block style of HT code-blocks, any but the
+    /// vertically causal bit (Table A.3), or under both kinds the bypass
+    /// and termination bits (Table A.4), each read as clear; or in a CAP
+    /// marker segment's Ccap15, bits 6 to 10, or bits 15 and 14 as 01
+    /// (Table A.2).
     ///
     /// In strict mode alone, also an SOP marker segment whose packet number
     /// (Nsop) is not its packet's, counted from 0 in its tile modulo 65,536

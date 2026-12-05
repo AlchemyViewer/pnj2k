@@ -2082,6 +2082,141 @@ fn bits_marked_x_are_ignored_and_warned_of() {
     }
 }
 
+/// The bits T.814 marks "r", which its A.1 has an HTJ2K codestream hold at
+/// zero, are read as clear and their segment warned of, as T.800's "x"
+/// bits are, which strict mode fails on: in a COD or COC marker segment's
+/// code-block style of HT code-blocks, any but the vertically causal bit
+/// (Table A.3), and of code-blocks of both kinds, the bypass and
+/// termination bits (Table A.4), in a main or tile-part header; and in a
+/// CAP marker segment's Ccap15, bits 6 to 10 and the value 01 of bits 15
+/// and 14 (Table A.2). The coding parameters are those of the bits clear.
+#[test]
+fn bits_marked_r_are_ignored_and_warned_of() {
+    let expounded = [0x22, 0x40, 0, 0x48, 0, 0x48, 0, 0x50, 0];
+    let cod = |style: u8| vec![0, 0, 0, 1, 0, 1, 4, 4, style, 1];
+    let coc = |style: u8| vec![1, 0, 1, 4, 4, style, 1];
+    let stream = |ccap15: u16, main: &[(u16, Vec<u8>)], header: &[(u16, Vec<u8>)]| {
+        let mut body = siz(8, 8, 8, 2);
+        body[..2].copy_from_slice(&RSIZ_HT.to_be_bytes());
+        let cap = segments::cap_body(ccap15);
+        let mut segments = vec![(markers::CAP, &cap[..])];
+        segments.extend(main.iter().map(|(c, b)| (*c, b.as_slice())));
+        segments.push((markers::QCD, &expounded[..]));
+        let header: Vec<(u16, &[u8])> = header.iter().map(|(c, b)| (*c, b.as_slice())).collect();
+        codestream_of(&body, &segments, &header)
+    };
+    let (ht, both, tile_parts) = (0x40, 0xC0, 1 << 11);
+    // Ccap15, the main header's coding segments and the tile-part
+    // header's, with the reserved bits set and clear, and the segment
+    // warned of.
+    for (ccap15, clear, main, header, warned) in [
+        (
+            0,
+            0,
+            vec![(markers::COD, cod(ht | 1))],
+            vec![],
+            markers::COD,
+        ),
+        (
+            0,
+            0,
+            vec![(markers::COD, cod(ht | 0x20))],
+            vec![],
+            markers::COD,
+        ),
+        (0, 0, vec![(markers::COD, cod(0x77))], vec![], markers::COD),
+        (
+            tile_parts,
+            tile_parts,
+            vec![(markers::COD, cod(ht))],
+            vec![(COC, coc(ht | 0x14))],
+            COC,
+        ),
+        (
+            0xC000,
+            0xC000,
+            vec![(markers::COD, cod(both | 5))],
+            vec![],
+            markers::COD,
+        ),
+        (
+            0xC000,
+            0xC000,
+            vec![(markers::COD, cod(both)), (COC, coc(both | 4))],
+            vec![],
+            COC,
+        ),
+        (
+            0x0040,
+            0,
+            vec![(markers::COD, cod(ht))],
+            vec![],
+            markers::CAP,
+        ),
+        (
+            0x0400,
+            0,
+            vec![(markers::COD, cod(ht))],
+            vec![],
+            markers::CAP,
+        ),
+        (
+            0x07C0,
+            0,
+            vec![(markers::COD, cod(ht))],
+            vec![],
+            markers::CAP,
+        ),
+        (
+            0x4000,
+            0xC000,
+            vec![(markers::COD, cod(ht))],
+            vec![],
+            markers::CAP,
+        ),
+    ] {
+        let at = format!("{ccap15:#06X} {main:?} {header:?}");
+        let b = stream(ccap15, &main, &header);
+        let unset = |s: &[(u16, Vec<u8>)]| -> Vec<(u16, Vec<u8>)> {
+            s.iter()
+                .map(|(c, body)| {
+                    let mut body = body.clone();
+                    let style = body.len() - 2;
+                    body[style] &= if body[style] & 0x80 != 0 { 0xFA } else { 0x48 };
+                    (*c, body)
+                })
+                .collect()
+        };
+        let plain = strict(&stream(clear, &unset(&main), &unset(&header)));
+        let segment = |(c, body): &(u16, Vec<u8>)| {
+            let head = [c.to_be_bytes(), (body.len() as u16 + 2).to_be_bytes()].concat();
+            b.windows(4).rposition(|w| w == head).unwrap()
+        };
+        let offset = if warned == markers::CAP {
+            segment(&(markers::CAP, segments::cap_body(ccap15).to_vec()))
+        } else {
+            let set = main
+                .iter()
+                .chain(&header)
+                .find(|(c, _)| *c == warned)
+                .unwrap();
+            segment(set)
+        };
+        let invalid = Warning::InvalidSegment {
+            code: warned,
+            offset,
+        };
+        let cs = lenient(&b);
+        assert_eq!(cs.warnings(), std::slice::from_ref(&invalid), "{at}");
+        assert_eq!(cs.tile_params(0), plain.tile_params(0), "{at}");
+        assert_eq!(
+            Codestream::parse(&b, Mode::Strict).unwrap_err(),
+            Error::Strict(invalid),
+            "{at}"
+        );
+    }
+}
+
 #[test]
 fn a_codestream_without_tile_parts_is_reported() {
     let b = eoc(main_header(1));

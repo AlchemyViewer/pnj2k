@@ -383,6 +383,14 @@ pub(crate) fn parse_cap(body: &[u8], offset: usize) -> Result<(Cap, bool), Error
     Ok((Cap { ccap15 }, r.remaining() > 0))
 }
 
+/// Whether Part 15's capabilities `ccap15` set a bit T.814 Table A.2
+/// reserves, which A.1 has a codestream hold at zero: bits 6 to 10 ("r"),
+/// or bits 15 and 14 as 01, "reserved for future use". Neither changes
+/// what pnj2k reads of the rest.
+pub(crate) const fn ccap15_reserved(ccap15: u16) -> bool {
+    ccap15 & 0x07C0 != 0 || ccap15 >> 14 == 0b01
+}
+
 /// The magnitude bound B that each value of Ccap15's low five bits gives
 /// (T.814 A.3.7, Table 4): every HT cleanup magnitude lies below a bound
 /// that B sets (8.7.3).
@@ -495,7 +503,8 @@ pub(crate) struct Cod {
 }
 
 /// Parses the shared SPcod and SPcoc fields of COD and COC, and says
-/// whether they set a bit T.800 A.1.3 marks "x". See T.800 A.6.1 and A.6.2.
+/// whether they set a bit T.800 A.1.3 marks "x" or T.814 A.1 marks "r".
+/// See T.800 A.6.1 and A.6.2, and T.814 A.4.
 fn parse_spcod(
     r: &mut Reader<'_>,
     precincts: bool,
@@ -525,15 +534,23 @@ fn parse_spcod(
     // causal one are reserved (T.814 Table A.3). With bit 7 a code-block
     // is of either kind, and T.800's use neither selective arithmetic
     // coding bypass nor termination on each pass, whose bits are reserved
-    // (Table A.4).
-    let block_style = match block_style & (block_style::HT | block_style::MIXED) {
-        0 => block_style,
-        block_style::HT => block_style & (block_style::HT | block_style::VCAUSAL),
+    // (Table A.4). A reserved bit, which T.814 A.1 has a codestream hold
+    // at zero, is read as clear and noted with the "x" bits.
+    let (block_style, r_bits) = match block_style & (block_style::HT | block_style::MIXED) {
+        0 => (block_style, 0),
+        block_style::HT => {
+            let kept = block_style & (block_style::HT | block_style::VCAUSAL);
+            (kept, block_style & !kept)
+        }
         block_style::MIXED => {
             return Err(Error::Unsupported("code-block style bit 7 (Part 15)"));
         }
-        _ => block_style & !(block_style::BYPASS | block_style::TERMALL),
+        _ => {
+            let reserved = block_style::BYPASS | block_style::TERMALL;
+            (block_style & !reserved, block_style & reserved)
+        }
     };
+    let x_bits = x_bits || r_bits != 0;
     let reversible = match transform {
         0 => false,
         1 => true,
@@ -939,23 +956,34 @@ mod tests {
     /// SPcod's bit 6 gives HT code-blocks, of which only the vertically
     /// causal bit is kept; with bit 7 the code-blocks are of either kind,
     /// and T.800's keep their flags but bypass and termination on each
-    /// pass; bit 7 alone is refused (T.814 A.4).
+    /// pass; bit 7 alone is refused (T.814 A.4). The bits Tables A.3 and
+    /// A.4 mark "r", which T.814 A.1 has a codestream hold at zero, are
+    /// read as clear and noted, as T.800's "x" bits are.
     #[test]
     fn cod_reads_ht_and_mixed_blocks() {
-        let style = |s: u8| parse_cod(&[0, 0, 0, 1, 0, 5, 4, 4, s, 0], 0).map(|c| c.0.style);
-        assert_eq!(style(0x40).unwrap().block_style, block_style::HT);
+        let style = |s: u8| {
+            parse_cod(&[0, 0, 0, 1, 0, 5, 4, 4, s, 0], 0).map(|c| (c.0.style.block_style, c.2))
+        };
+        assert_eq!(style(0x40).unwrap(), (block_style::HT, false));
         assert_eq!(
-            style(0x48).unwrap().block_style,
-            block_style::HT | block_style::VCAUSAL
+            style(0x48).unwrap(),
+            (block_style::HT | block_style::VCAUSAL, false)
         );
-        // Table A.3's reserved bits change nothing.
-        assert_eq!(style(0x77).unwrap().block_style, block_style::HT);
+        // Table A.3's reserved bits, each of 01rr xrrr.
+        for bit in [0, 1, 2, 4, 5] {
+            let got = style(0x40 | 1 << bit).unwrap();
+            assert_eq!(got, (block_style::HT, true), "bit {bit}");
+        }
+        assert_eq!(style(0x77).unwrap(), (block_style::HT, true));
         assert!(matches!(style(0x80), Err(Error::Unsupported(_))));
         let both = block_style::HT | block_style::MIXED;
-        assert_eq!(style(0xC0).unwrap().block_style, both);
-        // Table A.4's reserved bits change nothing either.
-        assert_eq!(style(0xC5).unwrap().block_style, both);
-        assert_eq!(style(0xFF).unwrap().block_style, 0xFA);
+        assert_eq!(style(0xC0).unwrap(), (both, false));
+        assert_eq!(style(0xFA).unwrap(), (0xFA, false));
+        // Table A.4's, of 11xx xrxr.
+        for s in [0xC1, 0xC4, 0xC5] {
+            assert_eq!(style(s).unwrap(), (both, true), "{s:#04X}");
+        }
+        assert_eq!(style(0xFF).unwrap(), (0xFA, true));
     }
 
     /// PRF holds 4095 less than the profile's number, in 16-bit words

@@ -360,6 +360,13 @@ as written.
   irreversible transform where it declares them reversible alone (HTREV)
   is warned of (`Warning::HtRestriction`, naming the set), which strict
   mode fails on.
+- A bit T.814 marks "r", which its A.1 has an HTJ2K codestream hold at
+  zero, is read as clear and its segment warned of
+  (`Warning::InvalidSegment`), which strict mode fails on: in a COD or
+  COC code-block style of HT code-blocks, any but the vertically causal
+  bit, and of both kinds, the bypass and termination bits (Tables A.3
+  and A.4); in Ccap15, bits 6 to 10 and the value 01 of bits 15 and 14
+  (Table A.2).
 - `Error`, among its variants `Unsupported` for Part 2, Motion JPEG 2000
   and JPX files a JP2 reader cannot read, `LimitExceeded`,
   `OutOfMemory` where the system refuses a decode's memory, for samples or

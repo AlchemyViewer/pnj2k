@@ -477,6 +477,14 @@ In lenient mode:
   or QCC segment (Table A.29). They are ignored, so a code-block width
   byte of 0x14 gives 64 samples, and the segment is warned of in a main or
   tile-part header alike, ending nothing (`Warning::InvalidSegment`).
+  T.814 A.1 has an HTJ2K codestream hold at zero the bits it marks "r",
+  and leaves a decoder's behaviour open where one is set; pnj2k reads
+  them as clear and warns of their segment the same way: in a COD or COC
+  segment's code-block style of HT code-blocks, every bit but the
+  vertically causal one (Table A.3), and of code-blocks of both kinds,
+  the selective arithmetic coding bypass and termination bits (Table
+  A.4); and in a CAP segment's Ccap15, bits 6 to 10 and the value 01 of
+  bits 15 and 14 (Table A.2). None of T.803's HTJ2K codestreams sets one.
 - **RPCL and PCRL over other sampling.** B.12.1.3 and B.12.1.4 have
   XRsiz and YRsiz powers of two for each component of an RPCL or PCRL
   progression. A tile whose packets follow either order over a
