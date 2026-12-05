@@ -426,6 +426,13 @@ In lenient mode:
   its start, an end component not past its start, or no layer) gives the
   packets its bounds cover in the tile, if any, in a main or tile-part
   header alike (`Warning::InvalidSegment`).
+- **Bits marked "x".** A.1.3 has a codestream hold at zero the bits of a
+  parameter that no field is assigned, and a decoder ignore them: the four
+  high bits of a COD or COC segment's code-block width and height bytes
+  (Table A.18) and the three low bits of a reversible step's byte in a QCD
+  or QCC segment (Table A.29). They are ignored, so a code-block width
+  byte of 0x14 gives 64 samples, and the segment is warned of in a main or
+  tile-part header alike, ending nothing (`Warning::InvalidSegment`).
 - **RPCL and PCRL over other sampling.** B.12.1.3 and B.12.1.4 have
   XRsiz and YRsiz powers of two for each component of an RPCL or PCRL
   progression. A tile whose packets follow either order over a

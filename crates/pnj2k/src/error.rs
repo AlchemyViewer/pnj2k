@@ -234,7 +234,13 @@ pub enum Warning {
     /// past its start, an end component not past its start, or no layer. It
     /// gives the packets its bounds cover, if any. Or SIZ's Rsiz sets bit
     /// 14, which says the main header holds a CAP marker segment (T.800
-    /// A.5.2, Table A.10), and it holds none; nothing else changes.
+    /// A.5.2, Table A.10), and it holds none; nothing else changes. Or a
+    /// COD, COC, QCD or QCC marker segment, in a main or tile-part header,
+    /// sets a bit T.800 A.1.3 marks "x", assigned to no field, which a
+    /// codestream holds at zero: one of the four high bits of a code-block
+    /// exponent's byte (Table A.18) or of the three low bits of a
+    /// reversible step's (Table A.29). The bit is ignored, as A.1.3 has a
+    /// decoder do, and nothing else changes.
     ///
     /// In strict mode alone, also an SOP marker segment whose packet number
     /// (Nsop) is not its packet's, counted from 0 in its tile modulo 65,536

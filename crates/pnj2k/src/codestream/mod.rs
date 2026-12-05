@@ -2334,46 +2334,51 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
             QCD => p.qcd.is_some(),
             _ => false,
         };
-        let extra = match code {
+        // Whether the segment holds bytes past its last field, and whether
+        // it holds a value the standard does not allow that is read past:
+        // a bit T.800 A.1.3 marks "x", which a codestream holds at zero and
+        // a decoder ignores, or a POC progression's bounds past Table A.32,
+        // which give the packets they cover.
+        let (extra, invalid) = match code {
             COD => {
-                let (cod, extra) = segments::parse_cod(body, pos)?;
+                let (cod, extra, x_bits) = segments::parse_cod(body, pos)?;
                 self.ht |= cod.style.block_style & block_style::HT != 0;
                 p.cod = Some(cod);
-                extra
+                (extra, x_bits)
             }
             COC => {
-                let (c, s, extra) = segments::parse_coc(body, pos, n)?;
+                let (c, s, extra, x_bits) = segments::parse_coc(body, pos, n)?;
                 self.ht |= s.block_style & block_style::HT != 0;
                 p.coc.push((c, s));
                 self.named.push((code, c, pos));
-                extra
+                (extra, x_bits)
             }
             QCD => {
-                let (q, extra) = segments::parse_qcd(body, pos)?;
+                let (q, extra, x_bits) = segments::parse_qcd(body, pos)?;
                 p.qcd = Some(Arc::new(q));
-                extra
+                (extra, x_bits)
             }
             QCC => {
-                let (c, q, extra) = segments::parse_qcc(body, pos, n)?;
+                let (c, q, extra, x_bits) = segments::parse_qcc(body, pos, n)?;
                 p.qcc.push((c, Arc::new(q)));
                 self.named.push((code, c, pos));
-                extra
+                (extra, x_bits)
             }
             RGN => {
                 let (c, s, extra) = segments::parse_rgn(body, pos, n)?;
                 p.rgn.push((c, s));
                 self.named.push((code, c, pos));
-                extra
+                (extra, false)
             }
             _ => {
                 let (pocs, extra, out_of_range) = segments::parse_poc(body, pos, n)?;
-                if out_of_range {
-                    self.w.push(Warning::InvalidSegment { code, offset: pos })?;
-                }
                 p.poc.extend(pocs);
-                extra
+                (extra, out_of_range)
             }
         };
+        if invalid {
+            self.w.push(Warning::InvalidSegment { code, offset: pos })?;
+        }
         if twice {
             self.w
                 .push(Warning::DuplicateSegment { code, offset: pos })?;

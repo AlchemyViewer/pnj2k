@@ -489,9 +489,13 @@ pub(crate) struct Cod {
     pub(crate) style: CodingStyle,
 }
 
-/// Parses the shared SPcod and SPcoc fields of COD and COC. See T.800
-/// A.6.1 and A.6.2.
-fn parse_spcod(r: &mut Reader<'_>, precincts: bool, offset: usize) -> Result<CodingStyle, Error> {
+/// Parses the shared SPcod and SPcoc fields of COD and COC, and says
+/// whether they set a bit T.800 A.1.3 marks "x". See T.800 A.6.1 and A.6.2.
+fn parse_spcod(
+    r: &mut Reader<'_>,
+    precincts: bool,
+    offset: usize,
+) -> Result<(CodingStyle, bool), Error> {
     let invalid = |what| Error::Invalid { what, offset };
     let short = || invalid("coding style length");
     let levels = r.u8().ok_or_else(short)?;
@@ -502,6 +506,11 @@ fn parse_spcod(r: &mut Reader<'_>, precincts: bool, offset: usize) -> Result<Cod
     if levels > 32 {
         return Err(invalid("decomposition level count"));
     }
+    // The four high bits of each exponent's byte are assigned to no field
+    // (Table A.18's "xxxx"), which a codestream holds at zero and a decoder
+    // ignores (A.1.3).
+    let x_bits = (xcb | ycb) & 0xF0 != 0;
+    let (xcb, ycb) = (xcb & 0x0F, ycb & 0x0F);
     // Each stored exponent is two less than the actual log2 dimension.
     // The sum limit therefore caps code-block area at 2^12 samples.
     if xcb > 8 || ycb > 8 || xcb + ycb > 8 {
@@ -543,18 +552,20 @@ fn parse_spcod(r: &mut Reader<'_>, precincts: bool, offset: usize) -> Result<Cod
             *size = p;
         }
     }
-    Ok(CodingStyle {
+    let style = CodingStyle {
         levels,
         xcb: xcb + 2,
         ycb: ycb + 2,
         block_style,
         reversible,
         precincts: sizes,
-    })
+    };
+    Ok((style, x_bits))
 }
 
-/// Parses COD, and says whether its body holds bytes past its last field.
-pub(crate) fn parse_cod(body: &[u8], offset: usize) -> Result<(Cod, bool), Error> {
+/// Parses COD, and says whether its body holds bytes past its last field
+/// and whether it sets a bit T.800 A.1.3 marks "x", which is ignored.
+pub(crate) fn parse_cod(body: &[u8], offset: usize) -> Result<(Cod, bool, bool), Error> {
     let invalid = |what| Error::Invalid { what, offset };
     let mut r = Reader::new(body);
     let scod = r.u8().ok_or(invalid("COD length"))?;
@@ -578,7 +589,7 @@ pub(crate) fn parse_cod(body: &[u8], offset: usize) -> Result<(Cod, bool), Error
         }
         _ => return Err(invalid("component transform")),
     };
-    let style = parse_spcod(&mut r, scod & 1 != 0, offset)?;
+    let (style, x_bits) = parse_spcod(&mut r, scod & 1 != 0, offset)?;
     let cod = Cod {
         sop: scod & 2 != 0,
         eph: scod & 4 != 0,
@@ -587,16 +598,17 @@ pub(crate) fn parse_cod(body: &[u8], offset: usize) -> Result<(Cod, bool), Error
         mct,
         style,
     };
-    Ok((cod, r.remaining() > 0))
+    Ok((cod, r.remaining() > 0, x_bits))
 }
 
-/// Parses COC: its component and coding style, and whether its body holds
-/// bytes past its last field.
+/// Parses COC: its component and coding style, whether its body holds
+/// bytes past its last field, and whether it sets a bit T.800 A.1.3 marks
+/// "x", which is ignored.
 pub(crate) fn parse_coc(
     body: &[u8],
     offset: usize,
     components: usize,
-) -> Result<(u16, CodingStyle, bool), Error> {
+) -> Result<(u16, CodingStyle, bool, bool), Error> {
     let invalid = |what| Error::Invalid { what, offset };
     let mut r = Reader::new(body);
     let c = r.component(components).ok_or(invalid("COC length"))?;
@@ -607,8 +619,8 @@ pub(crate) fn parse_coc(
     if scoc & !1 != 0 {
         return Err(Error::Unsupported("coding style options outside Part 1"));
     }
-    let style = parse_spcod(&mut r, scoc & 1 != 0, offset)?;
-    Ok((c, style, r.remaining() > 0))
+    let (style, x_bits) = parse_spcod(&mut r, scoc & 1 != 0, offset)?;
+    Ok((c, style, r.remaining() > 0, x_bits))
 }
 
 /// Quantisation as QCD or QCC gives it.
@@ -649,18 +661,24 @@ impl Quant {
 /// levels.
 const MAX_SUBBANDS: usize = 3 * 32 + 1;
 
-/// Parses Sqcd and SPqcd, and says whether bytes follow them.
-fn parse_sqcd(r: &mut Reader<'_>, offset: usize) -> Result<(Quant, bool), Error> {
+/// Parses Sqcd and SPqcd, and says whether bytes follow them and whether
+/// they set a bit T.800 A.1.3 marks "x".
+fn parse_sqcd(r: &mut Reader<'_>, offset: usize) -> Result<(Quant, bool, bool), Error> {
     let invalid = |what| Error::Invalid { what, offset };
     let s = r.u8().ok_or(invalid("quantisation length"))?;
     let style = s & 0x1F;
     let guard_bits = s >> 5;
     let mut steps = Vec::new();
+    let mut x_bits = false;
     match style {
         0 => {
             let bytes = r.bytes(r.remaining().min(MAX_SUBBANDS)).unwrap_or_default();
             steps.reserve_exact(bytes.len());
+            // An exponent takes a byte's five high bits; the three low are
+            // assigned to no field (Table A.29's "xxx"), which a codestream
+            // holds at zero and a decoder ignores (A.1.3).
             for &b in bytes {
+                x_bits |= b & 0x07 != 0;
                 steps.push((b >> 3, 0));
             }
         }
@@ -686,29 +704,31 @@ fn parse_sqcd(r: &mut Reader<'_>, offset: usize) -> Result<(Quant, bool), Error>
         guard_bits,
         steps,
     };
-    Ok((quant, r.remaining() > 0))
+    Ok((quant, r.remaining() > 0, x_bits))
 }
 
-/// Parses QCD, and says whether its body holds bytes past its last field.
-pub(crate) fn parse_qcd(body: &[u8], offset: usize) -> Result<(Quant, bool), Error> {
+/// Parses QCD, and says whether its body holds bytes past its last field
+/// and whether it sets a bit T.800 A.1.3 marks "x", which is ignored.
+pub(crate) fn parse_qcd(body: &[u8], offset: usize) -> Result<(Quant, bool, bool), Error> {
     parse_sqcd(&mut Reader::new(body), offset)
 }
 
-/// Parses QCC: its component and quantisation, and whether its body holds
-/// bytes past its last field.
+/// Parses QCC: its component and quantisation, whether its body holds
+/// bytes past its last field, and whether it sets a bit T.800 A.1.3 marks
+/// "x", which is ignored.
 pub(crate) fn parse_qcc(
     body: &[u8],
     offset: usize,
     components: usize,
-) -> Result<(u16, Quant, bool), Error> {
+) -> Result<(u16, Quant, bool, bool), Error> {
     let invalid = |what| Error::Invalid { what, offset };
     let mut r = Reader::new(body);
     let c = r.component(components).ok_or(invalid("QCC length"))?;
     if usize::from(c) >= components {
         return Err(invalid("QCC component index"));
     }
-    let (quant, extra) = parse_sqcd(&mut r, offset)?;
-    Ok((c, quant, extra))
+    let (quant, extra, x_bits) = parse_sqcd(&mut r, offset)?;
+    Ok((c, quant, extra, x_bits))
 }
 
 /// The RGN marker segment: a component and its region-of-interest shift,
@@ -894,7 +914,7 @@ mod tests {
     fn cod_reads_coding_parameters() {
         // SOP, EPH and precincts; RPCL; 3 layers; MCT; 2 levels, 32x16 blocks.
         let body = [7, 2, 0, 3, 1, 2, 3, 2, 0x09, 1, 0x55, 0x66, 0x77];
-        let (cod, extra) = parse_cod(&body, 0).unwrap();
+        let (cod, extra, _) = parse_cod(&body, 0).unwrap();
         assert!(!extra);
         assert!(cod.sop && cod.eph && cod.mct);
         assert_eq!(cod.progression, Progression::Rpcl);
@@ -1003,11 +1023,11 @@ mod tests {
 
     #[test]
     fn derived_quantisation_steps_follow_the_level() {
-        let (q, _) = parse_qcd(&[0x41, 0x48, 0x10], 0).unwrap();
+        let (q, ..) = parse_qcd(&[0x41, 0x48, 0x10], 0).unwrap();
         assert_eq!((q.style, q.guard_bits), (1, 2));
         assert_eq!(q.step(0, 5, 5), Some((9, 0x010)));
         assert_eq!(q.step(13, 1, 5), Some((5, 0x010)));
-        let (none, _) = parse_qcd(&[0x20, 9 << 3, 10 << 3], 0).unwrap();
+        let (none, ..) = parse_qcd(&[0x20, 9 << 3, 10 << 3], 0).unwrap();
         assert_eq!(none.step(1, 1, 1), Some((10, 0)));
         assert_eq!(none.step(2, 1, 1), None);
     }
@@ -1079,7 +1099,7 @@ mod tests {
             (3, Progression::Pcrl),
             (4, Progression::Cprl),
         ] {
-            let (cod, extra) = parse_cod(&cod_with(1, v), 0).unwrap();
+            let (cod, extra, _) = parse_cod(&cod_with(1, v), 0).unwrap();
             assert_eq!((cod.progression, extra), (order, false));
         }
         assert!(invalid(parse_cod(&cod_with(1, 5), 0)));
@@ -1106,8 +1126,8 @@ mod tests {
             [&[0, 0][..], &body[5..]].concat()
         };
         let styles = |at: usize, v: u8| {
-            let cod = parse_cod(&cod_with(at, v), 0).map(|(cod, _)| cod.style);
-            let coc = parse_coc(&coc_with(at, v), 0, 1).map(|(_, style, _)| style);
+            let cod = parse_cod(&cod_with(at, v), 0).map(|(cod, ..)| cod.style);
+            let coc = parse_coc(&coc_with(at, v), 0, 1).map(|(_, style, ..)| style);
             assert_eq!(cod, coc, "byte {at} of {v}");
             cod
         };
@@ -1138,6 +1158,58 @@ mod tests {
         assert!(styles(9, 1).unwrap().reversible);
     }
 
+    /// The four high bits of each code-block exponent's byte (T.800 Table
+    /// A.18, "xxxx 0000 to xxxx 1000") and the three low bits of a
+    /// reversible step's (Table A.29, "0000 0xxx to 1111 1xxx") are
+    /// assigned to no field: a codestream holds them at zero and a decoder
+    /// ignores them (A.1.3). They are read past and noted, and an exponent
+    /// past 8 stays reserved whatever they hold.
+    #[test]
+    fn bits_marked_x_are_ignored_and_noted() {
+        let coc_of = |cod: &[u8]| [&[0, 0][..], &cod[5..]].concat();
+        for (x, y, set) in [
+            (4, 4, false),
+            (0x14, 4, true),
+            (4, 0xF4, true),
+            (0x80, 0x10, true),
+        ] {
+            let mut body = cod_with(6, x);
+            body[7] = y;
+            let (cod, extra, x_bits) = parse_cod(&body, 0).unwrap();
+            let want = (x & 0x0F) + 2;
+            assert_eq!(
+                (cod.style.xcb, cod.style.ycb, extra, x_bits),
+                (want, (y & 0x0F) + 2, false, set),
+                "{x:#04X} {y:#04X}"
+            );
+            // The same as with the bits clear.
+            let mut plain = cod_with(6, x & 0x0F);
+            plain[7] = y & 0x0F;
+            assert_eq!(parse_cod(&plain, 0).unwrap().0, cod, "{x:#04X} {y:#04X}");
+            let (_, style, extra, x_bits) = parse_coc(&coc_of(&body), 0, 1).unwrap();
+            assert_eq!((style, extra, x_bits), (cod.style, false, set));
+        }
+        for (x, y) in [(0x19, 0), (0xF9, 0x10), (0x15, 0x14)] {
+            let mut body = cod_with(6, x);
+            body[7] = y;
+            assert!(invalid(parse_cod(&body, 0)), "{x:#04X} {y:#04X}");
+            assert!(invalid(parse_coc(&coc_of(&body), 0, 1)));
+        }
+        for (low, set) in [(0, false), (1, true), (4, true), (7, true)] {
+            let body = [0x40, 9 << 3, 10 << 3 | low, 11 << 3];
+            let (q, extra, x_bits) = parse_qcd(&body, 0).unwrap();
+            assert_eq!(q.steps, [(9, 0), (10, 0), (11, 0)], "{low}");
+            assert_eq!((extra, x_bits), (false, set), "{low}");
+            let (c, qcc, extra, x_bits) = parse_qcc(&[&[1][..], &body].concat(), 0, 2).unwrap();
+            assert_eq!((c, qcc, extra, x_bits), (1, q, false, set), "{low}");
+        }
+        // Scalar quantisation's step sizes take every bit.
+        for style in [1, 2] {
+            let (_, _, x_bits) = parse_qcd(&[0x40 | style, 0x48, 0x17], 0).unwrap();
+            assert!(!x_bits, "{style}");
+        }
+    }
+
     /// Precinct sizes are present where bit 0 of Scod or Scoc says so, a
     /// byte for each resolution from the lowest, PPx in its low four bits
     /// and PPy in its high (T.800 Table A.21); absent, both are 15 (Tables
@@ -1146,17 +1218,17 @@ mod tests {
     #[test]
     fn precinct_sizes_are_a_byte_for_each_resolution() {
         let body = [1, 0, 0, 1, 0, 2, 4, 4, 0, 1, 0x00, 0x21, 0xFE];
-        let (cod, extra) = parse_cod(&body, 0).unwrap();
+        let (cod, extra, _) = parse_cod(&body, 0).unwrap();
         assert!(!extra);
         let sizes: Vec<_> = (0..3).map(|r| cod.style.precinct(r)).collect();
         assert_eq!(sizes, [(0, 0), (1, 2), (14, 15)]);
         let coc = [&[0, 1][..], &body[5..]].concat();
-        assert_eq!(parse_coc(&coc, 0, 1).unwrap(), (0, cod.style, false));
+        assert_eq!(parse_coc(&coc, 0, 1).unwrap(), (0, cod.style, false, false));
         // A byte short, and a byte over.
         assert!(invalid(parse_cod(&body[..12], 0)));
         assert!(parse_cod(&[&body[..], &[0x11]].concat(), 0).unwrap().1);
 
-        let (cod, extra) = parse_cod(&cod_with(5, 2), 0).unwrap();
+        let (cod, extra, _) = parse_cod(&cod_with(5, 2), 0).unwrap();
         assert!(!extra);
         for r in 0..3 {
             assert_eq!(cod.style.precinct(r), (15, 15));
@@ -1166,13 +1238,16 @@ mod tests {
         let mut most = vec![1, 0, 0, 1, 0, 32, 4, 4, 0, 1];
         most.extend((0..33).map(|r| 0x11 + (r % 15)));
         assert_eq!(most.len() + 2, 45);
-        let (cod, extra) = parse_cod(&most, 0).unwrap();
+        let (cod, extra, _) = parse_cod(&most, 0).unwrap();
         assert!(!extra);
         assert_eq!(cod.style.precinct(0), (1, 1));
         assert_eq!(cod.style.precinct(32), (3, 1));
         let coc = [&[1, 0, 1][..], &most[5..]].concat();
         assert_eq!(coc.len() + 2, 43);
-        assert_eq!(parse_coc(&coc, 0, 257).unwrap(), (256, cod.style, false));
+        assert_eq!(
+            parse_coc(&coc, 0, 257).unwrap(),
+            (256, cod.style, false, false)
+        );
     }
 
     /// Sqcd holds the guard bits, 0 to 7, in its three high bits and the
@@ -1181,14 +1256,14 @@ mod tests {
     fn sqcd_holds_guard_bits_and_style() {
         for guard in 0..8u8 {
             for style in 0..3u8 {
-                let (q, extra) = parse_qcd(&[guard << 5 | style, 0x48, 0x10], 0).unwrap();
+                let (q, extra, _) = parse_qcd(&[guard << 5 | style, 0x48, 0x10], 0).unwrap();
                 assert_eq!((q.guard_bits, q.style), (guard, style));
                 // Two exponents, or one step size.
                 assert_eq!(
                     (q.steps.len(), extra),
                     (if style == 0 { 2 } else { 1 }, false)
                 );
-                let (c, qcc, _) = parse_qcc(&[2, guard << 5 | style, 0x48, 0x10], 0, 3).unwrap();
+                let (c, qcc, ..) = parse_qcc(&[2, guard << 5 | style, 0x48, 0x10], 0, 3).unwrap();
                 assert_eq!((c, qcc), (2, q));
             }
         }
@@ -1209,7 +1284,7 @@ mod tests {
             let mut none = vec![0x40];
             none.extend((0..bands).map(|b| exponent(b) << 3));
             assert_eq!(none.len() + 2, 4 + 3 * levels);
-            let (q, extra) = parse_qcd(&none, 0).unwrap();
+            let (q, extra, _) = parse_qcd(&none, 0).unwrap();
             assert!(!extra);
             let want: Vec<_> = (0..bands).map(|b| (exponent(b), 0)).collect();
             assert_eq!(q.steps, want, "{levels} levels");
@@ -1220,7 +1295,7 @@ mod tests {
                 expounded.extend_from_slice(&v.to_be_bytes());
             }
             assert_eq!(expounded.len() + 2, 5 + 6 * levels);
-            let (q, extra) = parse_qcd(&expounded, 0).unwrap();
+            let (q, extra, _) = parse_qcd(&expounded, 0).unwrap();
             assert!(!extra);
             let want: Vec<_> = (0..bands).map(|b| (exponent(b), mantissa(b))).collect();
             assert_eq!(q.steps, want, "{levels} levels");
@@ -1230,12 +1305,12 @@ mod tests {
             }
         }
 
-        let (q, extra) = parse_qcd(&[0x41, 0xFF, 0xFF], 0).unwrap();
+        let (q, extra, _) = parse_qcd(&[0x41, 0xFF, 0xFF], 0).unwrap();
         assert_eq!((q.steps, extra), (vec![(31, 0x7FF)], false));
-        let (q, extra) = parse_qcd(&[0x41, 0x00, 0x01], 0).unwrap();
+        let (q, extra, _) = parse_qcd(&[0x41, 0x00, 0x01], 0).unwrap();
         assert_eq!((q.steps, extra), (vec![(0, 1)], false));
         // Lqcd 5 holds all a derived step size is.
-        let (q, extra) = parse_qcd(&[0x41, 0x48, 0x10, 0x50, 0x20], 0).unwrap();
+        let (q, extra, _) = parse_qcd(&[0x41, 0x48, 0x10, 0x50, 0x20], 0).unwrap();
         assert_eq!((q.steps, extra), (vec![(9, 0x10)], true));
 
         // Lqcd below 4, or no whole step size.

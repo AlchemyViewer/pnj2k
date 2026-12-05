@@ -1639,6 +1639,59 @@ fn poc_bounds_past_table_a32_are_reported() {
     assert_eq!(cs.tile_parts.len(), 1);
 }
 
+/// A COD, COC, QCD or QCC marker segment that sets a bit T.800 A.1.3 marks
+/// "x", assigned to no field, gives the coding parameters the segment
+/// gives with it clear: a high bit of a code-block exponent's byte (Table
+/// A.18) or a low bit of a reversible step's (Table A.29), as A.1.3 has a
+/// decoder ignore it. A codestream holds such a bit at zero, so the
+/// segment is warned of, which strict mode fails on; in a tile-part header
+/// that ends nothing.
+#[test]
+fn bits_marked_x_are_ignored_and_warned_of() {
+    let cod = |xcb: u8| [0, 0, 0, 1, 0, 1, xcb, 4, 0, 1];
+    let coc = |xcb: u8| [1, 0, 1, xcb, 4, 0, 1];
+    let qcd = |low: u8| [0x20, 8 << 3, 9 << 3 | low, 9 << 3, 10 << 3];
+    let qcc = |low: u8| [1, 0x20, 8 << 3, 9 << 3, 9 << 3, 10 << 3 | low];
+    for in_tile in [false, true] {
+        for (code, set, clear) in [
+            (markers::COD, cod(0x14).to_vec(), cod(4).to_vec()),
+            (markers::COD, cod(0x84).to_vec(), cod(4).to_vec()),
+            (COC, coc(0xF4).to_vec(), coc(4).to_vec()),
+            (markers::QCD, qcd(1).to_vec(), qcd(0).to_vec()),
+            (QCC, qcc(7).to_vec(), qcc(0).to_vec()),
+        ] {
+            // In the main header in place of its COD or QCD, or after both;
+            // or in the tile-part header.
+            let stream = |body: &[u8]| {
+                let mut main: Vec<(u16, &[u8])> = BOTH.to_vec();
+                let mut header = Vec::new();
+                match main.iter_mut().find(|(c, _)| *c == code) {
+                    _ if in_tile => header.push((code, body)),
+                    Some(segment) => segment.1 = body,
+                    None => main.push((code, body)),
+                }
+                codestream(2, &main, &header)
+            };
+            let at = format!("{code:04X} {set:?}, in a tile-part header {in_tile}");
+            let (b, plain) = (stream(&set), stream(&clear));
+            // The segment's marker and length, the last in the data.
+            let head = [code.to_be_bytes(), (set.len() as u16 + 2).to_be_bytes()].concat();
+            let offset = b.windows(4).rposition(|w| w == head).unwrap();
+            let invalid = Warning::InvalidSegment { code, offset };
+            let cs = lenient(&b);
+            assert_eq!(cs.warnings(), std::slice::from_ref(&invalid), "{at}");
+            let plain = strict(&plain);
+            assert_eq!(cs.tile_params(0), plain.tile_params(0), "{at}");
+            assert_eq!(cs.tile_parts.len(), 1, "{at}");
+            assert_eq!(
+                Codestream::parse(&b, Mode::Strict).unwrap_err(),
+                Error::Strict(invalid),
+                "{at}"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_codestream_without_tile_parts_is_reported() {
     let b = eoc(main_header(1));

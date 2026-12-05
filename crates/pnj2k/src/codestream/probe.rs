@@ -207,7 +207,7 @@ fn main_header_info(
             Marker::Out => return Err(Error::Truncated),
         }
     };
-    let (cod, _) = super::segments::parse_cod(body, pos)?;
+    let (cod, ..) = super::segments::parse_cod(body, pos)?;
     Ok(Info {
         width: siz.x1 - siz.x0,
         height: siz.y1 - siz.y0,
