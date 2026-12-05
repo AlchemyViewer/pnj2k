@@ -19,6 +19,7 @@ mod transcode_check;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1056,6 +1057,8 @@ struct Found {
     carried: usize,
     strict: usize,
     failures: Vec<(String, Failure)>,
+    /// The inputs whose check panicked, with the panic's message.
+    panics: Vec<(String, String)>,
 }
 
 impl Found {
@@ -1089,6 +1092,9 @@ impl Found {
             self.carried,
             self.strict,
         );
+        for (name, message) in &self.panics {
+            let _ = writeln!(s, "\npanicked: {name}: {message}");
+        }
         for (site, lines) in self.by_site() {
             let _ = writeln!(s, "\n{site} ({}):", lines.len());
             for line in lines {
@@ -1098,13 +1104,20 @@ impl Found {
         s
     }
 
+    /// Prints the summary, and fails on every panic and every failure
+    /// [`fatal`](Self::fatal) counts.
     fn assert(&self) {
-        let fatal: Vec<String> = self
-            .failures
+        let mut fatal: Vec<String> = self
+            .panics
             .iter()
-            .filter(|(_, f)| Self::fatal(f))
-            .map(|(name, f)| format!("{name}: {f}"))
+            .map(|(name, message)| format!("{name}: panicked: {message}"))
             .collect();
+        fatal.extend(
+            self.failures
+                .iter()
+                .filter(|(_, f)| Self::fatal(f))
+                .map(|(name, f)| format!("{name}: {f}")),
+        );
         let summary = self.summary();
         // The summary, where `PNJ2K_TRANSCODE_FINDINGS` names a file for it.
         if let Some(path) = std::env::var_os("PNJ2K_TRANSCODE_FINDINGS") {
@@ -1127,8 +1140,20 @@ fn run(inputs: &[Input], how: &How, threads: usize) -> Found {
                     let Some(input) = inputs.get(i) else {
                         break;
                     };
-                    let result = check(&input.bytes, how);
+                    let result = panic::catch_unwind(AssertUnwindSafe(|| check(&input.bytes, how)));
                     let mut found = found.lock().unwrap();
+                    let result = match result {
+                        Ok(result) => result,
+                        Err(panic) => {
+                            let message = panic
+                                .downcast_ref::<String>()
+                                .cloned()
+                                .or_else(|| panic.downcast_ref::<&str>().map(|m| (*m).to_owned()))
+                                .unwrap_or_default();
+                            found.panics.push((input.name.clone(), message));
+                            continue;
+                        }
+                    };
                     match result {
                         Ok(Checked::Held {
                             forms,
@@ -1153,6 +1178,7 @@ fn run(inputs: &[Input], how: &How, threads: usize) -> Found {
     });
     let mut found = found.into_inner().unwrap();
     found.failures.sort_by(|a, b| a.0.cmp(&b.0));
+    found.panics.sort();
     found
 }
 
@@ -1288,6 +1314,7 @@ fn lenient_transcodes_of_the_data_sets_decode_as_the_input_does() {
         found.carried += more.carried;
         found.strict += more.strict;
         found.failures.extend(more.failures);
+        found.panics.extend(more.panics);
     };
     let mut any = false;
     if let Some(dir) = std::env::var_os("PNJ2K_CONFORMANCE").map(PathBuf::from) {
