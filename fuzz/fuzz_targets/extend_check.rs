@@ -1,6 +1,8 @@
 //! A codestream extended over growing prefixes of any bytes decodes each
-//! prefix as a codestream parsed from it afresh does, and its reach
-//! without a decode is the decode's.
+//! prefix, on the decoder that decoded the shorter ones, as a codestream
+//! parsed from it afresh does on a new decoder; and its reach, found
+//! without a decode, is the fresh codestream's and, where the decode is
+//! of planes at full resolution, the decode's.
 //!
 //! The input's first two bytes are where the data is cut, as fractions of
 //! its length, and the third the decode's discard, output and threads. The
@@ -60,6 +62,12 @@ pub(crate) fn check(input: &[u8]) {
             let a = decoder.decode_planes(&extended, prefix, &req);
             let b = Decoder::new().decode_planes(&fresh, prefix, &req);
             assert_eq!(a, b);
+            // Every component and layer at full resolution: the decode
+            // reads every packet, and reports the reach the codestream
+            // finds without decoding.
+            if let (Ok(decoded), 0) = (&a, c & 3) {
+                assert_eq!(extended.reach(prefix).as_ref(), Ok(decoded.reach()));
+            }
         } else {
             let n = fresh.info().components.min(4);
             let req = req.clone().components(0..n);
