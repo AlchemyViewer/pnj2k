@@ -1,15 +1,20 @@
 //! The forward transform's kernels in scalar form: each is the reference
 //! its vector form is tested against, and finishes a line's last samples.
 //!
-//! The 9/7 runs in `f32`, as the decoder's default path does, each step
+//! The 9/7 runs in `f32`, as the decoder's floating point does, each step
 //! the sum of two neighbours times the step's factor added to the sample,
 //! with no fused multiply-add, so that the vector forms give the same bits.
 //! An encoder needs the precision: the coarsest bands' quantisation steps
 //! are a few hundredths of a code value, finer than 16-bit fixed point can
 //! hold them, and what a texture shows at a distance is made of them. The
-//! 5/3 runs in 16-bit integers, wrapping as the decoder's do; an 8-bit
-//! image's coefficients, the reversible colour transform's included, stay
-//! inside 16 bits.
+//! 5/3 runs in 16-bit integers where a component's coefficients, the
+//! reversible colour transform's included, stay inside 16 bits whatever its
+//! samples are, as an 8-bit image's do, and in 32 bits where they stay
+//! inside 32 (`samples::Kind::of`). Its steps wrap, which on an image's
+//! samples they never need to; the decoder's 16-bit 5/3 saturates instead,
+//! for the coefficients a codestream can give that no image does.
+//! Components past 16 bits take the 9/7 in `f64`, and a 5/3 whose
+//! coefficients may pass 32 bits runs in 64-bit integers.
 
 // The 9/7 lifting parameters (T.800 Table F.4) and K.
 pub(crate) const ALPHA: f32 = -1.586_134_3;
