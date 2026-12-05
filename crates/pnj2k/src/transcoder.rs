@@ -123,9 +123,10 @@ impl TranscodeParams {
 #[non_exhaustive]
 pub struct TranscodeReport {
     /// The quality layers the input held whole: as many as it has, unless
-    /// it is a prefix.
+    /// it is a prefix; of a codestream whose tiles have layers of their
+    /// own, the most a tile has.
     pub layers_held: u16,
-    /// The quality layers written.
+    /// The quality layers written: of the most any tile has.
     pub layers: u16,
     /// The code-blocks that held a coding pass.
     pub code_blocks: u64,
@@ -707,18 +708,10 @@ impl Transcoder {
         self.by_tile
             .extend(scan.parts.iter().enumerate().map(|(i, p)| (p.tile, i)));
         self.by_tile.sort_unstable();
-        let mut report = TranscodeReport {
-            layers_held: if held == u16::MAX {
-                cs.main_params.layers
-            } else {
-                held
-            },
-            layers: match layers {
-                Layers::One => 1,
-                _ => cs.main_params.layers.min(held),
-            },
-            ..TranscodeReport::default()
-        };
+        let mut report = TranscodeReport::default();
+        // The most layers a tile has, of those held: a tile's own COD may
+        // give it more or fewer than the main header's.
+        let mut most = 0;
         // What the blocks came to: among it the widest cleanup pass of
         // each kind of subband, for CAP's bound, and whether any block
         // takes two sets; and whether any HT tile-component is
@@ -807,6 +800,7 @@ impl Transcoder {
             let rect = cs.siz.tile_rect(t);
             self.tile.layout(cs, rect, p)?;
             let tile_held = p.layers.min(held);
+            most = most.max(tile_held);
             self.resolutions.clear();
             self.resolutions
                 .extend(self.tile.comps.iter().map(|tc| Some(tc.levels)));
@@ -968,6 +962,11 @@ impl Transcoder {
             })
             .unwrap_or(31);
         report.magnitude_bound = MAGNITUDE_BOUNDS[p];
+        if most == 0 {
+            most = cs.main_params.layers.min(held);
+        }
+        report.layers_held = most;
+        report.layers = if layers == Layers::One { 1 } else { most };
         report.code_blocks = tally.code_blocks;
         report.passes_dropped = tally.passes_dropped;
         report.code_blocks_dropping = tally.code_blocks_dropping;

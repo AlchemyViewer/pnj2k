@@ -1772,3 +1772,35 @@ fn a_jp2_file_transcodes_to_a_jph_file() {
         Err(Error::Unsupported(_))
     ));
 }
+
+/// A report counts the layers of tiles whose own COD gives them more than
+/// the main header's does: here three in each tile's, the main header's
+/// saying two, so that a decode of the input and of the output takes three
+/// of each tile, the most the report says.
+#[test]
+fn a_report_counts_the_layers_tiles_have_of_their_own() {
+    let params = EncodeParams::builder()
+        .tiles(Tiles::new(32, 32))
+        .layers(&[Layer::Bytes(300), Layer::Bytes(900), Layer::All])
+        .build()
+        .unwrap();
+    let mut a = take_apart(&encode(params, 64, 48, 1, 31));
+    let cod = tile_cod(&a, 0);
+    for p in &mut a.parts {
+        p.header.insert(0, cod.clone());
+    }
+    let main = a.main.iter_mut().find(|s| marker_of(s) == 0xFF52).unwrap();
+    main[6..8].copy_from_slice(&2u16.to_be_bytes());
+    let data = put_together(&a);
+    assert_eq!(layers_of(&data), 2);
+    for form in FORMS {
+        let (ht, report) = transcode(&data, TranscodeParams::new().layers(form)).unwrap();
+        let written = if form == Layers::One { 1 } else { 3 };
+        assert_eq!(
+            (report.layers_held, report.layers),
+            (3, written),
+            "{form:?}"
+        );
+        assert!(planes(&ht, report.layers) == planes(&data, 3), "{form:?}");
+    }
+}
