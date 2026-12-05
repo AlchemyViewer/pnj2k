@@ -1326,17 +1326,36 @@ fn a_prefix_ending_in_a_main_header_is_truncated() {
         assert_eq!(probe(&b[..cut]), want, "probe cut at {cut}");
     }
     assert_eq!(lenient(&b[..sot + 2]).warnings(), [Warning::Truncated]);
-    // An unknown segment the data cuts short is truncated too.
-    let mut b = main_header(1);
-    let at = b.len();
-    seg(&mut b, 0xFF67, &[0xFF, 0x52, 0, 12, 0xFF, 0x90, 0, 10]);
-    let b = eoc([b, tile_part(0, &[], &[0, 0], None)].concat());
-    assert!(matches!(
-        lenient(&b).warnings(),
-        [Warning::UnknownMarker { code: 0xFF67, .. }]
-    ));
-    for cut in at + 2..at + 12 {
-        assert_eq!(lenient_err(&b[..cut]), Error::Truncated, "cut at {cut}");
+    // An unknown segment the data cuts short is truncated too, in either
+    // mode, its body unsearched, whether that begins with a code a main
+    // header may hold or with SOT's. So is one whose length lands where the
+    // data ends, or ends inside the code of the marker after it, in lenient
+    // mode; strict mode fails on the whole segment.
+    for body in [
+        [0xFF, 0x52, 0, 12, 0xFF, 0x90, 0, 10],
+        [0xFF, 0x90, 0, 10, 0, 0, 0, 0],
+    ] {
+        let mut b = main_header(1);
+        let at = b.len();
+        seg(&mut b, 0xFF67, &body);
+        let b = eoc([b, tile_part(0, &[], &[0, 0], None)].concat());
+        let unknown = Warning::UnknownMarker {
+            code: 0xFF67,
+            offset: at,
+            defined_by: Some("Part 11"),
+        };
+        assert_eq!(lenient(&b).warnings(), std::slice::from_ref(&unknown));
+        for cut in at + 2..at + 14 {
+            let parse = |mode| Codestream::parse(&b[..cut], mode).map(|cs| cs.warnings().to_vec());
+            let at = format!("{body:?} cut at {cut}");
+            assert_eq!(parse(Mode::Lenient), Err(Error::Truncated), "{at}");
+            let strict = if cut < b.len() - 18 {
+                Error::Truncated
+            } else {
+                Error::Strict(unknown.clone())
+            };
+            assert_eq!(parse(Mode::Strict), Err(strict), "{at}");
+        }
     }
 }
 
@@ -1384,6 +1403,84 @@ fn a_prefix_ending_between_main_header_segments_is_truncated() {
         (cs.min_levels(), cs.warnings()),
         (2, &[Warning::Truncated][..])
     );
+}
+
+/// A prefix that ends inside a tile-part header's marker segment, or its
+/// length, is truncated where the data ends, whatever byte pairs a marker
+/// begins with the segment holds: here a comment holding a codestream's
+/// SOT, SOD, COD and EOC markers, as the comment in tile 29's header of
+/// T.803's `p1_04` does, and a segment of a code Part 1 does not define
+/// holding the same. Its body is not searched for a tile-part, nor for a
+/// segment, so the parse finds no tile-part in it and warns of nothing but
+/// the truncation. That holds in an image of one tile and of two, and for
+/// a tile-part whose length is 0. A longer prefix, past the segment, reads
+/// it as the whole codestream does, which parses clean.
+#[test]
+fn a_prefix_ending_in_a_tile_part_header_segment_is_truncated() {
+    let mut inner = vec![0, 0];
+    inner.extend_from_slice(&[0xFF, 0x90, 0, 10, 0, 1, 0, 0, 0, 14, 0, 1]);
+    inner.extend_from_slice(&[0xFF, 0x52, 0, 12, 0, 0, 0, 1, 0, 1, 4, 4, 0, 1]);
+    inner.extend_from_slice(&[0xFF, 0x93, 0xFF, 0x90, 0, 10, 0, 0, 0, 0, 0, 0]);
+    inner.extend_from_slice(&[0, 1, 0xFF, 0xD9]);
+    for (code, tiles, psot) in [
+        (COM, 2, None),
+        (COM, 1, None),
+        (COM, 1, Some(0)),
+        (0xFF67, 2, None),
+    ] {
+        let mut header = Vec::new();
+        seg(&mut header, code, &inner);
+        let sot = main_header(tiles).len();
+        let mut b = [main_header(tiles), tile_part(0, &header, &[0, 0], psot)].concat();
+        if tiles == 2 {
+            b.extend(tile_part(1, &[], &[0, 0], None));
+        }
+        let b = eoc(b);
+        let whole = lenient(&b);
+        let read = if code == COM {
+            assert_eq!(strict(&b).comments().len(), 1);
+            vec![]
+        } else {
+            vec![Warning::UnknownMarker {
+                code,
+                offset: sot + 12,
+                defined_by: Some("Part 11"),
+            }]
+        };
+        assert_eq!(whole.warnings(), read, "{code:04X} {tiles} {psot:?}");
+        assert_eq!(whole.tile_parts.len(), tiles as usize);
+        // Cut inside the segment or its length, and between it and SOD.
+        let seg_start = sot + 12;
+        let sod = seg_start + header.len();
+        let truncated = match psot {
+            None => vec![Warning::Truncated, Warning::LengthPastEnd { offset: sot }],
+            Some(_) => vec![Warning::Truncated],
+        };
+        for cut in seg_start..sod + 2 {
+            let at = format!("{code:04X} {tiles} {psot:?} cut at {cut}");
+            let cs = lenient(&b[..cut]);
+            let want = if cut < sod {
+                truncated.clone()
+            } else {
+                [read.clone(), truncated.clone()].concat()
+            };
+            assert_eq!(cs.warnings(), want, "{at}");
+            assert_eq!(cs.tile_parts.len(), 0, "{at}");
+            assert!(cs.tiles.iter().skip(1).all(Option::is_none), "{at}");
+            assert_eq!(
+                Codestream::parse(&b[..cut], Mode::Strict).unwrap_err(),
+                Error::Strict(want[0].clone()),
+                "{at}"
+            );
+        }
+        // Past SOD, the segment is read as the whole codestream reads it.
+        let cs = lenient(&b[..sod + 2]);
+        assert_eq!(cs.tile_parts.len(), 1);
+        assert!(
+            cs.warnings().iter().all(|w| read.contains(w)
+                || matches!(w, Warning::Truncated | Warning::LengthPastEnd { .. }))
+        );
+    }
 }
 
 #[test]

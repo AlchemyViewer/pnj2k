@@ -135,7 +135,14 @@ it: data that ends before one, between the header's segments, is
 COC, a POC or a CRG that changes what the parse gives. The data may end
 anywhere after that marker, even inside the first tile-part's header,
 which decodes to an image of every component's mid-level (zero
-coefficients). `Codestream::parse_main_header` gives that image sooner:
+coefficients). A tile-part header the data ends inside, or inside one of
+its segments or a segment's length, is truncated there with
+`Warning::Truncated` (and `Warning::LengthPastEnd` where its length runs
+past the data): the segment is not read, and neither it nor the rest of
+the data is searched for the next marker, for a comment can hold another
+codestream's markers, as tile 29's header in T.803's `p1_04` does. The
+tile-part holds no packet data until a longer prefix brings its SOD
+marker. `Codestream::parse_main_header` gives that image sooner:
 it reads the main header alone, the segments the data holds whole up to
 the first SOT or EOC marker, as a codestream of no tile-part, which
 decodes to the same mid-level with `Warning::Truncated` once SIZ, COD
@@ -309,7 +316,9 @@ In lenient mode:
 
 - **Tile-part lengths.** A length (Psot) that runs past the data is read to
   the end, as a truncated tile-part (`Warning::LengthPastEnd`), unless an
-  SOT or EOC marker lies in the data it claims, which then ends it. A length
+  SOT or EOC marker lies in the data it claims past its header, which then
+  ends it; a header the data ends inside is not searched (Truncation,
+  above). A length
   that ends on neither an SOT nor an EOC marker, or a length of zero on a
   tile-part other than the last, ends the tile-part at the next SOT or EOC
   marker found by searching forward from its packet data
@@ -355,9 +364,12 @@ In lenient mode:
   to be right, as one that ends on the marker after them is. Any other
   code Part 1 does not assign, met in a main or tile-part header, is
   skipped by its length where that lands exactly on a marker valid at
-  that point or on the end of the data or its tile-part; otherwise the
+  that point or on the end of the data or its tile-part, or, where the
+  data may be a prefix, on an 0xFF byte that ends it; otherwise the
   decoder searches forward from it for the next valid marker
-  (`Warning::UnknownMarker`). The warning names the part of ISO/IEC 15444
+  (`Warning::UnknownMarker`). One whose length runs past data that may be
+  a prefix is truncation, its bytes unsearched (Truncation, above). The
+  warning names the part of ISO/IEC 15444
   that defines the code, where one does. Part 2's marker segments (T.801
   Table A.19) are among them: present only where Rsiz flags the Part 2
   capability each carries, which is refused (below), they are segments

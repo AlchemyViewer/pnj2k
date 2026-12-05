@@ -1253,20 +1253,25 @@ fn search_in<S: Simd, const ENDS: bool>(
 
 /// Skips the marker segment of an unexpected code at `pos`: by its length
 /// where that lands on a marker `valid` takes or on `end`, otherwise by
-/// searching forward for one.
+/// searching forward for one. Where the data may be a `prefix` that ends
+/// at `end`, a length that lands on an 0xFF byte that ends it, the first of
+/// a marker's code, lands too: a longer prefix holds the rest of the code.
 fn skip_unexpected(
     data: &[u8],
     pos: usize,
     end: usize,
     code: u16,
     valid: fn(u16) -> bool,
+    prefix: bool,
 ) -> usize {
     if code >= 0xFF00
         && let Some(len) = u16_at(data, pos + 2).filter(|_| pos + 4 <= end)
     {
         let next = pos + 2 + usize::from(len);
         if len >= 2
-            && (next == end || u16_at(data, next).is_some_and(|c| next + 2 <= end && valid(c)))
+            && (next == end
+                || prefix && next + 1 == end && data[next] == 0xFF
+                || u16_at(data, next).is_some_and(|c| next + 2 <= end && valid(c)))
         {
             return next;
         }
@@ -1373,7 +1378,10 @@ impl<'a, L: MarkerLog> MainHeader<'a, L> {
                 return Err(Error::Truncated);
             }
             self.log.met(code);
-            self.pos = skip_unexpected(self.data, pos, self.end, code, met_in_main_header);
+            // Data that ends on an 0xFF byte ends with no EOC marker, so
+            // only a whole codestream box ends the codestream there.
+            let prefix = !self.whole;
+            self.pos = skip_unexpected(self.data, pos, self.end, code, met_in_main_header, prefix);
             return Ok(Marker::Unexpected { code, pos });
         }
     }
@@ -2501,10 +2509,15 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
         let mut sod = None;
         // The marker segment that ends where `pos` is, where one does.
         let mut last = None;
+        // Whether the data ends inside the header, as a prefix may, which a
+        // longer one holds more of: not at the end of a codestream box that
+        // is whole, which no longer file brings more.
+        let mut cut = false;
         loop {
             if pos + 2 > limit {
                 if limit == end {
                     self.cut_short()?;
+                    cut = !self.whole;
                 } else {
                     self.w.push(Warning::LengthMismatch { offset: sot })?;
                 }
@@ -2560,12 +2573,27 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
                     _ => {
                         if next.is_none_or(|e| e > end) && limit == end {
                             self.cut_short()?;
+                            cut = !self.whole;
                         } else {
                             self.w.push(Warning::SegmentOverrun { code, offset: pos })?;
                         }
                         break;
                     }
                 }
+            }
+            // A prefix that ends inside a segment of another code, or its
+            // length, holds too little to tell where it ends: its body is
+            // not searched for one that follows it.
+            if code >= 0xFF00
+                && limit == end
+                && !self.whole
+                && u16_at(data, pos + 2)
+                    .filter(|_| pos + 4 <= end)
+                    .is_none_or(|len| pos + 2 + usize::from(len) > end)
+            {
+                self.cut_short()?;
+                cut = true;
+                break;
             }
             if let (Some((last, offset)), true) = (last.take(), code < 0xFF00) {
                 // The last segment's length ends on bytes that are not a
@@ -2584,11 +2612,16 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
                     defined_by: defined_by(code),
                 })?;
             }
-            pos = skip_unexpected(data, pos, limit, code, valid_in_tile_part_header);
+            let prefix = limit == end && !self.whole;
+            pos = skip_unexpected(data, pos, limit, code, valid_in_tile_part_header, prefix);
         }
         self.repeated_components()?;
 
-        let from = sod.unwrap_or(pos);
+        // A header the data ends inside holds no packet data, and the
+        // bodies of its segments, which may hold any bytes, an embedded
+        // codestream's markers among them, are no tile-part's (T.800
+        // A.4.2): the tile-part is cut short where the data ends, unsearched.
+        let from = if cut { end } else { sod.unwrap_or(pos) };
         // Where the codestream's one tile's tile-parts follow on, by their
         // index and count, from this one to where its length lands, no
         // tile-part lies hidden in it but by damage to those as well:

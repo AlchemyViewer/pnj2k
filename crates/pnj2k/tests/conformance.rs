@@ -1833,6 +1833,202 @@ fn main_header_prefixes_are_truncated() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// Where each marker segment of a raw codestream's tile-part headers
+/// starts, and where it ends, found by the tile-parts' lengths and the
+/// segments' own, in the order the codestream holds them.
+fn tile_part_header_segments(data: &[u8]) -> Vec<(usize, usize)> {
+    let u16_at = |at: usize| u16::from_be_bytes([data[at], data[at + 1]]);
+    let mut segments = Vec::new();
+    let mut sot = main_header_ends(data).0;
+    while sot + 12 <= data.len() && u16_at(sot) == 0xFF90 {
+        let psot = u32::from_be_bytes(data[sot + 6..sot + 10].try_into().unwrap()) as usize;
+        let mut pos = sot + 12;
+        while pos + 4 <= data.len() && u16_at(pos) != 0xFF93 {
+            if (0xFF30..=0xFF3F).contains(&u16_at(pos)) {
+                pos += 2;
+                continue;
+            }
+            let end = pos + 2 + usize::from(u16_at(pos + 2));
+            segments.push((pos, end));
+            pos = end;
+        }
+        if psot == 0 {
+            break;
+        }
+        sot += psot;
+    }
+    segments
+}
+
+/// Every prefix of T.803's Part 1 and HTJ2K codestreams that ends inside a
+/// tile-part header's marker segment, or its length, or between the
+/// segments of one, is truncated: it parses with no warning but that the
+/// data ends there and that the tile-part's length runs past it, and fails
+/// strict mode with the first. A segment's body is not searched for
+/// markers, which the comment in tile 29's header of `p1_04`, holding a
+/// whole codestream, has many of.
+#[test]
+#[ignore = "needs the conformance data: set PNJ2K_CONFORMANCE and PNJ2K_HTJ2K_CONFORMANCE"]
+fn tile_part_header_prefixes_are_truncated() {
+    let dir = data_dir().join("input").join("conformance");
+    let mut files: Vec<(String, Vec<u8>)> = fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|n| [".j2k", ".j2c"].iter().any(|ext| n.ends_with(ext)))
+        .map(|n| {
+            let data = fs::read(dir.join(&n)).unwrap();
+            (n, data)
+        })
+        .collect();
+    files.extend(HT_CASES.iter().map(|ht| (ht.name(), ht.read())));
+    files.sort();
+    let (mut tested, mut cuts) = (0, 0);
+    let mut failures = Vec::new();
+    for (name, data) in &files {
+        match Codestream::parse(data, Mode::Lenient) {
+            Ok(cs) if cs.warnings().is_empty() => {}
+            _ => continue,
+        }
+        tested += 1;
+        for (start, end) in tile_part_header_segments(data) {
+            let mut at = vec![
+                start,
+                start + 1,
+                start + 3,
+                start + 4,
+                usize::midpoint(start, end),
+                end - 1,
+            ];
+            at.dedup();
+            for cut in at.into_iter().filter(|&c| c >= start && c < end) {
+                cuts += 1;
+                let prefix = &data[..cut];
+                match Codestream::parse(prefix, Mode::Lenient) {
+                    Ok(cs)
+                        if cs.warnings().contains(&pnj2k::Warning::Truncated)
+                            && cs.warnings().iter().all(|w| {
+                                matches!(
+                                    w,
+                                    pnj2k::Warning::Truncated
+                                        | pnj2k::Warning::LengthPastEnd { .. }
+                                )
+                            }) => {}
+                    Ok(cs) => failures.push(format!("{name} cut at {cut}: {:?}", cs.warnings())),
+                    Err(e) => failures.push(format!("{name} cut at {cut}: {e:?}")),
+                }
+                match Codestream::parse(prefix, Mode::Strict) {
+                    Err(pnj2k::Error::Strict(pnj2k::Warning::Truncated)) => {}
+                    other => failures.push(format!(
+                        "{name} cut at {cut} in strict mode: {:?}",
+                        other.map(|cs| cs.warnings().to_vec())
+                    )),
+                }
+            }
+        }
+        failures.truncate(50);
+    }
+    eprintln!("{cuts} prefixes of {tested} codestreams");
+    assert!(tested >= 60, "{tested} codestreams");
+    assert!(cuts >= 1000, "{cuts} prefixes");
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The prefixes of T.803's `p1_04` that end inside the comment in tile
+/// 29's tile-part header (bytes 14303 to 79840), which holds a whole
+/// codestream, decode as the prefix that ends where that tile-part's SOT
+/// marker begins: the tiles before it as the whole file does, tile 29 and
+/// those after it missing, none filled from the comment's bytes. Prefixes
+/// past it decode tiles 29 and 30 as the whole file does once they hold
+/// them whole. A codestream extended over the prefixes decodes each as a
+/// fresh parse of it does: samples, warnings and reach.
+#[test]
+#[ignore = "needs the conformance data: set PNJ2K_CONFORMANCE (cargo xtask conformance)"]
+fn prefixes_ending_in_a_tile_part_header_comment_decode_as_before_it() {
+    let data = fs::read(data_dir().join("input/conformance/p1_04.j2k")).unwrap();
+    let (sot, com, com_end, tile_30) = (14291, 14303, 79840, 80486);
+    assert_eq!(data[sot..sot + 6], [0xFF, 0x90, 0, 10, 0, 29]);
+    assert_eq!(data[com..com + 4], [0xFF, 0x64, 0xFF, 0xFF]);
+    assert_eq!(data[tile_30..tile_30 + 6], [0xFF, 0x90, 0, 10, 0, 30]);
+    let request = DecodeRequest::new().fixed_point(false);
+    let mut decoder = Decoder::new();
+    let mut decode = |cs: &Codestream, data: &[u8]| {
+        let planes = decoder.decode_planes(cs, data, &request).unwrap();
+        let reach = cs.reach(data).unwrap();
+        (planes, reach)
+    };
+    let lenient = |data: &[u8]| Codestream::parse(data, Mode::Lenient).unwrap();
+    let (before, before_reach) = decode(&lenient(&data[..sot]), &data[..sot]);
+    let (whole, _) = decode(&lenient(&data), &data);
+    // The tiles are 128 x 128, eight across, of one component of 12 bits.
+    let tile = |planes: &pnj2k::decode::Planes, t: usize| -> Vec<i32> {
+        let p = &planes.planes()[0];
+        let w = p.width() as usize;
+        let Samples::I32(s) = p.samples() else {
+            panic!("12-bit samples come as 32-bit integers");
+        };
+        (0..128)
+            .flat_map(|y| {
+                let at = (t / 8 * 128 + y) * w + t % 8 * 128;
+                s[at..at + 128].to_vec()
+            })
+            .collect()
+    };
+    let cuts = [
+        com,
+        com + 3,
+        com + 540,
+        40_000,
+        40_808,
+        59_577,
+        76_180,
+        com_end - 1,
+        com_end,
+        com_end + 1,
+    ];
+    let mut extended = lenient(&data[..sot]);
+    for cut in cuts {
+        let prefix = &data[..cut];
+        let cs = lenient(prefix);
+        assert_eq!(
+            cs.warnings(),
+            [
+                pnj2k::Warning::Truncated,
+                pnj2k::Warning::LengthPastEnd { offset: sot }
+            ],
+            "cut at {cut}"
+        );
+        let (planes, reach) = decode(&cs, prefix);
+        assert_eq!(reach, before_reach, "cut at {cut}");
+        assert!(planes.planes() == before.planes(), "cut at {cut}");
+        extended.extend(prefix).unwrap();
+        assert!(
+            decode(&extended, prefix) == (planes, reach),
+            "extended to {cut}"
+        );
+    }
+    for t in 0..29 {
+        assert!(tile(&before, t) == tile(&whole, t), "tile {t}");
+    }
+    // Past the comment, once tile 29's tile-part is whole, and once tile
+    // 30's is.
+    for (cut, holds) in [(tile_30, 30), (tile_30 + 721, 31)] {
+        let prefix = &data[..cut];
+        let cs = lenient(prefix);
+        let (planes, reach) = decode(&cs, prefix);
+        for t in 0..holds {
+            assert!(
+                tile(&planes, t) == tile(&whole, t),
+                "cut at {cut}: tile {t}"
+            );
+        }
+        extended.extend(prefix).unwrap();
+        assert!(
+            decode(&extended, prefix) == (planes, reach),
+            "extended to {cut}"
+        );
+    }
+}
+
 #[test]
 fn pgx_headers_take_either_byte_order_and_sign() {
     let dir = std::env::temp_dir().join(format!("pnj2k-pgx-{}", std::process::id()));
