@@ -123,16 +123,46 @@ const DELTA: f64 = 0.443_506_852_043_971;
 /// The 9/7's scaling factor (Table F.4).
 pub(crate) const K: f64 = 1.230_174_104_914_001;
 
-// The inverse irreversible colour transform's factors (T.800 Formulae G-12
-// to G-14): red is luma and 1.402 times Cr, green luma less 0.344136
-// times Cb and 0.714136 times Cr, blue luma and 1.772 times Cb. Every form
-// of the transform takes them from here: `f64` for tiles decoded whole,
-// [`kernels`]' and [`vector`]'s `f32`, and the 16-bit fixed point's Q15,
-// which tests hold to them.
+// The irreversible colour transform (T.800 G.3) is BT.601's YCbCr: luma
+// weighs red, green and blue by 0.299, 0.587 and 0.114 (Formula G-9), Cb
+// is blue less luma over 1.772 and Cr red less luma over 1.402. The
+// inverse (Formulae G-12 to G-14) takes red as luma and 1.402 times Cr,
+// blue as luma and 1.772 times Cb, and green as luma less 0.34413 times
+// Cb and 0.71414 times Cr, which G.3.2 says "do not imply a required
+// precision": they are 0.114 times 1.772 and 0.299 times 1.402, each over
+// 0.587, rounded. Every factor of both directions in `f64` is worked out
+// here from luma's weights, so that the encoder's forward transform and
+// the decoder's inverse undo each other to the precision of `f64` for the
+// components past 16 bits that take it. With both rounded to six decimals
+// they did so only to about a millionth of the range, which held a 32-bit
+// colour round trip to some 2,500 code values where the step allowed 4.
+// The `f32` forms, which components of up to 16 bits take, keep BT.601's
+// factors to six decimals, the decoder's green ones ([`kernels::CB_G`])
+// and the encoder's forward ones (`encoder::kernels::ICT`): there that is
+// within 0.04 of a code value, and the exact factors would move their
+// output, a sample in about a million by a code value, for nothing
+// measurable. Fixed point's Q15 factors are the nearest to either.
+const ICT_KR: f64 = 0.299;
+const ICT_KG: f64 = 0.587;
+const ICT_KB: f64 = 0.114;
+
+// The inverse's factors: `f64` for tiles decoded whole, and from them the
+// 16-bit fixed point's Q15, which tests hold to them, and red's and blue's
+// in [`kernels`]' and [`vector`]'s `f32`.
 pub(crate) const ICT_CR_R: f64 = 1.402;
-pub(crate) const ICT_CB_G: f64 = 0.344_136;
-pub(crate) const ICT_CR_G: f64 = 0.714_136;
+pub(crate) const ICT_CB_G: f64 = ICT_KB * ICT_CB_B / ICT_KG;
+pub(crate) const ICT_CR_G: f64 = ICT_KR * ICT_CR_R / ICT_KG;
 pub(crate) const ICT_CB_B: f64 = 1.772;
+
+/// The forward irreversible colour transform (T.800 Formulae G-9 to G-11,
+/// informative), the exact inverse of the decoder's: luma, Cb and Cr, each
+/// a row of factors of red, green and blue, for the encoder's `f64` form;
+/// its `f32` form keeps BT.601's to six decimals.
+pub(crate) const ICT_FORWARD: [[f64; 3]; 3] = [
+    [ICT_KR, ICT_KG, ICT_KB],
+    [-ICT_KR / ICT_CB_B, -ICT_KG / ICT_CB_B, 0.5],
+    [0.5, -ICT_KG / ICT_CR_R, -ICT_KB / ICT_CR_R],
+];
 
 macro_rules! irreversible {
     // `$narrow` takes a constant, an f64, to `$t`.

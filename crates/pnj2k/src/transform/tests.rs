@@ -265,14 +265,115 @@ fn the_lifting_parameters_are_table_f4s() {
     assert_eq!(K.to_string(), "1.230174104914001");
 }
 
-/// The inverse irreversible colour transform's factors, digit for digit
-/// (Formulae G-12 to G-14).
+/// The inverse irreversible colour transform's factors (Formulae G-12 to
+/// G-14): red's and blue's digit for digit, and green's BT.601's, which
+/// G-13 gives to five decimals (0.34413 and 0.71414, the one cut short
+/// and the other rounded).
 #[test]
 fn the_colour_transforms_factors_are_formulae_g12_to_g14s() {
     assert_eq!(ICT_CR_R.to_string(), "1.402");
-    assert_eq!(ICT_CB_G.to_string(), "0.344136");
-    assert_eq!(ICT_CR_G.to_string(), "0.714136");
+    assert_eq!(ICT_CB_G.to_string(), "0.3441362862010222");
+    assert_eq!(ICT_CR_G.to_string(), "0.7141362862010221");
     assert_eq!(ICT_CB_B.to_string(), "1.772");
+    assert!((ICT_CB_G - 0.344_13).abs() < 1e-5);
+    assert!((ICT_CR_G - 0.714_14).abs() < 1e-5);
+}
+
+/// The forward irreversible colour transform the encoder takes in `f64`
+/// is the decoder's inverse's exact inverse, their product the identity to
+/// the precision of `f64` (RECONSTRUCT3-02: rounded to six decimals, it
+/// was so only to about a millionth); and its factors are Formulae G-9 to
+/// G-11's to within their last digit and a half (G-10 prints 0.16875 for
+/// BT.601's 0.1687359).
+#[test]
+fn the_forward_colour_transform_undoes_the_inverse() {
+    let inverse = [
+        [1.0, 0.0, ICT_CR_R],
+        [1.0, -ICT_CB_G, -ICT_CR_G],
+        [1.0, ICT_CB_B, 0.0],
+    ];
+    for (i, row) in inverse.iter().enumerate() {
+        for j in 0..3 {
+            let product: f64 = row.iter().zip(&ICT_FORWARD).map(|(a, f)| a * f[j]).sum();
+            let want = if i == j { 1.0 } else { 0.0 };
+            assert!((product - want).abs() < 1e-15, "({i}, {j}): {product}");
+        }
+    }
+    let printed = [
+        [0.299, 0.587, 0.114],
+        [-0.16875, -0.33126, 0.5],
+        [0.5, -0.41869, -0.08131],
+    ];
+    for (row, printed) in ICT_FORWARD.iter().zip(printed) {
+        for (&factor, digits) in row.iter().zip(printed) {
+            assert!(
+                (factor - digits).abs() < 1.5e-5,
+                "{factor} against {digits}"
+            );
+        }
+    }
+}
+
+/// A colour round trip at 32 bits through the 9/7's `f64` path, at a step
+/// of a quarter of a code value, comes back within a few code values of
+/// each sample, as the same image does without the colour transform: the
+/// forward and inverse colour transforms undo each other. With both
+/// rounded to six decimals (RECONSTRUCT3-02) the round trip was held only
+/// to about a millionth of the range, thousands of code values where green
+/// and blue lie far apart.
+#[test]
+fn a_32_bit_colour_round_trip_comes_back_within_its_step() {
+    use crate::decode::Samples;
+    use crate::encode::{ComponentRef, Components, Quantisation};
+    use crate::{Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, Mode};
+
+    let (w, h) = (24u32, 20u32);
+    // Red and green up the range and blue down it, so that green and blue
+    // lie far apart.
+    let samples: Vec<Vec<i64>> = (0..3i64)
+        .map(|c| {
+            (0..i64::from(w * h))
+                .map(|i| {
+                    let v = (i * 8_191 + c * 131_071) % 977 * (1i64 << 32) / 977;
+                    if c == 2 { (1i64 << 32) - 1 - v } else { v }
+                })
+                .collect()
+        })
+        .collect();
+    let comps: Vec<ComponentRef<'_>> = samples
+        .iter()
+        .map(|s| ComponentRef::new(&**s, w, h, w as usize).precision(32, false))
+        .collect();
+    let mut worst = [0.0f64; 2];
+    for (mct, worst) in [false, true].into_iter().zip(&mut worst) {
+        let params = EncodeParams::builder()
+            .reversible(false)
+            .levels(2)
+            .colour_transform(Some(mct))
+            .quantisation(Quantisation::new().step(2f64.powi(-34)).guard_bits(2))
+            .build()
+            .unwrap();
+        let bytes = Encoder::new(params)
+            .encode_components(&Components::new(w, h, &comps))
+            .unwrap();
+        let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+        let planes = Decoder::new()
+            .decode_planes(&cs, &bytes, &DecodeRequest::new().float_planes(true))
+            .unwrap();
+        assert_eq!(planes.warnings(), []);
+        for (c, (p, want)) in planes.planes().iter().zip(&samples).enumerate() {
+            let Samples::F64(got) = p.samples() else {
+                panic!("component {c} not decoded whole: {:?}", p.samples());
+            };
+            for (&g, &s) in got.iter().zip(want) {
+                *worst = worst.max((g - s as f64).abs());
+            }
+        }
+    }
+    // The inverse transform adds up to 2.772 times a component's error in
+    // blue (luma's and 1.772 times Cb's).
+    assert!(worst[0] < 8.0, "without the colour transform: {worst:?}");
+    assert!(worst[1] < 3.0 * 8.0, "with the colour transform: {worst:?}");
 }
 
 /// A tile of components past 16 bits is decoded whole, its colour

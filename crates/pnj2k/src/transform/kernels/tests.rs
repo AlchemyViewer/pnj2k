@@ -27,15 +27,18 @@ fn the_q15_factors_are_the_lifting_parameters() {
     assert!(close(Q_ALPHA_WHOLE, 1.0, -f64::from(ALPHA) - 1.0));
 }
 
-/// The colour transform's factors in Q15 and in `f32` are the nearest to
-/// the `f64` ones the transform's every form takes (Formulae G-12 to
-/// G-14): in `f32` the nearest to their decimal digits too.
+/// The colour transform's factors in Q15 are the nearest to the `f64`
+/// ones (Formulae G-12 to G-14), and in `f32` the nearest to red's and
+/// blue's digits and to green's to six decimals, which lie within 3e-7 of
+/// the `f64` ones.
 #[test]
 fn the_colour_transforms_factors_are_formulae_g12_to_g14s() {
     assert_eq!(Q_CR_R, q15(ICT_CR_R - 1.0));
     assert_eq!(Q_CB_B, q15(ICT_CB_B - 1.0));
     assert_eq!(Q_CB_G, q15(ICT_CB_G));
     assert_eq!(Q_CR_G, q15(ICT_CR_G));
+    assert!((f64::from(CB_G) - ICT_CB_G).abs() < 3e-7);
+    assert!((f64::from(CR_G) - ICT_CR_G).abs() < 3e-7);
     for (single, digits) in [
         (CR_R, 1.402f32),
         (CB_G, 0.344_136),
@@ -175,25 +178,28 @@ proptest! {
 }
 
 /// The inverse irreversible transform (Formulae G-12 to G-14) of
-/// (100, -20, 30): 142.06, 85.45864 and 64.56, in `f64` as tiles decoded
+/// (100, -20, 30): red 142.06 and blue 64.56, and green the luma their
+/// weights leave (Formula G-9), 85.4586371, in `f64` as tiles decoded
 /// whole take it and in `f32`; the fixed-point form on the same samples
 /// with five fraction bits.
 #[test]
 fn the_colour_transform_is_formulae_g12_to_g14() {
+    let green: f64 = (100.0 - 0.299 * 142.06 - 0.114 * 64.56) / 0.587;
+    assert!((green - 85.458_637_1).abs() < 1e-7, "{green}");
     let [r, g, b] = ict_pixel_f64(100.0, -20.0, 30.0);
     assert!((r - 142.06).abs() < 1e-12, "{r}");
-    assert!((g - 85.458_64).abs() < 1e-12, "{g}");
+    assert!((g - green).abs() < 1e-12, "{g}");
     assert!((b - 64.56).abs() < 1e-12, "{b}");
     let (mut r, mut g, mut b) = ([100.0f32], [-20.0f32], [30.0f32]);
     ict_f32(&mut r, &mut g, &mut b);
     assert!((r[0] - 142.06).abs() < 1e-3, "{}", r[0]);
-    assert!((g[0] - 85.458_64).abs() < 1e-3, "{}", g[0]);
+    assert!((f64::from(g[0]) - green).abs() < 1e-3, "{}", g[0]);
     assert!((b[0] - 64.56).abs() < 1e-3, "{}", b[0]);
     let (mut r, mut g, mut b) = ([100i16 << 5], [-20i16 << 5], [30i16 << 5]);
     ict_i16(&mut r, &mut g, &mut b);
     let close = |fixed: i16, want: f64| (f64::from(fixed) / 32.0 - want).abs() < 0.05;
     assert!(close(r[0], 142.06), "{}", r[0]);
-    assert!(close(g[0], 85.458_64), "{}", g[0]);
+    assert!(close(g[0], green), "{}", g[0]);
     assert!(close(b[0], 64.56), "{}", b[0]);
 }
 

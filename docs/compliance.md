@@ -188,6 +188,32 @@ pixel, decode to within 0.0002 dB of the same PSNR with either 1/K. So
 pnj2k keeps Table F.4. Every one of these rows lies well within T.803's
 limits, which the tests above hold.
 
+### The irreversible colour transform's factors
+
+T.800 G.3.2 gives the inverse ICT's green factors to five decimals,
+0.34413 and 0.71414, and says that its formulae "do not imply a required
+precision for the coefficients". They are BT.601's: 0.114 times 1.772
+and 0.299 times 1.402, each over 0.587. Components of more than 16 bits,
+which the 9/7 synthesises in `f64` and the encoder analyses in `f64`,
+take both directions' factors worked out from BT.601's weights, so that
+the encoder's forward transform and the decoder's inverse undo each other
+to the precision of `f64`. With both rounded to six decimals they did so
+only to about a millionth of the range: a 32-bit colour round trip at a
+quarter of a code value's step came back about 2,480 code values off,
+and now comes back 13 to 19 off, its quantisation through the inverse's
+gain.
+
+Components of up to 16 bits, in `f32` and in 16-bit fixed point, keep
+BT.601's factors to six decimals, 0.344136 and 0.714136, and the
+encoder's forward ones likewise: there the rounding is under 0.04 of a
+code value. The exact factors there moved one sample in about a million
+by a code value, over the OpenJPEG conformance and nonregression sets,
+T.803's codestreams, the HTJ2K codestreams and 532 textures, leaving
+about as many component planes nearer OpenJPEG's decode as further and
+the squared error to it 0.04% larger over all; and they changed a
+quarter to a third of texture encodes by a few bytes, for no measurable
+quality.
+
 ## Cclass 1HF and Cclass 1HFh
 
 T.803 (02/2024) adds two classes (Table A.3): Cclass 1HF, which is

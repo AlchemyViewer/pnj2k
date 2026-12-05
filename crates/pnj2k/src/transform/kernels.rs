@@ -105,11 +105,18 @@ pub(crate) const Q_CB_B: i16 = 25297; // 1.772 - 1
 pub(crate) const Q_CB_G: i16 = 11277; // 0.344136
 pub(crate) const Q_CR_G: i16 = 23401; // 0.714136
 
-/// The irreversible colour transform's factors in `f32`, the nearest to
-/// each.
+/// The irreversible colour transform's factors in `f32`: red's and blue's
+/// the nearest to [`ICT_CR_R`] and [`ICT_CB_B`], and green's the nearest
+/// to BT.601's to six decimals, 0.344136 and 0.714136. Components of up
+/// to 16 bits take them, where they lie within 0.04 of a code value of
+/// the exact factors: the nearest to those moved a sample by a code value
+/// in about a million, in every set of test codestreams and textures
+/// decoded, leaving about as many planes nearer OpenJPEG's decode as
+/// further, and slightly further over all. Deeper components take the
+/// exact factors, in `f64`.
 pub(crate) const CR_R: f32 = ICT_CR_R as f32;
-pub(crate) const CB_G: f32 = ICT_CB_G as f32;
-pub(crate) const CR_G: f32 = ICT_CR_G as f32;
+pub(crate) const CB_G: f32 = 0.344_136;
+pub(crate) const CR_G: f32 = 0.714_136;
 pub(crate) const CB_B: f32 = ICT_CB_B as f32;
 
 /// A rounding high multiply.

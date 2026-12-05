@@ -18,13 +18,10 @@ use crate::codestream::Rect;
 use crate::executor::Executor;
 use crate::output::flip_row;
 
-/// The forward irreversible colour transform's factors in `f64`, as
-/// [`kernels::ICT`] has them.
-const ICT_64: [[f64; 3]; 3] = [
-    [0.299, 0.587, 0.114],
-    [-0.168_736, -0.331_264, 0.5],
-    [0.5, -0.418_688, -0.081_312],
-];
+/// The forward irreversible colour transform's factors in `f64`, for
+/// components past 16 bits: the exact inverse of the decoder's `f64` ones
+/// ([`kernels::ICT`] has them to six decimals in `f32`).
+const ICT_64: [[f64; 3]; 3] = crate::transform::ICT_FORWARD;
 
 /// The image an encode reads its samples from.
 #[derive(Clone, Copy, Debug)]

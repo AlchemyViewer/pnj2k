@@ -23,10 +23,14 @@ pub(crate) const GAMMA: f32 = 0.882_911_1;
 pub(crate) const DELTA: f32 = 0.443_506_87;
 pub(crate) const K: f64 = 1.230_174_104_914_001;
 
-/// The forward irreversible colour transform's factors (T.800 G.3), at
-/// the precision of the BT.601 matrix the five-decimal values of T.800
-/// G.3.1 round, so that grey has no chroma and the decoder's inverse undoes
-/// it to `f32` precision.
+/// The forward irreversible colour transform's factors (T.800 G.3), the
+/// BT.601 matrix the five-decimal values of T.800 G.3.1 round, to six
+/// decimals, so that grey has no chroma and the decoder's inverse undoes
+/// it to within a millionth of the range: well within a code value of the
+/// components of up to 16 bits that take them. The exact matrix in `f32`
+/// changed a quarter to a third of texture encodes by a few bytes, their
+/// PSNR by under 0.06 dB either way and 0.0002 dB on average. Deeper
+/// components take it in `f64` ([`crate::transform::ICT_FORWARD`]).
 pub(crate) const ICT: [[f32; 3]; 3] = [
     [0.299, 0.587, 0.114],
     [-0.168_736, -0.331_264, 0.5],
