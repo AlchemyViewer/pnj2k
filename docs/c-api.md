@@ -178,7 +178,12 @@ tests and the C test program check them.
   whose rows would run past any buffer (`PNJ2K_INVALID_ARGUMENT`), so that
   nothing is read or written outside a buffer whatever the numbers. A
   pointer that may be NULL for none, or for a default, is refused NULL
-  where its count or size is not 0, or where a `fields` bit names it.
+  where its count or size is not 0, and `roi`, which has no count, where
+  its `fields` bit names it. An array a `fields` bit names with a count
+  of 0 is an empty list, NULL or not: no precincts given (the maximal
+  ones), no progression changes, per-component parameters, comments or
+  registration offsets, and for `layers` a request of no layers, which
+  `PNJ2K_INVALID_REQUEST` refuses.
   Functions that free ignore NULL. A pointer that is not NULL must be
   valid: the library cannot tell.
 - No panic crosses the C API boundary. An internal panic is a bug and

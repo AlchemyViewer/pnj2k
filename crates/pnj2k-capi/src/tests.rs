@@ -4891,6 +4891,39 @@ fn ranges_of_no_bytes_overlap_nothing() {
     assert_eq!(s, PNJ2K_INVALID_REQUEST, "{}", enc.error());
 }
 
+/// An array a `fields` bit names with a count of 0 is an empty list, NULL
+/// or not, as c-api.md says: the encode is that of the bit not set, but
+/// for layers, where no layers is an invalid request. `roi`, which has no
+/// count, is the one pointer refused NULL for its bit.
+#[test]
+#[cfg_attr(miri, ignore = "minutes under Miri")]
+fn named_arrays_of_no_elements_are_empty_lists() {
+    let px = gradient(16, 16, false);
+    let src = source(&px, 16, 16, 3);
+    let mut p = encode_params();
+    p.preset = pnj2k_preset::PNJ2K_PRESET_PART1 as u32;
+    let plain = encoded(&src, &p).unwrap();
+    for bit in [
+        PNJ2K_CS_PRECINCTS,
+        PNJ2K_CS_PROGRESSION_CHANGES,
+        PNJ2K_CS_COMPONENTS,
+        PNJ2K_CS_COMMENTS,
+        PNJ2K_CS_REGISTRATION,
+    ] {
+        let mut c = codestream_params();
+        c.fields = bit;
+        p.codestream = &raw const c;
+        assert_eq!(encoded(&src, &p), Ok(plain.clone()), "{bit:#x}");
+    }
+    let mut c = codestream_params();
+    c.fields = PNJ2K_CS_LAYERS;
+    p.codestream = &raw const c;
+    assert_eq!(encoded(&src, &p).unwrap_err().0, PNJ2K_INVALID_REQUEST);
+    c.fields = PNJ2K_CS_ROI;
+    p.codestream = &raw const c;
+    assert_eq!(encoded(&src, &p).unwrap_err().0, PNJ2K_INVALID_ARGUMENT);
+}
+
 /// What a NULL pointer means where the header gives it a meaning, its
 /// counts 0: no mask and every component for a region of interest, no
 /// profile and no palette for a JP2 header. With a count it is refused
