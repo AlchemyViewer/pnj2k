@@ -540,7 +540,11 @@ unsafe fn encode_with(
 /// # Safety
 ///
 /// `out` is NULL or points to a `pnj2k_buffer` whose `struct_size` is set.
-unsafe fn hand_out(alloc: &Allocator, bytes: &[u8], out: *mut pnj2k_buffer) -> Result<(), Fail> {
+pub(crate) unsafe fn hand_out(
+    alloc: &Allocator,
+    bytes: &[u8],
+    out: *mut pnj2k_buffer,
+) -> Result<(), Fail> {
     let capacity = bytes.len().max(1);
     let data = alloc.alloc(capacity)?;
     // SAFETY: `data` holds at least `bytes.len()` writable bytes, from the
@@ -671,19 +675,20 @@ pub unsafe extern "C" fn pnj2k_resize(
     }
 }
 
-/// Frees the bytes an encode gave.
+/// Frees the bytes an encode or a transcode gave.
 ///
 /// The bytes, `capacity` of them, are freed through the function in
 /// `buffer->release`, and `data`, `len`, `capacity`, `release` and
-/// `release_user` are cleared. It needs no encoder, runs on any thread,
-/// and ignores NULL and a buffer whose `struct_size` it does not take.
+/// `release_user` are cleared. It needs no encoder or transcoder, runs on
+/// any thread, and ignores NULL and a buffer whose `struct_size` it does
+/// not take.
 /// Fields a later header's struct holds past this library's are neither
 /// read nor written.
 ///
 /// # Safety
 ///
-/// `buffer` is NULL or points to a `pnj2k_buffer` an encode filled in, its
-/// bytes not used again.
+/// `buffer` is NULL or points to a `pnj2k_buffer` an encode or a transcode
+/// filled in, its bytes not used again.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pnj2k_buffer_free(buffer: *mut pnj2k_buffer) {
     let _ = catch(|| {
@@ -691,15 +696,16 @@ pub unsafe extern "C" fn pnj2k_buffer_free(buffer: *mut pnj2k_buffer) {
         let Ok(mut buf) = (unsafe { read_known(buffer) }) else {
             return;
         };
-        // An encode gives at least a byte, so a capacity of 0 is no
-        // allocation of this library's: nothing is released for it, as
+        // An encode or a transcode gives at least a byte, so a capacity of
+        // 0 is no allocation of this library's: nothing is released for it, as
         // `pnj2k_image_free` releases nothing.
         if let Some(release) = buf.release
             && !buf.data.is_null()
             && buf.capacity != 0
         {
-            // SAFETY: an encode set `release` to the allocator that gave
-            // `data` for `capacity` bytes at `PNJ2K_ALIGNMENT`.
+            // SAFETY: an encode or a transcode set `release` to the
+            // allocator that gave `data` for `capacity` bytes at
+            // `PNJ2K_ALIGNMENT`.
             unsafe {
                 release(
                     buf.release_user,

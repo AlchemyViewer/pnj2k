@@ -48,6 +48,18 @@ static int failures;
         }                                                                 \
     } while (0)
 
+#define CHECK_TRANSCODE(tr, call, want)                                   \
+    do {                                                                  \
+        pnj2k_status got_ = (call);                                       \
+        if (got_ != (want)) {                                             \
+            fprintf(stderr, "%s:%d: %s gave %d (%s: %s), not %d\n",       \
+                    __FILE__, __LINE__, #call, (int)got_,                 \
+                    pnj2k_status_message((uint32_t)got_),                 \
+                    pnj2k_transcoder_last_error(tr), (int)(want));        \
+            failures++;                                                   \
+        }                                                                 \
+    } while (0)
+
 /* Checks that field `f` of `t` lies `off` bytes in, straight after the
  * field before it, which ended `end` bytes in. */
 #define LAYOUT_FIELD(t, f, off)                                           \
@@ -428,6 +440,26 @@ static void test_layout(void) {
     LAYOUT_FIELD(pnj2k_components, components, 24);
     LAYOUT_FIELD(pnj2k_components, count, 32);
     LAYOUT_END(pnj2k_components, 40);
+
+    LAYOUT_FIELD(pnj2k_transcode_params, struct_size, 0);
+    LAYOUT_FIELD(pnj2k_transcode_params, layers, 8);
+    LAYOUT_FIELD(pnj2k_transcode_params, magnitude_bound, 12);
+    LAYOUT_FIELD(pnj2k_transcode_params, threads, 16);
+    LAYOUT_FIELD(pnj2k_transcode_params, reserved, 20);
+    LAYOUT_FIELD(pnj2k_transcode_params, pool, 24);
+    LAYOUT_END(pnj2k_transcode_params, 32);
+
+    LAYOUT_FIELD(pnj2k_transcode_report, struct_size, 0);
+    LAYOUT_FIELD(pnj2k_transcode_report, code_blocks, 8);
+    LAYOUT_FIELD(pnj2k_transcode_report, passes_dropped, 16);
+    LAYOUT_FIELD(pnj2k_transcode_report, code_blocks_dropping, 24);
+    LAYOUT_FIELD(pnj2k_transcode_report, extra_ht_sets, 32);
+    LAYOUT_FIELD(pnj2k_transcode_report, code_blocks_inexact, 40);
+    LAYOUT_FIELD(pnj2k_transcode_report, layers_held, 48);
+    LAYOUT_FIELD(pnj2k_transcode_report, layers, 52);
+    LAYOUT_FIELD(pnj2k_transcode_report, magnitude_bound, 56);
+    LAYOUT_FIELD(pnj2k_transcode_report, reserved, 60);
+    LAYOUT_END(pnj2k_transcode_report, 64);
 }
 
 static void test_probe(const unsigned char *data, size_t len) {
@@ -1059,6 +1091,279 @@ static void test_encode_part1(void) {
     pnj2k_decoder_free(dec);
 }
 
+/* Transcodes `data`, `len` bytes, as `cs` holds it, with `tp` into `out`,
+ * and decodes the output into `pixels` of `size` bytes: 0 on success. */
+static int transcode_and_decode(pnj2k_transcoder *tr, pnj2k_decoder *dec,
+                                const pnj2k_codestream *cs, const unsigned char *data,
+                                size_t len, const pnj2k_transcode_params *tp,
+                                pnj2k_transcode_report *report, pnj2k_buffer *out,
+                                unsigned char *pixels, size_t size) {
+    pnj2k_image image;
+    if (pnj2k_transcode(tr, cs, data, len, tp, out, report) != PNJ2K_OK) {
+        fprintf(stderr, "pnj2k_transcode: %s\n", pnj2k_transcoder_last_error(tr));
+        return -1;
+    }
+    memset(&image, 0, sizeof image);
+    image.struct_size = sizeof image;
+    image.pixels = pixels;
+    image.size = size;
+    if (pnj2k_decode(dec, out->data, out->len, NULL, &image) != PNJ2K_OK) {
+        fprintf(stderr, "pnj2k_decode: %s\n", pnj2k_decoder_last_error(dec));
+        return -1;
+    }
+    return 0;
+}
+
+/* Transcodes a lossless Part 1 codestream of two layers to HTJ2K, with
+ * each form of layers, on threads and a pool, and a JP2 file to a JPH
+ * file, each decoding to the input's pixels, through a counting allocator;
+ * refuses bad arguments; transcodes a codestream parsed strictly strictly;
+ * and warns of a prefix's truncation. */
+static void test_transcode(const unsigned char *tiny, size_t tiny_len) {
+    enum { W = 40, H = 30 };
+    unsigned char rgb[W * H * 3];
+    unsigned char before[W * H * 3];
+    unsigned char after[W * H * 3];
+    unsigned char *mixed;
+    struct counts counts = { 0, 0, 0 };
+    pnj2k_allocator alloc;
+    pnj2k_encoder *enc = pnj2k_encoder_new(NULL);
+    pnj2k_decoder *dec = pnj2k_decoder_new(NULL);
+    pnj2k_transcoder *tr;
+    pnj2k_source src;
+    pnj2k_encode_params params;
+    pnj2k_codestream_params cs_params;
+    pnj2k_jp2_params jp2;
+    pnj2k_parse_params strict;
+    pnj2k_layer layers[2];
+    pnj2k_buffer part1, file, out, spread;
+    pnj2k_codestream *cs = NULL;
+    pnj2k_transcode_params tp;
+    pnj2k_transcode_report report;
+    pnj2k_warning w;
+    pnj2k_image image;
+    pnj2k_pool *pool;
+    size_t cod;
+    int i;
+
+    CHECK(enc != NULL && dec != NULL);
+    for (i = 0; i < W * H * 3; ++i) {
+        rgb[i] = (unsigned char)(i * 13 % 251);
+    }
+    memset(&src, 0, sizeof src);
+    src.struct_size = sizeof src;
+    src.pixels = rgb;
+    src.size = sizeof rgb;
+    src.width = W;
+    src.height = H;
+    src.channels = 3;
+    memset(layers, 0, sizeof layers);
+    for (i = 0; i < 2; ++i) {
+        layers[i].struct_size = sizeof layers[i];
+    }
+    layers[0].kind = PNJ2K_LAYER_BYTES;
+    layers[0].value = 1200.0;
+    layers[1].kind = PNJ2K_LAYER_ALL;
+    memset(&cs_params, 0, sizeof cs_params);
+    cs_params.struct_size = sizeof cs_params;
+    cs_params.fields = PNJ2K_CS_LAYERS | PNJ2K_CS_CODE_BLOCKS;
+    cs_params.layers = layers;
+    cs_params.layer_count = 2;
+    cs_params.block_width = 16;
+    cs_params.block_height = 16;
+    memset(&params, 0, sizeof params);
+    params.struct_size = sizeof params;
+    params.flags = PNJ2K_ENCODE_REVERSIBLE;
+    params.codestream = &cs_params;
+    memset(&part1, 0, sizeof part1);
+    part1.struct_size = sizeof part1;
+    CHECK_STATUS(NULL, pnj2k_encode(enc, &src, &params, &part1), PNJ2K_OK);
+    memset(&jp2, 0, sizeof jp2);
+    jp2.struct_size = sizeof jp2;
+    params.jp2 = &jp2;
+    memset(&file, 0, sizeof file);
+    file.struct_size = sizeof file;
+    CHECK_STATUS(NULL, pnj2k_encode(enc, &src, &params, &file), PNJ2K_OK);
+
+    memset(&alloc, 0, sizeof alloc);
+    alloc.struct_size = sizeof alloc;
+    alloc.allocate = count_alloc;
+    alloc.deallocate = count_free;
+    alloc.user = &counts;
+    tr = pnj2k_transcoder_new(&alloc);
+    CHECK(tr != NULL);
+    memset(&out, 0, sizeof out);
+    out.struct_size = sizeof out;
+    memset(&spread, 0, sizeof spread);
+    spread.struct_size = sizeof spread;
+    memset(&report, 0, sizeof report);
+    report.struct_size = sizeof report;
+    memset(&tp, 0, sizeof tp);
+    tp.struct_size = sizeof tp;
+
+    if (tr && part1.data && file.data) {
+        memset(&image, 0, sizeof image);
+        image.struct_size = sizeof image;
+        image.pixels = before;
+        image.size = sizeof before;
+        CHECK_STATUS(dec, pnj2k_decode(dec, part1.data, part1.len, NULL, &image), PNJ2K_OK);
+        CHECK(memcmp(before, rgb, sizeof rgb) == 0);
+        CHECK_STATUS(dec, pnj2k_codestream_parse(dec, part1.data, part1.len, NULL, &cs),
+                     PNJ2K_OK);
+
+        /* One layer, the default, with no parameters. */
+        memset(after, 0, sizeof after);
+        CHECK(transcode_and_decode(tr, dec, cs, part1.data, part1.len, NULL, &report, &out,
+                                   after, sizeof after) == 0);
+        CHECK(memcmp(after, before, sizeof before) == 0);
+        CHECK(report.layers == 1 && report.layers_held == 2 && report.code_blocks > 0);
+        CHECK(report.passes_dropped == 0 && report.reserved == 0);
+        CHECK(pnj2k_transcoder_last_error(tr)[0] == '\0');
+        CHECK(pnj2k_transcoder_warning_count(tr) == 0);
+        CHECK(counts.allocs == 1 && counts.live == out.capacity);
+
+        /* Spread over threads, the transcoder's own and then a pool's, a
+         * transcode gives the bytes it gives on its caller's thread. */
+        tp.threads = 4;
+        CHECK_TRANSCODE(tr, pnj2k_transcode(tr, cs, part1.data, part1.len, &tp, &spread, NULL),
+                        PNJ2K_OK);
+        CHECK(spread.len == out.len && memcmp(spread.data, out.data, out.len) == 0);
+        pnj2k_buffer_free(&spread);
+        pool = pnj2k_pool_new(2);
+        CHECK(pool != NULL);
+        tp.threads = 0;
+        tp.pool = pool;
+        CHECK_TRANSCODE(tr, pnj2k_transcode(tr, cs, part1.data, part1.len, &tp, &spread, NULL),
+                        PNJ2K_OK);
+        CHECK(spread.len == out.len && memcmp(spread.data, out.data, out.len) == 0);
+        pnj2k_buffer_free(&spread);
+        tp.pool = NULL;
+        pnj2k_pool_free(pool);
+
+        /* A buffer still holding a transcode's bytes is refused. */
+        CHECK_TRANSCODE(tr, pnj2k_transcode(tr, cs, part1.data, part1.len, NULL, &out, NULL),
+                        PNJ2K_INVALID_ARGUMENT);
+        pnj2k_buffer_free(&out);
+
+        /* The input's layers, as T.814 8.8 keeps them and each decoding to
+         * the input's. */
+        tp.layers = PNJ2K_TRANSCODE_LAYERS_KEPT;
+        memset(after, 0, sizeof after);
+        CHECK(transcode_and_decode(tr, dec, cs, part1.data, part1.len, &tp, &report, &out,
+                                   after, sizeof after) == 0);
+        CHECK(memcmp(after, before, sizeof before) == 0 && report.layers == 2);
+        pnj2k_buffer_free(&out);
+        tp.layers = PNJ2K_TRANSCODE_LAYERS_EXACT;
+        memset(after, 0, sizeof after);
+        CHECK(transcode_and_decode(tr, dec, cs, part1.data, part1.len, &tp, &report, &out,
+                                   after, sizeof after) == 0);
+        CHECK(memcmp(after, before, sizeof before) == 0 && report.layers == 2);
+        pnj2k_buffer_free(&out);
+
+        /* A magnitude bound the output keeps to, and values refused. */
+        tp.layers = PNJ2K_TRANSCODE_LAYERS_ONE;
+        tp.magnitude_bound = 20;
+        CHECK_TRANSCODE(tr, pnj2k_transcode(tr, cs, part1.data, part1.len, &tp, &out, &report),
+                        PNJ2K_OK);
+        CHECK(report.magnitude_bound <= 20);
+        pnj2k_buffer_free(&out);
+        tp.magnitude_bound = 7;
+        CHECK_TRANSCODE(tr, pnj2k_transcode(tr, cs, part1.data, part1.len, &tp, &out, &report),
+                        PNJ2K_INVALID_REQUEST);
+        CHECK(pnj2k_transcoder_last_error(tr)[0] != '\0');
+        tp.magnitude_bound = 0;
+        tp.layers = 9;
+        CHECK_TRANSCODE(tr, pnj2k_transcode(tr, cs, part1.data, part1.len, &tp, &out, NULL),
+                        PNJ2K_INVALID_ARGUMENT);
+        tp.layers = 0;
+        tp.reserved = 1;
+        CHECK_TRANSCODE(tr, pnj2k_transcode(tr, cs, part1.data, part1.len, &tp, &out, NULL),
+                        PNJ2K_INVALID_ARGUMENT);
+        tp.reserved = 0;
+        CHECK(out.data == NULL);
+
+        /* No transcoder, codestream, data or buffer; other data. */
+        CHECK(pnj2k_transcode(NULL, cs, part1.data, part1.len, NULL, &out, NULL)
+              == PNJ2K_INVALID_ARGUMENT);
+        CHECK(strcmp(pnj2k_transcoder_last_error(NULL), "the transcoder is NULL") == 0);
+        CHECK_TRANSCODE(tr, pnj2k_transcode(tr, NULL, part1.data, part1.len, NULL, &out, NULL),
+                        PNJ2K_INVALID_ARGUMENT);
+        CHECK_TRANSCODE(tr, pnj2k_transcode(tr, cs, NULL, part1.len, NULL, &out, NULL),
+                        PNJ2K_INVALID_ARGUMENT);
+        CHECK_TRANSCODE(tr, pnj2k_transcode(tr, cs, part1.data, part1.len, NULL, NULL, NULL),
+                        PNJ2K_INVALID_ARGUMENT);
+        CHECK_TRANSCODE(tr, pnj2k_transcode(tr, cs, tiny, tiny_len, NULL, &out, NULL),
+                        PNJ2K_DATA_MISMATCH);
+        CHECK(out.data == NULL);
+        pnj2k_codestream_free(cs);
+        cs = NULL;
+
+        /* A JP2 file gives a JPH file of the same pixels. */
+        CHECK_STATUS(dec, pnj2k_codestream_parse(dec, file.data, file.len, NULL, &cs), PNJ2K_OK);
+        memset(after, 0, sizeof after);
+        CHECK(transcode_and_decode(tr, dec, cs, file.data, file.len, NULL, NULL, &out, after,
+                                   sizeof after) == 0);
+        CHECK(memcmp(after, before, sizeof before) == 0);
+        CHECK(out.len > 8 && memcmp(out.data + 4, "jP  ", 4) == 0);
+        pnj2k_buffer_free(&out);
+        pnj2k_codestream_free(cs);
+        cs = NULL;
+    }
+    pnj2k_buffer_free(&part1);
+    pnj2k_buffer_free(&file);
+
+    /* A colour transform named for one component, which a lenient
+     * transcode writes as none and a strict one refuses: SGcod's byte,
+     * eight on from the COD marker. */
+    mixed = (unsigned char *)malloc(tiny_len);
+    CHECK(mixed != NULL);
+    if (mixed && tr) {
+        memcpy(mixed, tiny, tiny_len);
+        for (cod = 0; cod + 9 < tiny_len && !(mixed[cod] == 0xFF && mixed[cod + 1] == 0x52);
+             cod++) {
+        }
+        mixed[cod + 8] = 1;
+        CHECK_STATUS(dec, pnj2k_codestream_parse(dec, mixed, tiny_len, NULL, &cs), PNJ2K_OK);
+        CHECK_TRANSCODE(tr, pnj2k_transcode(tr, cs, mixed, tiny_len, NULL, &out, NULL), PNJ2K_OK);
+        pnj2k_buffer_free(&out);
+        pnj2k_codestream_free(cs);
+        cs = NULL;
+        memset(&strict, 0, sizeof strict);
+        strict.struct_size = sizeof strict;
+        strict.mode = PNJ2K_MODE_STRICT;
+        CHECK_STATUS(dec, pnj2k_codestream_parse(dec, mixed, tiny_len, &strict, &cs), PNJ2K_OK);
+        CHECK_TRANSCODE(tr, pnj2k_transcode(tr, cs, mixed, tiny_len, NULL, &out, NULL),
+                        PNJ2K_STRICT);
+        CHECK(out.data == NULL);
+        pnj2k_codestream_free(cs);
+        cs = NULL;
+    }
+    free(mixed);
+
+    /* A prefix, its EOC marker cut, which a transcode warns of as a decode
+     * does. */
+    if (tr) {
+        CHECK_STATUS(dec, pnj2k_codestream_parse(dec, tiny, tiny_len - 2, NULL, &cs), PNJ2K_OK);
+        CHECK_TRANSCODE(tr, pnj2k_transcode(tr, cs, tiny, tiny_len - 2, NULL, &out, &report),
+                        PNJ2K_OK);
+        CHECK(report.layers_held == 1);
+        CHECK(pnj2k_transcoder_warning_count(tr) == 1);
+        memset(&w, 0, sizeof w);
+        w.struct_size = sizeof w;
+        CHECK_TRANSCODE(tr, pnj2k_transcoder_warning(tr, 0, &w), PNJ2K_OK);
+        CHECK(w.kind == PNJ2K_WARNING_TRUNCATED && w.message && strlen(w.message) > 0);
+        CHECK(pnj2k_transcoder_warning(tr, 1, &w) == PNJ2K_INVALID_ARGUMENT);
+        pnj2k_buffer_free(&out);
+        pnj2k_codestream_free(cs);
+    }
+
+    pnj2k_transcoder_free(tr);
+    pnj2k_transcoder_free(NULL);
+    CHECK(counts.allocs == counts.frees && counts.live == 0);
+    pnj2k_encoder_free(enc);
+    pnj2k_decoder_free(dec);
+}
+
 int main(int argc, char **argv) {
     size_t len = 0;
     unsigned char *data;
@@ -1082,6 +1387,7 @@ int main(int argc, char **argv) {
     test_cancel(data, len);
     test_encode();
     test_encode_part1();
+    test_transcode(data, len);
 
     free(data);
     if (failures) {

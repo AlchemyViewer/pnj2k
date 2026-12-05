@@ -4,7 +4,8 @@ header = '''
 
 /*
  * pnj2k: a JPEG 2000 Part 1 decoder and encoder, with Second Life's
- * upload profile as an encoder preset.
+ * upload profile as an encoder preset, and a transcoder from Part 1 to
+ * HTJ2K.
  *
  * ABI
  *   Check pnj2k_abi_version() == PNJ2K_ABI_VERSION once, before any other
@@ -28,34 +29,38 @@ header = '''
  *   last until the next parse, extend, reach, image info or decode on that
  *   decoder, or its free. A call on an encoder keeps the message of its
  *   failure, which pnj2k_encoder_last_error returns, until the next encode
- *   or resize on that encoder, or its free. Calls that take neither keep no
- *   message: pnj2k_status_message describes their status.
+ *   or resize on that encoder, or its free. A transcode keeps the message
+ *   of its failure, which pnj2k_transcoder_last_error returns, and the
+ *   warnings of its success, until the next transcode on that transcoder,
+ *   or its free. Calls that take none of them keep no message:
+ *   pnj2k_status_message describes their status.
  *
  * Ownership
  *   The library keeps no pointer it is handed past the call, but the
  *   allocator's functions and user pointer, which a decoder or encoder and
  *   what it hands out keep. Each object it makes is freed with its own
- *   _free function, which ignores NULL: decoders, encoders, codestreams,
- *   planes, cancellation tokens and pools. Memory it hands out comes from the
- *   allocator of the decoder or encoder that made it, outlives that decoder
- *   or encoder, and is freed with its own function: an image's pixels with
- *   pnj2k_image_free, planes with pnj2k_planes_free, an encode's bytes with
- *   pnj2k_buffer_free. A struct holding such memory must be freed before a
+ *   _free function, which ignores NULL: decoders, encoders, transcoders,
+ *   codestreams, planes, cancellation tokens and pools. Memory it hands out
+ *   comes from the allocator of the decoder, encoder or transcoder that
+ *   made it, outlives it, and is freed with its own function: an image's
+ *   pixels with pnj2k_image_free, planes with pnj2k_planes_free, an
+ *   encode's or a transcode's bytes with pnj2k_buffer_free. A struct holding such memory must be freed before a
  *   call fills it again, which the call refuses otherwise. A comment's bytes
  *   last until its codestream is extended or freed; a plane's samples until
  *   the planes are freed.
  *
  * Threads
- *   A decoder or an encoder is used by one thread at a time: a program
- *   makes one for each thread. Any number of threads may decode from, ask
- *   the reach of, or query one codestream at once; extending it needs it
- *   alone. Planes are read by any number of threads at once and freed
- *   once. A cancellation token is raised or reset from any thread. Any
- *   number of decoders decode on one pool at once, sharing its threads. Every
- *   object may be freed on any thread; an allocator's allocate runs on the
- *   thread of the call that allocates, and its deallocate on whichever
- *   thread frees. Neither may call a pnj2k function on the decoder, encoder
- *   or planes whose call it runs in. Memory a call is handed to read, such
+ *   A decoder, an encoder or a transcoder is used by one thread at a time:
+ *   a program makes one for each thread. Any number of threads may decode
+ *   from, transcode, ask the reach of, or query one codestream at once;
+ *   extending it needs it alone. Planes are read by any number of threads
+ *   at once and freed once. A cancellation token is raised or reset from
+ *   any thread. Any number of decoders, encoders and transcoders work on
+ *   one pool at once, sharing its threads. Every object may be freed on any
+ *   thread; an allocator's allocate runs on the thread of the call that
+ *   allocates, and its deallocate on whichever thread frees. Neither may
+ *   call a pnj2k function on the decoder, encoder, transcoder or planes
+ *   whose call it runs in. Memory a call is handed to read, such
  *   as codestream data or source pixels, must not be written until the call
  *   returns.
  *
@@ -63,8 +68,8 @@ header = '''
  *   Every pointer is checked for NULL, every struct_size and reserved
  *   field, and every size and stride against what it describes; a pointer
  *   that is not NULL must be valid. No panic crosses the boundary: a bug
- *   inside the library returns PNJ2K_INTERNAL and resets the decoder or
- *   encoder it happened in. The library aborts only where the system
+ *   inside the library returns PNJ2K_INTERNAL and resets the decoder,
+ *   encoder or transcoder it happened in. The library aborts only where the system
  *   allocator fails to provide its working memory.
  */'''
 autogen_warning = "/* Generated from crates/pnj2k-capi by `cargo xtask header`; do not edit. */"
@@ -93,6 +98,7 @@ include = [
     "pnj2k_quantisation_style",
     "pnj2k_layer_kind",
     "pnj2k_source_samples",
+    "pnj2k_transcode_layers",
 ]
 
 [enum]

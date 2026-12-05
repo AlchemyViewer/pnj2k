@@ -45,12 +45,18 @@ pub struct pnj2k_decoder {
 impl pnj2k_decoder {
     /// Keeps what a successful call reported.
     pub(crate) fn record(&mut self, warnings: &[Warning], reach: Option<Reach>) {
-        self.warnings = warnings
-            .iter()
-            .map(|w| (w.clone(), text(w.to_string())))
-            .collect();
+        self.warnings = described(warnings);
         self.reach = reach;
     }
+}
+
+/// `warnings`, each with its message, as a decoder or a transcoder keeps
+/// them for `pnj2k_warning`.
+pub(crate) fn described(warnings: &[Warning]) -> Vec<(Warning, CString)> {
+    warnings
+        .iter()
+        .map(|w| (w.clone(), text(w.to_string())))
+        .collect()
 }
 
 /// The threads a decoder spreads its decodes over, or an encoder its
@@ -259,25 +265,39 @@ pub unsafe extern "C" fn pnj2k_decoder_warning(
     guard(|| {
         // SAFETY: as this function's contract.
         let d = unsafe { dec.as_ref() }.ok_or_else(|| arg("the decoder is NULL"))?;
-        let (w, message) = d.warnings.get(index).ok_or_else(|| {
-            arg(format!(
-                "warning {index} of {} does not exist",
-                d.warnings.len()
-            ))
-        })?;
-        let (kind, code, offset, tile) = warning_fields(w);
-        let value = pnj2k_warning {
-            struct_size: size_of::<pnj2k_warning>(),
-            message: message.as_ptr(),
-            offset,
-            kind: kind as u32,
-            code,
-            tile,
-            reserved: 0,
-        };
         // SAFETY: as this function's contract.
-        unsafe { write_out(out, &value) }
+        unsafe { write_warning(&d.warnings, index, out) }
     })
+}
+
+/// Fills `out` with warning `index` of `warnings`, which `described` gave.
+///
+/// # Safety
+///
+/// `out` is NULL or points to a `pnj2k_warning` whose `struct_size` is set.
+pub(crate) unsafe fn write_warning(
+    warnings: &[(Warning, CString)],
+    index: usize,
+    out: *mut pnj2k_warning,
+) -> Result<(), Fail> {
+    let (w, message) = warnings.get(index).ok_or_else(|| {
+        arg(format!(
+            "warning {index} of {} does not exist",
+            warnings.len()
+        ))
+    })?;
+    let (kind, code, offset, tile) = warning_fields(w);
+    let value = pnj2k_warning {
+        struct_size: size_of::<pnj2k_warning>(),
+        message: message.as_ptr(),
+        offset,
+        kind: kind as u32,
+        code,
+        tile,
+        reserved: 0,
+    };
+    // SAFETY: as this function's contract.
+    unsafe { write_out(out, &value) }
 }
 
 /// A warning's kind, marker code, offset and tile.

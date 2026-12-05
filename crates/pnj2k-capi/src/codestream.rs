@@ -18,9 +18,9 @@ use crate::types::{
 /// It holds no reference to the data: each call is handed the data again,
 /// the same bytes or a longer prefix of them, so that a buffer that grows
 /// as bytes arrive can move between calls. Any number of threads may
-/// decode from, ask the reach of, or query one codestream at once;
-/// extending or freeing it needs it alone. It outlives the decoder that
-/// parsed it, and may be freed on any thread.
+/// decode from, transcode, ask the reach of, or query one codestream at
+/// once; extending or freeing it needs it alone. It outlives the decoder
+/// that parsed it, and may be freed on any thread.
 #[derive(Debug)]
 pub struct pnj2k_codestream {
     cs: Codestream,
@@ -130,7 +130,7 @@ pub unsafe extern "C" fn pnj2k_probe_with_limits(
 /// `cs` is NULL or a codestream from `pnj2k_codestream_parse` or
 /// `pnj2k_codestream_parse_main_header`, not yet freed, that no thread is
 /// extending.
-unsafe fn codestream<'a>(cs: *const pnj2k_codestream) -> Result<&'a Codestream, Fail> {
+pub(crate) unsafe fn codestream<'a>(cs: *const pnj2k_codestream) -> Result<&'a Codestream, Fail> {
     // SAFETY: as this function's contract.
     unsafe { cs.as_ref() }
         .map(|c| &c.cs)

@@ -17,7 +17,8 @@ use crate::types::{
     pnj2k_component_params, pnj2k_component_source, pnj2k_components, pnj2k_decode_params,
     pnj2k_encode_params, pnj2k_free_fn, pnj2k_image, pnj2k_info, pnj2k_jp2_params, pnj2k_layer,
     pnj2k_parse_params, pnj2k_plane, pnj2k_progression_change, pnj2k_reach, pnj2k_resolution,
-    pnj2k_roi, pnj2k_source, pnj2k_status, pnj2k_warning,
+    pnj2k_roi, pnj2k_source, pnj2k_status, pnj2k_transcode_params, pnj2k_transcode_report,
+    pnj2k_warning,
 };
 
 /// Why a call failed.
@@ -165,6 +166,8 @@ versioned!(
     pnj2k_jp2_params => 112,
     pnj2k_component_source => 64,
     pnj2k_components => 40,
+    pnj2k_transcode_params => 32,
+    pnj2k_transcode_report => 64,
 );
 
 // SAFETY: two nullable function pointers, a raw pointer and an integer.
@@ -233,6 +236,18 @@ unsafe impl Plain for pnj2k_component_source {
 unsafe impl Plain for pnj2k_components {}
 // SAFETY: raw pointers, integers and a nullable function pointer.
 unsafe impl Plain for pnj2k_buffer {}
+// SAFETY: integers and a raw pointer.
+unsafe impl Plain for pnj2k_transcode_params {
+    fn reserved_zero(&self) -> bool {
+        self.reserved == 0
+    }
+}
+// SAFETY: integers.
+unsafe impl Plain for pnj2k_transcode_report {
+    fn reserved_zero(&self) -> bool {
+        self.reserved == 0
+    }
+}
 
 /// The caller's `struct_size` for the struct at `ptr`, checked: a size some
 /// header declares, which is a multiple of the struct's alignment. One that

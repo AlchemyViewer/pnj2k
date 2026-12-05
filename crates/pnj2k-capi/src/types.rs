@@ -27,7 +27,7 @@ pub const PNJ2K_TRUNCATED: pnj2k_status = 2;
 pub const PNJ2K_INVALID_DATA: pnj2k_status = 3;
 
 /// The codestream needs something outside Part 1, or outside what pnj2k
-/// decodes.
+/// decodes or transcodes.
 pub const PNJ2K_UNSUPPORTED: pnj2k_status = 4;
 
 /// The image is larger than the limits allow.
@@ -55,7 +55,8 @@ pub const PNJ2K_LIMIT_EXCEEDED: pnj2k_status = 5;
 /// code-block or a packet by its layers' allocation past 16 a sample and
 /// 2^24 more, which may be found only once the image is coded; or a region
 /// of interest's rectangles, over the tile-components it applies to, past
-/// as many.
+/// as many. Or a transcode the transcoder cannot make: of a prefix that
+/// holds no quality layer whole, or to a magnitude bound outside 8 to 74.
 pub const PNJ2K_INVALID_REQUEST: pnj2k_status = 6;
 
 /// The data is not the data the codestream was parsed from.
@@ -96,8 +97,8 @@ pub const PNJ2K_OUT_OF_MEMORY: pnj2k_status = 12;
 
 /// A bug in pnj2k: a panic, caught at the boundary.
 ///
-/// The decoder or encoder it happened in has been reset and can be used
-/// again. After one inside
+/// The decoder, encoder or transcoder it happened in has been reset and
+/// can be used again. After one inside
 /// `pnj2k_codestream_extend`, the codestream keeps the headers it had
 /// before, and its decodes read its packets again.
 pub const PNJ2K_INTERNAL: pnj2k_status = 13;
@@ -453,10 +454,12 @@ pub const PNJ2K_UPSAMPLE: u32 = 16;
 /// or `PNJ2K_SRGB` it does nothing.
 pub const PNJ2K_INTERPOLATE: u32 = 32;
 
-/// The alignment of the memory a decoder or encoder allocates for the caller.
+/// The alignment of the memory a decoder, encoder or transcoder allocates
+/// for the caller.
 ///
-/// That memory is an image's pixels, a plane's samples and an encoder's
-/// codestream bytes. It is also the alignment asked of a caller's allocator.
+/// That memory is an image's pixels, a plane's samples and an encoder's or
+/// a transcoder's codestream bytes. It is also the alignment asked of a
+/// caller's allocator.
 pub const PNJ2K_ALIGNMENT: usize = 16;
 
 /// The entries of `pnj2k_reach.layers`: discarding none to 32 levels.
@@ -467,8 +470,8 @@ pub const PNJ2K_REACH_LEVELS: usize = 33;
 /// `size` is never 0. Memory off `align` is given back to the matching
 /// free function, and the call that asked for it fails with
 /// `PNJ2K_INVALID_ARGUMENT`. It runs on the thread of the call that
-/// allocates, and must not unwind. It must not call a pnj2k function on the decoder or
-/// encoder whose call it runs in.
+/// allocates, and must not unwind. It must not call a pnj2k function on the
+/// decoder, encoder or transcoder whose call it runs in.
 pub type pnj2k_alloc_fn =
     Option<unsafe extern "C" fn(user: *mut c_void, size: usize, align: usize) -> *mut c_void>;
 
@@ -477,18 +480,19 @@ pub type pnj2k_alloc_fn =
 /// It is given the size and alignment the allocation was asked for. `size`
 /// is never 0. It runs on whichever thread frees the image, planes or
 /// buffer, and must not unwind. It must not call a pnj2k function on the
-/// decoder, encoder or planes whose call it runs in.
+/// decoder, encoder, transcoder or planes whose call it runs in.
 pub type pnj2k_free_fn =
     Option<unsafe extern "C" fn(user: *mut c_void, ptr: *mut c_void, size: usize, align: usize)>;
 
-/// Where a decoder or encoder takes the memory it hands to the caller.
+/// Where a decoder, encoder or transcoder takes the memory it hands to the
+/// caller.
 ///
 /// That memory is the pixels of an image a decoder allocates, the samples of
-/// planes, and an encoder's codestream bytes.
+/// planes, and an encoder's or a transcoder's codestream bytes.
 ///
-/// Its working memory comes from the system allocator. The decoder or
-/// encoder keeps a copy of the struct; its functions and `user` must work
-/// for as long as the decoder or encoder, or anything it allocated, lives.
+/// Its working memory comes from the system allocator. The decoder, encoder
+/// or transcoder keeps a copy of the struct; its functions and `user` must
+/// work for as long as it, or anything it allocated, lives.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct pnj2k_allocator {
@@ -1082,11 +1086,12 @@ pub struct pnj2k_source {
     pub bits: u32,
 }
 
-/// Bytes an encode made, in memory from the encoder's allocator.
+/// Bytes an encode or a transcode made, in memory from the encoder's or the
+/// transcoder's allocator.
 ///
-/// They are freed with `pnj2k_buffer_free`, which needs no encoder. The
-/// caller zeroes the struct but for `struct_size` before an encode fills
-/// it, and frees it before another encode fills it again.
+/// They are freed with `pnj2k_buffer_free`, which needs neither. The
+/// caller zeroes the struct but for `struct_size` before an encode or a
+/// transcode fills it, and frees it before another fills it again.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct pnj2k_buffer {
@@ -1699,4 +1704,129 @@ pub struct pnj2k_components {
     pub components: *const pnj2k_component_source,
     /// The components `components` holds.
     pub count: usize,
+}
+
+/// Which quality layers a transcode writes, and how a code-block's passes
+/// lie over them, for `pnj2k_transcode_params.layers`.
+///
+/// Each decodes at full quality to the samples the input decodes to.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum pnj2k_transcode_layers {
+    /// One layer: each code-block's passes in its precinct's first packet,
+    /// as one HT set.
+    ///
+    /// The fewest packets, and a codestream in the order of its
+    /// resolutions where the input's progression puts layers first, so
+    /// that a prefix holds the lowest resolutions whole.
+    PNJ2K_TRANSCODE_LAYERS_ONE = 0,
+    /// The input's layers and packets, one HT set to a code-block, at its
+    /// last cleanup pass: the transcoding of T.814 8.8, named in a CPF
+    /// marker segment.
+    ///
+    /// A decode of fewer layers than the input has lacks every code-block
+    /// whose last cleanup pass lies in a later layer.
+    PNJ2K_TRANSCODE_LAYERS_KEPT = 1,
+    /// The input's layers and packets, each layer decoding to what the
+    /// input's does: a layer that takes a code-block past the HT set it
+    /// has sends another, whole (T.814 Annex B). Named in a CPF marker
+    /// segment.
+    ///
+    /// Each set codes the block over again, so a codestream of many layers
+    /// takes several times the bytes, and some decoders read one HT set of
+    /// a code-block only. `pnj2k_transcode_report.code_blocks_inexact`
+    /// counts the code-blocks of which a layer decodes otherwise than the
+    /// input's.
+    PNJ2K_TRANSCODE_LAYERS_EXACT = 2,
+}
+
+/// What a transcode writes, and the threads it spreads over.
+///
+/// All zeros but `struct_size` are the defaults: one layer, no bound on
+/// the HT magnitudes but the codestream's, on the caller's thread.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct pnj2k_transcode_params {
+    /// `sizeof(pnj2k_transcode_params)`.
+    pub struct_size: usize,
+    /// A `pnj2k_transcode_layers`.
+    pub layers: u32,
+    /// The MAGB parameter B to hold the HT cleanup magnitudes to (T.814
+    /// 8.7.3), as a decoder that claims a bound of B reads them; 0 for no
+    /// bound but the codestream's.
+    ///
+    /// As few of each code-block's last passes are dropped as that takes
+    /// (T.814 8.8), and `pnj2k_transcode_report.passes_dropped` counts
+    /// them. B lies from 8 to 74; between the values a CAP marker segment
+    /// can say (8 to 27, then 31 to 71 in fours, and 74), it is taken down
+    /// to the one below. Other values up to 255 are
+    /// `PNJ2K_INVALID_REQUEST`, and larger ones, past the field's range,
+    /// `PNJ2K_INVALID_ARGUMENT`.
+    pub magnitude_bound: u32,
+    /// Number of transcode threads, including the caller.
+    ///
+    /// Each tile's code-blocks are decoded and coded again on them beside
+    /// the caller's, a tile of fewer than about 32,000 samples on the
+    /// caller's alone; the packet headers are read, and the packets and
+    /// marker segments written, on the caller's. The bytes are those of a
+    /// transcode on the caller alone.
+    ///
+    /// What each thread past the first reserves, a code-block decoder's
+    /// buffers and the magnitudes of the largest code-block, counts
+    /// against the codestream's `max_decoded_bytes`: a transcode is
+    /// `PNJ2K_LIMIT_EXCEEDED` on many threads only where that limit is
+    /// below a few hundred kilobytes a thread.
+    ///
+    /// 0 or 1 uses only the caller. The count is capped at the machine's
+    /// available parallelism. Threads start for each transcode unless the
+    /// `parallel` feature is enabled, which retains a pool sized for the
+    /// last transcode.
+    ///
+    /// With `pool` set it is the most of the pool's threads the transcode
+    /// spreads over, and 0 is every one of them.
+    pub threads: u32,
+    /// Must be zero; reserved for a later field.
+    pub reserved: u32,
+    /// A pool from `pnj2k_pool_new` whose threads the transcode spreads
+    /// over, shared with every decode, encode and transcode given it; NULL
+    /// for the transcoder's own threads. It must stay valid until the
+    /// transcode returns.
+    pub pool: *const crate::pnj2k_pool,
+}
+
+/// What a transcode did.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct pnj2k_transcode_report {
+    /// `sizeof(pnj2k_transcode_report)`.
+    pub struct_size: usize,
+    /// The code-blocks that held a coding pass.
+    pub code_blocks: u64,
+    /// The coding passes dropped to keep to `magnitude_bound`.
+    pub passes_dropped: u64,
+    /// The code-blocks that lost a pass to `magnitude_bound`.
+    pub code_blocks_dropping: u64,
+    /// The HT sets written beyond one a code-block.
+    pub extra_ht_sets: u64,
+    /// The code-blocks of which a layer of `PNJ2K_TRANSCODE_LAYERS_EXACT`
+    /// decodes otherwise than the input's, beyond the passes
+    /// `passes_dropped` counts; 0 where every layer decodes as the input's
+    /// does.
+    ///
+    /// A layer that ends within a bit-plane's passes takes the HT set of
+    /// that plane that a later layer goes on to take, coded as the later
+    /// layer decodes it. Where the input's encoder cut the codeword segment
+    /// the earlier layer ends inside short, no one set decodes as both. The
+    /// full quality is the input's.
+    pub code_blocks_inexact: u64,
+    /// The quality layers the input held whole: as many as it has, unless
+    /// it is a prefix.
+    pub layers_held: u32,
+    /// The quality layers written.
+    pub layers: u32,
+    /// The MAGB parameter B that the output's CAP marker segment gives
+    /// (T.814 8.7.3): the least that holds every HT cleanup pass written.
+    pub magnitude_bound: u32,
+    /// Written zero; reserved for a later field.
+    pub reserved: u32,
 }

@@ -9,9 +9,10 @@
 //! - Caller-visible structs start with `struct_size`. Set it to `sizeof`
 //!   the struct so later fields can be added without breaking older callers.
 //!   Structs use zeroed `reserved` fields wherever padding would occur.
-//! - Functions that can fail return `pnj2k_status`, a `uint32_t`. Decoder
-//!   and encoder calls also store a message returned by
-//!   `pnj2k_decoder_last_error` or `pnj2k_encoder_last_error`.
+//! - Functions that can fail return `pnj2k_status`, a `uint32_t`. Decoder,
+//!   encoder and transcoder calls also store a message returned by
+//!   `pnj2k_decoder_last_error`, `pnj2k_encoder_last_error` or
+//!   `pnj2k_transcoder_last_error`.
 //! - Entry points catch panics and return `PNJ2K_INTERNAL`.
 //! - Pointers are checked for NULL. Sizes and strides use checked arithmetic
 //!   and are checked against the data they describe.
@@ -45,6 +46,7 @@ mod encoder;
 mod ffi;
 mod params;
 mod pool;
+mod transcoder;
 mod types;
 
 // The crate's root is the C header's one namespace. Every public item of
@@ -60,6 +62,8 @@ pub use encoder::*;
 #[doc(inline)]
 pub use pool::*;
 #[doc(inline)]
+pub use transcoder::*;
+#[doc(inline)]
 pub use types::*;
 
 #[cfg(test)]
@@ -67,14 +71,15 @@ mod tests;
 
 // What the header's thread rules rest on, checked in every build since the
 // handles cross the boundary as raw pointers, which the compiler checks
-// nothing of: decoders, encoders, planes and tokens move between threads,
-// with the warnings and reach a decoder keeps, and codestreams, planes and
-// pools are shared.
+// nothing of: decoders, encoders, transcoders, planes and tokens move
+// between threads, with the warnings and reach a decoder keeps, and
+// codestreams, planes and pools are shared.
 const _: () = {
     const fn send<T: Send>() {}
     const fn sync<T: Sync>() {}
     send::<pnj2k::Decoder>();
     send::<pnj2k::Encoder>();
+    send::<pnj2k::transcode::Transcoder>();
     send::<pnj2k::Warning>();
     send::<pnj2k::decode::Reach>();
     send::<pnj2k::decode::Plane>();

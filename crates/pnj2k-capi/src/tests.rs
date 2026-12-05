@@ -675,6 +675,14 @@ fn struct_layouts_are_the_abi() {
     layout!(pnj2k_components, size 40, min 40, {
         struct_size: 0, width: 8, height: 12, x0: 16, y0: 20, components: 24, count: 32,
     });
+    layout!(pnj2k_transcode_params, size 32, min 32, {
+        struct_size: 0, layers: 8, magnitude_bound: 12, threads: 16, reserved: 20, pool: 24,
+    });
+    layout!(pnj2k_transcode_report, size 64, min 64, {
+        struct_size: 0, code_blocks: 8, passes_dropped: 16, code_blocks_dropping: 24,
+        extra_ht_sets: 32, code_blocks_inexact: 40, layers_held: 48, layers: 52,
+        magnitude_bound: 56, reserved: 60,
+    });
 }
 
 /// Writes `value` into the four bytes `offset` bytes into `*target`.
@@ -1164,10 +1172,12 @@ fn called_in(name: &str) -> std::collections::BTreeSet<&'static str> {
 }
 
 /// Every function the header declares has a panic raised inside it, or is
-/// shown to run no guard, by `panics_are_caught_at_the_boundary` or
-/// `encoder_panics_are_caught_at_the_boundary`; and every one that takes a
-/// pointer is given NULL by `null_pointers_are_refused`. A function added
-/// to the header fails this until those tests call it.
+/// shown to run no guard, by `panics_are_caught_at_the_boundary`,
+/// `encoder_panics_are_caught_at_the_boundary` or
+/// `transcoder_panics_are_caught_at_the_boundary`; and every one that takes
+/// a pointer is given NULL by `null_pointers_are_refused` or
+/// `transcoder_null_pointers_are_refused`. A function added to the header
+/// fails this until those tests call it.
 #[test]
 fn every_function_the_header_declares_is_tested() {
     let declared = header_functions();
@@ -1178,7 +1188,9 @@ fn every_function_the_header_declares_is_tested() {
     );
     let mut panics = called_in("panics_are_caught_at_the_boundary");
     panics.extend(called_in("encoder_panics_are_caught_at_the_boundary"));
-    let nulls = called_in("null_pointers_are_refused");
+    panics.extend(called_in("transcoder_panics_are_caught_at_the_boundary"));
+    let mut nulls = called_in("null_pointers_are_refused");
+    nulls.extend(called_in("transcoder_null_pointers_are_refused"));
     let unpanicked: Vec<&str> = declared
         .iter()
         .filter(|&&(name, _)| !panics.contains(name))
@@ -5476,4 +5488,680 @@ fn guard_bits_are_0_to_7() {
     let (s, m) = encoded(&src, &p).unwrap_err();
     assert_eq!(s, PNJ2K_INVALID_REQUEST, "{m}");
     assert!(m.contains("guard bits"), "{m}");
+}
+
+/// A transcoder freed when the test ends.
+struct Tr(*mut pnj2k_transcoder);
+
+impl Tr {
+    fn new() -> Self {
+        // SAFETY: NULL asks for the system allocator.
+        Self(unsafe { pnj2k_transcoder_new(null()) })
+    }
+
+    fn error(&self) -> String {
+        // SAFETY: a live transcoder; the string is read before the next call.
+        unsafe { CStr::from_ptr(pnj2k_transcoder_last_error(self.0)) }
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+impl Drop for Tr {
+    fn drop(&mut self) {
+        // SAFETY: made by `pnj2k_transcoder_new`, freed once.
+        unsafe { pnj2k_transcoder_free(self.0) };
+    }
+}
+
+fn transcode_params() -> pnj2k_transcode_params {
+    pnj2k_transcode_params {
+        struct_size: size_of::<pnj2k_transcode_params>(),
+        layers: 0,
+        magnitude_bound: 0,
+        threads: 0,
+        reserved: 0,
+        pool: null(),
+    }
+}
+
+fn transcode_report() -> pnj2k_transcode_report {
+    pnj2k_transcode_report {
+        struct_size: size_of::<pnj2k_transcode_report>(),
+        code_blocks: 0,
+        passes_dropped: 0,
+        code_blocks_dropping: 0,
+        extra_ht_sets: 0,
+        code_blocks_inexact: 0,
+        layers_held: 0,
+        layers: 0,
+        magnitude_bound: 0,
+        reserved: 0,
+    }
+}
+
+/// What a report holds before a transcode fills it, which a failed one
+/// leaves.
+const UNFILLED: u64 = 0xA5A5;
+
+/// The bytes and report of a transcode by `tr` of `cs`, parsed from
+/// `data`, with `params` (NULL for the defaults); or the status and
+/// message of its failure, which is checked to leave the buffer and the
+/// report as they were.
+fn transcoded(
+    tr: &Tr,
+    cs: &Cs,
+    data: &[u8],
+    params: *const pnj2k_transcode_params,
+) -> Result<(Vec<u8>, pnj2k_transcode_report), (pnj2k_status, String)> {
+    let mut buf = buffer();
+    let mut report = transcode_report();
+    report.passes_dropped = UNFILLED;
+    // SAFETY: a live transcoder and codestream, the data it was parsed
+    // from, parameters NULL or valid, and a buffer and a report.
+    let s = unsafe {
+        pnj2k_transcode(
+            tr.0,
+            cs.0,
+            data.as_ptr(),
+            data.len(),
+            params,
+            &raw mut buf,
+            &raw mut report,
+        )
+    };
+    if s != PNJ2K_OK {
+        assert!(
+            buf.data.is_null() && buf.release.is_none(),
+            "a failed transcode filled its buffer"
+        );
+        assert_eq!(
+            report.passes_dropped, UNFILLED,
+            "a failed transcode filled its report"
+        );
+        return Err((s, tr.error()));
+    }
+    assert_eq!(tr.error(), "");
+    let bytes = contents(&buf);
+    // SAFETY: the buffer the transcode filled, freed once.
+    unsafe { pnj2k_buffer_free(&raw mut buf) };
+    Ok((bytes, report))
+}
+
+/// The bytes and report of the Rust transcoder's transcode, with `params`,
+/// of `data` parsed in `mode`.
+fn rust_transcoded(
+    data: &[u8],
+    mode: pnj2k::Mode,
+    params: pnj2k::transcode::TranscodeParams,
+) -> Result<(Vec<u8>, pnj2k::transcode::TranscodeReport), pnj2k::Error> {
+    let cs = pnj2k::Codestream::parse(data, mode)?;
+    let mut out = Vec::new();
+    let report = pnj2k::transcode::Transcoder::new(params).transcode_into(&cs, data, &mut out)?;
+    Ok((out, report))
+}
+
+/// A report's values, in the order the struct holds them.
+fn report_values(r: &pnj2k_transcode_report) -> [u64; 9] {
+    [
+        r.code_blocks,
+        r.passes_dropped,
+        r.code_blocks_dropping,
+        r.extra_ht_sets,
+        r.code_blocks_inexact,
+        r.layers_held.into(),
+        r.layers.into(),
+        r.magnitude_bound.into(),
+        r.reserved.into(),
+    ]
+}
+
+/// The values of the Rust transcoder's report, as `report_values` orders
+/// them, with a reserved field of zero.
+fn rust_report_values(r: &pnj2k::transcode::TranscodeReport) -> [u64; 9] {
+    [
+        r.code_blocks,
+        r.passes_dropped,
+        r.code_blocks_dropping,
+        r.extra_ht_sets,
+        r.code_blocks_inexact,
+        r.layers_held.into(),
+        r.layers.into(),
+        r.magnitude_bound.into(),
+        0,
+    ]
+}
+
+/// A transcode through the C API gives the bytes and the report of the
+/// Rust transcoder's, with each form of layers and a magnitude bound or
+/// none, of a codestream of several layers and of a JP2 file, which
+/// becomes a JPH file; NULL parameters are the defaults, one layer.
+#[test]
+#[cfg_attr(miri, ignore = "minutes under Miri")]
+fn transcodes_give_the_rust_transcoders_bytes_and_report() {
+    use pnj2k::transcode::{Layers, TranscodeParams};
+    use pnj2k_transcode_layers::{
+        PNJ2K_TRANSCODE_LAYERS_EXACT, PNJ2K_TRANSCODE_LAYERS_KEPT, PNJ2K_TRANSCODE_LAYERS_ONE,
+    };
+    let (w, h) = (128u32, 96u32);
+    let px = gradient(w, h, true);
+    let src = source(&px, w, h, 4);
+    // Second Life's upload profile, whose layers are several.
+    let part1 = encoded(&src, &encode_params()).unwrap();
+    let j = jp2_params();
+    let mut p = encode_params();
+    p.jp2 = &raw const j;
+    let jp2 = encoded(&src, &p).unwrap();
+    assert_eq!(jp2[4..8], *b"jP  ");
+    let tr = Tr::new();
+    for (data, file) in [(&part1, false), (&jp2, true)] {
+        let dec = Dec::new();
+        let cs = Cs::parse(&dec, data);
+        let (bytes, report) = transcoded(&tr, &cs, data, null()).unwrap();
+        let (want, r) =
+            rust_transcoded(data, pnj2k::Mode::Lenient, TranscodeParams::new()).unwrap();
+        assert!(bytes == want, "NULL parameters, a JP2 file {file}");
+        assert_eq!(report_values(&report), rust_report_values(&r));
+        assert_eq!(report.layers, 1);
+        assert!(report.layers_held > 2, "{} layers", report.layers_held);
+        let out = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Strict).unwrap();
+        assert_eq!(out.jp2_header().is_some_and(|h| h.jph), file);
+        for (layers, form) in [
+            (PNJ2K_TRANSCODE_LAYERS_ONE, Layers::One),
+            (PNJ2K_TRANSCODE_LAYERS_KEPT, Layers::Kept),
+            (PNJ2K_TRANSCODE_LAYERS_EXACT, Layers::Exact),
+        ] {
+            for bound in [0u32, 8, 20, 74] {
+                let mut tp = transcode_params();
+                (tp.layers, tp.magnitude_bound) = (layers as u32, bound);
+                let (bytes, report) = transcoded(&tr, &cs, data, &raw const tp).unwrap();
+                let params = TranscodeParams::new()
+                    .layers(form)
+                    .magnitude_bound((bound != 0).then_some(bound as u8));
+                let (want, r) = rust_transcoded(data, pnj2k::Mode::Lenient, params).unwrap();
+                let what = format!("{form:?}, a bound of {bound}, a JP2 file {file}");
+                assert!(bytes == want, "{what}");
+                assert_eq!(report_values(&report), rust_report_values(&r), "{what}");
+                if bound != 0 {
+                    assert!(report.magnitude_bound <= bound, "{what}");
+                }
+            }
+        }
+    }
+}
+
+/// A transcode spread over threads, the transcoder's own or a pool's, kept
+/// or lent, gives the bytes and the report of one on the caller's thread.
+#[test]
+#[cfg_attr(miri, ignore = "minutes under Miri")]
+fn threads_transcode_as_the_callers_thread_does() {
+    use pnj2k_transcode_layers::{PNJ2K_TRANSCODE_LAYERS_EXACT, PNJ2K_TRANSCODE_LAYERS_ONE};
+    // A tile of more samples than a transcode keeps to its caller's thread.
+    let (w, h) = (256u32, 256u32);
+    let px = gradient(w, h, true);
+    let data = encoded(&source(&px, w, h, 4), &encode_params()).unwrap();
+    let dec = Dec::new();
+    let cs = Cs::parse(&dec, &data);
+    let tr = Tr::new();
+    for layers in [PNJ2K_TRANSCODE_LAYERS_ONE, PNJ2K_TRANSCODE_LAYERS_EXACT] {
+        let mut alone = transcode_params();
+        alone.layers = layers as u32;
+        let (want, report) = transcoded(&tr, &cs, &data, &raw const alone).unwrap();
+        let want_report = report_values(&report);
+        for threads in [2, 4, 64] {
+            let mut p = alone;
+            p.threads = threads;
+            let (got, r) = transcoded(&tr, &cs, &data, &raw const p).unwrap();
+            let what = format!("{layers:?}, {threads} threads");
+            assert!(got == want, "{what}");
+            assert_eq!(report_values(&r), want_report, "{what}");
+        }
+        for keep in [true, false] {
+            for size in [1, 3] {
+                let pool = Pool::new(size, keep);
+                for threads in [0, 1, 2, 16] {
+                    let mut p = alone;
+                    (p.pool, p.threads) = (pool.0.cast_const(), threads);
+                    let (got, r) = transcoded(&tr, &cs, &data, &raw const p).unwrap();
+                    let what =
+                        format!("{layers:?}, a pool of {size} kept {keep}, {threads} threads");
+                    assert!(got == want, "{what}");
+                    assert_eq!(report_values(&r), want_report, "{what}");
+                }
+            }
+        }
+    }
+}
+
+/// A codestream parsed in strict mode is transcoded strictly: a colour
+/// transform named for one component, which a lenient transcode writes as
+/// none, is refused as `PNJ2K_STRICT` with the warning the Rust
+/// transcoder's refusal names; parsed leniently, it gives the Rust
+/// transcoder's bytes.
+#[test]
+fn a_strict_codestream_is_transcoded_strictly() {
+    use pnj2k::transcode::TranscodeParams;
+    let mut data = sample(1);
+    let cod = data
+        .windows(2)
+        .position(|m| m == [0xFF, 0x52])
+        .expect("a COD marker segment");
+    // SGcod's multiple component transformation, after the marker, Lcod,
+    // Scod, the progression and the layers.
+    data[cod + 8] = 1;
+    let dec = Dec::new();
+    let tr = Tr::new();
+    let lenient = Cs::parse(&dec, &data);
+    let (bytes, _) = transcoded(&tr, &lenient, &data, null()).unwrap();
+    let (want, _) = rust_transcoded(&data, pnj2k::Mode::Lenient, TranscodeParams::new()).unwrap();
+    assert!(bytes == want);
+    let mut strict = parse_params();
+    strict.mode = pnj2k_mode::PNJ2K_MODE_STRICT as u32;
+    let mut cs = null_mut();
+    // SAFETY: valid decoder, data, params and out pointer.
+    let s = unsafe {
+        pnj2k_codestream_parse(
+            dec.0,
+            data.as_ptr(),
+            data.len(),
+            &raw const strict,
+            &raw mut cs,
+        )
+    };
+    assert_eq!(s, PNJ2K_OK, "{}", dec.error());
+    let cs = Cs(cs);
+    let (s, message) = transcoded(&tr, &cs, &data, null()).unwrap_err();
+    assert_eq!(s, PNJ2K_STRICT, "{message}");
+    let Err(pnj2k::Error::Strict(warning)) =
+        rust_transcoded(&data, pnj2k::Mode::Strict, TranscodeParams::new())
+    else {
+        panic!("the Rust transcoder takes the codestream strictly");
+    };
+    assert_eq!(message, warning.to_string());
+}
+
+/// What a transcode refuses of its arguments, before it writes anything:
+/// a struct of a size no header gives, a reserved field set, a value a
+/// field does not name or its type cannot hold, which are invalid
+/// arguments, and a bound the codec refuses, an invalid request; a newer
+/// header's structs are taken where their later fields are zero, and a
+/// report's are written zero. The codec's own refusals keep their
+/// statuses: other data, a prefix that holds no layer whole, an HTJ2K
+/// codestream.
+#[test]
+#[expect(
+    clippy::items_after_statements,
+    reason = "each newer struct stands beside the case it is for"
+)]
+fn transcode_arguments_are_checked() {
+    let data = sample(1);
+    let dec = Dec::new();
+    let cs = Cs::parse(&dec, &data);
+    let tr = Tr::new();
+    let refused = |p: &pnj2k_transcode_params| transcoded(&tr, &cs, &data, p).unwrap_err();
+    for (size, mention) in [(24, "struct_size is 24"), (36, "not a multiple")] {
+        let p = pnj2k_transcode_params {
+            struct_size: size,
+            ..transcode_params()
+        };
+        let (s, m) = refused(&p);
+        assert_eq!(s, PNJ2K_INVALID_ARGUMENT, "{m}");
+        assert!(m.contains(mention), "{m}");
+    }
+    let cases = [
+        (
+            pnj2k_transcode_params {
+                reserved: 1,
+                ..transcode_params()
+            },
+            PNJ2K_INVALID_ARGUMENT,
+            "pnj2k_transcode_params.reserved is not zero",
+        ),
+        (
+            pnj2k_transcode_params {
+                layers: 3,
+                ..transcode_params()
+            },
+            PNJ2K_INVALID_ARGUMENT,
+            "layers 3 is not a pnj2k_transcode_layers",
+        ),
+        (
+            pnj2k_transcode_params {
+                magnitude_bound: 7,
+                ..transcode_params()
+            },
+            PNJ2K_INVALID_REQUEST,
+            "a magnitude bound of 7",
+        ),
+        (
+            pnj2k_transcode_params {
+                magnitude_bound: 75,
+                ..transcode_params()
+            },
+            PNJ2K_INVALID_REQUEST,
+            "a magnitude bound of 75",
+        ),
+        (
+            pnj2k_transcode_params {
+                magnitude_bound: 256,
+                ..transcode_params()
+            },
+            PNJ2K_INVALID_ARGUMENT,
+            "magnitude_bound is 256, past its range",
+        ),
+    ];
+    for (p, status, mention) in cases {
+        let (s, m) = refused(&p);
+        assert_eq!(s, status, "{m}");
+        assert!(m.contains(mention), "{m}");
+    }
+
+    // A newer header's parameters: taken where the fields this library
+    // does not know are zero, refused otherwise.
+    #[repr(C)]
+    struct NewerParams {
+        params: pnj2k_transcode_params,
+        later: u64,
+    }
+    let mut newer = NewerParams {
+        params: transcode_params(),
+        later: 0,
+    };
+    newer.params.struct_size = size_of::<NewerParams>();
+    transcoded(&tr, &cs, &data, (&raw const newer).cast()).unwrap();
+    newer.later = 1;
+    let (s, m) = transcoded(&tr, &cs, &data, (&raw const newer).cast()).unwrap_err();
+    assert_eq!(s, PNJ2K_INVALID_ARGUMENT);
+    assert!(m.contains("does not have"), "{m}");
+
+    // A report of a size no header gives is refused before the transcode,
+    // and a newer header's has its later fields and its reserved field
+    // written zero.
+    let mut buf = buffer();
+    let mut report = transcode_report();
+    report.struct_size = 8;
+    // SAFETY: a live transcoder and codestream, its data, and a buffer and
+    // a report whose size is refused before anything past it is read.
+    let s = unsafe {
+        pnj2k_transcode(
+            tr.0,
+            cs.0,
+            data.as_ptr(),
+            data.len(),
+            null(),
+            &raw mut buf,
+            &raw mut report,
+        )
+    };
+    assert_eq!(s, PNJ2K_INVALID_ARGUMENT);
+    assert!(buf.data.is_null());
+    #[repr(C)]
+    struct NewerReport {
+        report: pnj2k_transcode_report,
+        later: [u64; 2],
+    }
+    let mut newer = NewerReport {
+        report: transcode_report(),
+        later: [!0, !0],
+    };
+    newer.report.struct_size = size_of::<NewerReport>();
+    newer.report.reserved = 0xAAAA;
+    // SAFETY: as above, the report the whole struct's pointer.
+    let s = unsafe {
+        pnj2k_transcode(
+            tr.0,
+            cs.0,
+            data.as_ptr(),
+            data.len(),
+            null(),
+            &raw mut buf,
+            (&raw mut newer).cast(),
+        )
+    };
+    assert_eq!(s, PNJ2K_OK, "{}", tr.error());
+    assert_eq!((newer.report.reserved, newer.later), (0, [0, 0]));
+    assert_eq!(newer.report.struct_size, size_of::<NewerReport>());
+    assert_eq!(newer.report.layers, 1);
+    let ht = contents(&buf);
+    // A buffer still holding the bytes is refused, and keeps them.
+    let held = buf.data;
+    // SAFETY: as above.
+    let s = unsafe {
+        pnj2k_transcode(
+            tr.0,
+            cs.0,
+            data.as_ptr(),
+            data.len(),
+            null(),
+            &raw mut buf,
+            null_mut(),
+        )
+    };
+    assert_eq!(s, PNJ2K_INVALID_ARGUMENT);
+    assert!(tr.error().contains("pnj2k_buffer_free"), "{}", tr.error());
+    assert_eq!(buf.data, held);
+    // SAFETY: the buffer the transcode filled, freed once.
+    unsafe { pnj2k_buffer_free(&raw mut buf) };
+
+    // Data other than the codestream's.
+    let other = sample(3);
+    let (s, _) = transcoded(&tr, &cs, &other, null()).unwrap_err();
+    assert_eq!(s, PNJ2K_DATA_MISMATCH);
+    // A prefix that holds no layer whole: its tile-part's data cut.
+    let cut = &data[..data.len() - 6];
+    let short = Cs::parse(&dec, cut);
+    let (s, m) = transcoded(&tr, &short, cut, null()).unwrap_err();
+    assert_eq!(s, PNJ2K_INVALID_REQUEST, "{m}");
+    // An HTJ2K codestream, which the message names as the Rust error does,
+    // without the status's description.
+    let parsed = Cs::parse(&dec, &ht);
+    let (s, m) = transcoded(&tr, &parsed, &ht, null()).unwrap_err();
+    assert_eq!(s, PNJ2K_UNSUPPORTED);
+    let Err(pnj2k::Error::Unsupported(why)) = rust_transcoded(
+        &ht,
+        pnj2k::Mode::Lenient,
+        pnj2k::transcode::TranscodeParams::new(),
+    ) else {
+        panic!("the Rust transcoder takes an HTJ2K codestream");
+    };
+    assert_eq!(m, why);
+}
+
+/// A transcode's bytes come from the transcoder's allocator, and
+/// `pnj2k_buffer_free` gives them back; an allocator that refuses them is
+/// `PNJ2K_OUT_OF_MEMORY`, which leaves the buffer as it was; a malformed
+/// one makes no transcoder.
+#[test]
+fn transcodes_take_memory_from_the_allocator_and_give_it_back() {
+    let data = sample(1);
+    let dec = Dec::new();
+    let cs = Cs::parse(&dec, &data);
+    let c = Counting::default();
+    let a = allocator(&c);
+    // SAFETY: a valid allocator that outlives the transcoder.
+    let tr = Tr(unsafe { pnj2k_transcoder_new(&raw const a) });
+    let (bytes, _) = transcoded(&tr, &cs, &data, null()).unwrap();
+    assert_eq!(bytes[..2], [0xFF, 0x4F]);
+    assert_eq!(c.allocs.load(Ordering::Relaxed), 1);
+    assert_eq!(c.frees.load(Ordering::Relaxed), 1);
+    assert_eq!(c.live.load(Ordering::Relaxed), 0);
+    assert!(c.mismatches.lock().unwrap().is_empty());
+    let refusing = Counting {
+        refuse: true,
+        ..Counting::default()
+    };
+    let a = allocator(&refusing);
+    // SAFETY: as above.
+    let tr = Tr(unsafe { pnj2k_transcoder_new(&raw const a) });
+    let (s, m) = transcoded(&tr, &cs, &data, null()).unwrap_err();
+    assert_eq!(s, PNJ2K_OUT_OF_MEMORY);
+    assert!(m.contains("NULL"), "{m}");
+    let half = pnj2k_allocator {
+        allocate: None,
+        ..allocator(&c)
+    };
+    // SAFETY: the allocator is checked and refused.
+    assert!(unsafe { pnj2k_transcoder_new(&raw const half) }.is_null());
+}
+
+/// A transcode of a prefix warns of its truncation, as a decode of it
+/// does, in a `pnj2k_warning` of a decode's kind and message; the warnings
+/// last until the next call on the transcoder, which forgets them where it
+/// fails.
+#[test]
+fn a_prefixs_transcode_warns_of_its_truncation() {
+    let data = sample(1);
+    let cut = &data[..data.len() - 2];
+    let dec = Dec::new();
+    let cs = Cs::parse(&dec, cut);
+    let tr = Tr::new();
+    let (_, report) = transcoded(&tr, &cs, cut, null()).unwrap();
+    assert_eq!(report.layers_held, 1);
+    let mut w = warning();
+    // SAFETY: a live transcoder and a warning; the message is read before
+    // the next call.
+    unsafe {
+        assert_eq!(pnj2k_transcoder_warning_count(tr.0), 1);
+        assert_eq!(pnj2k_transcoder_warning(tr.0, 0, &raw mut w), PNJ2K_OK);
+        assert_eq!(w.kind, pnj2k_warning_kind::PNJ2K_WARNING_TRUNCATED as u32);
+        assert_eq!(
+            CStr::from_ptr(w.message).to_str().unwrap(),
+            pnj2k::Warning::Truncated.to_string()
+        );
+        assert_eq!(
+            pnj2k_transcoder_warning(tr.0, 1, &raw mut w),
+            PNJ2K_INVALID_ARGUMENT
+        );
+    };
+    let (s, _) = transcoded(&tr, &cs, &data[..4], null()).unwrap_err();
+    assert_eq!(s, PNJ2K_DATA_MISMATCH);
+    // SAFETY: a live transcoder.
+    assert_eq!(unsafe { pnj2k_transcoder_warning_count(tr.0) }, 0);
+}
+
+/// Each function of the transcoder's that takes a pointer, given NULL: a
+/// NULL transcoder, codestream, data with a length or buffer is
+/// `PNJ2K_INVALID_ARGUMENT`; NULL parameters are the defaults and a NULL
+/// report none; NULL is no transcoder's warnings, and its free does
+/// nothing.
+#[test]
+fn transcoder_null_pointers_are_refused() {
+    let data = sample(1);
+    let (p, n) = (data.as_ptr(), data.len());
+    let dec = Dec::new();
+    let cs = Cs::parse(&dec, &data[..n - 2]);
+    let whole = Cs::parse(&dec, &data);
+    let tr = Tr::new();
+    let mut out = buffer();
+    let mut report = transcode_report();
+    let mut w = warning();
+    // SAFETY: every call passes NULL where it is checked, and otherwise a
+    // live transcoder, codestream and structs.
+    unsafe {
+        assert_eq!(
+            pnj2k_transcode(null_mut(), whole.0, p, n, null(), &raw mut out, null_mut()),
+            PNJ2K_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            pnj2k_transcode(tr.0, null(), p, n, null(), &raw mut out, null_mut()),
+            PNJ2K_INVALID_ARGUMENT
+        );
+        assert_eq!(tr.error(), "the codestream is NULL");
+        assert_eq!(
+            pnj2k_transcode(tr.0, whole.0, null(), n, null(), &raw mut out, null_mut()),
+            PNJ2K_INVALID_ARGUMENT
+        );
+        assert!(tr.error().contains("NULL"), "{}", tr.error());
+        assert_eq!(
+            pnj2k_transcode(tr.0, whole.0, p, n, null(), null_mut(), &raw mut report),
+            PNJ2K_INVALID_ARGUMENT
+        );
+        assert!(out.data.is_null());
+        assert_eq!(report.layers, 0);
+        assert_eq!(
+            pnj2k_transcode(tr.0, whole.0, p, n, null(), &raw mut out, null_mut()),
+            PNJ2K_OK
+        );
+        pnj2k_buffer_free(&raw mut out);
+        // A prefix's transcode, which keeps a warning.
+        assert_eq!(
+            pnj2k_transcode(tr.0, cs.0, p, n - 2, null(), &raw mut out, &raw mut report),
+            PNJ2K_OK
+        );
+        pnj2k_buffer_free(&raw mut out);
+        assert_eq!(pnj2k_transcoder_warning_count(tr.0), 1);
+        assert_eq!(
+            pnj2k_transcoder_warning(tr.0, 0, null_mut()),
+            PNJ2K_INVALID_ARGUMENT
+        );
+        assert_eq!(pnj2k_transcoder_warning_count(null()), 0);
+        assert_eq!(
+            pnj2k_transcoder_warning(null(), 0, &raw mut w),
+            PNJ2K_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            CStr::from_ptr(pnj2k_transcoder_last_error(null()))
+                .to_str()
+                .unwrap(),
+            "the transcoder is NULL"
+        );
+        pnj2k_transcoder_free(null_mut());
+        // NULL for an allocator is the system's.
+        let t = pnj2k_transcoder_new(null());
+        assert!(!t.is_null());
+        pnj2k_transcoder_free(t);
+    }
+}
+
+/// Each entry point of the transcoder's, with a panic raised inside its
+/// guard: a transcode returns `PNJ2K_INTERNAL` and keeps the message, its
+/// buffer untouched, and the transcoder transcodes afterwards; a
+/// constructor returns NULL, a free frees nothing, and the functions that
+/// read a field run no guard.
+#[test]
+fn transcoder_panics_are_caught_at_the_boundary() {
+    let data = sample(1);
+    let (p, n) = (data.as_ptr(), data.len());
+    let dec = Dec::new();
+    let cs = Cs::parse(&dec, &data);
+    let tr = Tr::new();
+    let mut out = buffer();
+    panics!(
+        "transcode",
+        pnj2k_transcode(tr.0, cs.0, p, n, null(), &raw mut out, null_mut())
+    );
+    let message = tr.error();
+    assert!(message.starts_with("internal error"), "{message}");
+    assert!(message.contains("the test hook's panic"), "{message}");
+    assert!(out.data.is_null());
+    panics!(
+        "transcoder_warning",
+        pnj2k_transcoder_warning(tr.0, 0, &mut warning())
+    );
+    // The transcoder transcodes again after a panic.
+    transcoded(&tr, &cs, &data, null()).unwrap();
+    hook::arm();
+    // SAFETY: the hook panics inside the guard; no transcoder is made.
+    assert!(unsafe { pnj2k_transcoder_new(null()) }.is_null());
+    // SAFETY: a transcoder made here and freed once, by the second free:
+    // the hook stops the first before it frees.
+    unsafe {
+        let other = pnj2k_transcoder_new(null());
+        hook::arm();
+        pnj2k_transcoder_free(other);
+        let s = pnj2k_transcode(other, cs.0, p, n, null(), &raw mut out, null_mut());
+        assert_eq!(s, PNJ2K_OK);
+        pnj2k_buffer_free(&raw mut out);
+        pnj2k_transcoder_free(other);
+    };
+    hook::arm();
+    // SAFETY: a live transcoder.
+    unsafe {
+        let _ = pnj2k_transcoder_last_error(tr.0);
+        let _ = pnj2k_transcoder_warning_count(tr.0);
+    }
+    assert!(
+        hook::disarm(),
+        "an entry point that reads a field ran a guard"
+    );
 }
