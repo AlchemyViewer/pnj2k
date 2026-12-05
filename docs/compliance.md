@@ -130,7 +130,41 @@ decodes them where nothing sends them to floating point:
 Fixed point's samples lie 0.06 to 0.1 code values RMS from floating
 point's in a component, and up to 0.17 in the red and blue an
 irreversible colour transform makes of three; their mean is floating
-point's ([architecture.md](architecture.md)).
+point's ([architecture.md](architecture.md)). On `p1_05` and
+`ds1_ht_05_b11`, which the default decodes in fixed point, that puts its
+mean squared error against the reference images 0.9 to 2.6% above
+floating point's.
+
+### The reference images and the 9/7's K
+
+T.803's reference images were made with the 9/7's 2/K taken as
+13318/8192, which is 2/K rounded to 13 fraction bits: 1/K is then
+0.8128662 where T.800 Table F.4 gives 0.8128931, and a high-pass sample
+comes out about 0.0033% smaller. OpenJPEG 2.5.4 takes that constant
+on purpose: its source says that T.800's value fails the conformance
+tests on mean squared error and peak. pnj2k follows Table F.4, as
+OpenHTJ2K does.
+
+So on 16 component rows of the Part 1 codestreams `p0_04`, `p0_05`,
+`p0_06`, `p1_02`, `p1_03` and `p1_04`, pnj2k's decode in floating point
+lies a little further from the reference than the nearer of OpenJPEG and
+OpenHTJ2K: by up to 0.7% in mean squared error (`p0_06`'s component 1),
+under 0.12% but for `p0_06`, with the same peak error. Where pnj2k's and
+OpenJPEG's samples differ, OpenJPEG's is nearer the reference on most of
+them: 4,291 of 5,068 in `p1_04`. On 13 rows of the DS0 and DS1 HTJ2K
+sets made from these codestreams, against OpenHTJ2K, the gap is under
+0.007% but for `p0_06`'s component 0, of a region of interest, at 0.03%.
+
+With 1/K taken as 13318/16384 in pnj2k's synthesis, in an experiment not
+kept, those rows came within 0.021% of the nearer decoder, a few samples
+each, and `p0_06`'s component 0 ahead of both. But seven rows moved the
+other way by about 0.02%, where OpenHTJ2K had been nearer than OpenJPEG,
+`p1_03`'s component 1, the tightest of T.803's margins, among them.
+Against original images the constant changes nothing: 30 Second Life
+textures, encoded by pnj2k and by OpenJPEG at 0.25, 1 and 4 bits a
+pixel, decode to within 0.0002 dB of the same PSNR with either 1/K. So
+pnj2k keeps Table F.4. Every one of these rows lies well within T.803's
+limits, which the tests above hold.
 
 ## Cclass 1HF and Cclass 1HFh
 
