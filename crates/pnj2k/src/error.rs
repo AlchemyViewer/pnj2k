@@ -581,7 +581,8 @@ pub enum Warning {
     /// - The component mapping uses a reserved type above 1, which the
     ///   decoder treats as direct use (Table I.14), or a palette column
     ///   other than 0 for direct use, or ends with a part of an entry,
-    ///   which is not read (I.5.3.5).
+    ///   which is not read, or holds no entry, which makes no channel and
+    ///   is ignored with its palette (I.5.3.5).
     /// - A component mapping box lies in a header box without a palette
     ///   box, which I.5.3.5 does not allow. The decoder ignores it.
     /// - The mapping names a missing component or palette column. Pixel
@@ -600,6 +601,10 @@ pub enum Warning {
     /// - The first colour specification gives sRGB, greyscale or sYCC, and
     ///   a colour channel carries signed values, which none of them takes
     ///   (Table I.10). The colour specification box is named.
+    /// - With no channel definitions, the first colour specification gives
+    ///   a colour space the decoder knows of more colours than the image
+    ///   has channels, which leaves a colour without one (I.5.3.6). The
+    ///   colour specification box is named.
     /// - The first colour specification box is of a method neither T.800
     ///   nor, in a JPH file, T.814 defines (I.3.3; T.814 Table D.1), of an
     ///   enumerated space other than sRGB, greyscale and sYCC (I.5.3.3),

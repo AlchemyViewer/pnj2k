@@ -891,8 +891,9 @@ fn read_header(
             CMAP => {
                 places.cmap = Some(pos);
                 // Whole entries of four bytes, the number of channels "determined
-                // by the length of the box" (I.5.3.5); a tail is not read.
-                let mut bad = !r.remaining().is_multiple_of(4);
+                // by the length of the box" (I.5.3.5); a tail is not read. A
+                // box of none makes no channel, and so none for a colour.
+                let mut bad = r.remaining() == 0 || !r.remaining().is_multiple_of(4);
                 while r.remaining() >= 4 {
                     let component = r.u16().unwrap_or(0);
                     let kind = r.u8().unwrap_or(0);
@@ -1069,6 +1070,16 @@ pub(crate) fn check_against(
             w.push(Warning::MissingBox { kind: CDEF })?;
         }
         _ => {}
+    }
+    // Without channel definitions channel i is colour i + 1, and every
+    // colour "required by the colourspace specification" needs a channel
+    // (I.5.3.6): a colour space of more colours than the image has
+    // channels leaves one without.
+    if places.cdef.is_none()
+        && channels < colours
+        && let Some(offset) = places.colr
+    {
+        w.push(Warning::InvalidBox { kind: COLR, offset })?;
     }
     // sRGB, greyscale and sYCC are each "used with channels carrying
     // unsigned values only" (T.800 Table I.10): their colour channels, the
@@ -3039,6 +3050,78 @@ mod tests {
         strict(&jp2(
             &[ihdr(1), colr(16), pclr, boxed(b"cmap", &entries)],
             &index,
+        ));
+    }
+
+    /// Without a channel definition box channel i is colour i + 1, and
+    /// every colour the colour space needs has a channel (T.800 I.5.3.6);
+    /// a component mapping box makes as many channels as it holds entries
+    /// (I.5.3.5). sRGB over one component or two, sYCC over one and an RGB
+    /// profile over one, with no channel definitions, are warned of
+    /// (`InvalidBox`, of the colour specification box), and so is a
+    /// palette's component mapping box of no entry (of that box); strict
+    /// mode refuses each, as the writer does. Leniently each decodes as
+    /// before, the palette and its empty mapping ignored, and an sRGB
+    /// decode of too few channels fails.
+    #[test]
+    fn every_colour_of_the_colour_space_needs_a_channel() {
+        use crate::colour::test_profiles::{gamma, profile, xyz};
+        let rgb_profile = profile(
+            b"scnr",
+            b"RGB ",
+            &[
+                (b"rXYZ", xyz(0.4361, 0.2225, 0.0139)),
+                (b"gXYZ", xyz(0.3851, 0.7169, 0.0971)),
+                (b"bXYZ", xyz(0.1431, 0.0606, 0.7141)),
+                (b"rTRC", gamma(1.0)),
+                (b"gTRC", gamma(1.0)),
+                (b"bTRC", gamma(1.0)),
+            ],
+        );
+        let colr = |space: u8| boxed(b"colr", &[1, 0, 0, 0, 0, 0, space]);
+        let icc = boxed(b"colr", &[&[2, 0, 0][..], &rgb_profile].concat());
+        let invalid = |f: &[u8], kind: &[u8; 4]| Warning::InvalidBox {
+            kind: *kind,
+            offset: f.windows(4).position(|w| w == kind).unwrap() - 4,
+        };
+        let one = lossless(&samples(1), 8, 1);
+        let two = lossless(&samples(2), 8, 2);
+        let pclr = boxed(b"pclr", &[0, 2, 3, 7, 7, 7, 10, 20, 30, 40, 50, 60]);
+        for (f, kind, name) in [
+            (jp2(&[ihdr(1), colr(16)], &one), b"colr", "sRGB over one"),
+            (jp2(&[ihdr(2), colr(16)], &two), b"colr", "sRGB over two"),
+            (jp2(&[ihdr(1), colr(18)], &one), b"colr", "sYCC over one"),
+            (jp2(&[ihdr(1), icc.clone()], &one), b"colr", "RGB profile"),
+            (
+                jp2(
+                    &[ihdr(1), colr(17), pclr.clone(), boxed(b"cmap", &[])],
+                    &one,
+                ),
+                b"cmap",
+                "an empty mapping",
+            ),
+        ] {
+            assert_eq!(warned(&f), (vec![invalid(&f, kind)], true), "{name}");
+            let cs = crate::Codestream::parse(&f, Mode::Lenient).unwrap();
+            let decode = |req: &crate::DecodeRequest<'_>| {
+                crate::Decoder::new().decode(&cs, &f, req).map(|_| ())
+            };
+            decode(&crate::DecodeRequest::new()).unwrap();
+            let srgb = decode(&crate::DecodeRequest::new().srgb(true));
+            if kind == b"colr" {
+                assert!(matches!(srgb, Err(Error::Invalid { .. })), "{name}");
+            }
+        }
+        // Each colour with a channel: grey over one, sRGB over three, a
+        // palette's three columns, and the profile over three.
+        let three = lossless(&samples(3), 8, 3);
+        strict(&jp2(&[ihdr(1), colr(17)], &one));
+        strict(&jp2(&[ihdr(3), colr(16)], &three));
+        strict(&jp2(&[ihdr(3), icc], &three));
+        let entries = [0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 1, 2];
+        strict(&jp2(
+            &[ihdr(1), colr(16), pclr, boxed(b"cmap", &entries)],
+            &one,
         ));
     }
 

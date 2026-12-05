@@ -722,8 +722,11 @@ In lenient mode:
   sRGB decode, which does not convert by it.
 - **Channels.** Where the decoder knows the colour space's colours, an
   image of channels past them without a channel definition box is
-  `Warning::MissingBox`, and a box that only restates its colours in
-  their order, which I.5.3.6 has no file hold, `Warning::InvalidBox`. So
+  `Warning::MissingBox`; one of fewer channels than colours without the
+  box, which leaves a colour no channel (I.5.3.6), is
+  `Warning::InvalidBox` naming the colour specification box; and a box
+  that only restates its colours in their order, which I.5.3.6 has no
+  file hold, is `Warning::InvalidBox`. So
   is a box of a type Table I.16 reserves (all but 0 to 2 and 65535, and
   in a JPH file 3, T.814 Table D.4), of an association past the colours
   (Tables I.17 and I.18; a JPH channel of type 3 names an application's
@@ -731,7 +734,8 @@ In lenient mode:
   of a colour channel in a JPH file without a colour specification
   (T.814 D.2); and a component mapping box that gives direct use a
   palette column other than 0, or ends with part of an entry, which is
-  not read (I.5.3.5). The channels are decoded as before.
+  not read, or holds no entry, which makes no channel and is ignored
+  with its palette (I.5.3.5). The channels are decoded as before.
 - **File type.** A file type box of the JP2 brand whose compatibility
   list lacks JP2's, or holds JPH's, which goes only with the JPH brand,
   and one of the JPH brand whose list lacks JPH's (I.5.2, T.814 D.3),

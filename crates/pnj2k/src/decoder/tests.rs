@@ -4770,11 +4770,13 @@ fn srgb_needs_the_channels() {
         decoder.decode_planes(&parsed, &cs, &DecodeRequest::new().srgb(true)),
         Err(Error::InvalidRequest(_))
     ));
-    // sYCC needs three channels, which a file of one does not have: the
-    // shape says so before anything is decoded.
+    // sYCC needs three channels, which a file of one does not have, and
+    // which strict mode refuses (T.800 I.5.3.6): the shape of a lenient
+    // parse says so before anything is decoded.
     let grey = lossless(&busy_image(8, 8, 1, 1), 1);
     let f = jp2_file(&grey, 1, &[(b"colr", vec![1, 0, 0, 0, 0, 0, 18])]);
-    let short = Codestream::parse(&f, Mode::Strict).unwrap();
+    Codestream::parse(&f, Mode::Strict).unwrap_err();
+    let short = Codestream::parse(&f, Mode::Lenient).unwrap();
     let req = DecodeRequest::new().srgb(true);
     let missing = Err(Error::Invalid {
         what: "JP2 colour channels",
