@@ -161,7 +161,11 @@ int pnj2k_oracle_opj_encode(const unsigned char *px, int w, int h, int comps, in
 #ifdef PNJ2K_OPJ_COMPONENT_WEIGHTS
     if (weighted && !reversible && comps >= 3) {
         OPJ_FLOAT32 weights[4] = { 1.0f, 0.3f, 0.3f, 1.0f };
-        opj_set_component_weights(codec, comps < 4 ? (OPJ_UINT32)comps : 4u, weights);
+        /* A refusal fails the encode, which would otherwise come out
+           unweighted under the weighted encoder's name. */
+        if (!opj_set_component_weights(codec, comps < 4 ? (OPJ_UINT32)comps : 4u, weights)) {
+            goto done;
+        }
     }
 #endif
     if (!opj_setup_encoder(codec, &params, image)) {
