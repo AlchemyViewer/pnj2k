@@ -1668,8 +1668,8 @@ segment ending on a whole header or length (A.7). SIZ says
 Part 15 and no profile, CAP follows it, and CPF names the input's
 profile where the output is its T.814 8.8 transcoding, `Kept` or
 `Exact`: Rsiz's, or where Rsiz says 4095 the PRF marker segment's, which
-goes, as T.800 A.5.3 allows PRF only under an Rsiz of 4095. A CPF the
-input carried goes too. QCD, QCC, RGN, CRG, COM and the rest are copied.
+goes, as T.800 Table A.10 has PRF name a profile beside an Rsiz of 4095
+alone. A CPF the input carried goes too. QCD, QCC, RGN, CRG, COM and the rest are copied.
 
 Ccap15's magnitude bound (T.814 A.3.7) is the least B that holds every
 cleanup pass written to two rules at once. A pass is held, as T.803's

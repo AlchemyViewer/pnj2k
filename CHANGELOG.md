@@ -606,9 +606,9 @@ as written.
   quantisation, region of interest, tiles, tile-parts, precincts,
   progression and its changes, and every marker segment but those that
   say how code-blocks are coded, how many layers there are and how long
-  packets are, stay as they were. Rsiz names no profile: one the input's
-  Rsiz or PRF marker segment names goes to CPF where that is written,
-  and PRF goes. Packet headers stay inline or packed in PPM or PPT as
+  packets are, stay as they were. Rsiz says HTJ2K and names no profile,
+  and CAP follows SIZ: a profile the input's Rsiz or PRF marker segment
+  names goes to CPF where that is written, and PRF goes. Packet headers stay inline or packed in PPM or PPT as
   each tile of the input has them, a tile's PPT segments going to the
   header of each tile-part that holds its packets, wherever T.800 A.7.5
   let the input's lie.

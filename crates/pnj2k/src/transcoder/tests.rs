@@ -848,9 +848,10 @@ fn the_markers_say_what_the_output_is() {
 }
 
 /// A profile a PRF marker segment names, under an Rsiz of 4095, goes to
-/// CPF as Rsiz's own do: the output's Rsiz names none, so it carries no
-/// PRF (T.800 A.5.3), and its CPF follows CAP (T.814 A.6). A CPF the input
-/// carried goes too. Each output parses strictly.
+/// CPF as Rsiz's own do: the output's Rsiz is not 4095, beside which alone
+/// T.800 Table A.10 has PRF name a profile, so it carries no PRF, and its
+/// CPF follows CAP (T.814 A.6). A CPF the input carried goes too. Each
+/// output parses strictly.
 #[test]
 fn a_profile_in_prf_goes_to_cpf() {
     let params = EncodeParams::builder()

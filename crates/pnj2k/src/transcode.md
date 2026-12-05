@@ -6,11 +6,20 @@ block coder of ITU-T T.814 | ISO/IEC 15444-15. Nothing else changes:
 
 - the wavelet, the quantisation and the region of interest;
 - tiles, tile-parts, precincts and the progression, with its changes;
-- every marker segment but those that say how blocks are coded, how many
-  layers there are, and how long packets and tile-parts are, and those
-  that hold packet headers: a tile's headers stay inline or packed as the
-  input has them, and those packed in PPT go to the header of the
-  tile-part that holds their packets.
+- every marker segment but these:
+  - those that say how blocks are coded, how many layers there are, and
+    how long packets and tile-parts are, and those that hold packet
+    headers: a tile's headers stay inline or packed as the input has
+    them, and those packed in PPT go to the header of the tile-part that
+    holds their packets;
+  - SIZ's Rsiz, which says the codestream is HTJ2K (T.814 A.2) and names
+    no profile, a Part 2 flag kept; and CAP, added after SIZ, which says
+    what its HT code-blocks need (A.3);
+  - PRF, which goes, as does a CPF the input has; and CPF, added with
+    [`Layers::Kept`] and [`Layers::Exact`], which names the input's
+    profile (A.6, 8.8);
+  - COD's colour transform where a decode skips it, which a lenient
+    transcode writes as none (below).
 
 A decoder reconstructs the same samples from the output as from the
 input, and decodes HT code-blocks several times as fast.

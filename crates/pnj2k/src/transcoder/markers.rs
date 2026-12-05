@@ -505,9 +505,11 @@ pub(super) fn prepare(
                 put_series(out, PPM, &s.units)?;
             }
             // Written once, above, from what the output holds. PRF names a
-            // profile of Part 1 alone, where Rsiz says 4095 (Table A.10),
-            // and Rsiz no longer does, so A.5.3 forbids it: it goes, and
-            // its number to CPF where CPF is written. A CPF the input
+            // profile of Part 1 alone, beside an Rsiz of 4095 (T.800 Table
+            // A.10), and the output's Rsiz no longer says 4095, nor are its
+            // code-blocks Part 1's: it goes, and its number to CPF where
+            // CPF is written. (A.5.3's range of Rsiz without PRF, 0x0000 to
+            // 0x0FFE, does not reach the output's 0x4000.) A CPF the input
             // carried would be a second (T.814 A.6 allows one) and need not
             // name the output.
             TLM | PLM | PPM | PRF | CPF => {}
