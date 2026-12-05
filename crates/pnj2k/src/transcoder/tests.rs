@@ -896,6 +896,201 @@ fn a_profile_in_prf_goes_to_cpf() {
     }
 }
 
+/// The colour transform (SGcod's last byte) of the main header's COD
+/// marker segment, and of each tile-part header's with its tile.
+fn colour_transforms(bytes: &[u8]) -> (u8, Vec<(u16, u8)>) {
+    let a = take_apart(bytes);
+    let cod = |segs: &[Vec<u8>]| segs.iter().find(|s| marker_of(s) == 0xFF52).map(|s| s[8]);
+    let tiles = a.parts.iter();
+    let tiles = tiles.filter_map(|p| cod(&p.header).map(|m| (p.tile, m)));
+    (cod(&a.main).unwrap(), tiles.collect())
+}
+
+/// `a` with its main header's COD giving colour transform `mct`.
+fn main_mct(a: &mut Apart, mct: u8) {
+    let cod = a.main.iter_mut().find(|s| marker_of(s) == 0xFF52).unwrap();
+    cod[8] = mct;
+}
+
+/// The main header's COD of `a` with colour transform `mct`, for a
+/// tile-part header.
+fn tile_cod(a: &Apart, mct: u8) -> Vec<u8> {
+    let mut cod = a
+        .main
+        .iter()
+        .find(|s| marker_of(s) == 0xFF52)
+        .unwrap()
+        .clone();
+    cod[8] = mct;
+    cod
+}
+
+/// A COC marker segment that gives component `c` of fewer than 257 the
+/// main header's coding style of `a`, of the irreversible wavelet.
+fn irreversible_coc(a: &Apart, c: u8) -> Vec<u8> {
+    let cod = a.main.iter().find(|s| marker_of(s) == 0xFF52).unwrap();
+    // Scod's precinct flag, then SPcod: levels, xcb, ycb, style, wavelet
+    // and any precincts.
+    let mut spcoc = cod[9..].to_vec();
+    spcoc[4] = 0;
+    let mut coc = vec![0xFF, 0x53, 0, 0, c, cod[4] & 1];
+    coc.extend_from_slice(&spcoc);
+    let len = (coc.len() - 2) as u16;
+    coc[2..4].copy_from_slice(&len.to_be_bytes());
+    coc
+}
+
+/// A colour transform that a lenient decode of a tile skips, which T.800
+/// G.2 and G.3 do not allow (of one component, or of three that differ in
+/// their separation on the reference grid or in their wavelets), is
+/// written as none, in the main header's COD where every tile that takes
+/// it skips it and in a tile's own COD: the output conforms, and decodes
+/// strictly to the samples the input decodes to leniently. A transcode of
+/// the input parsed strictly refuses it, as a strict decode does. Where
+/// some tiles apply the main header's transform and others skip it, no
+/// COD the output has can say both, and a lenient transcode refuses it
+/// too. Of three components of other bit depths, which a decode applies
+/// it to all the same, a strict transcode refuses it and a lenient one
+/// copies it.
+#[test]
+fn a_colour_transform_a_decode_skips_is_written_as_none() {
+    let lossless = || EncodeParams::builder().reversible(true).levels(2);
+    let skipped = |tile| Warning::ColourTransformSkipped { tile };
+    // One component, transformed in the main header.
+    let mut one = take_apart(&encode(lossless().build().unwrap(), 32, 24, 1, 3));
+    main_mct(&mut one, 1);
+    // Three, the second at half the separation of the others.
+    let (w, h) = (32u32, 24u32);
+    let px = texture(w, h, 3, 4);
+    let plane = |c: usize, step: u32| -> Vec<u8> {
+        let (pw, ph) = (w.div_ceil(step), h.div_ceil(step));
+        let at = |x: u32, y: u32| px[3 * (y * step * w + x * step) as usize + c];
+        (0..ph)
+            .flat_map(|y| (0..pw).map(move |x| at(x, y)))
+            .collect()
+    };
+    let planes_of = [plane(0, 1), plane(1, 2), plane(2, 1)];
+    let comps = [
+        ComponentRef::new(&*planes_of[0], w, h, w as usize),
+        ComponentRef::new(&*planes_of[1], w / 2, h / 2, (w / 2) as usize).subsampling(2, 2),
+        ComponentRef::new(&*planes_of[2], w, h, w as usize),
+    ];
+    let mut encoder = Encoder::new(lossless().build().unwrap());
+    let sampled = encoder
+        .encode_components(&Components::new(w, h, &comps))
+        .unwrap();
+    let mut sampled = take_apart(&sampled);
+    main_mct(&mut sampled, 1);
+    // One component in four tiles, two of them with a COD of their own,
+    // transformed in one of them and in the main header.
+    let tiled = lossless().tiles(Tiles::new(16, 16)).build().unwrap();
+    let mut tiles = take_apart(&encode(tiled, 32, 32, 1, 5));
+    main_mct(&mut tiles, 1);
+    let (cod1, cod0) = (tile_cod(&tiles, 1), tile_cod(&tiles, 0));
+    tiles.parts[1].header.insert(0, cod1);
+    tiles.parts[2].header.insert(0, cod0);
+    // Three components in two tiles, the main header's transform applied
+    // in the first; the second's second component of the irreversible
+    // wavelet, by a COC of its own, with or without a COD of its own.
+    let three = lossless().tiles(Tiles::new(16, 16)).build().unwrap();
+    let mut mixed = take_apart(&encode(three, 32, 16, 3, 6));
+    assert_eq!(colour_transforms(&put_together(&mixed)).0, 1);
+    let coc = irreversible_coc(&mixed, 1);
+    mixed.parts[1].header.push(coc);
+    let mut own = Apart {
+        main: mixed.main.clone(),
+        parts: mixed.parts.clone(),
+    };
+    let cod = tile_cod(&own, 1);
+    own.parts[1].header.insert(0, cod);
+    let cases = [
+        ("one component", &one, Some((0, vec![])), skipped(0)),
+        (
+            "a component subsampled",
+            &sampled,
+            Some((0, vec![])),
+            skipped(0),
+        ),
+        (
+            "tiles of their own COD",
+            &tiles,
+            Some((0, vec![(1, 0), (2, 0)])),
+            skipped(0),
+        ),
+        (
+            "a tile's own COD and COC",
+            &own,
+            Some((1, vec![(1, 0)])),
+            skipped(1),
+        ),
+        ("a tile's own COC", &mixed, None, skipped(1)),
+    ];
+    for (what, a, want, warning) in cases {
+        let bytes = put_together(a);
+        let refused = Some(Error::Strict(warning.clone()));
+        // A strict decode refuses it; a lenient one warns and skips it.
+        let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+        assert!(cs.warnings().is_empty(), "{what}: {:?}", cs.warnings());
+        let decoded = Decoder::new().decode_planes(&cs, &bytes, &DecodeRequest::new());
+        assert_eq!(decoded.err(), refused, "{what}: a strict decode");
+        let lenient = Codestream::parse(&bytes, Mode::Lenient).unwrap();
+        let decoded = Decoder::new().decode_planes(&lenient, &bytes, &DecodeRequest::new());
+        let warnings = decoded.unwrap().warnings().to_vec();
+        assert!(warnings.contains(&warning), "{what}: {warnings:?}");
+        let full = planes(&bytes, 1);
+        for form in FORMS {
+            let params = TranscodeParams::new().layers(form);
+            let strict = Transcoder::new(params).transcode(&cs, &bytes);
+            assert_eq!(strict.err(), refused, "{what}, {form:?}, parsed strictly");
+            let Some(want) = &want else {
+                let lenient = transcode(&bytes, params).map(|_| ());
+                assert_eq!(lenient.err(), refused, "{what}, {form:?}");
+                continue;
+            };
+            let (ht, _) = transcode(&bytes, params).unwrap();
+            assert_eq!(colour_transforms(&ht), *want, "{what}, {form:?}");
+            let out = Codestream::parse(&ht, Mode::Strict).unwrap();
+            assert!(out.warnings().is_empty(), "{what}, {form:?}");
+            let req = DecodeRequest::new().float_planes(true);
+            let strict = Decoder::new().decode_planes(&out, &ht, &req);
+            let strict = strict.unwrap_or_else(|e| panic!("{what}, {form:?}: {e}"));
+            assert!(strict.warnings().is_empty(), "{what}, {form:?}");
+            assert!(planes(&ht, 1) == full, "{what}, {form:?}");
+        }
+    }
+
+    // Of other bit depths, which a decode applies it to all the same.
+    let deep = [
+        plane(0, 1),
+        plane(1, 1),
+        plane(2, 1).iter().map(|v| v >> 2).collect(),
+    ];
+    let comps = [
+        ComponentRef::new(&*deep[0], w, h, w as usize),
+        ComponentRef::new(&*deep[1], w, h, w as usize),
+        ComponentRef::new(&*deep[2], w, h, w as usize).precision(6, false),
+    ];
+    let depths = Encoder::new(lossless().build().unwrap())
+        .encode_components(&Components::new(w, h, &comps))
+        .unwrap();
+    let mut depths = take_apart(&depths);
+    main_mct(&mut depths, 1);
+    let bytes = put_together(&depths);
+    let refused = Some(Error::Strict(Warning::ColourTransformDepth { tile: 0 }));
+    let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+    let decoded = Decoder::new().decode_planes(&cs, &bytes, &DecodeRequest::new());
+    assert_eq!(decoded.err(), refused, "of other depths: a strict decode");
+    let full = planes(&bytes, 1);
+    for form in FORMS {
+        let params = TranscodeParams::new().layers(form);
+        let strict = Transcoder::new(params).transcode(&cs, &bytes);
+        assert_eq!(strict.err(), refused, "of other depths, {form:?}");
+        let (ht, _) = transcode(&bytes, params).unwrap();
+        assert_eq!(colour_transforms(&ht), (1, vec![]), "of other depths");
+        assert!(planes(&ht, 1) == full, "of other depths, {form:?}");
+    }
+}
+
 #[test]
 fn what_cannot_be_transcoded_is_refused() {
     let ht = EncodeParams::builder()

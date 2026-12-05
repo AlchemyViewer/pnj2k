@@ -417,6 +417,29 @@ declares no termination, and SOP numbers the packets written.
 `a_strict_codestream_transcodes_strictly` holds an input of each, in
 every form and on threads, to both.
 
+T.800 G.2 and G.3 give the colour transform three components of the
+same separation on the reference grid and the same bit depth, and the
+RCT the 5-3 wavelet and the ICT the 9-7. Where a COD names it for fewer
+components, or for three that differ in separation or wavelet, a decode
+skips it (`Warning::ColourTransformSkipped`), and where they differ in
+bit depth applies it all the same (`Warning::ColourTransformDepth`); a
+strict decode refuses both, and so does a strict transcode. A lenient
+transcode writes a transform the decode skips as none, in the main
+header's COD where every tile that takes it skips it and in a tile's own
+COD, so that the output conforms and decodes to the same samples, as
+OpenJPEG's nonregression `123.j2c`, of one component, now does. Where it
+writes `Layers::Kept` or `Layers::Exact`, the output is in CPF_N all the
+same: it is the T.814 8.8 transcoding of the input with that byte
+mended, a conforming codestream of the same profile that decodes to the
+same samples. A main header's transform that some tiles apply and others
+skip is refused: no one COD says both, and 8.8 lets a transcoding add no
+COD to a tile-part header. A transform of other bit depths, which the
+decode applies, is copied, and the output keeps the input's flaw.
+`a_colour_transform_a_decode_skips_is_written_as_none` holds one
+component, a component subsampled, tiles of their own COD and a tile's
+own COC to that, and `a_colour_transform_of_one_component_transcodes_to_none`,
+in `tests/transcode.rs`, holds `123.j2c` to it.
+
 The output's Rsiz names no profile, as in T.803's BSETs (Rsiz 0x4000, CPF
 naming Profile 0 or 1): CPFnum is the profile the input's Rsiz names, or
 where Rsiz says 4095 its PRF marker segment's PRFnum (T.814 A.6). That

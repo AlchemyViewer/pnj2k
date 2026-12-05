@@ -157,6 +157,10 @@ pub(super) struct PartOut {
     pub(super) body: Vec<u8>,
     /// Each packet's length as PLT and PLM give it.
     pub(super) lens: Vec<u32>,
+    /// Whether a COD marker segment in its header gives no colour
+    /// transform in the output, where the input's gives one its tile's
+    /// decode skips.
+    pub(super) mct_off: bool,
 }
 
 impl PartOut {
@@ -167,6 +171,7 @@ impl PartOut {
         self.head_lens.clear();
         self.body.clear();
         self.lens.clear();
+        self.mct_off = false;
     }
 }
 
@@ -181,6 +186,10 @@ pub(super) struct Header {
     pub(super) held: u16,
     /// Whether component indices take two bytes (Csiz > 256).
     pub(super) wide: bool,
+    /// Whether the main header's COD gives no colour transform in the
+    /// output, where the input's gives one that every tile that takes it
+    /// skips.
+    pub(super) mct_off: bool,
 }
 
 impl Header {
@@ -304,14 +313,18 @@ fn put_series(out: &mut Vec<u8>, marker: u16, units: &Units) -> Result<(), Error
 /// Puts a COD or COC segment for HT code-blocks: its code-block style
 /// 0x40 with the input's vertically causal flag, the others meaningless
 /// to HT code-blocks (T.814 Table A.3); and COD's layer count as `layers`
-/// says.
-fn put_coding_style(out: &mut Vec<u8>, seg: &[u8], marker: u16, h: &Header) {
+/// says, and its colour transform (SGcod's last byte, Table A.17) none
+/// where `mct_off` says.
+fn put_coding_style(out: &mut Vec<u8>, seg: &[u8], marker: u16, h: &Header, mct_off: bool) {
     let s = out.len();
     out.extend_from_slice(seg);
     let s = &mut out[s..];
     let at = if marker == COD {
         let layers = u16::from_be_bytes([s[6], s[7]]);
         s[6..8].copy_from_slice(&h.layers(layers).to_be_bytes());
+        if mct_off {
+            s[8] = 0;
+        }
         12
     } else {
         // Marker, length, Ccoc, Scoc, then levels, xcb and ycb.
@@ -417,7 +430,7 @@ pub(super) fn prepare(
         for seg in &input.header {
             let bytes = &d[seg.at.clone()];
             match seg.marker {
-                COD | COC => put_coding_style(&mut s.headers, bytes, seg.marker, h),
+                COD | COC => put_coding_style(&mut s.headers, bytes, seg.marker, h, p.mct_off),
                 POC => put_poc(&mut s.headers, bytes, h),
                 PLT => plt = true,
                 PPT => {}
@@ -474,7 +487,7 @@ pub(super) fn prepare(
                     put_segment(out, CPF, &cpf_body(num));
                 }
             }
-            COD | COC => put_coding_style(out, bytes, seg.marker, h),
+            COD | COC => put_coding_style(out, bytes, seg.marker, h, h.mct_off),
             POC => put_poc(out, bytes, h),
             TLM if !std::mem::replace(&mut tlm, true) => {
                 write_tlm(out, bytes[5] >> 4 & 3, scan, parts, &s.psots)?;
@@ -619,6 +632,14 @@ pub(super) fn heterogeneous(scan: &Scan) -> bool {
     [COD, COC, RGN, QCD, QCC, POC, PPT]
         .iter()
         .any(|&m| scan.any_part_has(m))
+}
+
+/// Whether a header of the input's tile-parts `parts` holds a COD marker
+/// segment: whether their tile has a COD of its own.
+pub(super) fn has_own_cod(scan: &Scan, parts: &[usize]) -> bool {
+    parts
+        .iter()
+        .any(|&i| scan.parts[i].header.iter().any(|s| s.marker == COD))
 }
 
 /// Whether an RGN marker segment lies anywhere.
@@ -862,6 +883,7 @@ mod tests {
                     head_lens: hs,
                     body: Vec::new(),
                     lens: lens.clone(),
+                    mct_off: false,
                 });
                 packed.extend_from_slice(&bytes);
                 lists.push(lens);

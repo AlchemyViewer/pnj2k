@@ -645,6 +645,13 @@ as written.
   that end with 0xFF, and SOP marker segments numbered wrongly. One
   parsed in lenient mode is refused what a lenient decode works around,
   and has those written again conforming.
+- A colour transform that a decode skips, named for fewer than three
+  components or for three that differ in separation or wavelet, which
+  T.800 G.2 and G.3 do not allow, is written as none by a lenient
+  transcode, in the main header's COD or a tile's own, so that the
+  output conforms and decodes to the same samples; a strict transcode
+  refuses it. A main header's transform that some tiles apply and others
+  skip is refused.
 - A codestream with an RGN marker segment whose shift passes T.814
   A.5's 37 is refused, the output copying every RGN segment: one in a
   main header that every tile overrides with a shift within it among

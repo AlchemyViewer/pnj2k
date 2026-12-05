@@ -1,9 +1,9 @@
 //! Transcodes of the ISO/IEC 15444-4 Profile 0 and Profile 1 codestreams to
 //! HTJ2K, each decoded against its input; the JPEG committee's own
 //! transcodings of them (T.803's BSETs), and its JPH files of T.803's JP2
-//! files, made again; and an OpenJPEG
-//! nonregression stream whose layers end inside codeword segments cut
-//! short.
+//! files, made again; and OpenJPEG nonregression streams: one whose layers
+//! end inside codeword segments cut short, and one of a colour transform a
+//! decode skips.
 //!
 //! `PNJ2K_CONFORMANCE` names the directory `cargo xtask conformance`
 //! fetches into, and `PNJ2K_HTJ2K_CONFORMANCE` a clone of
@@ -14,7 +14,7 @@ use std::path::PathBuf;
 
 use pnj2k::decode::{Planes, Samples};
 use pnj2k::transcode::{Layers, ScopedThreads, TranscodeParams, TranscodeReport, Transcoder};
-use pnj2k::{Codestream, DecodeRequest, Decoder, Mode};
+use pnj2k::{Codestream, DecodeRequest, Decoder, Error, Mode, Warning};
 
 /// The Part 1 streams: every one T.803 has for Profiles 0 and 1.
 const STREAMS: [&str; 23] = [
@@ -298,4 +298,42 @@ fn layers_cut_short_transcode_as_they_decode() {
     assert_eq!(report.code_blocks_inexact, 1);
     let (_, kept) = transcode_report(&data, TranscodeParams::new().layers(Layers::Kept));
     assert_eq!(kept.code_blocks_inexact, 0, "Kept");
+}
+
+/// OpenJPEG's nonregression `123.j2c` is of one component under a COD that
+/// names the colour transform, which T.800 G.2 and G.3 give the first
+/// three: a lenient decode skips it, and a strict one refuses it. A
+/// transcode of it parsed leniently writes none, in every form, so that
+/// the output parses and decodes strictly, with no warning, to the samples
+/// the input decodes to leniently; parsed strictly, it is refused as a
+/// strict decode refuses it.
+#[test]
+#[ignore = "needs OpenJPEG's test data: set PNJ2K_CONFORMANCE"]
+fn a_colour_transform_of_one_component_transcodes_to_none() {
+    let dir = std::env::var_os("PNJ2K_CONFORMANCE")
+        .map(PathBuf::from)
+        .expect("set PNJ2K_CONFORMANCE to the directory `cargo xtask conformance` fetches into");
+    let path = dir.join("input/nonregression/123.j2c");
+    let data = fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let skipped = Warning::ColourTransformSkipped { tile: 0 };
+    let req = DecodeRequest::new().float_planes(true);
+    let lenient = Codestream::parse(&data, Mode::Lenient).unwrap();
+    let input = Decoder::new().decode_planes(&lenient, &data, &req).unwrap();
+    assert_eq!(input.warnings(), std::slice::from_ref(&skipped));
+    let strict = Codestream::parse(&data, Mode::Strict).unwrap();
+    let refused = Some(Error::Strict(skipped));
+    let decoded = Decoder::new().decode_planes(&strict, &data, &req);
+    assert_eq!(decoded.err(), refused);
+    for form in [Layers::One, Layers::Kept, Layers::Exact] {
+        let mut transcoder = Transcoder::new(TranscodeParams::new().layers(form));
+        let refusal = transcoder.transcode(&strict, &data).err();
+        assert_eq!(refusal, refused, "{form:?}, parsed strictly");
+        let ht = transcoder.transcode(&lenient, &data).unwrap();
+        let cs = Codestream::parse(&ht, Mode::Strict).unwrap();
+        assert!(cs.warnings().is_empty(), "{form:?}: {:?}", cs.warnings());
+        assert!(!cs.info().colour_transform, "{form:?}");
+        let output = Decoder::new().decode_planes(&cs, &ht, &req).unwrap();
+        assert!(output.warnings().is_empty(), "{form:?}");
+        assert!(same(&output, &input), "{form:?}");
+    }
 }

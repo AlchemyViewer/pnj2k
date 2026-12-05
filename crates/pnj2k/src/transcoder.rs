@@ -13,13 +13,13 @@ mod tests;
 
 use std::sync::atomic::AtomicU64;
 
-use crate::codestream::{Codestream, MAGNITUDE_BOUNDS, RSIZ_HT, block_style, jp2};
+use crate::codestream::{Codestream, MAGNITUDE_BOUNDS, RSIZ_HT, Siz, block_style, jp2};
 use crate::encoder::{self, Jp2};
 use crate::error::Warnings;
 use crate::executor::Executor;
 use crate::jp2::{ChannelDefinition, Jp2Header};
 use crate::tier2::{self, Keep};
-use crate::tile::Tile;
+use crate::tile::{Tile, TileParams};
 use crate::{Error, Mode, Warning, limits};
 
 /// Which quality layers a transcode writes, and how a code-block's passes
@@ -200,6 +200,34 @@ fn jph_boxes(cs: &Codestream, h: &Jp2Header) -> Result<Vec<u8>, Error> {
     file.boxes(&siz, false)
 }
 
+/// What a decode of every component of a tile of parameters `p` warns of
+/// its colour transform, which joins the first three components (T.800
+/// G.2, G.3), as the decoder decides it (`transform_in`): of an image of
+/// fewer than three components, or of three that differ in their wavelets
+/// or in their separation on the reference grid, the decode skips it
+/// ([`Warning::ColourTransformSkipped`]); of three that differ in bit
+/// depth, which G.2 and G.3 do not allow either, it applies it all the
+/// same ([`Warning::ColourTransformDepth`]). `None` where the tile has no
+/// colour transform or applies it as G.2 and G.3 have it.
+fn colour_transform(siz: &Siz, p: &TileParams, tile: u32) -> Option<Warning> {
+    if !p.mct {
+        return None;
+    }
+    let skipped = Some(Warning::ColourTransformSkipped { tile });
+    if p.comps.len() < 3 {
+        return skipped;
+    }
+    let reversible = p.comps[0].style.reversible;
+    let component = |c: usize| &siz.components[c];
+    let separation = |c: usize| (component(c).dx, component(c).dy);
+    if (1..3).any(|c| p.comps[c].style.reversible != reversible || separation(c) != separation(0)) {
+        return skipped;
+    }
+    (1..3)
+        .any(|c| component(c).precision != component(0).precision)
+        .then_some(Warning::ColourTransformDepth { tile })
+}
+
 /// Why a codestream with an RGN marker segment of SPrgn past T.814 A.5's 37
 /// is refused.
 const ROI_PAST_37: &str = "a region-of-interest shift past 37, which HTJ2K does not allow";
@@ -329,6 +357,30 @@ impl Transcoder {
     ///
     /// A prefix of a codestream gives the layers it holds whole.
     ///
+    /// The transcode keeps the codestream's [`mode`](Codestream::mode). A
+    /// codestream parsed in [`Mode::Strict`] is refused what a strict
+    /// decode refuses. One parsed in [`Mode::Lenient`] is refused what a
+    /// lenient decode works around, but for these, which the output has
+    /// mended, so that it conforms and decodes to the samples the input
+    /// decodes to:
+    ///
+    /// - What a lenient decode does not look for: codeword segments that
+    ///   end otherwise than the predictable termination their style
+    ///   declares (T.800 D.4.2), a code-block's bytes in a packet that end
+    ///   with 0xFF (B.10.7), and SOP marker segments numbered otherwise than
+    ///   their packets (A.8.1). The output's code-blocks are coded afresh,
+    ///   and SOP numbers the packets written.
+    /// - A colour transform that a lenient decode of a tile skips
+    ///   ([`Warning::ColourTransformSkipped`]): one named for fewer than
+    ///   three components, or for three that differ in their separation on
+    ///   the reference grid or in their wavelets, which T.800 G.2 and G.3 do
+    ///   not allow. The output's COD names none: the main header's, where
+    ///   every tile that takes it skips it, and a tile's own.
+    ///
+    /// A colour transform of three components of other bit depths, which G.2
+    /// and G.3 do not allow either and a lenient decode applies all the same
+    /// ([`Warning::ColourTransformDepth`]), is copied.
+    ///
     /// A JP2 file, or a prefix of one, gives a JPH file (T.814 Annex D):
     /// its codestream transcoded, after the boxes the JP2 file writer
     /// ([`Jp2`](crate::jp2::Jp2)) writes for the header the input's header
@@ -356,16 +408,13 @@ impl Transcoder {
     ///   segment holds, and packet headers, packet lengths or tile-part
     ///   lengths past the 256 segments their index numbers.
     /// - [`Error::Strict`], with the warning a decode gives, for anything a
-    ///   decode in the codestream's [`mode`](Codestream::mode) would fail
-    ///   at or work around: a transcode copies only what it can read whole.
-    ///   A codestream parsed in [`Mode::Strict`] is transcoded strictly,
-    ///   and refused what a strict decode refuses. One parsed in
-    ///   [`Mode::Lenient`] is refused what a lenient decode works around,
-    ///   and what a lenient decode does not look for is written again
-    ///   conforming: the ends of codeword segments under predictable
-    ///   termination (T.800 D.4.2), a code-block's bytes in a packet that
-    ///   end with 0xFF (B.10.7), and SOP marker segments, numbered again
-    ///   (A.8.1).
+    ///   decode in the codestream's mode would fail at, or work around and
+    ///   the transcode does not mend (above): a transcode copies only what
+    ///   it can read whole. Among it, in a lenient transcode, a colour
+    ///   transform in the main header that some tiles apply and others
+    ///   skip: no one COD says both, and the transcoder adds no COD to a
+    ///   tile-part header, which T.814 8.8 does not let a transcoding
+    ///   introduce.
     /// - [`Error::InvalidRequest`] for a prefix that holds no layer whole,
     ///   and on an executor that does not run every job it is given.
     /// - [`Error::InvalidParameter`] for a magnitude bound outside 8 to 74,
@@ -508,6 +557,10 @@ impl Transcoder {
         // irreversible.
         let mut tally = blocks::Tally::default();
         let mut irreversible = false;
+        // Of the tiles that take the main header's colour transform, the
+        // first whose decode skips it, and whether any applies it.
+        let mut main_skipped = None;
+        let mut main_applied = false;
         // What the transcode writes, the packets of the tiles done and the
         // HT bytes of the tile being transcoded, and then the output, held
         // to the limit on decoded bytes.
@@ -537,6 +590,27 @@ impl Transcoder {
             }
             if p.comps.iter().any(|c| c.roi_shift > 37) {
                 return Err(Error::Unsupported(ROI_PAST_37));
+            }
+            // A colour transform that a decode of the tile skips, which
+            // T.800 G.2 and G.3 do not allow, is written as none, which
+            // decodes alike and conforms: in the tile's own COD where it has
+            // one, and otherwise in the main header's, where every tile that
+            // takes it skips it. A strict transcode refuses it, and one
+            // applied to components of other bit depths, as a strict decode
+            // does; a lenient one copies the latter, which a lenient decode
+            // applies.
+            let own = markers::has_own_cod(&self.scan, &self.at);
+            match colour_transform(&cs.siz, p, t) {
+                Some(w) if mode == Mode::Strict => return Err(Error::Strict(w)),
+                Some(Warning::ColourTransformSkipped { .. }) if own => {
+                    for &i in &self.at {
+                        self.parts[i].mct_off = true;
+                    }
+                }
+                Some(Warning::ColourTransformSkipped { .. }) => {
+                    main_skipped = main_skipped.or(Some(t));
+                }
+                _ => main_applied |= p.mct && !own,
             }
             irreversible |= p.comps.iter().any(|c| !c.style.reversible);
             let rect = cs.siz.tile_rect(t);
@@ -655,6 +729,14 @@ impl Transcoder {
             limits::check(blocks::WRITTEN, written.saturating_add(ht_bytes), limit)?;
         }
 
+        // A main header's colour transform that some tiles apply and others
+        // skip: no one COD says both, and a tile-part header given a COD of
+        // its own would be a marker segment the input does not have (T.814
+        // 8.8), so it is refused, as a lenient decode works around it.
+        if let (Some(tile), true) = (main_skipped, main_applied) {
+            return Err(Error::Strict(Warning::ColourTransformSkipped { tile }));
+        }
+
         // CAP's Ccap15 (T.814 Table A.2): every code-block HT (bits 15
         // and 14 clear), more than one set to a block, an RGN marker
         // segment, functional marker segments in tile-part headers, the
@@ -704,6 +786,7 @@ impl Transcoder {
             one_layer: layers == Layers::One,
             held,
             wide: cs.siz.components.len() > 256,
+            mct_off: main_skipped.is_some(),
         };
         // The output, beside the packets it is made of; and a JPH file's
         // boxes, then its codestream box, before the codestream.

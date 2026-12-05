@@ -46,10 +46,12 @@ gives the layers it holds whole.
 A transcode keeps the mode the codestream was parsed in. A codestream
 parsed in strict mode is transcoded strictly: what a strict decode of it
 refuses, the transcode refuses, with the same warning. One parsed in
-lenient mode is refused what a lenient decode works around, and the
-output has what a lenient decode does not look for written again
-conforming, as codeword segments that end otherwise than the predictable
-termination their style declares.
+lenient mode is refused what a lenient decode works around, but for what
+the output mends so that it conforms and decodes to the same samples:
+what a lenient decode does not look for, as codeword segments that end
+otherwise than the predictable termination their style declares, is
+written again conforming, and a colour transform that a decode skips, as
+one named for a single component, is written as none.
 
 A JP2 file gives a JPH file (T.814 Annex D): its codestream transcoded,
 in a file of the JPH brand whose header box says what the input's does,

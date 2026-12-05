@@ -665,6 +665,53 @@ fn a_truncated_file_transcodes_with_a_warning() {
     assert_eq!(stderr(&out), "");
 }
 
+/// A colour transform named for one component, which a decode skips, is
+/// written as none: the output conforms, and `--check`, which decodes it
+/// strictly, finds the input's samples in it.
+#[test]
+fn a_colour_transform_a_decode_skips_transcodes_to_none() {
+    let dir = scratch("transcode-colour-transform");
+    let (input, j2c) = (dir.join("in.pgm"), dir.join("a.j2c"));
+    write_pnm(&input, 64, 48, 1, &gradient(64, 48, 1));
+    assert_exit(
+        &pnj2k(["encode", path_str(&input), "-o", path_str(&j2c)]),
+        0,
+    );
+    let mut bytes = std::fs::read(&j2c).unwrap();
+    let cod = bytes.windows(2).position(|w| w == [0xFF, 0x52]).unwrap();
+    assert_eq!(bytes[cod + 8], 0, "COD's colour transform");
+    bytes[cod + 8] = 1;
+    std::fs::write(&j2c, &bytes).unwrap();
+    for form in ["one", "kept", "exact"] {
+        let output = dir.join(format!("{form}.jhc"));
+        let out = pnj2k([
+            "transcode",
+            path_str(&j2c),
+            "-o",
+            path_str(&output),
+            "--layers",
+            form,
+            "--check",
+        ]);
+        assert_exit(&out, 0);
+        assert!(
+            stdout(&out).contains("check: the output decodes"),
+            "{form}: {}",
+            stdout(&out)
+        );
+        let out = pnj2k(["info", path_str(&output)]);
+        assert_exit(&out, 0);
+        let said = stdout(&out);
+        assert!(
+            said.contains(
+                "  colour transform  no
+"
+            ),
+            "{form}: {said}"
+        );
+    }
+}
+
 #[test]
 fn a_truncated_file_decodes_with_a_warning() {
     let dir = scratch("truncated");
