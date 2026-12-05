@@ -459,6 +459,17 @@ In lenient mode:
   its start, an end component not past its start, or no layer) gives the
   packets its bounds cover in the tile, if any, in a main or tile-part
   header alike (`Warning::InvalidSegment`).
+- **POC placement.** A tile's POC marker segments replace the main
+  header's for the whole tile, their progressions taken in the order of
+  the tile-parts that hold them. A.6.6 and B.12.3 put a tile's first in
+  its first tile-part's header: one that first comes in a later
+  tile-part's header (TPsot above 0) is warned of
+  (`Warning::MisplacedMarker`, naming POC) and taken all the same. They
+  also have each progression described before any of its packets: in
+  strict mode alone, a decode that reads a packet a later tile-part's
+  POC gives in an earlier tile-part fails, naming that segment; lenient
+  mode reads it as the tile's progressions give it, and a prefix is read
+  again once the later tile-part's header comes.
 - **Bits marked "x".** A.1.3 has a codestream hold at zero the bits of a
   parameter that no field is assigned, and a decoder ignore them: the four
   high bits of a COD or COC segment's code-block width and height bytes

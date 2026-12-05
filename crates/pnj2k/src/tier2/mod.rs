@@ -1002,6 +1002,20 @@ impl Reader<'_, '_> {
         }
     }
 
+    /// Warns of the POC marker segment in the header of the tile's
+    /// tile-part of index `part` whose progression gives a packet of an
+    /// earlier tile-part.
+    #[cold]
+    #[inline(never)]
+    fn late_progression(&mut self, part: u8) -> ControlFlow<()> {
+        let ct = self.cs.tiles[self.tile as usize].as_deref();
+        let at = ct.and_then(|t| t.pocs_at.iter().find(|&&(p, _)| p == part));
+        self.warn(Warning::MisplacedMarker {
+            code: crate::codestream::markers::POC,
+            offset: at.map_or(0, |&(_, at)| at),
+        })
+    }
+
     /// Warns of the tile's tile-part data that no packet holds, once its
     /// reading has given every packet, or every one its data and packed
     /// headers hold, of a codestream whole: a tile's tile-parts hold its
@@ -1403,6 +1417,13 @@ impl Reader<'_, '_> {
             let at = more.then(|| self.at());
             self.drained = true;
             return self.give_back(tile, pkt, at);
+        }
+        // A progression is described in a tile-part header before any of
+        // its packets (T.800 A.6.6, B.12.3): none lies in a tile-part
+        // before the one whose header describes it. Strict mode has the
+        // tile's tile-parts in the order of their index.
+        if STRICT && usize::from(pkt.part) > self.part {
+            self.late_progression(pkt.part)?;
         }
         let start = self.at();
         let part = self.s.parts[self.part];

@@ -290,7 +290,13 @@ pub enum Warning {
     ///
     /// And a second POC marker segment in one header, which T.800 A.6.6
     /// allows one: it is skipped. Other repeats are
-    /// [`DuplicateSegment`](Self::DuplicateSegment).
+    /// [`DuplicateSegment`](Self::DuplicateSegment). And a tile's first
+    /// POC marker segment in a tile-part header other than its first
+    /// tile-part's (TPsot above 0), where A.6.6 and B.12.3 put it: it is
+    /// read all the same. In strict mode alone, also a POC marker segment
+    /// in a later tile-part's header than one that holds a packet of the
+    /// progression it describes, which B.12.3 has described before them,
+    /// found as a decode reads the packets.
     MisplacedMarker {
         /// The marker code.
         code: u16,

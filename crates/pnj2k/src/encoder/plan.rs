@@ -216,6 +216,7 @@ impl Plan {
                 res_end: pc.resolutions.end,
                 comp_end: pc.components.end,
                 progression: pc.progression,
+                part: 0,
             })
             .collect();
         // Bit 14 of Rsiz says the codestream is an HTJ2K one (T.814 A.2).

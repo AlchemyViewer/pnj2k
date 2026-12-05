@@ -131,6 +131,10 @@ pub(crate) struct Tile {
     /// PPT marker segments' packet headers, in the order of their
     /// tile-parts and, within a tile-part, of their index (Zppt).
     pub(crate) ppt: Vec<(u8, Range<usize>)>,
+    /// The POC marker segments its tile-part headers hold whose
+    /// progressions it takes: the index (TPsot) of each one's tile-part,
+    /// and where it starts.
+    pub(crate) pocs_at: Vec<(u8, usize)>,
     /// How many of its tile-parts the codestream has held so far.
     pub(crate) parts_met: u32,
     /// The index (TPsot) of each of its tile-parts the codestream has held
@@ -2586,7 +2590,8 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
                     (Some(_), Some(next)) if next <= limit => {
                         if known {
                             let body = &data[pos + 4..next];
-                            match self.tile_part_segment(code, body, pos, n, tile, first) {
+                            let index = data[sot + 10];
+                            match self.tile_part_segment(code, body, pos, n, tile, first, index) {
                                 Ok(()) => {}
                                 // A value the standard does not allow ends
                                 // this header alone, sparing the tiles
@@ -2958,6 +2963,13 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
         }
     }
 
+    /// Reads the marker segment at `pos` of the header of `tile`'s
+    /// tile-part of index (TPsot) `index`, the first of its tile-parts the
+    /// codestream holds where `first`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a segment, where it lies, and the tile-part it lies in"
+    )]
     fn tile_part_segment(
         &mut self,
         code: u16,
@@ -2966,6 +2978,7 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
         n: usize,
         tile: &mut Tile,
         first: bool,
+        index: u8,
     ) -> Result<(), Error> {
         self.check_shortest(code, body, pos)?;
         match code {
@@ -2973,7 +2986,24 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
                 self.w
                     .push(Warning::MisplacedMarker { code, offset: pos })?;
             }
-            COD | COC | QCD | QCC | RGN | POC => {
+            POC => {
+                // A tile's progressions are first described in its first
+                // tile-part's header (T.800 A.6.6, B.12.3); a later one's
+                // are taken all the same, after any the tile has.
+                let had = tile.params.poc.len();
+                if had == 0 && index > 0 {
+                    self.w
+                        .push(Warning::MisplacedMarker { code, offset: pos })?;
+                }
+                self.coding_segment(code, body, pos, n, &mut tile.params)?;
+                if tile.params.poc.len() > had {
+                    for v in &mut tile.params.poc[had..] {
+                        v.part = index;
+                    }
+                    tile.pocs_at.push((index, pos));
+                }
+            }
+            COD | COC | QCD | QCC | RGN => {
                 self.coding_segment(code, body, pos, n, &mut tile.params)?;
             }
             PPT => {

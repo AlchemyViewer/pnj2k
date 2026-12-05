@@ -52,16 +52,22 @@ pub(crate) struct Packet {
     pub(crate) comp: u16,
     /// The precinct's index in [`Tile::precincts`].
     pub(crate) index: u32,
+    /// The index (TPsot) of the tile-part whose header describes the
+    /// progression that gives it ([`Poc::part`]): 0 for the coding
+    /// style's and the main header's.
+    pub(crate) part: u8,
 }
 
 /// One progression: layers below `layers`, resolutions and components in
-/// their ranges, in one order.
+/// their ranges, in one order, which the header of tile-part `part`
+/// describes.
 #[derive(Clone, Copy, Debug)]
 struct Volume {
     layers: u16,
     res: (u8, u8),
     comps: (u16, u16),
     order: Progression,
+    part: u8,
 }
 
 /// Where the precincts of one resolution start along one axis of the
@@ -255,6 +261,7 @@ impl<'s> Order<'s> {
                 res: (0, max_res),
                 comps: (0, n),
                 order: self.progression,
+                part: 0,
             });
         }
         let p = self.pocs.get(i).filter(|_| i < self.max_volumes);
@@ -263,6 +270,7 @@ impl<'s> Order<'s> {
             res: (p.res_start, p.res_end.min(max_res)),
             comps: (p.comp_start, p.comp_end.min(n)),
             order: p.progression,
+            part: p.part,
         })
     }
 
@@ -409,6 +417,7 @@ impl<'s> Order<'s> {
                             res: r,
                             comp: c,
                             index,
+                            part: v.part,
                         };
                         emit(t, p, f)?;
                         least = least.min(t.precincts[index as usize].visited);
@@ -493,6 +502,7 @@ impl<'s> Order<'s> {
                     res: cur.res,
                     comp: cur.comp,
                     index,
+                    part: v.part,
                 };
                 emit(t, p, f)?;
             }
@@ -712,6 +722,7 @@ mod tests {
             res_end: 33,
             comp_end: 1,
             progression: Progression::Lrcp,
+            part: 0,
         };
         let g = Geometry {
             rect: Rect {
@@ -1115,6 +1126,7 @@ mod tests {
             res_end: res.1,
             comp_end: comps.1,
             progression,
+            part: 0,
         }
     }
 
@@ -1253,6 +1265,7 @@ mod tests {
                 res_end,
                 comp_end,
                 progression,
+                part: 0,
             },
         );
         // Most volumes start at the first resolution or component, or
@@ -1267,6 +1280,7 @@ mod tests {
                 res_end: res_start + res_more,
                 comp_end: u16::from(comp_start) + comp_more,
                 progression,
+                part: 0,
             },
         );
         let poc = prop_oneof![4 => ordered, 1 => loose];
@@ -1309,6 +1323,7 @@ mod tests {
             res_end: most,
             comp_end: n,
             progression: g.order,
+            part: 0,
         };
         let volumes = if g.pocs.is_empty() {
             std::slice::from_ref(&whole)
@@ -1398,6 +1413,7 @@ mod tests {
                     res,
                     comp,
                     index,
+                    part: 0,
                 },
                 f,
             );
@@ -1502,6 +1518,7 @@ mod tests {
                     res: r,
                     comp: c,
                     index,
+                    part: 0,
                 },
                 f,
             );

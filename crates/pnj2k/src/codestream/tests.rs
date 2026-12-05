@@ -3425,6 +3425,142 @@ fn a_poc_in_a_later_tile_part_header_adds_its_progressions() {
     assert_eq!(cs.tiles[0].as_ref().unwrap().parts, [0, 1]);
 }
 
+/// A tile whose progressions a POC marker segment describes holds one in
+/// its first tile-part's header (T.800 A.6.6, B.12.3), whatever the main
+/// header holds: one that first comes in a later tile-part's header is
+/// warned of as misplaced, which strict mode refuses, and is taken all the
+/// same.
+#[test]
+fn a_tiles_first_poc_comes_in_its_first_tile_part_header() {
+    let mut later = Vec::new();
+    seg(&mut later, POC, &[0, 0, 0, 1, 2, 1, 1]);
+    for main_poc in [false, true] {
+        let mut b = main_header(1);
+        if main_poc {
+            seg(&mut b, POC, &[0, 0, 0, 1, 2, 1, 4]);
+        }
+        let first = tile_part(0, &[], &[0], None);
+        let at = b.len() + first.len() + 12;
+        let b = eoc([b, first, part_index(tile_part(0, &later, &[0], None), 1)].concat());
+        let misplaced = Warning::MisplacedMarker {
+            code: POC,
+            offset: at,
+        };
+        let cs = lenient(&b);
+        assert_eq!(
+            cs.warnings(),
+            std::slice::from_ref(&misplaced),
+            "{main_poc}"
+        );
+        assert_eq!(orders(cs.tile_params(0)), [Progression::Rlcp], "{main_poc}");
+        assert_eq!(
+            Codestream::parse(&b, Mode::Strict).unwrap_err(),
+            Error::Strict(misplaced),
+            "{main_poc}"
+        );
+    }
+}
+
+/// `b`, an encode of one tile whose main header holds a POC marker
+/// segment, with that segment taken out, each tile-part's count of its
+/// tile's tile-parts (TNsot) cleared, and `pocs[i]`, where it gives one, a
+/// POC marker segment's body, put in the header of tile-part `i`.
+fn pocs_moved(b: &[u8], pocs: &[Option<&[u8]>]) -> Vec<u8> {
+    let (main, parts, tail) = tile_parts_of(b);
+    let mut out = main[..2].to_vec();
+    let mut at = 2;
+    let mut held = false;
+    while at < main.len() {
+        let code = u16::from_be_bytes([main[at], main[at + 1]]);
+        let end = at + 2 + usize::from(u16::from_be_bytes([main[at + 2], main[at + 3]]));
+        if code == POC {
+            held = true;
+        } else {
+            out.extend_from_slice(&main[at..end]);
+        }
+        at = end;
+    }
+    assert!(held, "a main header that holds POC");
+    for (i, (_, part)) in parts.iter().enumerate() {
+        let mut tp = part[..12].to_vec();
+        tp[11] = 0;
+        if let Some(Some(body)) = pocs.get(i) {
+            seg(&mut tp, POC, body);
+        }
+        tp.extend_from_slice(&part[12..]);
+        let len = tp.len() as u32;
+        tp[6..10].copy_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(&tp);
+    }
+    out.extend_from_slice(tail);
+    out
+}
+
+/// Each progression a tile follows is described in a tile-part header
+/// before any of its packets appear (T.800 A.6.6, B.12.3). Here a tile of
+/// two layers follows LRCP through layer 0 and RLCP through layer 1. Its
+/// progressions described in the tile-parts that hold their packets, or
+/// before, decode strictly; RLCP's described in a later tile-part than the
+/// one that holds its packets is a fault strict mode finds as it reads
+/// them, naming that POC marker segment, and lenient mode decodes the
+/// codestream as before, with no warning.
+#[test]
+fn a_progression_is_described_before_its_packets() {
+    use crate::encode::{Layer, ProgressionChange, TileParts};
+    let (w, h) = (32u32, 32u32);
+    let px: Vec<u8> = (0..w * h).map(|i| (i * 7 % 251 + i / 37) as u8).collect();
+    let image = crate::ImageRef::new(&px, w, h, w as usize, 1);
+    let encode = |tile_parts: TileParts| {
+        let params = crate::EncodeParams::builder()
+            .reversible(true)
+            .levels(2)
+            .layers(&[Layer::Bytes(300), Layer::All])
+            .tile_parts(tile_parts)
+            .progression_changes(&[
+                ProgressionChange::new(Progression::Lrcp, 0..33, 0..1, 1),
+                ProgressionChange::new(Progression::Rlcp, 0..33, 0..1, 2),
+            ])
+            .build()
+            .unwrap();
+        crate::Encoder::new(params).encode(&image).unwrap()
+    };
+    let lrcp: &[u8] = &[0, 0, 0, 1, 33, 1, 0];
+    let rlcp: &[u8] = &[0, 0, 0, 2, 33, 1, 1];
+    let both: &[u8] = &[lrcp, rlcp].concat();
+    let decode = |b: &[u8], mode: Mode| {
+        let cs = Codestream::parse(b, mode).unwrap();
+        let req = crate::DecodeRequest::new();
+        let image = crate::Decoder::new().decode(&cs, b, &req)?;
+        assert!(image.as_u8().unwrap() == px, "{mode:?}");
+        Ok::<_, Error>(image.warnings().to_vec())
+    };
+    // A tile-part a layer: each described in its own (T.800 Figure
+    // B.15b), or both in the first and RLCP again in the second.
+    let layers = encode(TileParts::Layers);
+    for pocs in [[Some(lrcp), Some(rlcp)], [Some(both), Some(rlcp)]] {
+        let b = pocs_moved(&layers, &pocs);
+        assert_eq!(decode(&b, Mode::Strict), Ok(vec![]), "{pocs:?}");
+    }
+    // One tile-part holding every packet, LRCP described in its header,
+    // then one of no packets whose header describes RLCP.
+    let one = pocs_moved(&encode(TileParts::One), &[Some(lrcp)]);
+    let mut late = Vec::new();
+    seg(&mut late, POC, rlcp);
+    let at = one.len() - 2 + 12;
+    let mut b = one[..one.len() - 2].to_vec();
+    b.extend(part_index(tile_part(0, &late, &[], None), 1));
+    let b = eoc(b);
+    assert_eq!(strict(&b).warnings(), []);
+    assert_eq!(decode(&b, Mode::Lenient), Ok(vec![]));
+    assert_eq!(
+        decode(&b, Mode::Strict),
+        Err(Error::Strict(Warning::MisplacedMarker {
+            code: POC,
+            offset: at
+        }))
+    );
+}
+
 /// CSpoc and CEpoc are 8 bits each for fewer than 257 components and 16
 /// from there, so that Lpoc counts 7 or 9 bytes a progression (T.800
 /// Table A.32), and a CEpoc of 0 is 256 at either width.

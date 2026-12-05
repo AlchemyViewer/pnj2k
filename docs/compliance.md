@@ -702,6 +702,18 @@ B.12.1.5 leaves unrestricted, is not warned of.
 sampled 3 or 6 apart, and under POC volumes over one component or both,
 in both modes.
 
+T.800 A.6.6 and B.12.3 put a tile's first POC marker segment in its
+first tile-part's header, and have each progression described in a
+tile-part header before any of its packets. A parse warns of a tile's
+first POC in a later tile-part's header (`Warning::MisplacedMarker`), so
+strict mode refuses it; a strict decode fails where it reads a packet
+that a later tile-part's POC gives in an earlier tile-part, naming that
+segment. Lenient mode takes a tile's progressions in tile-part order for
+the whole tile, as before. `a_tiles_first_poc_comes_in_its_first_tile_part_header`
+and `a_progression_is_described_before_its_packets`, in
+`crates/pnj2k/src/codestream/tests.rs`, hold both, the second against
+T.800 Figure B.15b's placement, which decodes strictly.
+
 ## Marker segments of other parts
 
 T.800 A.1: "When a marker segment that is not specified in this

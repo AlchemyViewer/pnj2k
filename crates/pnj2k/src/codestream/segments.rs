@@ -778,6 +778,10 @@ pub(crate) struct Poc {
     pub(crate) comp_end: u16,
     /// The order it follows (Ppoc).
     pub(crate) progression: Progression,
+    /// The index (TPsot) of the tile-part whose header holds it: 0 for the
+    /// main header's, and for a tile's first tile-part's. Its packets come
+    /// in that tile-part or after (T.800 A.6.6, B.12.3).
+    pub(crate) part: u8,
 }
 
 /// Parses POC's progressions, and says whether its body holds bytes past
@@ -820,6 +824,7 @@ pub(crate) fn parse_poc(
             res_end,
             comp_end,
             progression,
+            part: 0,
         });
     }
     Ok((pocs, r.remaining() > 0, out_of_range))

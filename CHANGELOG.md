@@ -275,6 +275,12 @@ as written.
   such tile (`Warning::MissingTile`; in C, `PNJ2K_WARNING_MISSING_TILE`),
   which strict mode fails on; the tile decodes as missing, as it did
   without a word. A prefix is not warned of.
+- A tile's first POC marker segment in a later tile-part's header than
+  its first, where T.800 A.6.6 and B.12.3 put it, is warned of
+  (`Warning::MisplacedMarker`) and read all the same; strict mode fails
+  on it, and a strict decode fails on a packet that a later tile-part's
+  POC gives in an earlier tile-part, which B.12.3 has described before
+  its packets.
 - A second COC, QCC or RGN marker segment for one component in one
   header, of which T.800 A.6.2, A.6.5 and A.6.3 allow one, is warned of
   as a second COD or QCD is (`Warning::DuplicateSegment`), which strict
