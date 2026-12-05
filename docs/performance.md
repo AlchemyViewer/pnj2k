@@ -31,13 +31,27 @@ component of two or the fourth of four, whose 0 and 255 fixed point does
 not keep, and for a component whose decode synthesises no level, its
 lowest resolution alone, and a decode to an image of 32 by 32 pixels or
 fewer, which floating point decodes no slower and rounds as it should.
-`DecodeRequest::fixed_point(false)` runs
-it in floating point for every component. Fixed point lies within about a
-code value of the floating point (about 0.12 code values RMS), which is
-outside the tightest limits of ITU-T T.803's conformance tests
-([compliance.md](compliance.md)). In the harness, `pnj2k` is the decoder
-with its defaults and `pnj2k-float` the decoder asked for floating point;
-below, pnj2k with nothing more said is the decoder with its defaults.
+A component whose packets, once read, hold data fine enough for fixed
+point's own rounding to count, an estimated quantisation error under
+about two code values RMS, runs in floating point too: that sends nearly
+every whole decode of a texture, and of its reduced resolutions, to
+floating point, as it does a texture's later prefixes, and leaves fixed
+point to coarse data, a texture's first bytes among it
+([architecture.md](architecture.md)). `DecodeRequest::fixed_point(false)`
+runs the wavelet in floating point for every component. For an image
+that decodes within its components' range, fixed point lies within
+about a code value of floating point (about 0.1 code values RMS), and
+the default meets the limits of ITU-T T.803's class 1 conformance tests
+as floating point does ([compliance.md](compliance.md)). In the harness,
+`pnj2k` is the decoder with its defaults and `pnj2k-float` the decoder
+asked for floating point; below, pnj2k with nothing more said is the
+decoder with its defaults.
+
+The fine-data rule (commits ca91053 and bb2e977, 2026-12-03) came after
+every decode table below was measured. Their `pnj2k` columns are
+fixed-point decodes of whole files that today's default decodes, nearly
+all of them, in floating point, so for whole files today's default is
+nearer their `pnj2k-float` columns.
 
 ## The samples
 

@@ -357,8 +357,10 @@ pub const PNJ2K_FLIP_ROWS: u32 = 1;
 /// It applies to components of up to 8 bits.
 ///
 /// A decode runs it in 16-bit fixed point for them by default, which is
-/// faster and within about a code value of floating point. These run in
-/// floating point either way:
+/// faster and, for an image that decodes within its components' range,
+/// within about a code value of floating point; data that decodes far
+/// outside it, as truncated or damaged data may, can saturate fixed point.
+/// These run in floating point either way:
 ///
 /// - a component whose packets the decode reads hold data fine enough for
 ///   fixed point's own rounding to count, a quantisation error of under

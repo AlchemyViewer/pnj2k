@@ -827,13 +827,16 @@ it packs to itself. Fixed point maps the component's range to 13 bits and
 holds a line's odd samples at half their value during the lifting steps
 across it, and every sample at its own down the columns, which keeps an
 image's transform within 16 bits. What a
-codestream's first bytes decode to may lie outside them: a flat area
+codestream's first bytes decode to may lie outside them, as may what a
+damaged codestream decodes to, or one whose coefficients were made for
+another image's geometry though it parses without a warning: a flat area
 further than about 1.3 times the range from its middle takes the sum of
 two low-pass samples past 16 bits. Every sum and difference of that
 path saturates, the colour transform's with them, so that such an area
-keeps its end of the range rather than coming back from the other: about
-1% of the decode of a codestream's first bytes, and nothing of a whole
-file's. Deeper
+keeps its end of the range rather than coming back from the other, and
+samples beside it may lie tens of code values from `f32`'s. Saturating
+costs about 1% of the decode of a codestream's first bytes, and nothing
+of a whole file's. Deeper
 components use `i32` or `f32`. The 5/3 in `i32` takes components of up
 to 26 bits and as many bit-planes as cannot take any step of its
 synthesis, or of the reversible colour transform after it, past 32 bits,

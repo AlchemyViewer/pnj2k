@@ -10,9 +10,14 @@
 //! G.1.2.
 //!
 //! Components up to 8 bits use 16-bit samples for the 5/3 when they have at
-//! most 14 bit-planes, or for the 9/7 when fixed point is requested for
-//! integer output. Fixed point maps the component's range to 13 bits. Other
-//! line-based paths use `i32` and `f32`.
+//! most 14 bit-planes, and for the 9/7 in fixed point, a decode's default
+//! for integer output. The 9/7 runs in `f32` instead for an image's alpha,
+//! a component with no level synthesised and an image of 32 by 32 pixels or
+//! fewer, all judged from the headers ([`path_of`]), and for a component
+//! whose packets, once read, hold data fine enough for fixed point's own
+//! rounding to count ([`Decoder::float_where_fine`]). Fixed point maps the
+//! component's range to 13 bits. Other line-based paths use `i32` and
+//! `f32`.
 //!
 //! A tile-component that exceeds those types' precision or bit-plane range,
 //! including any ROI shift, is decoded whole, in `i32` or `f32` where
@@ -102,7 +107,8 @@ impl<'a> DecodeRequest<'a> {
     ///
     /// The pixel format is the one the components suggest, the decode runs on
     /// the caller's thread, and the 9/7 wavelet runs in
-    /// [fixed point](Self::fixed_point) where that holds its samples.
+    /// [fixed point](Self::fixed_point) for components of up to 8 bits but
+    /// those that method lists, which run in floating point.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -182,17 +188,18 @@ impl<'a> DecodeRequest<'a> {
     /// Runs the irreversible (9/7) wavelet in 16-bit fixed point, or in
     /// floating point.
     ///
-    /// Fixed point is a decode's default for components of up to 8 bits.
-    /// Where `fixed` is false, their wavelet runs in 32-bit floating point.
+    /// Fixed point is a decode's default for components of up to 8 bits,
+    /// but for those listed below, which run in floating point whatever
+    /// `fixed` says. Where `fixed` is false, all of them run in 32-bit
+    /// floating point. Deeper components always use floating point, as do
+    /// [floating-point planes](Self::float_planes).
     ///
     /// Fixed point has twice the samples per vector instruction and is
     /// the faster. Where a codestream's image lies within its components'
     /// range, as an image does, fixed point's samples lie within about a
     /// code value of the floating point's, about 0.1 code values RMS with
     /// no shift in the mean, and within the limits ITU-T T.803 sets its
-    /// class 1 test codestreams, as floating point's are. Deeper
-    /// components always use floating point, as do
-    /// [floating-point planes](Self::float_planes).
+    /// class 1 test codestreams, as floating point's are.
     ///
     /// A codestream may decode to samples far outside a component's range:
     /// a truncated one often does, and so may a damaged one, or one whose
@@ -203,21 +210,34 @@ impl<'a> DecodeRequest<'a> {
     /// and samples beside such an area may lie tens of code values from
     /// the floating point's.
     ///
-    /// So does an image's alpha, the second component of two or the
-    /// fourth of four, whatever `fixed` says. Over a flat area fixed point's
-    /// error is alike from sample to sample, and it turned much of a
-    /// transparent area's 0 into 1 and of an opaque area's 255 into 254:
-    /// the values a mask's cutoff and a check for opacity decide on. That
-    /// costs a decode of RGBA pixels about 2%.
+    /// These run in floating point whatever `fixed` says:
     ///
-    /// So does a component a decode synthesises no level of, its lowest
-    /// resolution alone, where [`reduce`](Self::reduce) discards all its
-    /// levels, and a decode to an image of 32 by 32 pixels or fewer. The
-    /// one goes from dequantisation to the output with nothing between and
-    /// the other has little to synthesise, which is no faster in fixed
-    /// point, and fixed point holds each sample to a 32nd of a code value:
-    /// up to three in a hundred came out a code value from floating
-    /// point's.
+    /// - A component whose packets, once read, hold data fine enough for
+    ///   fixed point's own rounding to count: where the quantisation error
+    ///   its code-blocks leave, as estimated from the bit-planes their
+    ///   passes reach and their bytes, comes to under about two code values
+    ///   RMS. Fixed point rounds at every lifting step, and under data that
+    ///   fine its error is a measurable part of the decode's. It is judged
+    ///   from the data a decode holds, so most finely quantised whole files
+    ///   decode in floating point, as does a prefix, or a decode of fewer
+    ///   [layers](Self::layers), whose data is that fine; a texture's first
+    ///   bytes, whose data is coarser, keep fixed point. The three
+    ///   components the colour transform joins are judged together.
+    /// - An image's alpha, the second component of two or the fourth of
+    ///   four. Over a flat area fixed point's error is alike from sample to
+    ///   sample, and it turned much of a transparent area's 0 into 1 and of
+    ///   an opaque area's 255 into 254: the values a mask's cutoff and a
+    ///   check for opacity decide on. That costs a decode of RGBA pixels
+    ///   about 2%.
+    /// - A component a decode synthesises no level of, its lowest
+    ///   resolution alone, where [`reduce`](Self::reduce) discards all its
+    ///   levels, and every component of an image of 32 by 32 pixels or
+    ///   fewer at the resolution decoded (a region of a larger image keeps
+    ///   fixed point). The one goes from dequantisation to the output
+    ///   with nothing between and the other has little to synthesise,
+    ///   which is no faster in fixed point, and fixed point holds each
+    ///   sample to a 32nd of a code value: up to three in a hundred came
+    ///   out a code value from floating point's.
     ///
     /// # Examples
     ///
@@ -2139,8 +2159,9 @@ impl Decoder {
     /// code-blocks deeper than 62 bit-planes, lower passes are discarded in
     /// either mode without a warning. Irreversible decoding is approximate,
     /// and by default uses an integer approximation of the irreversible
-    /// wavelet for components of up to 8 bits
-    /// ([fixed point](DecodeRequest::fixed_point)).
+    /// wavelet for components of up to 8 bits, but for fine data, an
+    /// image's alpha and the other cases
+    /// [fixed point](DecodeRequest::fixed_point) lists.
     ///
     /// Where the request [upsamples](DecodeRequest::upsample), every plane
     /// is at the image's size. A component subsampled so far that it holds

@@ -75,9 +75,14 @@ samples without pixel-format scaling, at its own size, precision and signedness.
 subsampled, signed and deep components that pixel formats cannot represent.
 For components of up to 8 bits a decode runs the irreversible wavelet in
 16-bit fixed point, the approximation [`DecodeRequest::fixed_point`]
-documents, unless that asks for floating point; an image's alpha, a
-component of which a decode synthesises no level, and a decode to an
-image of 32 by 32 pixels or fewer run in floating point either way.
+documents, unless that asks for floating point. Some run in floating
+point either way: a component whose packets hold data fine enough for
+fixed point's own rounding to count, as most finely quantised whole files
+do, an image's alpha, a component of which a decode synthesises no level,
+and a decode to an image of 32 by 32 pixels or fewer. For an image that
+decodes within its components' range, fixed point lies within about a
+code value of floating point; one that decodes far outside it, as
+truncated or damaged data may, can saturate fixed point.
 
 ```rust
 let grey = vec![128u8; 8 * 8];

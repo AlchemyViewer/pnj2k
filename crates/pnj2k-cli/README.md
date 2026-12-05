@@ -117,9 +117,10 @@ Options:
 - `--strict` decodes in strict mode.
 - `--floating-point` runs the irreversible (9/7) wavelet in 32-bit
   floating point for components of up to 8 bits, rather than the 16-bit
-  fixed point a decode runs it in by default: slower, within about a code
-  value of it, and what the tightest limits of ITU-T T.803 ask. A
-  component whose packets the decode reads hold data fine enough for fixed
+  fixed point a decode runs it in by default: slower, and within about a
+  code value of fixed point for an image that decodes within its
+  components' range (truncated or damaged data that decodes far outside
+  it can saturate fixed point). A component whose packets the decode reads hold data fine enough for fixed
   point's own rounding to count, a quantisation error of under about two
   code values RMS, runs in floating point either way: most finely
   quantised whole files do, and a prefix or a decode of fewer layers does

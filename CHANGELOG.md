@@ -27,10 +27,12 @@ as written.
   and flipped rows. Decoding supports cancellation.
 - The 9/7 wavelet of components of up to 8 bits in 16-bit fixed point, a
   decode's default: faster than floating point, within about a code
-  value of it, and within ITU-T T.803's class 1 limits on its test
-  codestreams as floating point is. Its
-  sums saturate, so that an area a truncated codestream decodes to far
-  outside a component's range keeps its end of the range.
+  value of it for an image that decodes within its components' range,
+  and within ITU-T T.803's class 1 limits on its test codestreams as
+  floating point is. Its sums saturate, so that an area a truncated or
+  damaged codestream decodes to far outside a component's range keeps
+  its end of the range; samples beside such an area may lie tens of
+  code values from floating point's.
   `DecodeRequest::fixed_point(false)` asks for floating point, as do
   `PNJ2K_FLOATING_POINT` in C and `pnj2k decode --floating-point`; the
   compliance statement's other claims are made with it.

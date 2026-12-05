@@ -45,7 +45,9 @@ pub(crate) struct DecodeArgs {
     strict: bool,
     /// Run the irreversible (9/7) wavelet in 32-bit floating point for
     /// components of up to 8 bits, rather than 16-bit fixed point: slower,
-    /// and within about a code value of it. A component whose data, as far
+    /// and within about a code value of it where the image decodes within
+    /// its range (truncated or damaged data that decodes far outside it
+    /// can saturate fixed point). A component whose data, as far
     /// as the file or the layers decoded go, is fine enough for fixed
     /// point's rounding to count (most finely quantised whole files), an
     /// image's alpha, a component no level of which is synthesised, and an

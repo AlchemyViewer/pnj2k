@@ -197,17 +197,25 @@ A prefix decodes to exactly this:
   under about two code values RMS. That is judged from the data a decode
   holds, so a prefix, or a decode of fewer layers than the codestream has,
   takes floating point where what it holds is that fine, and keeps fixed
-  point where it is coarser, as a texture's first bytes are. The two lie
-  within about a code value of each other.
+  point where it is coarser, as a texture's first bytes are. An image's
+  alpha, the second component of two or the fourth of four, a component
+  of which a decode synthesises no level, and every component of an image
+  of 32 by 32 pixels or fewer at the resolution decoded take floating
+  point too, judged from the headers. `DecodeRequest::fixed_point(false)`
+  asks for floating point throughout. Where the image lies within its
+  components' range the two lie within about a code value of each other;
+  where it does not, see the next item.
 - **Samples out of range.** A pass decoded past its codeword's data can
   give a coefficient several times what the whole file gives it, and the
   image an area far outside a component's range, which the output clamps
-  to the range's end. Floating point holds any such sample. The 9/7's
-  16-bit fixed point, a decode's default for components of up to 8 bits,
-  holds a flat area out to about 1.3 times the range from its middle and
-  saturates past that: the area keeps its end of the range, and samples
-  beside a wide one may lie further from the floating point's than the
-  usual code value. The 5/3 in 16-bit integers, which components of up to
+  to the range's end. A damaged codestream can do the same, and so can
+  one whose coefficients were made for another image's geometry, though
+  it parses without a warning. Floating point holds any such sample. The
+  9/7's 16-bit fixed point, a decode's default for components of up to 8
+  bits, holds a flat area out to about 1.3 times the range from its middle
+  and saturates past that: the area keeps its end of the range, and
+  samples beside such an area may lie tens of code values from the
+  floating point's. The 5/3 in 16-bit integers, which components of up to
   8 bits whose subbands have at most 14 bit-planes take, saturates too:
   an image's coefficients of that many planes never take it past 16 bits,
   but a codestream's can, by up to two and a half times, at a single
