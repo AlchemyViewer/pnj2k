@@ -620,7 +620,9 @@ as written.
 ### C API
 
 - `pnj2k.h`, ABI 6 (`pnj2k_abi_version`, `PNJ2K_ABI_VERSION`), with the
-  structs' layouts of 64-bit targets, the only ones the library builds for.
+  structs' layouts of 64-bit targets, the only ones the library builds for,
+  and of those the little-endian ones, as for the codec, which refuses a
+  big-endian target at compile time.
   ABI 3 made a zeroed `pnj2k_encode_params` Part 1's defaults, rather than
   Second Life's upload profile, which `preset` set to
   `PNJ2K_PRESET_SECOND_LIFE` keeps. ABI 4 made fixed point a decode's
@@ -723,6 +725,14 @@ as written.
   sample, or PGX components, to codestreams or JP2 files, with Part 1's
   defaults or Second Life's upload profile (`--second-life`) and every
   encoder parameter, on every core unless `--threads` says otherwise, to
-  the same file on any number.
+  the same file on any number. In a JP2 or JPH file an image's alpha is
+  defined as opacity of the whole image, or as `--alpha` says, and a
+  PNG whose colour chunks say its colour may not be sRGB's is written
+  with its colour space marked unknown (UnkC), with a warning.
+- `decode` warns where it writes a JP2 file's premultiplied opacity to
+  an alpha that is not premultiplied; `info` names a JPH file's
+  application-defined colours, and says a coding style its walk did
+  not reach is unknown.
 - Exit code 1 for a file that could not be read, parsed, decoded, encoded
-  or written, and 2 for a usage error.
+  or written, and 2 for a usage error, an output that names an input
+  file among them.
