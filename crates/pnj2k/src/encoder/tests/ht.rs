@@ -394,7 +394,8 @@ fn ht_layers_meet_their_psnr() {
 /// every pass before a lossy one takes every pass, as it would last, and
 /// a slope or a size before one that asks for less has its passes, as it
 /// would alone. Each layer then decodes as that of the targets without
-/// those after it that add nothing, and a size's layer lands on it.
+/// those after it that add nothing, a size's layer lands on it, and a
+/// PSNR before a lower one is reached as it is alone.
 #[test]
 fn ht_blocks_of_one_set_take_the_most_any_layer_asks() {
     let (w, h) = (64u32, 64u32);
@@ -449,6 +450,19 @@ fn ht_blocks_of_one_set_take_the_most_any_layer_asks() {
             if reversible && alone.contains(&Layer::All) {
                 assert_eq!(decode_all(&bytes, 0).0, px, "{at}");
             }
+        }
+        // A PSNR before a lower one: both layers reach about the higher, as
+        // it does alone (40.2 and 40.3 dB here, 39.7 reversible), and not
+        // the lower (30.2).
+        let (bytes, _) = encode(reversible, &[Layer::Psnr(40.0), Layer::Psnr(30.0)]);
+        let (alone, _) = encode(reversible, &[Layer::Psnr(40.0)]);
+        let score = |b: &[u8], l: u16| psnr(&layers_of(b, l), &px);
+        for l in 1..=2 {
+            let (got, want) = (score(&bytes, l), score(&alone, 1));
+            assert!(
+                got > want - 0.5,
+                "reversible {reversible}: layer {l} of PSNR 40 then 30 at {got:.2} dB,                  PSNR 40 alone at {want:.2}"
+            );
         }
         // A size before a smaller one: its layer takes about its size.
         let (bytes, report) = encode(reversible, &[Layer::Bytes(6000), Layer::Bytes(3000)]);
