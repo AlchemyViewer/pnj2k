@@ -54,9 +54,11 @@ jobs:
           tool: cargo-nextest
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo clippy --workspace --all-targets --locked --features pnj2k-capi/parallel -- -D warnings
-      - run: cargo nextest run --workspace --locked
-      - run: cargo nextest run -p pnj2k -p pnj2k-capi --locked --features pnj2k-capi/parallel
-      - run: cargo nextest run -p pnj2k-capi --locked --features mimalloc
+      # Every test runs, whichever fails first: nextest otherwise stops at
+      # the first failure and leaves the rest of a step's tests unrun.
+      - run: cargo nextest run --workspace --locked --no-fail-fast
+      - run: cargo nextest run -p pnj2k -p pnj2k-capi --locked --no-fail-fast --features pnj2k-capi/parallel
+      - run: cargo nextest run -p pnj2k-capi --locked --no-fail-fast --features mimalloc
       - run: cargo test --workspace --doc --locked
       - run: cargo --locked xtask c-test
       - run: cargo --locked xtask c-test --mimalloc
@@ -74,7 +76,7 @@ jobs:
         with:
           tool: cargo-nextest
       # The C API's unsafe code, through its unit tests.
-      - run: cargo miri nextest run -p pnj2k-capi --locked
+      - run: cargo miri nextest run -p pnj2k-capi --locked --no-fail-fast
 
   asan:
     name: AddressSanitizer
