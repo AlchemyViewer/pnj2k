@@ -483,7 +483,15 @@ calls and bookkeeping cost several hundred instructions a line whatever
 its width, about what the arithmetic of a line of 256 samples does and
 more than that of a shorter one, so small textures, the low resolutions
 of a streamed texture's first steps and its prefixes up to 256 pixels a
-side decode in less time. Where code-blocks are decoded ahead on other
+side decode in less time. A line whose subbands' strips each hold the
+row of code-blocks the line reads, and whose level below has synthesised
+its lines, is gathered from those rows where they lie (`gather_held`,
+`load_held`), with no call a strip: most of a small level's lines, since
+its strips each hold all their rows once a line has reached each. A level
+of lines one sample wide, which is not synthesised by lines, has its lines
+loaded so. On a texture a sample or two wide, whose levels are such
+columns, a call for each strip of each line had cost several times what
+the line's samples did. Where code-blocks are decoded ahead on other
 threads, only a level of at most 128 by 128 is held whole: synthesised
 whole, a level takes every row of code-blocks of its subbands at once,
 where a ring takes them in about the order the threads decode them, and
@@ -911,7 +919,12 @@ loop whose exit, taken every other pass, the one packing a decode makes
 paid for in mispredictions wherever the predictor's entries for it had
 not lasted the rest of the decode, which moved with where the code lay.
 Channels in floating point among them go through a packer of their own,
-so that the others pay nothing for them.
+so that the others pay nothing for them. Lines of other widths, as of a
+texture a few samples wide, where no channel in floating point goes with
+channels in fixed point, go in turn through the packer each would take
+alone, read from where each level holds it (`HeldRows::line`), with no
+chain asked for a line: there each channel's call on its chain for each
+line had cost more than packing the line's pixel or two.
 
 Where every channel's chain has no level of synthesis, as where a decode
 keeps a texture's lowest subband alone, a strip's row of code-blocks holds

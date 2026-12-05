@@ -4610,6 +4610,23 @@ fn laid_alike<T>(rows: &HeldRows<'_, T>, rect: Rect, evens: &mut Option<usize>) 
     own && *evens.get_or_insert(rows.evens) == rows.evens
 }
 
+/// Each of `chains`' lines held whole ([`Chain::held_rows`]), where every
+/// one holds the lines of `rect`, however it lays them out.
+fn held_lines<'h, T: Lane>(
+    chains: &'h [Option<MutexGuard<'_, Chain<T>>>],
+    rect: Rect,
+) -> Option<[Option<HeldRows<'h, T>>; MAX_CHANNELS]> {
+    let mut held = [const { None }; MAX_CHANNELS];
+    for (h, chain) in held.iter_mut().zip(chains) {
+        let rows = chain.as_ref()?.held_rows()?;
+        if rows.lines != (rect.y0..rect.y1) || rows.width != rect.width() as usize {
+            return None;
+        }
+        *h = Some(rows);
+    }
+    Some(held)
+}
+
 /// The bytes of line `y` of `rect` in a target of pixels, `channels` to a
 /// pixel, or `None` for a target of planes.
 fn pixel_row<'t>(
@@ -4889,8 +4906,11 @@ impl<'d> Parts<'d> {
         let width = rect.width() as usize;
         let packed = width.is_multiple_of(16) && width <= vector::LEVEL_WIDTH;
         let lines = y < end && end == rect.y1 && !pipeline::lines_alone();
-        if piped || !packed || !lines {
+        if piped || !lines {
             return false;
+        }
+        if !packed {
+            return self.pixels_held_lines(path, target, (first, last), mct, (rect, y, end), held);
         }
         if path == Path::Irr32 {
             return self.pixels_held_f32(target, channels, mct, (rect, y, end), held);
@@ -4972,6 +4992,75 @@ impl<'d> Parts<'d> {
             return false;
         };
         vector::pack_level_f32(self.level, mct, out, (at.first, at.step), &lines, y);
+        true
+    }
+
+    /// [`pixels_held`](Self::pixels_held) of lines the level packers do not
+    /// take, of a width no whole number of vectors, as of a texture a few
+    /// samples wide: lines `y` to `end`, the last, of `rect` in the channels
+    /// `first` to `last`, each line packed as
+    /// [`pixels_straight`](Self::pixels_straight) packs it, by the same
+    /// kernel, from where each channel's level holds it
+    /// ([`HeldRows::line`]), with no call on a chain a line. Not where
+    /// channels in floating point go with channels in fixed point. Gives
+    /// whether it wrote them. Out of line, so that `pixels_held`'s code for
+    /// the level packers is as it was.
+    #[inline(never)]
+    fn pixels_held_lines(
+        &self,
+        path: Path,
+        target: &mut Target<'_>,
+        (first, last): (usize, usize),
+        mct: bool,
+        (rect, y, end): (Rect, u32, u32),
+        held: &Held<'d>,
+    ) -> bool {
+        let channels = last - first;
+        let width = rect.width() as usize;
+        let level = self.level;
+        if self.floats(path, first, last) != 0 || pixel_row(target, channels, rect, y).is_none() {
+            return false;
+        }
+        if path == Path::Irr32 {
+            let Some(chans) = held_lines(&held.f32[..channels], rect) else {
+                return false;
+            };
+            for y in y..end {
+                let mut rows: [&[f32]; MAX_CHANNELS] = [&[]; MAX_CHANNELS];
+                for (r, c) in rows.iter_mut().zip(&chans[..channels]) {
+                    *r = c.as_ref().map_or(&[], |c| c.line(y));
+                }
+                let (Some(dst), rows) = (pixel_row(target, channels, rect, y), &rows[..channels])
+                else {
+                    break;
+                };
+                if mct {
+                    vector::ict_pack_f32(level, dst, rows, width);
+                } else {
+                    vector::pack_f32(level, dst, rows, width);
+                }
+            }
+            return true;
+        }
+        let Some(chans) = held_lines(&held.i16[..channels], rect) else {
+            return false;
+        };
+        for y in y..end {
+            let mut rows: [&[i16]; MAX_CHANNELS] = [&[]; MAX_CHANNELS];
+            for (r, c) in rows.iter_mut().zip(&chans[..channels]) {
+                *r = c.as_ref().map_or(&[], |c| c.line(y));
+            }
+            let (Some(dst), rows) = (pixel_row(target, channels, rect, y), &rows[..channels])
+            else {
+                break;
+            };
+            match (path, mct) {
+                (Path::Irr16, true) => vector::ict_pack_fix(level, dst, rows, width),
+                (Path::Irr16, false) => vector::pack_fix(level, dst, rows, width),
+                (_, true) => vector::rct_pack_i16(level, dst, rows, width),
+                (_, false) => vector::pack_i16(level, dst, rows, width),
+            }
+        }
         true
     }
 

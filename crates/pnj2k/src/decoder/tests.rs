@@ -6699,7 +6699,7 @@ mod lines_together {
     use proptest::prelude::*;
 
     use super::busy_image;
-    use crate::pipeline::LINES_ALONE;
+    use crate::pipeline::{LINES_ALONE, LOADED_ONLY};
     use crate::{Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, ImageRef, Mode};
 
     proptest! {
@@ -6822,6 +6822,67 @@ mod lines_together {
                     together.as_ref().map(|d| d.warnings().to_vec()),
                     alone.as_ref().map(|d| d.warnings().to_vec()),
                 );
+            }
+        }
+
+        /// Images a few samples wide, whose levels hold their lines whole
+        /// but synthesise them a line at a time, give the pixels, reach and
+        /// warnings, and the error, of each line loaded and gathered
+        /// through the strips' calls and written alone, where their lines
+        /// are taken from the rows the strips hold and written from where
+        /// the levels hold them: widths 1 to 6 at either parity of the
+        /// origin, one to four components, both wavelets, code-blocks of 4
+        /// to 64 a side, whole and cut short, at every reduction, in fixed
+        /// and floating point.
+        #[test]
+        fn narrow_lines_taken_from_held_rows_decode_as_through_calls(
+            width in 1u32..=6,
+            height in 2u32..160,
+            x0 in 0u32..4,
+            y0 in 0u32..3,
+            channels in 1u8..=4,
+            reversible in any::<bool>(),
+            levels in 0u8..=5,
+            blocks in 2u32..=6,
+            seed in any::<u32>(),
+            cut in 0.2f64..1.0,
+        ) {
+            let px = busy_image(width, height, channels, seed);
+            let stride = width as usize * usize::from(channels);
+            let image = ImageRef::new(&px, width, height, stride, channels).offset(x0, y0);
+            let Ok(params) = EncodeParams::second_life()
+                .into_builder()
+                .reversible(reversible)
+                .levels(levels)
+                .code_blocks(1 << blocks, 1 << blocks)
+                .build()
+            else {
+                return Ok(());
+            };
+            let Ok(mut bytes) = Encoder::new(params).encode(&image) else {
+                return Ok(());
+            };
+            bytes.truncate(((bytes.len() as f64 * cut) as usize).max(1));
+            let Ok(cs) = Codestream::parse(&bytes, Mode::Lenient) else {
+                return Ok(());
+            };
+            let mut decoder = Decoder::new();
+            for reduce in 0..=levels {
+                for fixed in [true, false] {
+                    let req = DecodeRequest::new().reduce(reduce).fixed_point(fixed);
+                    LINES_ALONE.with(|s| s.set(true));
+                    LOADED_ONLY.with(|s| s.set(true));
+                    let called = decoder.decode(&cs, &bytes, &req);
+                    LINES_ALONE.with(|s| s.set(false));
+                    LOADED_ONLY.with(|s| s.set(false));
+                    let held = decoder.decode(&cs, &bytes, &req);
+                    prop_assert!(
+                        held == called,
+                        "reduce {reduce}, fixed {fixed}: {:?} against {:?}",
+                        held.as_ref().map(|d| d.warnings().to_vec()),
+                        called.as_ref().map(|d| d.warnings().to_vec()),
+                    );
+                }
             }
         }
     }

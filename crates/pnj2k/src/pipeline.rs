@@ -322,6 +322,20 @@ thread_local! {
     /// through the lifting steps by [`ensure`], for tests that compare that
     /// with [`sweep`].
     pub(crate) static ENSURED_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether decodes on this thread load and gather every line of a
+    /// level held whole through its strips' calls ([`load`], [`gather`]),
+    /// for tests that compare that with the lines taken from the rows the
+    /// strips hold ([`load_held`], [`gather_held`]).
+    pub(crate) static LOADED_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether levels held whole load and gather every line through their
+/// strips' calls ([`LOADED_ONLY`]): never outside tests.
+fn loaded_only() -> bool {
+    #[cfg(test)]
+    return LOADED_ONLY.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    false
 }
 
 /// Whether decodes write each line of pixels alone ([`LINES_ALONE`]): never
@@ -1219,10 +1233,43 @@ impl<T: Lane> Strip<T> {
             return Ok(());
         }
         let i = self.reach(v, ops, ctx)?;
+        self.copy_held(i, cols, out, ops, ctx.level);
+        Ok(())
+    }
+
+    /// Where subband row `v` lies among the lines of the row of code-blocks
+    /// held, where the strip holds it, so that [`reach`](Self::reach) would
+    /// decode nothing and give it; 0 of a strip of no column, which
+    /// [`copy`](Self::copy) and [`zero_at`](Self::zero_at) never reach.
+    #[inline]
+    fn held_index(&self, v: u32) -> Option<usize> {
+        if self.width == 0 {
+            Some(0)
+        } else if self.holds(v) {
+            Some((v - self.y0) as usize)
+        } else {
+            None
+        }
+    }
+
+    /// [`zero_at`](Self::zero_at) of a row the strip holds
+    /// ([`held_index`](Self::held_index)).
+    #[inline]
+    fn zero_held(&self) -> bool {
+        self.width == 0 || self.zero
+    }
+
+    /// Copies columns `cols` of row `i` of the row of code-blocks held to
+    /// `out`, as [`copy`](Self::copy) copies the row it reaches.
+    #[inline]
+    fn copy_held(&self, i: usize, cols: Range<usize>, out: &mut [T], ops: &Ops<T>, level: Isa) {
+        if self.width == 0 {
+            return;
+        }
         if self.zero {
             out.fill(T::default());
         } else if let (true, Some(unhold)) = (self.integers, ops.unhold) {
-            let (level, factor) = (ctx.level, self.factor);
+            let factor = self.factor;
             if self.celled {
                 self.cut.gather_by(&self.ints, i, cols, out, |out, held| {
                     unhold(level, held, out, factor);
@@ -1235,7 +1282,6 @@ impl<T: Lane> Strip<T> {
         } else {
             out.copy_from_slice(&self.samples[i * self.stride..][cols]);
         }
-        Ok(())
     }
 
     /// Decodes the row of code-blocks that holds subband row `v` straight
@@ -1978,6 +2024,19 @@ impl<T: Lane> Level<T> {
             &self.across,
         );
     }
+
+    /// Halves line `y` in `slot` where the level is a column of one line
+    /// and the line odd (1D_SR, F.3.6), as it is loaded.
+    #[inline]
+    fn halve_lone(&mut self, slot: usize, y: u32, ops: &Ops<T>) {
+        if self.rect.height() == 1 && y % 2 == 1 {
+            let s = self.at(slot);
+            let (c0, c1) = (self.cols.0 - self.rect.x0, self.cols.1 - self.rect.x0);
+            for v in &mut self.ring[s + c0 as usize..s + c1 as usize] {
+                *v = (ops.lone)(*v);
+            }
+        }
+    }
 }
 
 /// The subbands and levels of one tile-component, rooted at the resolution
@@ -2534,6 +2593,22 @@ pub(crate) struct HeldRows<'a, T> {
     pub(crate) evens: usize,
 }
 
+impl<'a, T> HeldRows<'a, T> {
+    /// Line `y` of [`lines`](Self::lines), its `width` samples, where the
+    /// level lays it out, as [`Chain::held_line`] reads it.
+    #[inline]
+    pub(crate) fn line(&self, y: u32) -> &'a [T] {
+        let y0 = self.lines.start;
+        let slot = if y.is_multiple_of(2) {
+            (y / 2 - y0.div_ceil(2)) as usize
+        } else {
+            self.evens + (y / 2 - y0 / 2) as usize
+        };
+        let at = slot * self.stride;
+        &self.samples[at..at + self.width]
+    }
+}
+
 /// Lines a chain hands out where they lie ([`Chain::lines`]), from a line
 /// on: `count` of them, columns `at` to `end` of rows `stride` samples
 /// apart, the first row at the start of `rows`.
@@ -2697,14 +2772,22 @@ fn synthesise_whole<T: Lane>(
         fill_direct(levels, strips, j, ops, ctx)?;
         levels[j].horizontal_lines(j > 0, ops, ctx.level);
     } else if levels[j].by_lines() {
+        // A line whose strips hold its rows is gathered from them with no
+        // call a strip, as are most of a small level's.
+        let (halves, held) = (levels[j].halves(), !loaded_only());
         for y in rect.y0..rect.y1 {
-            gather(levels, strips, j, y, ops, ctx)?;
+            if !(held && gather_held(levels, strips, j, y, &halves, ops, ctx.level)) {
+                gather(levels, strips, j, y, ops, ctx)?;
+            }
         }
         levels[j].odd_zeros = false;
         levels[j].horizontal_lines(j > 0, ops, ctx.level);
     } else {
+        let (halves, held) = (levels[j].halves(), !loaded_only());
         for y in rect.y0..rect.y1 {
-            load(levels, strips, j, y, ops, ctx)?;
+            if !(held && load_held(levels, strips, j, y, &halves, ops, ctx.level)) {
+                load(levels, strips, j, y, ops, ctx)?;
+            }
         }
     }
     let lv = &mut levels[j];
@@ -2745,6 +2828,67 @@ fn gather<T: Lane>(
         own[2].copy(v, hw, &mut lv.hi_lines[hi], ops, ctx)?;
     }
     Ok(())
+}
+
+/// The level below level `j`, where it holds every line and has
+/// synthesised them, so that [`pull`] of any of its lines does no more
+/// than give its slot.
+#[inline]
+fn below_done<T>(below: &[Level<T>], j: usize) -> Option<&Level<T>> {
+    let lv = below.get(j.checked_sub(1)?)?;
+    (lv.whole && lv.done).then_some(lv)
+}
+
+/// [`gather`] of line `y` of level `j`, whose halves' samples the columns
+/// need are `halves` ([`Level::halves`]), where it would call on nothing
+/// that decodes or synthesises: each strip the line takes holds the row
+/// it takes ([`Strip::held_index`]), and the level below, where the line
+/// takes from it, has synthesised its lines. Then it gathers the line as
+/// `gather` does and gives true; otherwise it does nothing and gives false,
+/// for `gather` to. A small level's strips each hold all their rows once
+/// a line has reached each, so that the lines after take no call a strip
+/// at a time: in a level of lines a sample or two wide such calls took
+/// several times as long as the line.
+fn gather_held<T: Lane>(
+    levels: &mut [Level<T>],
+    strips: &[Strip<T>],
+    j: usize,
+    y: u32,
+    (lw, hw): &(Range<usize>, Range<usize>),
+    ops: &Ops<T>,
+    level: Isa,
+) -> bool {
+    let (below, rest) = levels.split_at_mut(j);
+    let lv = &mut rest[0];
+    let at = lv.slot(y) * lv.line_half + lv.pad;
+    let v = y / 2;
+    let lo = at + lw.start..at + lw.end;
+    let hi = at + hw.start..at + hw.end;
+    let (strips_low, own) = strips.split_at(1 + 3 * j);
+    if y.is_multiple_of(2) {
+        let Some(h) = own[0].held_index(v) else {
+            return false;
+        };
+        if j == 0 {
+            let Some(l) = strips_low[0].held_index(v) else {
+                return false;
+            };
+            strips_low[0].copy_held(l, lw.clone(), &mut lv.lo_lines[lo], ops, level);
+        } else {
+            let Some(b) = below_done(below, j) else {
+                return false;
+            };
+            lv.lo_lines[lo].copy_from_slice(&b.line(b.slot(v))[lw.clone()]);
+        }
+        own[0].copy_held(h, hw.clone(), &mut lv.hi_lines[hi], ops, level);
+    } else {
+        let (Some(a), Some(b)) = (own[1].held_index(v), own[2].held_index(v)) else {
+            return false;
+        };
+        own[1].copy_held(a, lw.clone(), &mut lv.lo_lines[lo], ops, level);
+        own[2].copy_held(b, hw.clone(), &mut lv.hi_lines[hi], ops, level);
+    }
+    true
 }
 
 /// Fills the halves of level `j`'s lines, held whole and decoded straight
@@ -3050,15 +3194,72 @@ fn load<T: Lane>(
         own[2].copy(v, hw, &mut lv.hi[hi], ops, ctx)?;
     }
     lv.horizontal(slot, ops, ctx.level);
-    // A column of one line: an odd line is halved (1D_SR, F.3.6).
-    if lv.rect.height() == 1 && y % 2 == 1 {
-        let s = lv.at(slot);
-        let (c0, c1) = (lv.cols.0 - lv.rect.x0, lv.cols.1 - lv.rect.x0);
-        for v in &mut lv.ring[s + c0 as usize..s + c1 as usize] {
-            *v = (ops.lone)(*v);
-        }
-    }
+    lv.halve_lone(slot, y, ops);
     Ok(())
+}
+
+/// [`load`] of line `y` of level `j`, held whole, whose halves' samples the
+/// columns need are `halves` ([`Level::halves`]), where it would call on
+/// nothing that decodes or synthesises, as [`gather_held`] gathers a line:
+/// then it loads the line as `load` does and gives true; otherwise it does
+/// nothing and gives false, for `load` to. So are a level's lines of one
+/// sample loaded, which no level synthesises by lines
+/// ([`Level::by_lines`]), as of a texture a few samples wide.
+fn load_held<T: Lane>(
+    levels: &mut [Level<T>],
+    strips: &[Strip<T>],
+    j: usize,
+    y: u32,
+    (lw, hw): &(Range<usize>, Range<usize>),
+    ops: &Ops<T>,
+    level: Isa,
+) -> bool {
+    let (below, rest) = levels.split_at_mut(j);
+    let lv = &mut rest[0];
+    let slot = lv.slot(y);
+    let v = y / 2;
+    let lo = PAD + lw.start..PAD + lw.end;
+    let hi = PAD + hw.start..PAD + hw.end;
+    let (strips_low, own) = strips.split_at(1 + 3 * j);
+    if y.is_multiple_of(2) {
+        let Some(h) = own[0].held_index(v) else {
+            return false;
+        };
+        if j == 0 {
+            let Some(l) = strips_low[0].held_index(v) else {
+                return false;
+            };
+            strips_low[0].copy_held(l, lw.clone(), &mut lv.lo[lo], ops, level);
+        } else {
+            let Some(b) = below_done(below, j) else {
+                return false;
+            };
+            lv.lo[lo.clone()].copy_from_slice(&b.line(b.slot(v))[lw.clone()]);
+            #[expect(
+                clippy::float_cmp,
+                reason = "a level with nothing to scale by is given exactly 1.0"
+            )]
+            if lv.below_factor != 1.0 {
+                (ops.scale)(level, &mut lv.lo[lo], lv.below_factor);
+            }
+        }
+        own[0].copy_held(h, hw.clone(), &mut lv.hi[hi], ops, level);
+    } else {
+        let (Some(a), Some(b)) = (own[1].held_index(v), own[2].held_index(v)) else {
+            return false;
+        };
+        // As `load` writes an odd line of two subbands of zeros.
+        if own[1].zero_held() && own[2].zero_held() {
+            let (at, span) = (lv.at(slot), lv.span());
+            lv.ring[at + span.start..at + span.end].fill(T::default());
+            return true;
+        }
+        own[1].copy_held(a, lw.clone(), &mut lv.lo[lo], ops, level);
+        own[2].copy_held(b, hw.clone(), &mut lv.hi[hi], ops, level);
+    }
+    lv.horizontal(slot, ops, level);
+    lv.halve_lone(slot, y, ops);
+    true
 }
 
 #[cfg(test)]
