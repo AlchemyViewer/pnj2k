@@ -702,6 +702,13 @@ as written.
   end, so the ABI is 6 still: a program built before them encodes on its
   caller's thread as it did. An encode that its threads' working memory
   takes past what its image allows is `PNJ2K_INVALID_REQUEST`.
+- The message a decoder or an encoder keeps no longer opens with its
+  status, which a program printing it after `pnj2k_status_message`'s
+  description has just read: a request the C API or the codec refuses
+  (such as a source buffer too short for its rows, an image of no
+  samples or a region outside the image) drops the "invalid request: "
+  it opened with, an unsupported codestream "unsupported: " and strict
+  mode's refusal "strict mode: ". `pnj2k::Error`'s own text keeps them.
 
 ### Command-line tool
 

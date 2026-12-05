@@ -3926,6 +3926,113 @@ fn channel_counts_outside_1_to_16_are_invalid_requests() {
     }
 }
 
+/// A failure's message says what was wrong and does not say its status
+/// again: a program prints it after `pnj2k_status_message`'s description
+/// of the status. So a request the C API or the codec refuses has no
+/// "invalid request: " before it, an unsupported codestream no
+/// "unsupported: " and strict mode's refusal no "strict mode: ", where
+/// `pnj2k::Error`'s text has them; and one whose text is the status's
+/// description and no more gives it whole, a message never being empty.
+#[test]
+fn a_failures_message_does_not_repeat_its_status() {
+    let px = gradient(8, 8, false);
+    let enc = Enc::new();
+    let mut buf = buffer();
+    let mut out = [0u8; 4 * 4 * 3];
+    let none = pnj2k_source {
+        width: 0,
+        ..source(&px, 8, 8, 3)
+    };
+    // SAFETY: valid encoder, source and buffer; the codec refuses the
+    // encode before it writes.
+    let s = unsafe { pnj2k_encode(enc.0, &raw const none, null(), &raw mut buf) };
+    assert_eq!(s, PNJ2K_INVALID_REQUEST);
+    assert_eq!(enc.error(), "an image of no samples");
+
+    let data = sample(3);
+    let dec = Dec::new();
+    let mut cs = null_mut();
+    let mut p = params();
+    (p.region_x, p.region_y, p.region_width, p.region_height) = (100, 100, 4, 4);
+    let mut pixels = [0u8; 256];
+    // SAFETY: valid decoder, data, params and image; the codec refuses
+    // the region before anything is written.
+    let s = unsafe {
+        pnj2k_decode(
+            dec.0,
+            data.as_ptr(),
+            data.len(),
+            &raw const p,
+            &mut image(&mut pixels),
+        )
+    };
+    assert_eq!(s, PNJ2K_INVALID_REQUEST);
+    assert_eq!(dec.error(), "the region lies outside the image");
+
+    // A code-block style with bit 7 set, Part 15's mixed code-blocks: the
+    // style byte follows the COD marker, Lcod, Scod, SGcod and three bytes
+    // of SPcod.
+    let mut mixed = data.clone();
+    let cod = mixed
+        .windows(2)
+        .position(|m| m == [0xFF, 0x52])
+        .expect("a COD marker segment");
+    mixed[cod + 12] |= 0x80;
+    // SAFETY: valid decoder, data and out pointer.
+    let s =
+        unsafe { pnj2k_codestream_parse(dec.0, mixed.as_ptr(), mixed.len(), null(), &raw mut cs) };
+    assert_eq!(s, PNJ2K_UNSUPPORTED);
+    assert_eq!(dec.error(), "code-block style bit 7 (Part 15)");
+
+    let cut = &data[..data.len() - 2];
+    let mut strict = parse_params();
+    strict.mode = pnj2k_mode::PNJ2K_MODE_STRICT as u32;
+    // SAFETY: valid decoder, data, params and out pointer.
+    let s = unsafe {
+        pnj2k_codestream_parse(
+            dec.0,
+            cut.as_ptr(),
+            cut.len(),
+            &raw const strict,
+            &raw mut cs,
+        )
+    };
+    assert_eq!(s, PNJ2K_STRICT);
+    let Err(pnj2k::Error::Strict(warning)) = pnj2k::Codestream::parse(cut, pnj2k::Mode::Strict)
+    else {
+        panic!("strict mode takes the cut codestream");
+    };
+    assert_eq!(dec.error(), warning.to_string());
+
+    // SAFETY: valid decoder, data and out pointer.
+    let s = unsafe { pnj2k_codestream_parse(dec.0, b"GIF89a".as_ptr(), 6, null(), &raw mut cs) };
+    assert_eq!(s, PNJ2K_NOT_JPEG2000);
+    assert_eq!(dec.error(), "not a JPEG 2000 codestream or JP2 file");
+    assert!(cs.is_null());
+
+    let short = pnj2k_source {
+        size: 10,
+        ..source(&px, 8, 8, 3)
+    };
+    let deep = pnj2k_source {
+        bits: 12,
+        ..source(&px, 8, 8, 3)
+    };
+    // SAFETY: valid encoder, source and buffer; the encode is refused
+    // before it writes.
+    let s = unsafe { pnj2k_encode(enc.0, &raw const short, null(), &raw mut buf) };
+    assert_eq!(s, PNJ2K_INVALID_REQUEST);
+    assert_eq!(
+        enc.error(),
+        "a source buffer of 10 bytes for an image of 192"
+    );
+    // SAFETY: valid encoder, source and image; the resize is refused
+    // before it writes.
+    let s = unsafe { pnj2k_resize(enc.0, &raw const deep, 4, 4, 0, &mut image(&mut out)) };
+    assert_eq!(s, PNJ2K_INVALID_REQUEST);
+    assert_eq!(enc.error(), "a resize of 12-bit samples: 8-bit rows only");
+}
+
 /// The last error of a NULL decoder or encoder is a static message saying
 /// so, the message a call given it would have kept.
 #[test]

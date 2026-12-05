@@ -64,11 +64,23 @@ impl Fail {
         }
     }
 
+    /// The message a decoder or an encoder keeps: what was wrong, which a
+    /// program prints after `pnj2k_status_message`'s description of the
+    /// status, so that it does not say the status again.
+    ///
+    /// A codec error whose text opens with its status, an invalid request,
+    /// an unsupported codestream or strict mode's refusal, gives the rest
+    /// of it; `pnj2k::Error`'s own text keeps the prefix for Rust callers.
+    /// One whose text is its status's description and no more (not JPEG
+    /// 2000, truncated, data mismatch, cancelled) gives it whole, as a
+    /// failure's message is never empty.
     pub(crate) fn message(&self) -> String {
+        use pnj2k::Error as E;
         match self {
+            Fail::Codec(E::InvalidRequest(m) | E::Unsupported(m)) => (*m).to_owned(),
+            Fail::Codec(E::Strict(w)) => w.to_string(),
             Fail::Codec(e) => e.to_string(),
-            Fail::Argument(m) | Fail::TooSmall(m) => m.clone(),
-            Fail::Request(m) => format!("invalid request: {m}"),
+            Fail::Argument(m) | Fail::Request(m) | Fail::TooSmall(m) => m.clone(),
             Fail::OutOfMemory(n) => format!("the allocator returned NULL for {n} bytes"),
             Fail::Panic(m) => format!("internal error (please report it): {m}"),
         }
