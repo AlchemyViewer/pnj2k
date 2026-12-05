@@ -33,8 +33,10 @@ pub(crate) fn held<T>(v: &Vec<T>) -> u64 {
 /// lines across it, not for the whole image, within
 /// [`max_decoded_bytes`](Self::max_decoded_bytes). Each touched tile
 /// still needs its complete layout, within [`max_code_blocks`](Self::max_code_blocks)
-/// and [`max_layout_bytes`](Self::max_layout_bytes). Components too deep
-/// for line-based synthesis require whole-tile decoding.
+/// and [`max_layout_bytes`](Self::max_layout_bytes). A tile-component too
+/// deep for line-based synthesis is decoded whole, with the other two
+/// where the colour transform joins it to them, and holds all its
+/// samples.
 ///
 /// # Examples
 ///

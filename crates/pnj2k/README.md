@@ -85,7 +85,8 @@ A decoder reuses working buffers and releases them if retaining them would
 exceed the next decode's limits. Repeated successful decodes reuse buffers
 when the parsed `Codestream`, input data and request are unchanged.
 Writing into a caller's buffer then allocates nothing if lines go directly
-into pixels, no tile requires whole-tile decoding, and there are no warnings.
+into pixels, no tile-component is too deep for line-based decoding (one
+that is, is decoded whole), and there are no more than two warnings.
 
 ## Prefixes and reach
 

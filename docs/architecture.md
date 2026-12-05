@@ -578,7 +578,8 @@ so samples, warnings and errors match a single-threaded decode. If a row
 has been passed or its slot reused, the strip decodes it itself and workers
 skip its unclaimed blocks. Workers wait only while the output thread runs,
 which allows executors to run jobs in sequence without deadlock.
-Whole-tile decoding stays on the caller's thread.
+A tile-component decoded whole stays on the caller's thread, and the
+tile's other components then go over the threads line by line.
 
 `decoder/at_once.rs` decodes an image of many tiles with its tiles at
 once. A tile of a few hundred samples a side has little to spread: over
@@ -1025,7 +1026,8 @@ buffers if the total exceeds the limits.
 Repeated successful decodes reuse buffers when the parsed `Codestream`,
 input data and request are unchanged. Writing into a caller's buffer then
 allocates nothing if lines go directly into 8-bit pixels, no
-tile-component is decoded whole and there are no warnings.
+tile-component is decoded whole and there are no more than two warnings,
+which the result holds in place (`few.rs`).
 `allocations` checks this with a counting allocator. It also checks peak
 memory against the sample and layout limits, with the measured
 worker-thread running cost allowed for parallel decodes.

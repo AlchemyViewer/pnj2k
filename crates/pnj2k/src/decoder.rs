@@ -302,8 +302,10 @@ impl<'a> DecodeRequest<'a> {
     /// The first thread writes the output. The others decode code-blocks
     /// ahead of the inverse transform, and as many of them as there are
     /// components each run a component's transform ahead of the output.
-    /// Output, warnings and errors match a single-threaded decode. Tiles
-    /// that require whole-tile decoding run on the caller's thread.
+    /// Output, warnings and errors match a single-threaded decode. A
+    /// tile-component too deep for the line-based paths, which is decoded
+    /// whole, is decoded on the caller's thread, and the tile's other
+    /// components then over the threads.
     ///
     /// An image of many tiles is decoded with its tiles at once: a tile
     /// to each thread, or, of fewer tiles, a few tiles at a time, each
@@ -529,8 +531,9 @@ impl<'a> DecodeRequest<'a> {
 ///
 /// Repeated successful decodes into a caller's buffer allocate nothing if
 /// the parsed codestream, data and request are unchanged, lines go directly
-/// into pixels, no tile requires whole-tile decoding, and there are no more
-/// than two warnings. See [`decode_into`](Self::decode_into). A decode that
+/// into pixels, no tile-component is too deep for the line-based paths
+/// (one that is, is decoded whole), and there are no more than two
+/// warnings. See [`decode_into`](Self::decode_into). A decode that
 /// reports more allocates a warning list, and one over threads that takes
 /// an image's tiles at once a list of the output's rows.
 ///
@@ -1514,7 +1517,8 @@ const REV16_PLANES: i32 = 14;
 
 /// The line-based 5/3 works in `i32` for components up to this many bits
 /// and the bit-planes [`rev32_planes`] allows. One past either is decoded
-/// with its tile whole, in 64-bit samples: [`path_of`] and [`wide_work`]
+/// whole, in 64-bit samples, with the other two where the colour
+/// transform joins it to them: [`path_of`] and [`wide_work`]
 /// draw the same line, so that a component sent the deep way is given
 /// samples wide enough for it.
 const REV32_PRECISION: u8 = 26;

@@ -2,8 +2,10 @@
 //! with integers and the irreversible 9/7 with floating point. See
 //! T.800 Annex F.
 //!
-//! Tiles with components too deep for the line-based [`crate::pipeline`]
-//! use this transform. It is also the line-based transform's test reference.
+//! A tile-component too deep for the line-based [`crate::pipeline`] uses
+//! this transform, as do the other two where the colour transform joins it
+//! to them; the tile's other components stay line-based. It is also the
+//! line-based transform's test reference.
 //! The [`kernels`] module contains scalar kernels for line-based synthesis.
 //!
 //! Each level interleaves its four subbands with 2D_INTERLEAVE, then

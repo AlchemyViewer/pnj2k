@@ -66,7 +66,7 @@ does, whatever other tiles it holds.
 planes, inverse-transform strips and lines, and code-block flags and
 magnitudes. Each reusable buffer counts at the largest size any tile or
 permitted code-block needs. Accounting includes state for every tile
-component, whole-tile decoding where needed, upsampling, colour-conversion
+component, tile-components decoded whole where needed, upsampling, colour-conversion
 planes and lookup tables. Parallel decoding also counts one code-block
 decoder per thread, rows decoded ahead, a few lines of a component
 synthesised ahead for each thread past the first, a copy of the largest
