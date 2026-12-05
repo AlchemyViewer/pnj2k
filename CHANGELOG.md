@@ -231,6 +231,11 @@ as written.
   of the interval its decoded bits leave once its shift is taken off
   (T.800 H.1, E.1.1.2 with r = 1/2), as every other is, so that a whole
   decode gives the region the samples it would have without one.
+- Under a region-of-interest shift larger than a sub-band's Mb, a
+  coefficient of the background keeps its Mb lowest bit-planes, as T.800
+  H.1 has it (step 4), where its bits from 2^Mb, which no conforming
+  encoder writes (E-2), were kept: `Warning::BackgroundPastMb`, which
+  strict mode fails on, reports them.
 - A codestream that declares Profile 0 or Profile 1 is held to the
   profile's restrictions (T.800 Table A.45): each one it breaks is a
   `Warning::ProfileRestriction`, which strict mode fails on.

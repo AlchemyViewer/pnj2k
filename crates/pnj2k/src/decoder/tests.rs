@@ -6455,6 +6455,135 @@ fn a_region_of_interest_shift_divides_at_its_power_of_two() {
     }
 }
 
+/// An 8 by 8 image of one `precision`-bit component and no decomposition
+/// level, coded reversibly or not, in Part 1 or HT code-blocks, with a
+/// region of interest over its first four columns, which hold a ramp, and
+/// a background 5 above mid-grey: its codestream, the offset of the RGN
+/// marker segment's shift, that shift, and its one sub-band's Mb.
+fn region_over_a_flat_background(
+    precision: u8,
+    reversible: bool,
+    ht: bool,
+) -> (Vec<u8>, usize, u8, u8) {
+    use crate::{
+        EncodeParams, Encoder,
+        encode::{BlockStyle, ComponentRef, Components, Quantisation, Roi},
+    };
+
+    let (w, h) = (8u32, 8u32);
+    let mid = 1i32 << (precision - 1);
+    let samples: Vec<i32> = (0..h as i32)
+        .flat_map(|y| (0..w as i32).map(move |x| (x, y)))
+        .map(|(x, y)| {
+            if x < 4 {
+                (16 * x + 20 * y) << (precision - 8)
+            } else {
+                mid + 5
+            }
+        })
+        .collect();
+    let comps = [ComponentRef::new(&*samples, w, h, w as usize).precision(precision, false)];
+    let style = if ht { BlockStyle::HT } else { BlockStyle::NONE };
+    let params = EncodeParams::builder()
+        .reversible(reversible)
+        .levels(0)
+        .block_style(style)
+        // A step of one code value.
+        .quantisation(Quantisation::new().step(0.5f64.powi(precision.into())))
+        .roi(Roi::new().rect(0, 0, 4, 8))
+        .build()
+        .unwrap();
+    let bytes = Encoder::new(params)
+        .encode_components(&Components::new(w, h, &comps))
+        .unwrap();
+    let find = |marker: u8| {
+        (0..bytes.len() - 1)
+            .find(|&i| bytes[i] == 0xFF && bytes[i + 1] == marker)
+            .unwrap()
+    };
+    // Lrgn, Crgn of one byte, Srgn (Maxshift), then SPrgn.
+    let rgn = find(0x5E);
+    assert_eq!(bytes[rgn + 5], 0, "Maxshift");
+    // Sqcd's guard bits, and the exponent in SPqcd's first five bits.
+    let qcd = find(0x5C);
+    let mb = (bytes[qcd + 4] >> 5) + (bytes[qcd + 5] >> 3) - 1;
+    let shift = bytes[rgn + 6];
+    (bytes, rgn + 6, shift, mb)
+}
+
+/// A coefficient of the background under a region-of-interest shift s
+/// keeps the last Mb of its Mb + s bit-planes (T.800 H.1 step 4, Formulae
+/// H-1 and H-2): its first s are discarded, which where s passes Mb take
+/// in its bits from 2^Mb up, bits E-2 leaves no conforming encoder to
+/// write. A decode cuts them and warns, which strict mode fails on. Here
+/// the RGN shift of an image with a region over its first four columns
+/// and a background 5 above mid-grey is raised by d planes, at least Mb,
+/// so that every coefficient decodes 2^d times larger: the region comes
+/// down by the new shift as it came down by the old, and the background,
+/// 5 x 2^d, keeps no bit and is mid-grey, where it came out 5 x 2^d above
+/// it, at the top of the range. Through the line-based paths and, past
+/// the bit-planes they take (29 of the 5/3 at no level, 16 bits of the
+/// 9/7), the whole tile's, and past the 62 bit-planes a code-block
+/// decoder holds; of Part 1 and HT code-blocks, 5/3 and 9/7; on the
+/// caller's thread and over two.
+#[test]
+fn background_bits_past_mb_under_a_region_shift_are_cut() {
+    use crate::decode::{Executor, ScopedThreads};
+
+    let two = ScopedThreads::new(2);
+    let _spread = SpreadEvery::new();
+    let tile = Warning::BackgroundPastMb { tile: 0 };
+    // Each case's precision, transform and code-blocks, and the bit-planes
+    // the raised shift takes Mb and the shift to at least.
+    for (precision, reversible, ht, least) in [
+        (8, true, false, 0),
+        (8, true, true, 0),
+        (8, false, false, 0),
+        (8, false, true, 0),
+        (8, true, false, 30),
+        (8, true, true, 30),
+        (17, false, false, 0),
+        (17, false, true, 0),
+        (8, true, false, 68),
+    ] {
+        let (bytes, at, shift, mb) = region_over_a_flat_background(precision, reversible, ht);
+        let d = mb.max(u8::saturating_sub(least, mb + shift));
+        let mut raised = bytes.clone();
+        raised[at] = shift + d;
+        let case = format!(
+            "{precision} bits, reversible {reversible}, HT {ht}, Mb {mb}, shift {shift} + {d}"
+        );
+        let decode = |data: &[u8], mode: Mode, executor: Option<&dyn Executor>| {
+            let cs = Codestream::parse(data, mode).unwrap();
+            let mut req = DecodeRequest::new();
+            if let Some(executor) = executor {
+                req = req.executor(executor);
+            }
+            Decoder::new().decode_planes(&cs, data, &req)
+        };
+        let before = decode(&bytes, Mode::Strict, None).unwrap();
+        assert_eq!(before.warnings(), [], "{case}");
+        let before = &before.planes()[0];
+        let mid = 1i64 << (precision - 1);
+        assert!((mid + 4..=mid + 6).contains(&before.get(7, 7)), "{case}");
+        for executor in [None, Some(&two as &dyn Executor)] {
+            let at = format!("{case}, on threads {}", executor.is_some());
+            assert_eq!(
+                decode(&raised, Mode::Strict, executor).err(),
+                Some(Error::Strict(tile.clone())),
+                "{at}"
+            );
+            let after = decode(&raised, Mode::Lenient, executor).unwrap();
+            assert_eq!(after.warnings(), std::slice::from_ref(&tile), "{at}");
+            let after = &after.planes()[0];
+            for (x, y) in (0..8).flat_map(|y| (0..8).map(move |x| (x, y))) {
+                let want = if x < 4 { before.get(x, y) } else { mid };
+                assert_eq!(after.get(x, y), want, "{at}: ({x}, {y})");
+            }
+        }
+    }
+}
+
 /// A 1x1 tile-component under one decomposition level has a resolution
 /// level 1 whose one precinct holds no code-block (T.800 Formulae B-14 to
 /// B-16), and whose packet is in every layer all the same, empty (B.6,

@@ -443,6 +443,18 @@ pub enum Warning {
         /// The tile.
         tile: u32,
     },
+    /// A code-block under a region-of-interest shift larger than its
+    /// sub-band's Mb gives a coefficient of the background a bit at or
+    /// above 2^Mb.
+    ///
+    /// Mb is the coefficients' width (T.800 E-2), so no conforming encoder
+    /// writes such a bit. T.800 H.1 discards it (step 4): a background
+    /// coefficient keeps its Mb lowest bit-planes, and is zero where it
+    /// has no bit decoded among them, as it is here.
+    BackgroundPastMb {
+        /// The tile.
+        tile: u32,
+    },
     /// A segmentation symbol decoded wrong, so a code-block's data is
     /// damaged.
     ///
@@ -792,6 +804,10 @@ impl fmt::Display for Warning {
                     "a code-block with more passes than bit-planes in tile {tile}"
                 )
             }
+            Warning::BackgroundPastMb { tile } => write!(
+                f,
+                "a background coefficient with a bit past Mb under a region-of-interest shift in tile {tile} (T.800 H.1)"
+            ),
             Warning::BadSegmentationSymbol { tile } => {
                 write!(f, "a wrong segmentation symbol in tile {tile}")
             }

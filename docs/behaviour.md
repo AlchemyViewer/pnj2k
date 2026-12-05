@@ -725,6 +725,16 @@ In lenient mode:
   T.804's decoder reads it: Part 1's written so, with more bits than its
   length needs and its first bytes in passes that do not end a bit-plane,
   is misread. One written in the fewest bits never is.
+- **Background bits past Mb.** A region-of-interest shift may be larger
+  than a sub-band's Mb (H.2.2 asks only that it be at least the
+  background's), and a code-block's passes may then give a coefficient
+  of the background, one with no bit from 2^s up, bits from 2^Mb up,
+  which no conforming encoder writes (E-2 makes Mb the coefficients'
+  width). H.1 discards them with the first s of the coefficient's Mb + s
+  bit-planes (step 4): it keeps its Mb lowest, and is zero where it has
+  no bit decoded among them. A decode does so, of Part 1's code-blocks
+  and HT ones alike, and warns (`Warning::BackgroundPastMb`). A shift of
+  at most Mb, or none, leaves no room for such a bit.
 - **Colour transforms.** Where the three components a colour transform
   joins differ in their separation on the reference grid (XRsiz, YRsiz),
   which G.2 and G.3 do not allow, or in wavelet, or the image has fewer

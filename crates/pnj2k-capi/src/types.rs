@@ -353,6 +353,12 @@ pub enum pnj2k_warning_kind {
     /// The tile is missing. A prefix, which a longer one may complete, is
     /// not warned of.
     PNJ2K_WARNING_MISSING_TILE = 33,
+    /// A code-block in `tile`, under a region-of-interest shift larger
+    /// than its sub-band's Mb, gives a coefficient of the background a bit
+    /// at or above 2^Mb, which no conforming encoder writes (T.800 E-2).
+    ///
+    /// The coefficient keeps its Mb lowest bit-planes, as T.800 H.1 has it.
+    PNJ2K_WARNING_BACKGROUND_PAST_MB = 34,
 }
 
 /// `pnj2k_decode_params.flags`: writes the last row first, as images

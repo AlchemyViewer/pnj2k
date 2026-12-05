@@ -852,6 +852,11 @@ impl Fast {
     pub(crate) fn rows(&self) -> &[u32] {
         &self.mags[..self.width * self.height]
     }
+
+    /// [`rows`](Self::rows), to change.
+    pub(crate) fn rows_mut(&mut self) -> &mut [u32] {
+        &mut self.mags[..self.width * self.height]
+    }
 }
 
 /// Decodes the passes of a block of one sample as [`Block::passes`]

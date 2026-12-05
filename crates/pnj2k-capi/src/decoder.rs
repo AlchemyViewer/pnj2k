@@ -349,6 +349,12 @@ pub(crate) fn warning_fields(w: &Warning) -> (pnj2k_warning_kind, u32, u64, u32)
         Warning::MissingEph { tile } => (PNJ2K_WARNING_MISSING_EPH, 0, 0, *tile),
         Warning::MarkerInCodeBlock { tile } => (PNJ2K_WARNING_MARKER_IN_CODE_BLOCK, 0, 0, *tile),
         Warning::TooManyPasses { tile } => (PNJ2K_WARNING_TOO_MANY_PASSES, 0, 0, *tile),
+        Warning::BackgroundPastMb { tile } => (
+            pnj2k_warning_kind::PNJ2K_WARNING_BACKGROUND_PAST_MB,
+            0,
+            0,
+            *tile,
+        ),
         Warning::BadSegmentationSymbol { tile } => {
             (PNJ2K_WARNING_BAD_SEGMENTATION_SYMBOL, 0, 0, *tile)
         }

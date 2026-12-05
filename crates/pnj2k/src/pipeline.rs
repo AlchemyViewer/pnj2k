@@ -623,6 +623,9 @@ impl Ctx<'_> {
         if faults.damaged || faults.irregular {
             self.w.push(Warning::BadHtCodeBlock { tile })?;
         }
+        if faults.background {
+            self.w.push(Warning::BackgroundPastMb { tile })?;
+        }
         Ok(())
     }
 
@@ -681,6 +684,9 @@ pub(crate) fn decode_block(
 /// codeword segment: what T.814 A.4's NOTE tells the two apart by. Its
 /// headers read the same either way, so the second decode is of the same
 /// passes and bytes.
+///
+/// Under a region-of-interest shift past Mb, a background coefficient's
+/// bits from 2^Mb are cut ([`tier1::Decoder::keep_background`]).
 fn decode_gathered(
     t1: &mut tier1::Decoder,
     gather: &mut [Contribution],
@@ -690,14 +696,15 @@ fn decode_gathered(
     planes: u32,
     style: u8,
 ) -> Faults {
+    // The zero bit-planes and those coded: Mb and the shift.
+    let top = planes + u32::from(cb.zero_planes);
     let blk = Block {
         width: cb.rect.width(),
         height: cb.rect.height(),
         orient: band.orient,
         style: cb.style(style),
         planes,
-        // The zero bit-planes and those coded: Mb and the shift.
-        top: planes + u32::from(cb.zero_planes),
+        top,
         contributions: gather,
         strict: strict(input, band),
     };
@@ -706,6 +713,14 @@ fn decode_gathered(
     BLOCKS_DECODED.with(|n| n.set(n.get() + 1));
     if cb.kind == Kind::Either && faults.damaged {
         faults = decode_as_part1(t1, gather, input, band, cb, planes, style);
+    }
+    // A shift that passes Mb leaves a background coefficient room for bits
+    // from 2^Mb, which T.800 H.1 discards. Without a shift `top` is Mb,
+    // above zero in a block with planes to decode, and the compare, once a
+    // block, is all a decode does.
+    let (mb, shift) = (i64::from(band.mb), i64::from(top) - i64::from(band.mb));
+    if shift > mb {
+        faults.background = t1.keep_background(shift as u32, mb.max(0) as u32);
     }
     if input.strict {
         faults.termination |= ends_with_ff(input.data, gather);

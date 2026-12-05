@@ -171,6 +171,10 @@ pub(crate) struct Faults {
     /// decodable (7.1.1, 7.1.2, 7.1.5, B.3), or in a strict decode one of
     /// those [`Strict`] holds them to, and were decoded all the same.
     pub(crate) irregular: bool,
+    /// A background coefficient under a region-of-interest shift past Mb
+    /// had a bit from 2^Mb, which T.800 H.1 discards, and was cut to Mb's
+    /// bit-planes ([`Decoder::keep_background`]; the pipeline looks).
+    pub(crate) background: bool,
 }
 
 /// A code-block to decode.
@@ -591,6 +595,62 @@ impl Decoder {
     /// are held that many bits smaller than they are.
     pub(crate) fn dropped_planes(&self) -> u32 {
         self.dropped
+    }
+
+    /// Cuts each background coefficient of the last block, decoded under a
+    /// region-of-interest shift of `shift` past its sub-band's `mb`
+    /// bit-planes, to its `mb` lowest, giving whether one had a bit above
+    /// them.
+    ///
+    /// T.800 H.1 takes a coefficient with no bit from 2^shift up for one of
+    /// the background, and discards the first `shift` of its `mb + shift`
+    /// bit-planes (step 4, Formula H-1): past `mb`, those take in the bits
+    /// from 2^mb, which no conforming encoder's coefficient has (E-2), and
+    /// a coefficient that has no bit decoded below them is zero (H-2). A
+    /// coefficient of the region is left as it is.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn keep_background(&mut self, shift: u32, mb: u32) -> bool {
+        // The bits of a magnitude, held at twice its value with its half
+        // bit and `dropped` bits smaller than it is, that lie below 2^p.
+        let dropped = self.dropped;
+        let under = |p: u32| match (p + 1).checked_sub(dropped) {
+            Some(bits) if bits < u64::BITS => (1 << bits) - 1,
+            Some(_) => u64::MAX,
+            None => 0,
+        };
+        let (background, kept) = (under(shift), under(mb));
+        // A coefficient left only its half bit has no bit decoded.
+        let cut = |m: u64| {
+            let m = m & kept;
+            if m & m.wrapping_sub(1) == 0 { 0 } else { m }
+        };
+        let past = |m: u64| m & !background == 0 && m & !kept != 0;
+        let mut found = false;
+        if self.fast_used {
+            for m in self.fast.rows_mut() {
+                let magnitude = u64::from(*m & !fast::NEG);
+                if past(magnitude) {
+                    found = true;
+                    let kept = cut(magnitude) as u32;
+                    *m = if kept == 0 { 0 } else { kept | *m & fast::NEG };
+                }
+            }
+        } else {
+            for y in 0..self.height {
+                for x in 0..self.width {
+                    let m = &mut self.mags[y * self.width + x];
+                    if past(*m) {
+                        found = true;
+                        *m = cut(*m);
+                        if *m == 0 {
+                            self.flags[(y + 1) * self.stride + x + 1] &= !NEG;
+                        }
+                    }
+                }
+            }
+        }
+        found
     }
 
     /// The rows of the last block, one after another, where it went to

@@ -2088,6 +2088,13 @@ fn every_warning_has_a_kind_of_its_own() {
             16,
         ),
         (
+            W::BackgroundPastMb { tile: 37 },
+            pnj2k_warning_kind::PNJ2K_WARNING_BACKGROUND_PAST_MB,
+            0,
+            0,
+            37,
+        ),
+        (
             W::BadSegmentationSymbol { tile: 17 },
             PNJ2K_WARNING_BAD_SEGMENTATION_SYMBOL,
             0,
