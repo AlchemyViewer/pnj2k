@@ -1030,6 +1030,107 @@ fn a_raw_segment_ending_with_ff_is_a_fault() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// Under predictable termination a raw segment ends as D.6 has it end:
+/// the bits of its last byte past those its passes read alternate from 0,
+/// and where those bits end a byte of 0xFF, a byte of 0x2A follows, the
+/// stuffed 0 and that padding. Blocks the reference coded with bypass and
+/// predictable termination, whose arithmetic segments end predictably, with
+/// one raw segment's last bit of padding flipped, or with the 0x2A after a
+/// raw segment's last 0xFF made 0x2B, decode in either decoder to the
+/// reference's coefficients: with [`Faults::termination`] where the decode
+/// is strict, and with no fault where it is lenient.
+#[test]
+fn a_raw_segment_padded_otherwise_than_d6_is_a_fault_of_a_strict_decode() {
+    let style = block_style::BYPASS | block_style::ERTERM;
+    let mut rng = Rng(0xD6D6_2A2A_0000_0001);
+    let mut decoder = Decoder::default();
+    let mut failures = Vec::new();
+    // The blocks changed each way.
+    let (mut padded, mut stuffed) = (0, 0);
+    for _ in 0..20_000 {
+        if padded >= 40 && stuffed >= 3 {
+            break;
+        }
+        let (w, h) = (1 + rng.below(16) as usize, 1 + rng.below(16) as usize);
+        // Raw passes begin at the eleventh, in the fourth plane.
+        let planes = 5 + rng.below(8) as u32;
+        let orient = rng.pick(&ORIENTS);
+        let c = Coefficients::random(&mut rng, w, h, orient, planes);
+        let total = 3 * planes - 2;
+        let coded = reference::encode(&c, style, total);
+        let want = coded.after(total, planes, w * h);
+        for s in (0..coded.segments.len()).filter(|&s| coded.segments[s].raw) {
+            let bytes = &coded.segments[s].bytes;
+            let Some(&last) = bytes.last() else {
+                continue;
+            };
+            let after_ff = bytes.len() >= 2 && bytes[bytes.len() - 2] == 0xFF;
+            let stuffing = last == 0x2A && after_ff;
+            let to = if stuffing {
+                0x2B
+            } else if padded < 40 && last != 0xFE {
+                // Flipped to 0xFF, it would end with 0xFF, a fault of its own.
+                last ^ 1
+            } else {
+                continue;
+            };
+            let mut changed = coded.clone();
+            *changed.segments[s].bytes.last_mut().unwrap() = to;
+            let (data, contributions) = reference::contributions(&changed, total, None);
+            let at = format!(
+                "{w}x{h} {orient:?}, {planes} planes, segment {s} ending {last:#04x}, now {to:#04x}"
+            );
+            let mut outcomes = Vec::new();
+            for strict in [None, Some(Strict { magb: u32::MAX })] {
+                let blk = Block {
+                    width: w as u32,
+                    height: h as u32,
+                    orient,
+                    style,
+                    planes,
+                    top: planes,
+                    contributions: &contributions,
+                    strict,
+                };
+                for generic in [false, true] {
+                    let faults = if generic {
+                        decoder.decode_generic(&data, &blk)
+                    } else {
+                        decoder.decode(&data, &blk)
+                    };
+                    let wanted = Faults {
+                        termination: strict.is_some(),
+                        ..Faults::default()
+                    };
+                    let e = reference::differs(&decoder, (faults, wanted), &c, &want);
+                    outcomes.push((strict.is_some(), generic, e));
+                }
+            }
+            // A bit flipped that the passes read is not padding: the block
+            // decodes otherwise, and is not one of these.
+            let lenient_alike = outcomes.iter().all(|(strict, _, e)| *strict || e.is_none());
+            if !stuffing && !lenient_alike {
+                continue;
+            }
+            for (strict, generic, e) in outcomes {
+                if let Some(e) = e {
+                    failures.push(format!("{at}, strict {strict}, generic {generic}: {e}"));
+                }
+            }
+            if stuffing {
+                stuffed += 1;
+            } else {
+                padded += 1;
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    assert!(
+        padded >= 40 && stuffed >= 3,
+        "{padded} padded, {stuffed} stuffed"
+    );
+}
+
 /// No codeword segment the reference writes ends with 0xFF, under any
 /// style: not an arithmetic one, flushed (C.2.9) or terminated predictably
 /// (D.4.2), nor a raw one (D.6), whose padding alternates from 0 under
