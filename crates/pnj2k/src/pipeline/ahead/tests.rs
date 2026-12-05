@@ -890,3 +890,53 @@ fn a_decode_in_two_bands_is_over_when_both_outputs_have_ended() {
     assert!(lock(&ahead.sched).done);
     drop(other);
 }
+
+/// A worker waiting for work while one band's output thread runs returns
+/// once that thread ends, the other band's not yet started, though the
+/// decode is not over: the other band's output may be waiting on the
+/// worker's thread, behind it, for an executor that runs a group's jobs
+/// in turn on one thread. A worker once slept on until the decode was
+/// over, which then it never was.
+#[test]
+fn a_worker_waiting_between_two_bands_outputs_returns() {
+    let mut ahead = two_bands(3, 2, 5, 1);
+    ahead.ready(2, Isa::new(), &Room::default(), 0).unwrap();
+    // Every block claimed, so that the worker can only wait.
+    {
+        let sched = ahead.sched.get_mut().unwrap();
+        for (next, row) in sched.next.iter_mut().zip(&ahead.rows) {
+            *next = row.claims;
+        }
+    }
+    let ahead = Arc::new(ahead);
+    let first = ahead.start();
+    let worker = std::thread::spawn({
+        let ahead = Arc::clone(&ahead);
+        move || {
+            let tile = Tile::default();
+            let shared = Shared {
+                input: Input {
+                    data: &[],
+                    tile: &tile,
+                    layers: u16::MAX,
+                    strict: false,
+                },
+                cancel: None,
+                level: Isa::new(),
+            };
+            ahead.work(0, &shared);
+        }
+    });
+    let start = Instant::now();
+    while lock(&ahead.sched).idle == 0 {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "the worker never waited"
+        );
+        std::thread::yield_now();
+    }
+    drop(first);
+    within_seconds("the worker", move || worker.join().unwrap()).unwrap();
+    let sched = lock(&ahead.sched);
+    assert_eq!((sched.active, sched.ended, sched.done), (0, 1, false));
+}

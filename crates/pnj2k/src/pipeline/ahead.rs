@@ -1119,8 +1119,9 @@ impl Ahead {
         }
     }
 
-    /// Whether a thread that writes output is running: a thread may then
-    /// wait for what its transforms free.
+    /// Whether a thread that writes output is running, for tests of when a
+    /// worker may wait for what its transforms free.
+    #[cfg(test)]
     pub(crate) fn running(&self) -> bool {
         let sched = lock(&self.sched);
         sched.active > 0 && !sched.done
@@ -1210,8 +1211,11 @@ impl Ahead {
                     if sched.active == 0 {
                         return;
                     }
-                    // Until a wake-up is meant for it, or the transform
-                    // has finished: woken for no reason, it sleeps on.
+                    // Until a wake-up is meant for it, the transform has
+                    // finished, or no thread that writes output runs: one
+                    // band's ended and the other's not started, which may
+                    // be waiting on this job's thread for the job to
+                    // return. Woken for no reason, it sleeps on.
                     sched.idle += 1;
                     loop {
                         sched = self
@@ -1222,7 +1226,7 @@ impl Ahead {
                             sched.roused -= 1;
                             break;
                         }
-                        if sched.done {
+                        if sched.done || sched.active == 0 {
                             break;
                         }
                     }

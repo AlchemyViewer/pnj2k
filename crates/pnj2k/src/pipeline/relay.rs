@@ -143,6 +143,10 @@ struct State<T> {
     filling: bool,
     /// Whether a helper is there to fill the batches.
     helper: bool,
+    /// Whether the output thread is at the pipe's other end ([`Pipe::open`]):
+    /// a helper waits for room only while it is, not while another band's
+    /// output runs and its own has not started.
+    tapped: bool,
     /// Whether a batch ended in an error, after which none is filled.
     stopped: bool,
     /// Whether a helper panicked with a batch in hand.
@@ -162,6 +166,7 @@ impl<T> Default for State<T> {
             per: 1,
             filling: false,
             helper: false,
+            tapped: false,
             stopped: false,
             broken: false,
             over: false,
@@ -373,12 +378,19 @@ impl<T: Lane> Pipe<T> {
         state.per = per as u32;
         state.filling = false;
         state.helper = false;
+        state.tapped = false;
         state.stopped = false;
         state.broken = false;
         state.over = false;
         tap.width = width;
         tap.batch.first = lines.start;
         Ok(())
+    }
+
+    /// Marks the output thread at the pipe's other end, as it starts, so
+    /// that a helper may wait there for room until the pipe is closed.
+    pub(crate) fn open(&self) {
+        lock(&self.state).tapped = true;
     }
 
     /// Ends the pipe's decode, so that a helper waiting at it returns.
@@ -388,9 +400,10 @@ impl<T: Lane> Pipe<T> {
     }
 
     /// A helper's work: fills the pipe's batches from `chain` until its
-    /// lines are all synthesised, the decode ends, or, the output thread
-    /// not yet running, the pipe has no room. Between batches it decodes
-    /// code-blocks, where the pipe is full and there are any to claim.
+    /// lines are all synthesised, the decode ends, or, the pipe's output
+    /// thread not yet running, the pipe has no room. Between batches it
+    /// decodes code-blocks, where the pipe is full and there are any to
+    /// claim.
     pub(crate) fn help<S: Source<T>>(&self, chain: &Mutex<S>, ops: &Ops<T>, crew: &mut Crew<'_>) {
         let mut state = lock(&self.state);
         if state.helper || state.spent() {
@@ -426,10 +439,13 @@ impl<T: Lane> Pipe<T> {
                     if !state.filling && !state.free.is_empty() {
                         continue;
                     }
-                    // Nothing makes room before the output thread runs: a
-                    // helper scheduled before it returns, so that an
-                    // executor running jobs in turn comes to run it.
-                    if !crew.ahead.running() {
+                    // Nothing makes room before the pipe's output thread
+                    // runs: a helper scheduled before it returns, so that
+                    // an executor running jobs in turn comes to run it.
+                    // Another band's output running makes no room here,
+                    // and this pipe's may be waiting on this job's thread
+                    // for the job to return.
+                    if !state.tapped {
                         return;
                     }
                     state = self

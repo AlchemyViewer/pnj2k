@@ -790,14 +790,20 @@ impl Helpers<'_> {
         }
     }
 
-    /// The pipes laid, which end when it is dropped ([`Closing`]).
+    /// The pipes laid, opened as the band's output thread starts and ended
+    /// when it is dropped ([`Closing`]): their helpers wait for room only
+    /// in between.
     fn closing(&self) -> Closing<'_> {
         let laid = self.piped.len();
-        Closing {
+        let closing = Closing {
             pipes16: &self.pipes16[..laid],
             pipes32: &self.pipes32[..laid],
             pipes_f: &self.pipes_f[..laid],
-        }
+        };
+        closing.pipes16.iter().for_each(Pipe::open);
+        closing.pipes32.iter().for_each(Pipe::open);
+        closing.pipes_f.iter().for_each(Pipe::open);
+        closing
     }
 }
 

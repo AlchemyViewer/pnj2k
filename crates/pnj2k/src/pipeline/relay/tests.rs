@@ -159,9 +159,17 @@ fn alone(mut sources: Vec<Fake>, lines: Range<u32>, mode: Mode) -> Outcome {
     (got, r, warnings)
 }
 
-/// The pipes of a run; dropped, it ends them, as a decode's output job
-/// does however it ends, so that no helper waits on at one.
+/// The pipes of a run, opened as its output thread starts; dropped, it
+/// ends them, as a decode's output job does however it ends, so that no
+/// helper waits on at one.
 struct Closing<'a>(&'a [Pipe<i16>]);
+
+impl<'a> Closing<'a> {
+    fn open(pipes: &'a [Pipe<i16>]) -> Self {
+        pipes.iter().for_each(Pipe::open);
+        Self(pipes)
+    }
+}
 
 impl Drop for Closing<'_> {
     fn drop(&mut self) {
@@ -215,7 +223,7 @@ fn piped(sources: Vec<Fake>, lines: Range<u32>, mode: Mode, helpers: Helpers) ->
             // Dropped as the output ends, by a panic too, as a decode's
             // are: the helpers then return.
             let _running = run.ahead.start();
-            let _closing = Closing(&run.pipes);
+            let _closing = Closing::open(&run.pipes);
             if helpers == Helpers::Beside {
                 for i in 0..run.pipes.len() {
                     let run = Arc::clone(&run);
@@ -408,12 +416,37 @@ fn a_helper_before_the_output_fills_what_there_is_room_for() {
     assert!(!state.helper && !state.filling);
 }
 
+/// A helper run while another band's output thread runs, its own pipe's
+/// not yet started, fills the batches the pipe has room for and returns,
+/// rather than wait for room only its own output makes: that output may
+/// be waiting on the helper's thread, behind it, for an executor that
+/// runs a group's jobs in turn on one thread. A helper once waited here
+/// while any band's output ran, and such a decode never returned.
+#[test]
+fn a_helper_whose_output_has_not_started_returns_while_another_band_runs() {
+    let (rig, _tap) = Rig::new(Fake::new(0, 0, 600));
+    // The other band's output.
+    let _running = rig.ahead.start();
+    let helper = apart({
+        let rig = Arc::clone(&rig);
+        move || help(&rig.pipe, &rig.source, &rig.ahead, &rig.tile, Mode::Lenient)
+    });
+    let unwound = helper
+        .recv_timeout(PATIENCE)
+        .expect("the helper waited for an output that had not started");
+    assert!(!unwound, "the helper should return");
+    let state = lock(&rig.pipe.state);
+    assert_eq!(state.filled.len(), RING);
+    assert!(!state.helper && !state.filling);
+}
+
 /// A helper waiting for room in a full pipe returns when the decode ends,
 /// its lines never taken.
 #[test]
 fn a_helper_waiting_for_room_returns_when_the_pipe_closes() {
     let (rig, _tap) = Rig::new(Fake::new(0, 0, 600));
     let running = rig.ahead.start();
+    rig.pipe.open();
     let helper = apart({
         let rig = Arc::clone(&rig);
         move || help(&rig.pipe, &rig.source, &rig.ahead, &rig.tile, Mode::Lenient)
