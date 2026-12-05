@@ -1301,8 +1301,9 @@ fn marker_like_main_header() -> (Vec<u8>, usize) {
 /// longer prefix holds the rest of it. So is one that ends between its
 /// segments, before the SOT marker that ends it: a longer one may hold
 /// more of them. A probe of one is truncated before COD ends and reads
-/// what the whole codestream's does after. A prefix that holds the SOT
-/// marker parses, truncated.
+/// what the whole codestream's does after, whatever a segment before COD
+/// holds. A prefix that holds the SOT marker parses, truncated. A main
+/// header read alone ends before a segment the data ends inside.
 #[test]
 fn a_prefix_ending_in_a_main_header_is_truncated() {
     let (b, sot) = marker_like_main_header();
@@ -1349,13 +1350,41 @@ fn a_prefix_ending_in_a_main_header_is_truncated() {
             let parse = |mode| Codestream::parse(&b[..cut], mode).map(|cs| cs.warnings().to_vec());
             let at = format!("{body:?} cut at {cut}");
             assert_eq!(parse(Mode::Lenient), Err(Error::Truncated), "{at}");
-            let strict = if cut < b.len() - 18 {
-                Error::Truncated
-            } else {
+            let whole = cut >= b.len() - 18;
+            let strict = if whole {
                 Error::Strict(unknown.clone())
+            } else {
+                Error::Truncated
             };
             assert_eq!(parse(Mode::Strict), Err(strict), "{at}");
+            // Read alone, the main header ends before the segment the data
+            // ends inside, and after one it holds whole.
+            let alone = Codestream::parse_main_header(&b[..cut], Mode::Lenient);
+            let read = if whole { vec![unknown.clone()] } else { vec![] };
+            let want = [read, vec![Warning::Truncated]].concat();
+            assert_eq!(alone.map(|cs| cs.warnings().to_vec()), Ok(want), "{at}");
         }
+    }
+    // A probe of a prefix that ends inside a segment before COD reads
+    // nothing of its body either: here a comment holding a COD segment of
+    // five levels, where the main header's gives one.
+    let mut b = vec![0xFF, 0x4F];
+    seg(&mut b, SIZ, &siz(8, 8, 8, 1));
+    let at = b.len();
+    let mut com = vec![0, 0];
+    com.extend_from_slice(&[0xFF, 0x52, 0, 12, 0, 0, 0, 1, 0, 5, 4, 4, 0, 1]);
+    com.extend_from_slice(&[0x55; 8]);
+    seg(&mut b, COM, &com);
+    seg(&mut b, markers::COD, &COD);
+    seg(&mut b, markers::QCD, &QCD);
+    let b = eoc([b, tile_part(0, &[], &[0, 0], None)].concat());
+    assert_eq!(probe(&b).map(|info| info.levels), Ok(1));
+    for cut in at + 2..at + 4 + com.len() {
+        assert_eq!(
+            probe(&b[..cut]),
+            Err(Error::Truncated),
+            "probe cut at {cut}"
+        );
     }
 }
 
@@ -2095,13 +2124,23 @@ fn tile_parts_out_of_order_are_read_in_the_order_of_their_index() {
         ));
 
         // A prefix that holds two of tile 0's three, of indices 2 and 1,
-        // reads them as the codestream holds them; extended to the whole,
-        // the tile is read anew in the order of the indices.
-        let cut = ppm_in_order(main, &order).len() + parts[first[2]].1.len();
-        let cut = cut + parts[first[1]].1.len() + 5;
-        let mut cs = lenient(&reversed[..cut]);
+        // reads them as the codestream holds them, extended to from one
+        // that holds the first, so that their packets are kept; extended
+        // to the whole, the tile is read anew in the order of the indices,
+        // not carried on from those kept.
+        let one = ppm_in_order(main, &order).len() + parts[first[2]].1.len();
+        let cut = one + parts[first[1]].1.len() + 5;
+        let mut cs = lenient(&reversed[..one + 5]);
+        cs.extend(&reversed[..cut]).unwrap();
         assert_eq!(starts(&cs).len(), 2, "{markers:?}");
         assert!(starts(&cs).is_sorted(), "{markers:?}");
+        let fresh = lenient(&reversed[..cut]);
+        assert_eq!(
+            samples(&cs, &reversed[..cut]),
+            samples(&fresh, &reversed[..cut]),
+            "{markers:?}"
+        );
+        assert!(cs.packets.is_some(), "{markers:?}");
         cs.extend(&reversed).unwrap();
         assert!(starts(&cs).is_sorted_by(|a, b| a > b), "{markers:?}");
         assert_eq!(samples(&cs, &reversed), want, "{markers:?}");
@@ -3630,6 +3669,62 @@ fn ccap15_is_held_to_the_tile_components_and_rgn_segments() {
             Codestream::parse(&b, Mode::Strict).unwrap_err(),
             Error::Strict(warned[0].clone()),
             "{ccap15:#06X}"
+        );
+    }
+}
+
+/// Ccap15 is held to the coding style each tile-component of an image of
+/// several tiles takes: a main header's COC is taken by a tile whose
+/// headers leave its component to the main header's, which a tile with no
+/// header of its own does for every component, and by none where every
+/// tile names the component itself or gives its own COD. Here an HT
+/// codestream that says each code-block is an HT one (HTONLY), whose main
+/// header's COC gives component 2 of 3 T.800's code-blocks; tile 0 names
+/// component 2 in a COC of HT code-blocks, and tile 1 varies.
+#[test]
+fn ccap15_is_held_to_what_each_of_several_tiles_takes() {
+    let (ht, part_1) = (0x40, 0);
+    let cod = |style: u8| [0, 0, 0, 1, 0, 1, 4, 4, style, 1].to_vec();
+    let coc = |c: u8, style: u8| vec![c, 0, 1, 4, 4, style, 1];
+    let expounded = [0x22, 0x40, 0, 0x48, 0, 0x48, 0, 0x50, 0];
+    let stream = |second: &[(u16, Vec<u8>)]| {
+        let mut b = vec![0xFF, 0x4F];
+        let mut body = siz(16, 8, 8, 3);
+        body[..2].copy_from_slice(&RSIZ_HT.to_be_bytes());
+        seg(&mut b, SIZ, &body);
+        seg(&mut b, markers::CAP, &segments::cap_body(0));
+        seg(&mut b, markers::COD, &cod(ht));
+        seg(&mut b, COC, &coc(2, part_1));
+        seg(&mut b, markers::QCD, &expounded);
+        let header = |segments: &[(u16, Vec<u8>)]| {
+            let mut h = Vec::new();
+            for (code, body) in segments {
+                seg(&mut h, *code, body);
+            }
+            h
+        };
+        let first = header(&[(COC, coc(2, ht))]);
+        b.extend(tile_part(0, &first, &[0; 6], None));
+        b.extend(tile_part(1, &header(second), &[0; 6], None));
+        eoc(b)
+    };
+    let htonly = Warning::HtRestriction {
+        restriction: "HTONLY set",
+    };
+    // Tile 1 names component 2 too, or gives its own COD for all three:
+    // no tile takes the main header's COC.
+    for second in [vec![(COC, coc(2, ht))], vec![(markers::COD, cod(ht))]] {
+        strict(&stream(&second));
+    }
+    // Tile 1 names component 1 alone, leaving component 2 to the main
+    // header's COC, or has no header segment, leaving it every component.
+    for second in [vec![(COC, coc(1, ht))], vec![]] {
+        let b = stream(&second);
+        let warnings = lenient(&b).warnings().to_vec();
+        assert_eq!(warnings, std::slice::from_ref(&htonly), "{second:?}");
+        assert_eq!(
+            Codestream::parse(&b, Mode::Strict).unwrap_err(),
+            Error::Strict(htonly.clone())
         );
     }
 }
