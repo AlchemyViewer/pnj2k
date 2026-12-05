@@ -11,14 +11,15 @@
 //! segment (T.800 A.1.3), and follows the lengths the headers give. It
 //! stops where they lead to no marker, where the library searches on: a
 //! main header's QCD or COC past such damage goes unread, the walk says it
-//! did not read the main header whole, and `info` calls what they hold
-//! unknown rather than give the defaults of a [`Scan`] that found none;
-//! past damage in the main header or a tile-part, only packet markers a
-//! later tile-part's coding style turns on go unseen. A tile-part header
-//! segment that runs past its tile-part ends the header there, as the
-//! library ends it; one that cannot be read ends the walk's reading of the
-//! header; either way the walk goes on at the next tile-part, as the
-//! library does.
+//! did not read the main header whole, and `info` calls the quantisation
+//! unknown, as it does the levels of a component the walk read no COC for
+//! where the library met one, rather than give the defaults of a [`Scan`]
+//! that found none; past damage in the main header or a tile-part, only packet
+//! markers a later tile-part's coding style turns on go unseen. A
+//! tile-part header segment that runs past its tile-part ends the header
+//! there, as the library ends it; one that cannot be read ends the walk's
+//! reading of the header; either way the walk goes on at the next
+//! tile-part, as the library does.
 
 use std::ops::Range;
 

@@ -94,12 +94,11 @@ packet markers also count those a tile-part header's COD asks for. The
 quantisation, the levels a COC gives a component and the tile-part
 headers' packet markers are read by a walk of its own that follows each
 segment's length and stops where a length leads to no marker, where the
-parse searches on. Where that is in the main header,
-the quantisation, if the walk read no QCD, is printed as unknown (in
-JSON, `null`), and so are the levels of each component it read no COC
-for, unless the parse met no COC at all, when they are COD's. Packet
-markers that only a tile-part header past that point asks for go
-unseen.
+parse searches on. Where that is in the main header, the quantisation,
+if the walk read no QCD, is printed as unknown (in JSON, `null`), and so
+are the levels of each component it read no COC for, unless the parse
+met no COC at all, when they are COD's. Packet markers that only a
+tile-part header past that point asks for go unseen.
 
 ### `pnj2k decode <input> -o <output>`
 
