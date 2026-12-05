@@ -1037,6 +1037,44 @@ fn a_rate_that_is_not_finite_and_positive_is_refused() {
     }
 }
 
+/// A layer's slope is a finite number of at least 0, and its PSNR a finite
+/// number: a target otherwise is refused when built, its message saying
+/// which, so that a negative slope is not called "not a finite number".
+#[test]
+fn a_layer_target_not_finite_or_a_negative_slope_is_refused_as_such() {
+    let message = |layer: Layer| match EncodeParams::builder().layers(&[layer]).build() {
+        Err(Error::InvalidParameter(m)) => m,
+        other => panic!("{layer:?}: {other:?}"),
+    };
+    for layer in [
+        Layer::Slope(f64::NAN),
+        Layer::Slope(f64::INFINITY),
+        Layer::Slope(f64::NEG_INFINITY),
+        Layer::Psnr(f64::NAN),
+        Layer::Psnr(f64::INFINITY),
+    ] {
+        let m = message(layer);
+        assert!(
+            m == format!("layer 0's target {layer:?}: not a finite number"),
+            "{m}"
+        );
+    }
+    for slope in [-1.0, -f64::MIN_POSITIVE, -f64::MAX] {
+        let layer = Layer::Slope(slope);
+        let m = message(layer);
+        assert!(
+            m == format!("layer 0's target {layer:?}: a negative slope, where one is at least 0"),
+            "{m}"
+        );
+    }
+    for slope in [0.0, -0.0, 12.0, f64::MAX] {
+        EncodeParams::builder()
+            .layers(&[Layer::Slope(slope)])
+            .build()
+            .unwrap();
+    }
+}
+
 #[test]
 fn a_huge_rate_ends_the_layers_at_the_largest_size_a_target_holds() {
     let px = texture(16, 16, 3, 1);

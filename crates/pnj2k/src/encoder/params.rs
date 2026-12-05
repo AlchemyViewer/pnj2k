@@ -353,7 +353,7 @@ pub enum Layer {
     /// layer adds no passes and its size exceeds the target.
     Bytes(u64),
     /// The passes that remove at least this much weighted squared error per
-    /// byte.
+    /// byte: a finite number, at least 0.
     ///
     /// The error is in 8-bit code values, whatever the components' precision.
     /// A slope of `16 ln 2 x mse` sits where a coder spends its bytes at a
@@ -813,7 +813,8 @@ impl EncodeParamsBuilder {
     ///   is not finite and positive or more than 7 guard bits, for the image
     ///   or a component;
     /// - no or more than 65,535 layers, a layer's slope or PSNR that is not
-    ///   a finite number, or a rate that is not finite and positive;
+    ///   a finite number, a negative slope, or a rate that is not finite
+    ///   and positive;
     /// - a progression change that holds no packet or passes Part 1's
     ///   limits, or more changes than one POC marker segment holds;
     /// - packed packet headers in both the main header and the tile-part
@@ -1344,13 +1345,17 @@ impl EncodeParams {
             }
             Layers::Targets(t) => {
                 for (i, l) in t.iter().enumerate() {
-                    let fine = match *l {
-                        Layer::Bytes(_) | Layer::All => true,
-                        Layer::Slope(s) => s.is_finite() && s >= 0.0,
-                        Layer::Psnr(p) => p.is_finite(),
+                    let wrong = match *l {
+                        Layer::Slope(s) | Layer::Psnr(s) if !s.is_finite() => {
+                            Some("not a finite number")
+                        }
+                        Layer::Slope(s) if s < 0.0 => {
+                            Some("a negative slope, where one is at least 0")
+                        }
+                        Layer::Bytes(_) | Layer::All | Layer::Slope(_) | Layer::Psnr(_) => None,
                     };
-                    if !fine {
-                        return bad(format!("layer {i}'s target {l:?}: not a finite number"));
+                    if let Some(wrong) = wrong {
+                        return bad(format!("layer {i}'s target {l:?}: {wrong}"));
                     }
                 }
             }
