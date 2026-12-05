@@ -36,6 +36,16 @@ thiserror = { version = "2.0.21", default-features = false }
 codegen-units = 1
 lto = "thin"
 
+# CI's test runs: a little optimisation, under which the suite runs about
+# ten times as fast as unoptimised, with debug assertions and overflow
+# checks kept on. The tests that hold an unoptimised build's frames to a
+# main thread's stack run in an unoptimised build of their own.
+[profile.ci]
+inherits = "dev"
+opt-level = 1
+debug-assertions = true
+overflow-checks = true
+
 [workspace.lints.rust]
 ambiguous_negative_literals = "warn"
 missing_debug_implementations = "warn"

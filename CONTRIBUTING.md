@@ -29,6 +29,14 @@ doctests, hence the separate `--doc` run; without nextest, `cargo test
 `crates/pnj2k/README.md`, which `ReadmeDoctests` in `lib.rs` brings in;
 the crate's rustdoc front page is `src/lib.md`.
 
+CI runs the tests in the `ci` profile (`cargo nextest run --workspace
+--cargo-profile ci`, `cargo test --workspace --doc --profile ci`):
+optimised a little, with debug assertions and overflow checks on, which
+runs the suite about ten times as fast. The two tests that hold an
+unoptimised build's stack frames to a main thread's stack
+(`fit_a_main_threads_stack`) mean something only unoptimised, and run
+so as well.
+
 Most of `pnj2k-oracle` lies behind features the commands above leave off,
 since they need a reference library to build. With `PNJ2K_OPENJPEG_DIR`
 naming an installed OpenJPEG, lint that code too, as CI's encoder job

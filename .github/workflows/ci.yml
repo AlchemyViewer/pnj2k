@@ -32,6 +32,11 @@ jobs:
       # their advisories, bans and sources are.
       - run: cargo deny --manifest-path fuzz/Cargo.toml --locked check advisories bans sources
       - run: cargo deny --manifest-path fuzz/capi/Cargo.toml --locked check advisories bans sources
+      # The fuzz targets build on stable too: checked here, a change to the
+      # crates' API or the C API's structs that breaks them fails in the
+      # job where it is made, not only in the nightly Fuzz targets job.
+      - run: cargo check --manifest-path fuzz/Cargo.toml --locked
+      - run: cargo check --manifest-path fuzz/capi/Cargo.toml --locked
       - run: cargo doc --workspace --no-deps --locked
         env:
           RUSTDOCFLAGS: -D warnings
@@ -55,11 +60,18 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo clippy --workspace --all-targets --locked --features pnj2k-capi/parallel -- -D warnings
       # Every test runs, whichever fails first: nextest otherwise stops at
-      # the first failure and leaves the rest of a step's tests unrun.
-      - run: cargo nextest run --workspace --locked --no-fail-fast
-      - run: cargo nextest run -p pnj2k -p pnj2k-capi --locked --no-fail-fast --features pnj2k-capi/parallel
-      - run: cargo nextest run -p pnj2k-capi --locked --no-fail-fast --features mimalloc
-      - run: cargo test --workspace --doc --locked
+      # the first failure and leaves the rest of a step's tests unrun. The
+      # tests build in the ci profile (Cargo.toml), optimised a little,
+      # with debug assertions and overflow checks on.
+      - run: cargo nextest run --workspace --locked --no-fail-fast --cargo-profile ci
+      - run: cargo nextest run -p pnj2k -p pnj2k-capi --locked --no-fail-fast --cargo-profile ci --features pnj2k-capi/parallel
+      - run: cargo nextest run -p pnj2k-capi --locked --no-fail-fast --cargo-profile ci --features mimalloc
+      - run: cargo test --workspace --doc --locked --profile ci
+      # The tests that hold an unoptimised build's stack frames to half a
+      # main thread's stack mean nothing optimised, which gives smaller
+      # frames: they run again unoptimised, as a debug build of a program
+      # that decodes or encodes on its main thread is.
+      - run: cargo nextest run -p pnj2k --lib --locked --no-fail-fast -E 'test(/fit_a_main_threads_stack$/)'
       - run: cargo --locked xtask c-test
       - run: cargo --locked xtask c-test --mimalloc
 
@@ -111,7 +123,7 @@ jobs:
           targets: i686-unknown-linux-gnu
       - uses: Swatinem/rust-cache@v2
       - run: sudo apt-get update && sudo apt-get install -y gcc-multilib
-      - run: cargo test -p pnj2k --target i686-unknown-linux-gnu --locked --test resize_memory
+      - run: cargo test -p pnj2k --target i686-unknown-linux-gnu --locked --profile ci --test resize_memory
 
   msrv:
     name: MSRV
@@ -148,6 +160,12 @@ jobs:
         run: cargo --locked xtask testdata --dir "$PNJ2K_CONFORMANCE" --htj2k-dir "$PNJ2K_HTJ2K_CONFORMANCE"
       # Every test that needs the test data and nothing else, by its file.
       - run: cargo test -p pnj2k --release --locked --test conformance --test jp2_reader --test nonregression -- --include-ignored
+      # The long sweeps of the Tier-1 decoders against the code-block
+      # encoder written from T.800 Annexes C and D, and of the HT decoders
+      # against the decoder written from T.814 clause 7, which the ordinary
+      # suite takes a sample of: in release, as their ignore reasons ask.
+      # They need no test data, and share this job's release build.
+      - run: cargo test -p pnj2k --release --locked --lib _at_length -- --ignored
 
   encoder-differential:
     name: Encoder against OpenJPEG 2.5.4
@@ -155,6 +173,8 @@ jobs:
     env:
       # The commit signed tag v2.5.4 points to, not a moving branch.
       OPENJPEG_REV: 6c4a29b00211eb0430fa0e5e890f1ce5c80f409f
+      PNJ2K_CONFORMANCE: ${{ github.workspace }}/openjpeg-data
+      PNJ2K_HTJ2K_CONFORMANCE: ${{ github.workspace }}/htj2k-codestreams
     steps:
       # A job's env cannot read the runner context, and a workflow that
       # tries is not run at all: the steps after this one take the place
@@ -191,6 +211,20 @@ jobs:
       # run leaves out: most of it needs the reference library to build.
       - run: cargo clippy -p pnj2k-oracle --all-targets --locked --features all -- -D warnings
       - run: cargo test -p pnj2k-oracle --release --locked --features openjpeg --lib --test encode_params --test jp2_files
+      # The test data, as the Test data job caches it, for the tests that
+      # need it and OpenJPEG together: pnj2k's decodes, in floating point
+      # and by default, against OpenJPEG's on the conformance and
+      # nonregression files, and pnj2k's encodes against OpenJPEG's.
+      - uses: actions/cache@v4
+        id: test-data
+        with:
+          path: |
+            openjpeg-data
+            htj2k-codestreams
+          key: test-data-${{ hashFiles('xtask/src/testdata.rs') }}
+      - if: steps.test-data.outputs.cache-hit != 'true'
+        run: cargo --locked xtask testdata --dir "$PNJ2K_CONFORMANCE" --htj2k-dir "$PNJ2K_HTJ2K_CONFORMANCE"
+      - run: cargo test -p pnj2k-oracle --release --locked --features openjpeg --test conformance --test nonregression --test encoder_floor -- --include-ignored
 
   htj2k-differential:
     name: HTJ2K against OpenJPH 0.33.0
