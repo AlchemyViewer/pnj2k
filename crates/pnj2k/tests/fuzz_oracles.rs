@@ -81,6 +81,38 @@ fn region_oracle_checks_empty_subsampled_regions() {
     check(&bytes);
 }
 
+/// The region oracle's threads of several groups: a decode into pixels
+/// over them splits each tile of rows enough into two bands, decoded by
+/// the jobs of two groups, and gives what a decode on one thread gives,
+/// whole and in a region most of the image high.
+#[test]
+fn region_oracle_checks_decodes_in_bands() {
+    let (w, h) = (48u32, 80u32);
+    let pixels: Vec<u8> = (0..w * h * 3)
+        .map(|n| ((n * 31) ^ ((n >> 5) * 7)) as u8)
+        .collect();
+    let bytes = Encoder::new(
+        EncodeParams::builder()
+            .levels(2)
+            .code_blocks(8, 8)
+            .build()
+            .unwrap(),
+    )
+    .encode(&ImageRef::new(&pixels, w, h, (w * 3) as usize, 3))
+    .unwrap();
+    // Two threads of two groups, three of three, and four of two whose
+    // jobs run in turn on the caller's thread.
+    for threads in [0b0_0101, 0b0_1110, 0b1_0111] {
+        for region in [[0, 0, 255, 255], [10, 5, 230, 250]] {
+            let mut input = vec![0, 255];
+            input.extend_from_slice(&region);
+            input.push(threads);
+            input.extend_from_slice(&bytes);
+            region_check::check(&input);
+        }
+    }
+}
+
 /// A prefix that ends where a packet begins does not say whether an SOP
 /// marker segment begins the packet. Where the packet's header is packed
 /// elsewhere and says the packet is empty, the packet is read from the

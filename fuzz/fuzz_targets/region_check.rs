@@ -1,22 +1,61 @@
 //! A region of any bytes, cut at any length and at any discard, decodes to
 //! the pixels and samples a decode of the whole image has there, spread
-//! over threads or not.
+//! over threads or not, and over threads of several groups, which split a
+//! tile's rows into two bands, or not.
 //!
 //! The input's first two bytes choose the decode as `decode`'s do, the
 //! next four the region: its left edge, top edge, width and height, each in
 //! 255ths of the image's as decoded, and the seventh the threads the
-//! region's decode spreads over. The rest is the codestream.
+//! region's decode spreads over: bits 0-1 one less than their number, bit
+//! 2 threads of two groups, or of three where bit 3 says, bit 4 those
+//! groups' jobs run in turn on the caller's thread. The rest is the
+//! codestream.
 
 use pnj2k::{
     Codestream, DecodeRequest, Decoder, Error, Limits, Mode,
-    decode::{Pixels, Plane, Samples, ScopedThreads},
+    decode::{Executor, Pixels, Plane, Samples, ScopedThreads},
 };
+
+/// Threads in groups ([`Executor::groups`]), as an executor of a pool for
+/// each of a processor's cache groups is: a decode into pixels on two
+/// threads or more splits a tile's rows into two bands, each decoded by
+/// the jobs of a group. Its jobs run as [`ScopedThreads`]' do, or in turn
+/// on the caller's thread, which the trait allows too.
+struct Grouped {
+    threads: usize,
+    groups: usize,
+    in_turn: bool,
+}
+
+impl Executor for Grouped {
+    fn threads(&self) -> usize {
+        self.threads
+    }
+
+    fn groups(&self) -> usize {
+        self.groups
+    }
+
+    fn run(&self, count: usize, job: &(dyn Fn(usize) + Sync)) {
+        if self.in_turn {
+            (0..count).for_each(job);
+        } else {
+            ScopedThreads::new(self.threads).run(count, job);
+        }
+    }
+}
 
 pub(crate) fn check(input: &[u8]) {
     let [a, b, rx, ry, rw, rh, t, data @ ..] = input else {
         return;
     };
-    let threads = ScopedThreads::new(usize::from(t & 3) + 1);
+    let scoped = ScopedThreads::new(usize::from(t & 3) + 1);
+    let grouped = Grouped {
+        threads: usize::from(t & 3) + 1,
+        groups: 2 + usize::from(t >> 3 & 1),
+        in_turn: t & 16 != 0,
+    };
+    let threads: &dyn Executor = if t & 4 != 0 { &grouped } else { &scoped };
     let reduce = a & 7;
     let mode = if a & 8 == 0 {
         Mode::Lenient
@@ -70,7 +109,7 @@ pub(crate) fn check(input: &[u8]) {
         let (x, y, w, h) = region(frame);
         let req = req.region(x, y, w, h);
         let part = decoder.decode_planes(&cs, data, &req);
-        let spread = decoder.decode_planes(&cs, data, &req.clone().executor(&threads));
+        let spread = decoder.decode_planes(&cs, data, &req.clone().executor(threads));
         check_threaded(
             &part.as_ref().map(|_| ()).map_err(Clone::clone),
             &spread.as_ref().map(|_| ()).map_err(Clone::clone),
@@ -110,7 +149,7 @@ pub(crate) fn check(input: &[u8]) {
         let (x, y, w, h) = region(frame);
         let req = req.region(x, y, w, h);
         let part = decoder.decode(&cs, data, &req);
-        let spread = decoder.decode(&cs, data, &req.clone().executor(&threads));
+        let spread = decoder.decode(&cs, data, &req.clone().executor(threads));
         check_threaded(&part, &spread);
         let Ok(whole) = whole else {
             return;
