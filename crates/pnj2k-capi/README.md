@@ -7,9 +7,11 @@ decoding into caller-owned buffers or component planes, warnings, reach
 and cancellation. Encoding supports Part 1 defaults and Second Life's
 upload profile, with codestream or JP2 output through `pnj2k_encode` and
 `pnj2k_encode_components`. `pnj2k_resize` resizes images separately.
+`pnj2k_transcode` transcodes a parsed Part 1 codestream to HTJ2K, and a
+JP2 file to a JPH file, without decoding to pixels.
 See [docs/c-api.md] for usage. What of the Rust API it does not reach,
-the transcoder to HTJ2K and a JP2 file's header as read among it, is
-listed under [Not in the C API].
+a JP2 file's header as read among it, is listed under
+[Not in the C API].
 
 ## Building
 
@@ -21,9 +23,9 @@ library as `pnj2k`, with its header and a pkg-config file, use [cargo-c]:
     cargo cinstall --package pnj2k-capi --release --prefix /usr/local
 
 Two features change how the library runs and nothing of its API:
-`parallel` keeps a pool of threads for the decodes and encodes a caller
-spreads over threads, and `mimalloc` gives the library's own memory to
-that allocator.
+`parallel` keeps a pool of threads for the decodes, encodes and
+transcodes a caller spreads over threads, and `mimalloc` gives the
+library's own memory to that allocator.
 [docs/c-api.md] says what each is for and what `mimalloc` asks of a link.
 
 ## Header

@@ -109,7 +109,8 @@ int decode_half(const uint8_t *data, size_t len) {
 ```
 
 [docs/c-api.md](docs/c-api.md) describes the C API: the ABI, ownership,
-threads, allocators, warnings, cancellation and the encoder.
+threads, allocators, warnings, cancellation, the encoder and the
+transcoder.
 
 ### Command line
 

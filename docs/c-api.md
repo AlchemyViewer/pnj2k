@@ -1,9 +1,11 @@
 # The C API
 
-`pnj2k-capi` exposes the decoder and encoder to C and C++ programs.
-It supports probing, parsing, decoding to a caller's buffer or component
-planes, warnings, reach and cancellation. The encoder writes codestreams
-and JP2 files with Part 1 defaults or the Second Life upload preset.
+`pnj2k-capi` exposes the decoder, the encoder and the transcoder to C
+and C++ programs. It supports probing, parsing, decoding to a caller's
+buffer or component planes, warnings, reach and cancellation. The encoder
+writes codestreams and JP2 files with Part 1 defaults or the Second Life
+upload preset, and the transcoder turns Part 1 codestreams and JP2 files
+into HTJ2K codestreams and JPH files.
 `crates/pnj2k-capi/include/pnj2k.h` documents every declaration.
 This page explains how to use them together, and [Not in the C
 API](#not-in-the-c-api) lists what of the Rust API it leaves out.
@@ -173,8 +175,10 @@ tests and the C test program check them.
   `pnj2k_decoder_last_error` returns until the next parse, extend, reach,
   image info or decode on that decoder, or its free; a call that takes an
   encoder keeps one that `pnj2k_encoder_last_error` returns until the next
-  encode or resize on it, or its free. Calls that take neither keep no
-  message: `pnj2k_status_message` gives a static description of any status.
+  encode or resize on it, or its free; and a transcode one that
+  `pnj2k_transcoder_last_error` returns until the next transcode on its
+  transcoder, or its free. Calls that take none of them keep no message:
+  `pnj2k_status_message` gives a static description of any status.
 - **Every pointer is checked for NULL**, and every `struct_size`, `reserved`
   field, enumeration value and flag. Every size and stride is checked
   against what it describes, with checked arithmetic: a stride shorter than
@@ -191,9 +195,10 @@ tests and the C test program check them.
   Functions that free ignore NULL. A pointer that is not NULL must be
   valid: the library cannot tell.
 - No panic crosses the C API boundary. An internal panic is a bug and
-  returns `PNJ2K_INTERNAL`. It resets the affected decoder or encoder,
-  which can then be reused. A caller-supplied allocator may return NULL,
-  producing `PNJ2K_OUT_OF_MEMORY`. Working memory uses the system allocator.
+  returns `PNJ2K_INTERNAL`. It resets the affected decoder, encoder or
+  transcoder, which can then be reused. A caller-supplied allocator may
+  return NULL, producing `PNJ2K_OUT_OF_MEMORY`. Working memory uses the
+  system allocator.
   Failure there normally aborts, as Rust does. Decode sample and working
   plane allocations use fallible reservations instead, returning
   `PNJ2K_OUT_OF_MEMORY` if refused.
@@ -206,15 +211,16 @@ tests and the C test program check them.
 |---|---|
 | `pnj2k_decoder` | One thread at a time. A program makes one for each thread that decodes; it keeps its working memory between decodes. |
 | `pnj2k_encoder` | One thread at a time, as a decoder; it keeps its working memory between encodes, a block coder for each thread an encode of its has spread over among it. |
-| `pnj2k_codestream` | Any number of threads may decode from, ask the reach of, or query (`_info`, `_component`, `_comment`, `_image_info`) one codestream at once. `pnj2k_codestream_extend` and `pnj2k_codestream_free` need it alone. |
+| `pnj2k_transcoder` | One thread at a time, as an encoder; it keeps its working memory between transcodes of the same parameters, a code-block decoder and an HT block coder for each thread a transcode of its has spread over among it. |
+| `pnj2k_codestream` | Any number of threads may decode from, transcode, ask the reach of, or query (`_info`, `_component`, `_comment`, `_image_info`) one codestream at once. `pnj2k_codestream_extend` and `pnj2k_codestream_free` need it alone. |
 | `pnj2k_cancel` | Any thread may raise or reset a token while decodes that were given it run. |
-| `pnj2k_pool` | Any number of decoders and encoders, each on its own thread, decode and encode on one pool at once. Freed once no decode or encode given it runs. |
+| `pnj2k_pool` | Any number of decoders, encoders and transcoders, each on its own thread, decode, encode and transcode on one pool at once. Freed once no decode, encode or transcode given it runs. |
 | `pnj2k_planes` | An opaque handle: read from any number of threads, freed once, on any thread, which then runs `deallocate`. |
 | `pnj2k_image`, `pnj2k_buffer` | Plain memory: the program's to share. Freed on any thread, which then runs `deallocate`. |
 
 Objects may be freed on any thread. Returned objects can outlive the
-decoder or encoder that created them, provided their allocator remains
-valid as described below.
+decoder, encoder or transcoder that created them, provided their
+allocator remains valid as described below.
 
 ### Sharing threads between decoders
 
@@ -280,6 +286,18 @@ lays out, of 112 MiB. An encode whose layouts come near the allowance,
 which takes code-blocks or precincts of a few samples, is
 `PNJ2K_INVALID_REQUEST` on many threads where it is taken on few; on one
 thread an encode counts what it counted before `threads` was a field.
+
+A transcode spreads over threads as an encode does, with
+`pnj2k_transcode_params.threads` and `pnj2k_transcode_params.pool`, to the
+bytes of a transcode on the caller's thread. Its threads decode each
+tile's code-blocks and code them again; the packet headers are read, and
+the packets and marker segments written, on the caller's thread, and a
+tile of fewer than about 32,000 samples is transcoded on the caller's
+alone. What each thread past the first reserves, a code-block decoder's
+buffers and the magnitudes of the largest code-block, counts against the
+codestream's `max_decoded_bytes`, as a decode's code-block decoders do: a
+transcode is `PNJ2K_LIMIT_EXCEEDED` on many threads only where that limit
+is below a few hundred kilobytes a thread.
 
 ## Decoding into a buffer
 
@@ -557,11 +575,12 @@ decoder.
 
 ## Allocators
 
-`pnj2k_decoder_new` and `pnj2k_encoder_new` take NULL or an allocator, which
-provides the memory a decoder or encoder hands to the program: the pixels of
-images a decoder allocates, the samples of planes, which it copies there,
-and an encoder's codestream bytes. Their working memory comes from the
-system allocator.
+`pnj2k_decoder_new`, `pnj2k_encoder_new` and `pnj2k_transcoder_new` take
+NULL or an allocator, which provides the memory a decoder, encoder or
+transcoder hands to the program: the pixels of images a decoder allocates,
+the samples of planes, which it copies there, and an encoder's or a
+transcoder's codestream bytes. Their working memory comes from the system
+allocator.
 
 A plane is copied while the decode still holds it, and let go once it is
 copied, so the planes and the largest of them again are held at once.
@@ -576,7 +595,7 @@ mimalloc every block of more than 8 bytes.
 
 Whichever allocator gave it, the memory handed to the program is aligned
 to `PNJ2K_ALIGNMENT`, 16 bytes: an image's pixels, a plane's samples and
-an encoder's codestream bytes.
+an encoder's or a transcoder's codestream bytes.
 
 ```c
 static void *my_alloc(void *user, size_t size, size_t align) { ... }
@@ -597,12 +616,12 @@ pnj2k_decoder *dec = pnj2k_decoder_new(&alloc);
 `deallocate` and ends the call with `PNJ2K_INVALID_ARGUMENT`. `deallocate`
 is given back the size and alignment it was asked for. `allocate` runs on the calling thread; `deallocate` on
 whichever thread frees. Neither may unwind, neither may call a pnj2k
-function on the decoder, encoder or planes whose call it runs in, and both
-must work for as long as anything they allocated lives. The decoder or encoder keeps a copy of
-the struct. Images and buffers whose memory came from the program's own
-allocator may be freed by the program instead of `pnj2k_image_free` or
-`pnj2k_buffer_free`, given the size in their `capacity`; planes need
-`pnj2k_planes_free`.
+function on the decoder, encoder, transcoder or planes whose call it runs
+in, and both must work for as long as anything they allocated lives. The
+decoder, encoder or transcoder keeps a copy of the struct. Images and
+buffers whose memory came from the program's own allocator may be freed
+by the program instead of `pnj2k_image_free` or `pnj2k_buffer_free`,
+given the size in their `capacity`; planes need `pnj2k_planes_free`.
 
 ## Warnings
 
@@ -626,7 +645,8 @@ Each warning the library gives has a kind of its own. A library newer
 than the header may give a kind past the last the header names, which a
 program reads as `PNJ2K_WARNING_OTHER`: the message describes it.
 Messages last until the next parse, extend, reach, image info or decode on
-the decoder, or its free.
+the decoder, or its free. A transcoder keeps what its last successful
+transcode worked around alike ([Transcoding](#transcoding)).
 
 ## Cancellation
 
@@ -841,6 +861,90 @@ resize:
 | `PNJ2K_INVALID_ARGUMENT` | NULL pixels, pixels a decode allocated, a stride whose rows would run past any buffer, a buffer overlapping the source, an unknown `content` |
 | `PNJ2K_INVALID_REQUEST` | a source the encoder cannot take, rows deeper than 8 bits, or a size of no samples or more than 32768 per side |
 
+## Transcoding
+
+`pnj2k_transcode` turns a Part 1 codestream into an HTJ2K one (ITU-T
+T.814), and a JP2 file into a JPH file of the same header, without
+decoding to pixels. Each code-block's passes are decoded to the quantised
+magnitudes they give and coded again with the HT block coder; the
+wavelet, quantisation, tiles, precincts and progression stay as they are,
+so the output decodes to the samples the input decodes to, and decodes
+several times as fast. The transcode takes a codestream that
+`pnj2k_codestream_parse` made, with the data it was parsed from or a
+longer prefix of it; a prefix gives the quality layers it holds whole. A
+transcoder, like an encoder, keeps its working memory from one transcode
+to the next of the same parameters, and is used by one thread at a time.
+The bytes come from its allocator and carry their release function, so
+freeing them needs no transcoder:
+
+```c
+pnj2k_transcoder *tr = pnj2k_transcoder_new(NULL);
+
+pnj2k_codestream *cs = NULL;
+if (pnj2k_codestream_parse(dec, data, len, NULL, &cs) != PNJ2K_OK) { ... }
+
+pnj2k_transcode_params params;
+memset(&params, 0, sizeof params);
+params.struct_size = sizeof params;
+params.layers = PNJ2K_TRANSCODE_LAYERS_KEPT;   /* the input's layers */
+
+pnj2k_buffer out;
+memset(&out, 0, sizeof out);
+out.struct_size = sizeof out;
+pnj2k_transcode_report report;   /* zeroed, struct_size set; or NULL */
+memset(&report, 0, sizeof report);
+report.struct_size = sizeof report;
+if (pnj2k_transcode(tr, cs, data, len, &params, &out, &report) == PNJ2K_OK) {
+    /* out.data, out.len: report.layers layers */
+    pnj2k_buffer_free(&out);
+} else {
+    fprintf(stderr, "%s\n", pnj2k_transcoder_last_error(tr));
+}
+pnj2k_codestream_free(cs);
+pnj2k_transcoder_free(tr);
+```
+
+`pnj2k_transcode_params`, all zero, or NULL, for the defaults:
+
+| Field | Meaning | 0 means |
+|---|---|---|
+| `layers` | a `pnj2k_transcode_layers`: `PNJ2K_TRANSCODE_LAYERS_ONE`, one layer, each code-block's passes in its precinct's first packet, the fewest packets; `PNJ2K_TRANSCODE_LAYERS_KEPT`, the input's layers and packets, each code-block's one HT set in the layer of its last cleanup pass, the transcoding of T.814 8.8; `PNJ2K_TRANSCODE_LAYERS_EXACT`, the input's layers and packets, each decoding to what the input's does, a code-block taking another HT set where a layer takes it past the one it has, which takes a codestream of many layers to several times its bytes and which some decoders do not read | one layer |
+| `magnitude_bound` | the MAGB parameter B, 8 to 74, to hold the HT cleanup magnitudes to, as a decoder that claims that bound (T.814 8.7.3, T.803's MMAGB) reads them, dropping as few of each code-block's last passes as that takes | no bound but the codestream's |
+| `threads` | the threads to spread the transcode over, the caller's among them, giving the bytes a transcode on the caller's alone gives; at most as many as the machine runs at once, started for each transcode or, with the `parallel` feature, kept in a pool | the caller's thread alone (0 or 1) |
+| `pool` | a `pnj2k_pool` whose threads the transcode spreads over, shared with decodes, encodes and other transcodes; `threads` is then the most of them it takes, 0 for all (see [Sharing threads between decoders](#sharing-threads-between-decoders)) | the transcoder's own threads (NULL) |
+
+`report`, which may be NULL, is filled when the transcode succeeds: the
+quality layers the input held whole (`layers_held`) and those written
+(`layers`), the code-blocks that held a coding pass, the passes the bound
+dropped and the code-blocks that lost one, the HT sets written beyond one
+a code-block, the code-blocks of which a layer of
+`PNJ2K_TRANSCODE_LAYERS_EXACT` decodes otherwise than the input's, and
+the bound B that the output's CAP marker segment gives, the least that
+holds every cleanup pass written. Its `struct_size` is checked before the
+transcode begins.
+
+The transcode keeps the codestream's mode. One parsed in strict mode is
+refused, `PNJ2K_STRICT`, whatever a strict decode of it refuses, the
+message naming the warning; one parsed in lenient mode is transcoded as
+the Rust API's `Transcoder::transcode_into` describes. The codestream's
+limits hold, and its `max_decoded_bytes` bounds what the transcode
+writes as well. `PNJ2K_UNSUPPORTED` refuses, among what the Rust API
+lists, an HTJ2K codestream or a JPH file, a codestream with a CAP marker
+segment, and a region-of-interest shift past 37; `PNJ2K_INVALID_REQUEST`
+a prefix that holds no layer whole and a bound outside 8 to 74, but for
+one past 255, past the field's range, which is `PNJ2K_INVALID_ARGUMENT`.
+A transcode cannot be cancelled.
+
+`out` is checked first, as an encode checks it ([Checks](#checks)): a
+buffer still holding the library's bytes is `PNJ2K_INVALID_ARGUMENT`. A
+failure leaves `out` and `report` as they were, and keeps a message that
+`pnj2k_transcoder_last_error` returns. What a transcode that succeeded
+worked around is kept as warnings, read as a decoder's are
+([Warnings](#warnings)), with `pnj2k_transcoder_warning_count` and
+`pnj2k_transcoder_warning`: a prefix warns `PNJ2K_WARNING_TRUNCATED`. The
+message and the warnings last until the next transcode on the
+transcoder, or its free.
+
 ## Statuses
 
 | Status | Meaning |
@@ -849,26 +953,25 @@ resize:
 | `PNJ2K_NOT_JPEG2000` | neither a codestream nor a JP2 file |
 | `PNJ2K_TRUNCATED` | the data ends before the main header does |
 | `PNJ2K_INVALID_DATA` | a header holds a value the standard does not allow |
-| `PNJ2K_UNSUPPORTED` | outside Part 1, or outside what pnj2k decodes |
+| `PNJ2K_UNSUPPORTED` | outside Part 1, or outside what pnj2k decodes or transcodes |
 | `PNJ2K_LIMIT_EXCEEDED` | the image is larger than the limits allow, or the pixels or planes the decoder would allocate for the caller are |
-| `PNJ2K_INVALID_REQUEST` | components, levels or a format the codestream cannot give; an image the encoder or a resize cannot take: no samples, a side over 32768, other than 1 to 16 channels, a source buffer or stride too short, a comment with a character Latin-9 does not have or of over 65531 characters, a size to resize to out of range; encode parameters outside Part 1's limits or that do not fit the image, the message naming which |
+| `PNJ2K_INVALID_REQUEST` | components, levels or a format the codestream cannot give; an image the encoder or a resize cannot take: no samples, a side over 32768, other than 1 to 16 channels, a source buffer or stride too short, a comment with a character Latin-9 does not have or of over 65531 characters, a size to resize to out of range; encode parameters outside Part 1's limits or that do not fit the image, the message naming which; a transcode of a prefix that holds no layer whole, or to a magnitude bound outside 8 to 74 |
 | `PNJ2K_DATA_MISMATCH` | not the data the codestream was parsed from, or a longer prefix of it |
 | `PNJ2K_STRICT` | strict mode met something lenient mode works around |
 | `PNJ2K_CANCELLED` | the token was raised |
 | `PNJ2K_INVALID_ARGUMENT` | a NULL pointer, a wrong `struct_size`, a `reserved` field set, an unknown value or flag, a stride whose rows run past any buffer, a struct still holding memory the library allocated, a comment that is not UTF-8 |
 | `PNJ2K_BUFFER_TOO_SMALL` | an output buffer or its stride is too small |
 | `PNJ2K_OUT_OF_MEMORY` | an allocator returned NULL: the program's, or the system's for memory handed to the program, for a decode's samples, working planes and tile layouts, or for an encode's or a resize's working memory |
-| `PNJ2K_INTERNAL` | a bug in pnj2k, caught; the decoder or encoder is reset |
+| `PNJ2K_INTERNAL` | a bug in pnj2k, caught; the decoder, encoder or transcoder is reset |
 
 ## Not in the C API
 
 The C API reaches every option of a decode request, every limit, the
 probe, parse, extend, reach, comments, components and planes, every
-codestream option of the encoder, the JP2 writer's options, resizing and
-pools. These parts of the Rust API it does not reach:
+codestream option of the encoder, the JP2 writer's options, resizing,
+every option of the transcoder and pools. These parts of the Rust API it
+does not reach:
 
-- The transcoder (`pnj2k::transcode`), whole: Part 1 to HTJ2K, and JP2
-  to JPH files.
 - A JP2 or JPH file's header as read (`Codestream::jp2_header`): its
   colour specifications and an ICC profile's bytes, palette, component
   mapping, channel definitions and resolutions. `pnj2k_info.jp2` says

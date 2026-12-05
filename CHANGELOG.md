@@ -839,6 +839,17 @@ as written.
   end, so the ABI is 6 still: a program built before them encodes on its
   caller's thread as it did. An encode that its threads' working memory
   takes past what its image allows is `PNJ2K_INVALID_REQUEST`.
+- The transcoder: `pnj2k_transcoder_new`, `pnj2k_transcode`,
+  `pnj2k_transcoder_last_error`, `pnj2k_transcoder_warning_count`,
+  `pnj2k_transcoder_warning` and `pnj2k_transcoder_free`, from a
+  codestream `pnj2k_codestream_parse` made, whose mode it keeps, to an
+  HTJ2K codestream, or from a JP2 file to a JPH file, in a `pnj2k_buffer`
+  from the transcoder's allocator; with `pnj2k_transcode_params` (the
+  layers, `pnj2k_transcode_layers`, one, kept or exact; the magnitude
+  bound; threads and a pool, to the same bytes) and a
+  `pnj2k_transcode_report` of what it did, the bytes and report those of
+  the Rust transcoder. Its warnings are `pnj2k_warning`s, as a decoder's
+  are. Adding them leaves the ABI at 6.
 - The message a decoder or an encoder keeps no longer opens with its
   status, which a program printing it after `pnj2k_status_message`'s
   description has just read: a request the C API or the codec refuses
