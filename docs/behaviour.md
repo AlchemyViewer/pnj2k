@@ -657,7 +657,11 @@ In lenient mode:
   predictor and above every exponent of its samples, where 7.3.2 has it
   the largest of them and 7.3.7 its residual the least that holds them:
   a strict decode alone looks for these, and fails on one
-  (`Warning::BadHtCodeBlock`). The MEL bit-stream reads
+  (`Warning::BadHtCodeBlock`). A U_q above 63, though, which gives the
+  quad's samples more bits each in the MagSgn bit-stream than a decoder
+  reads for one, is damage in either mode, whatever exponents its
+  samples have; in a code-block of at most 62 bit-planes only a quad
+  that breaks 7.3.2 has one. The MEL bit-stream reads
   ones past its bytes, and a refinement segment's bit-streams zeros, as
   7.1.3, 7.1.5 and 7.1.6 have them, and neither is damage. A set that
   breaks a rule of T.814 that leaves it decodable is decoded all the
