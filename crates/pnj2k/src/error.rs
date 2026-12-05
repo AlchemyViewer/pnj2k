@@ -157,8 +157,10 @@ pub enum Warning {
     ///
     /// Or it is zero on a tile-part other than the last, or it ends on one
     /// of those markers past another in the tile-part's packet data, which
-    /// can hold neither (it spans the tile-parts after it). The tile-part
-    /// runs to the next SOT or EOC marker found by searching forward.
+    /// can hold neither (it spans the tile-parts after it), or inside the
+    /// tile-part's header, whose segments run on by their lengths to SOD
+    /// past it. The tile-part runs to the next SOT or EOC marker found by
+    /// searching forward.
     LengthMismatch {
         /// Where the tile-part's SOT marker starts.
         offset: usize,
@@ -184,7 +186,9 @@ pub enum Warning {
     /// data.
     ///
     /// Or its length is below 2. The header, and with it the tile-part, ends
-    /// there: the tile-part has no packet data.
+    /// there: the tile-part has no packet data. Where the header's segments
+    /// run on by their lengths past the tile-part's length to SOD, that
+    /// length is wrong instead ([`LengthMismatch`](Self::LengthMismatch)).
     SegmentOverrun {
         /// The marker code.
         code: u16,

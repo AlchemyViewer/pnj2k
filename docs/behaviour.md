@@ -362,9 +362,9 @@ In lenient mode:
   marker segment whose own length is 0, runs past the data or lands on
   an SOT or EOC marker in turn, as a following tile-part's does, the
   tile-part's length is taken (Damaged tile-part headers, below). In an
-  image of one tile, lenient mode takes a
-  length that lands where the tile's next tile-part by its index (TPsot)
-  begins, or on EOC once the tile has as many tile-parts as it counts
+  image of one tile, lenient mode takes a length that lands where the
+  tile's next tile-part by its index (TPsot) begins, or on EOC once the
+  tile has as many tile-parts as it counts
   (TNsot), without searching the bytes it spans: a tile-part hidden in
   them would make the index or the count wrong as well. In an image of
   several tiles it takes so the length of a tile-part where, walking the
@@ -395,11 +395,11 @@ In lenient mode:
   whole. Otherwise, where an index is missing or repeated, or a prefix
   holds only some, they are read where the codestream holds them, and
   the tile takes the coding segments of the tile-part it holds first. A
-  tile-part whose
-  count of its tile's tile-parts (TNsot) is neither 0 nor, in a codestream
-  whole, how many it holds is warned of the same way, and the count is not
-  used. A codestream whose EOC follows its main header, with no tile-part
-  at all, decodes every tile as missing (`Warning::NoTileParts`). One that
+  tile-part whose count of its tile's tile-parts (TNsot) is neither 0
+  nor, in a codestream whole, how many it holds is warned of the same
+  way, and the count is not used. A codestream whose EOC follows its
+  main header, with no tile-part at all, decodes every tile as missing
+  (`Warning::NoTileParts`). One that
   holds tile-parts, but none of some tile, which B.11 has hold one at
   least, decodes that tile as missing too, and is warned of each such
   tile once its EOC marker is met (`Warning::MissingTile`): a prefix, of
@@ -422,9 +422,9 @@ In lenient mode:
   an SOT or EOC marker is one such a length lands on and such a search
   stops at, and it ends the header (Misplaced markers, below): neither
   passes into the next tile-part. One whose length runs past data that
-  may be a prefix is truncation, its bytes unsearched (Truncation, above). The
-  warning names the part of ISO/IEC 15444
-  that defines the code, where one does. Part 2's marker segments (T.801
+  may be a prefix is truncation, its bytes unsearched (Truncation,
+  above). The warning names the part of ISO/IEC 15444 that defines the
+  code, where one does. Part 2's marker segments (T.801
   Table A.19) are among them: present only where Rsiz flags the Part 2
   capability each carries, which is refused (below), they are segments
   Part 1 does not specify, which A.1 has a decoder discard by their length,
@@ -435,10 +435,10 @@ In lenient mode:
   not allow it, is skipped (`Warning::MisplacedMarker`): a COD, COC, QCD,
   QCC or RGN in a tile-part other than its tile's first (or, where its
   tile-parts are read in the order of their indices, other than the one
-  of index 0: Tile-parts, above), a main header
-  segment in a tile-part header, or a second POC in one header (A.6.6
-  allows one). An SOT or EOC marker in a tile-part header ends that header,
-  and the tile-part has no packet data. A CAP, PRF or CPF marker segment
+  of index 0: Tile-parts, above), a main header segment in a tile-part
+  header, or a second POC in one header (A.6.6 allows one). An SOT or
+  EOC marker in a tile-part header ends that header, and the tile-part
+  has no packet data. A CAP, PRF or CPF marker segment
   after a main header segment it should come before is warned of the same
   way but read: CAP straight after SIZ (A.5.2), then PRF (A.5.3), then
   CPF (T.814 A.6), before any other segment Part 1 defines. So is a
@@ -495,8 +495,7 @@ In lenient mode:
 - **POC placement.** A tile's POC marker segments replace the main
   header's for the whole tile, their progressions taken in the order the
   tile-parts that hold them are read in. A.6.6 and B.12.3 put a tile's
-  first in
-  its first tile-part's header: one that first comes in a later
+  first in its first tile-part's header: one that first comes in a later
   tile-part's header (TPsot above 0) is warned of
   (`Warning::MisplacedMarker`, naming POC) and taken all the same. They
   also have each progression described before any of its packets: in
