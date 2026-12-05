@@ -456,7 +456,7 @@ impl Encoder {
     /// each sample and 2^24 more, or a region of interest's rectangles,
     /// over the tile-components it applies to, past as many;
     /// or for an image placed by [`ImageRef::offset`] whose far corner,
-    /// after any resize, is at or past 2^32 - 1.
+    /// after any resize, is past 2^32 - 1 (T.800 Table A.9).
     ///
     /// [`Error::OutOfMemory`] where the system refuses the memory of the
     /// encoder's working planes, which for the largest images are more
@@ -559,7 +559,7 @@ impl Encoder {
     /// coded data longer than one tile-part can hold, 4 GiB.
     /// [`Error::InvalidParameter`] for no or more than 16,384 components,
     /// invalid component precision, subsampling or dimensions, an image's
-    /// far corner at or past 2^32 - 1, or encoding parameters outside
+    /// far corner past 2^32 - 1, or encoding parameters outside
     /// Part 1's limits or that do not fit the image.
     /// Planar images do not have the interleaved input's limits of 16
     /// channels and 32,768 samples per side.
@@ -654,7 +654,7 @@ impl Encoder {
     /// than a row or whose rows no buffer can hold, a sample outside the
     /// image's precision, or coded data longer than one tile-part can hold,
     /// 4 GiB. [`Error::InvalidParameter`] for a precision that is not 1 to
-    /// 16 bits, an image's far corner at or past 2^32 - 1, or encoding
+    /// 16 bits, an image's far corner past 2^32 - 1, or encoding
     /// parameters outside Part 1's limits or that do not fit the image.
     ///
     /// As with a planar image, [`EncodeParamsBuilder::resize`] and

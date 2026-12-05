@@ -2796,7 +2796,10 @@ fn advance<T: Lane>(lv: &mut Level<T>, ops: &Ops<T>, level: Isa) {
             let (xs, as_, bs) = three(&mut lv.ring[lv.base..], stride, x, sa, sb);
             step(level, &mut xs[span.clone()], &as_[span.clone()], &bs[span]);
             lv.stage[x] = near + 1;
-            *lv.stepped(s) = y + 2;
+            // Saturating: a level's last line can be 2^32 - 2, at the far
+            // corner of the grid T.800 Table A.9 allows, and a line at or
+            // past its end, at most 2^32 - 1, ends the step all the same.
+            *lv.stepped(s) = y.saturating_add(2);
         }
     }
 }

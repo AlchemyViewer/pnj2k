@@ -263,21 +263,19 @@ impl<'a> ImageRef16<'a> {
 }
 
 /// The far corner (Xsiz, Ysiz) of an image `width` by `height` from
-/// `(x0, y0)`, refusing one either coordinate of which is at or past
-/// 2^32 - 1, and naming where the image reaches.
-///
-/// T.800 Table A.9 lets Xsiz and Ysiz be 2^32 - 1; the encoder stops a
-/// point short of that, as the rustdoc of each encode says.
+/// `(x0, y0)`, refusing one either coordinate of which is past 2^32 - 1,
+/// the most T.800 Table A.9 lets Xsiz and Ysiz be, and naming where the
+/// image reaches.
 pub(crate) fn far(x0: u32, y0: u32, width: u32, height: u32) -> Result<(u32, u32), Error> {
     let (x1, y1) = (
         u64::from(x0) + u64::from(width),
         u64::from(y0) + u64::from(height),
     );
     match (u32::try_from(x1), u32::try_from(y1)) {
-        (Ok(x1), Ok(y1)) if x1 < u32::MAX && y1 < u32::MAX => Ok((x1, y1)),
+        (Ok(x1), Ok(y1)) => Ok((x1, y1)),
         _ => Err(Error::InvalidParameter(format!(
             "an image of {width}x{height} from ({x0}, {y0}), reaching {x1}x{y1} on the reference \
-             grid: below 2^32 - 1 each"
+             grid: at most 2^32 - 1 each (T.800 Table A.9)"
         ))),
     }
 }
@@ -318,7 +316,7 @@ impl<'a> Components<'a> {
         self
     }
 
-    /// The area's far corner, refusing one at or past 2^32 - 1 ([`far`]).
+    /// The area's far corner, refusing one past 2^32 - 1 ([`far`]).
     pub(crate) fn far(&self) -> Result<(u32, u32), Error> {
         far(self.x0, self.y0, self.width, self.height)
     }

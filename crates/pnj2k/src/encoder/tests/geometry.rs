@@ -426,42 +426,161 @@ fn an_interleaved_image_off_the_origin_round_trips_and_resizes() {
     assert!(matches!(err, Error::InvalidParameter(_)), "{err}");
 }
 
-/// An image whose far corner is below 2^32 - 1 on each axis encodes, as
-/// it was given, a point short of the most SIZ holds (T.800 Table A.9). One
-/// at 2^32 - 1 on either axis, or past it, is refused, interleaved, of
-/// 16 bits or planar alike, by a message that says where it reaches rather
-/// than that it passes the grid's end.
+/// An image whose far corner is 2^32 - 1 on both axes, the most SIZ holds
+/// (T.800 Table A.9), encodes as it was given, interleaved, of 16 bits or
+/// planar, over tiles that reach the grid's end; and decodes back without
+/// loss in strict mode and in lenient, at every resolution, in fixed and
+/// floating point, on one thread and on several alike, and a region that
+/// reaches the far corner as the whole decode has it there: a level whose
+/// last line is 2^32 - 2 is synthesised line by line as any other. One a
+/// point past the end on either axis, or more, is refused by a message
+/// that says where it reaches.
 #[test]
-fn a_far_corner_at_or_past_2_32_less_1_is_refused_by_where_it_reaches() {
-    let (w, h) = (37u32, 29u32);
+fn an_image_whose_far_corner_is_2_32_less_1_round_trips_losslessly() {
+    let end = u32::MAX;
+    let (w, h) = (10u32, 7u32);
+    let (x0, y0) = (end - w, end - h);
     let px = texture(w, h, 3, 9);
-    let wide: Vec<u16> = px.iter().map(|&v| u16::from(v) << 8).collect();
+    let wide: Vec<u16> = px.iter().map(|&v| u16::from(v) << 4).collect();
+    // A second component sampled every 3 across and 2 down.
+    let (w2, h2) = (
+        end.div_ceil(3) - x0.div_ceil(3),
+        end.div_ceil(2) - y0.div_ceil(2),
+    );
+    let sub: Vec<u8> = (0..w2 * h2).map(|i| (i * 37 % 251) as u8).collect();
+    let comps = [
+        ComponentRef::new(&*px, w, h, w as usize),
+        ComponentRef::new(&*sub, w2, h2, w2 as usize).subsampling(3, 2),
+    ];
+    let stride = (w * 3) as usize;
+    let threads = crate::encode::ScopedThreads::new(4);
+    let channel = |c: usize, v: &[u16]| -> Vec<i64> {
+        v.iter().skip(c).step_by(3).map(|&s| i64::from(s)).collect()
+    };
+    let px16: Vec<u16> = px.iter().map(|&v| u16::from(v)).collect();
+    // The first component of the planar image is the interleaved one's
+    // first w by h bytes, row after row.
+    let first: Vec<i64> = px[..(w * h) as usize]
+        .iter()
+        .map(|&v| i64::from(v))
+        .collect();
+    let want: [Vec<Vec<i64>>; 3] = [
+        (0..3).map(|c| channel(c, &px16)).collect(),
+        (0..3).map(|c| channel(c, &wide)).collect(),
+        vec![first, sub.iter().map(|&v| i64::from(v)).collect()],
+    ];
+    let samples = |p: &crate::decode::Planes| -> Vec<Vec<i64>> {
+        p.planes()
+            .iter()
+            .map(|q| {
+                (0..q.height())
+                    .flat_map(|y| (0..q.width()).map(move |x| q.get(x, y)))
+                    .collect()
+            })
+            .collect()
+    };
+    for (levels, tiles) in [
+        (5u8, None),
+        (2, Some(Tiles::new(8, 4).offset(x0 - 3, y0 - 1))),
+    ] {
+        let mut params = EncodeParams::builder().reversible(true).levels(levels);
+        if let Some(tiles) = tiles {
+            params = params.tiles(tiles);
+        }
+        let params = params.build().unwrap();
+        let at = format!("{levels} levels, {tiles:?}");
+        let encodes = [
+            Encoder::new(params.clone())
+                .encode(&ImageRef::new(&px, w, h, stride, 3).offset(x0, y0)),
+            Encoder::new(params.clone()).encode16(
+                &ImageRef16::new(&wide, w, h, stride, 3)
+                    .precision(12)
+                    .offset(x0, y0),
+            ),
+            Encoder::new(params.clone())
+                .encode_components(&Components::new(w, h, &comps).offset(x0, y0)),
+        ];
+        for (k, (got, want)) in encodes.into_iter().zip(&want).enumerate() {
+            let bytes = got.unwrap_or_else(|e| panic!("{at}, image {k}: {e}"));
+            for mode in [Mode::Strict, Mode::Lenient] {
+                let cs = Codestream::parse(&bytes, mode).unwrap();
+                assert_eq!((cs.siz.x0, cs.siz.y0), (x0, y0), "{at}");
+                assert_eq!((cs.siz.x1, cs.siz.y1), (end, end), "{at}");
+                for reduce in 0..=levels {
+                    let req = DecodeRequest::new().reduce(reduce);
+                    let one = Decoder::new().decode_planes(&cs, &bytes, &req).unwrap();
+                    let many = Decoder::new()
+                        .decode_planes(&cs, &bytes, &req.clone().executor(&threads))
+                        .unwrap();
+                    assert!(one.warnings().is_empty(), "{at}, image {k}");
+                    assert_eq!(samples(&one), samples(&many), "{at}, image {k}, {reduce}");
+                    if reduce == 0 {
+                        assert_eq!(samples(&one), *want, "{at}, image {k}, {mode:?}");
+                    }
+                    // Pixels, in fixed point and in floating point, of the
+                    // images whose components are of one size.
+                    for fixed in [false, true].into_iter().filter(|_| k < 2) {
+                        let req = DecodeRequest::new()
+                            .reduce(reduce)
+                            .fixed_point(fixed)
+                            .components(0..3)
+                            .format(PixelFormat::from_channels(3, 8).unwrap());
+                        let one = Decoder::new().decode(&cs, &bytes, &req).unwrap();
+                        let many = Decoder::new()
+                            .decode(&cs, &bytes, &req.clone().executor(&threads))
+                            .unwrap();
+                        assert!(one.warnings().is_empty(), "{at}, image {k}");
+                        assert!(one.as_u8() == many.as_u8(), "{at}, image {k}, {reduce}");
+                        // Regions that reach the grid's far corner, the
+                        // whole decode's pixels there: its last rows and
+                        // columns, and from the middle on. (At the coarsest
+                        // resolutions the image can hold no sample.)
+                        let (iw, ih) = (one.width(), one.height());
+                        if iw == 0 || ih == 0 {
+                            continue;
+                        }
+                        let whole = one.as_u8().unwrap();
+                        for (rx, ry) in [
+                            (iw.saturating_sub(3), ih.saturating_sub(2)),
+                            (iw / 3, ih / 3),
+                        ] {
+                            let region = req.clone().region(rx, ry, iw, ih);
+                            let part = Decoder::new().decode(&cs, &bytes, &region).unwrap();
+                            let (pw, ph) = (part.width(), part.height());
+                            assert_eq!((rx + pw, ry + ph), (iw, ih), "{at}, image {k}");
+                            let want: Vec<u8> = (ry..ih)
+                                .flat_map(|y| {
+                                    let at = ((y * iw + rx) * 3) as usize;
+                                    whole[at..at + (pw * 3) as usize].to_vec()
+                                })
+                                .collect();
+                            assert!(
+                                part.as_u8() == Some(want.as_slice()),
+                                "{at}, image {k}, {reduce}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // A point past the end, on either axis, or more.
     let comps = [ComponentRef::new(&*px, w, h, w as usize)];
-    let encode = |x0: u32, y0: u32| {
+    for (x0, y0) in [(end - w + 1, 0), (0, end - h + 1), (end - 3, end)] {
+        let reach = |o: u32, side: u32| u64::from(o) + u64::from(side);
+        let want = format!(
+            "an image of {w}x{h} from ({x0}, {y0}), reaching {}x{} on the reference grid: at most \
+             2^32 - 1 each (T.800 Table A.9)",
+            reach(x0, w),
+            reach(y0, h)
+        );
         let params = || EncodeParams::builder().reversible(true).build().unwrap();
-        let stride = (w * 3) as usize;
-        [
+        for got in [
             Encoder::new(params()).encode(&ImageRef::new(&px, w, h, stride, 3).offset(x0, y0)),
             Encoder::new(params())
                 .encode16(&ImageRef16::new(&wide, w, h, stride, 3).offset(x0, y0)),
             Encoder::new(params()).encode_components(&Components::new(w, h, &comps).offset(x0, y0)),
-        ]
-    };
-    let end = u32::MAX;
-    for got in encode(end - 1 - w, end - 1 - h) {
-        let bytes = got.unwrap();
-        let siz = &Codestream::parse(&bytes, Mode::Strict).unwrap().siz;
-        assert_eq!((siz.x1, siz.y1), (end - 1, end - 1));
-    }
-    for (x0, y0) in [(end - w, 0), (0, end - h), (end - 10, end)] {
-        let reach = |o: u32, side: u32| u64::from(o) + u64::from(side);
-        let want = format!(
-            "an image of {w}x{h} from ({x0}, {y0}), reaching {}x{} on the reference grid: below \
-             2^32 - 1 each",
-            reach(x0, w),
-            reach(y0, h)
-        );
-        for got in encode(x0, y0) {
+        ] {
             match got.unwrap_err() {
                 Error::InvalidParameter(m) => assert_eq!(m, want),
                 e => panic!("({x0}, {y0}): {e}"),
