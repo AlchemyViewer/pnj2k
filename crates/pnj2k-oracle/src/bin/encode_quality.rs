@@ -5,9 +5,16 @@
 //! cut at every quality layer's byte target and decoded at full size and
 //! with levels discarded; each decode scored with PSNR, SSIM and
 //! SSIMULACRA 2 against the original (reduced exactly for a discard,
-//! `pnj2k_oracle::quality::reduced`). `--check` also decodes every pnj2k
-//! codestream in pnj2k's strict mode, in OpenJPEG and with the resilience
-//! reference's decoder in `PNJ2K_REF_DECODE`, and compares the decodes.
+//! `pnj2k_oracle::quality::reduced`). A cut at a target is what a fetch of
+//! that many bytes gets: pnj2k ends each layer at or under its target, but
+//! OpenJPEG's rate allocation lands either side of it, and where its layer
+//! ends past the target the cut drops the tail of that layer's packets. So
+//! each codestream is scored a second time, in PSNR, to where its own
+//! layer ends whole (`PSNRend`, `bytesend`, `dPSNRend`), and both readings
+//! are printed. `--check` also decodes every pnj2k codestream in pnj2k's
+//! strict mode, in OpenJPEG and with the resilience reference's decoder in
+//! `PNJ2K_REF_DECODE`, and compares the decodes: within 2 code values, and
+//! exactly for a lossless (reversible) encode.
 //!
 //! ```text
 //! encode_quality <corpus dir> [--encoders pnj2k,openjpeg-w,...] [--threads 24]
@@ -118,9 +125,16 @@ struct Row {
     layer: usize,
     target: u32,
     last: bool,
+    /// The bytes of the cut: the target, or the whole codestream where it
+    /// is shorter.
     bytes: usize,
+    /// Where the encoder's own layer ends whole, which may lie past the
+    /// target: OpenJPEG's rate allocation lands either side of it.
+    end_bytes: usize,
     discard: u8,
     psnr: f64,
+    /// The PSNR of the decode of the layer whole, to its end.
+    end_psnr: f64,
     ssim: f64,
     ssimulacra2: f64,
     encode_ms: f64,
@@ -196,6 +210,26 @@ fn targets(width: u32, height: u32, channels: u8) -> Vec<u32> {
         t.push(max);
     }
     t.into_iter().map(|v| v as u32).collect()
+}
+
+/// Where each quality layer of `bytes` ends whole, as pnj2k reads its
+/// packets; empty where it does not parse.
+fn layer_ends(bytes: &[u8]) -> Vec<u64> {
+    Codestream::parse(bytes, Mode::Lenient)
+        .and_then(|cs| cs.layer_ends(bytes))
+        .unwrap_or_default()
+}
+
+/// The two places a codestream of `bytes`, whose layers end at `ends`, is
+/// scored at for layer `layer` of byte target `target`: cut at the target,
+/// as a fetch of that many bytes cuts it, which drops the tail of a layer
+/// an encoder ended past it; and where the layer ends whole, which may lie
+/// before the target or past it. Each is at most the codestream's length.
+fn cuts(bytes: &[u8], ends: &[u64], target: u32, layer: usize) -> (usize, usize) {
+    let len = bytes.len();
+    let cut = len.min(target as usize);
+    let end = ends.get(layer).map_or(len, |&e| len.min(e as usize));
+    (cut, end)
 }
 
 fn decode_pnj2k(
@@ -322,9 +356,11 @@ fn texture(
         if a.check && name.starts_with("pnj2k") {
             check(w, t, name, &bytes, problems);
         }
+        let ends = layer_ends(&bytes);
         for (l, &target) in targets.iter().enumerate() {
             let last = l + 1 == targets.len();
-            let cut = &bytes[..bytes.len().min(target as usize)];
+            let (cut, end) = cuts(&bytes, &ends, target, l);
+            let (cut, end) = (&bytes[..cut], &bytes[..end]);
             for &d in &a.discards {
                 if (width >> d) == 0 || (height >> d) == 0 {
                     continue;
@@ -344,6 +380,21 @@ fn texture(
                     continue;
                 }
                 let psnr = quality::psnr(reference, &decoded);
+                // The layer whole, where the encoder ended it past the cut.
+                let end_psnr = if end.len() == cut.len() {
+                    psnr
+                } else {
+                    match decode_pnj2k(&mut w.decoder, end, d, Mode::Lenient) {
+                        Ok(img) => quality::psnr(reference, &img.with_channels(n)),
+                        Err(e) => {
+                            problems.push(format!(
+                                "{} {name} layer {l} discard {d} at its end: {e}",
+                                t.file
+                            ));
+                            f64::NAN
+                        }
+                    }
+                };
                 let ssim = quality::ssim(reference, &decoded).unwrap_or(f64::NAN);
                 let s2 = if a.ssimulacra2 {
                     quality::ssimulacra2(reference, &decoded).unwrap_or(f64::NAN)
@@ -360,8 +411,10 @@ fn texture(
                     target,
                     last,
                     bytes: cut.len(),
+                    end_bytes: end.len(),
                     discard: d,
                     psnr,
+                    end_psnr,
                     ssim,
                     ssimulacra2: s2,
                     encode_ms: ms,
@@ -459,9 +512,12 @@ fn summary(rows: &[Row], encoders: &[String]) -> String {
             .or_default()
             .push(r);
     }
+    // Each codestream is scored cut at the target, and, as PSNRend, to
+    // where its layer ends whole, which for an encoder that ends a layer
+    // past the target holds more than the cut.
     let _ = writeln!(
         out,
-        "target\tdiscard\tencoder\tn\tPSNR\tSSIM\tSSIMU2\tbytes"
+        "target\tdiscard\tencoder\tn\tPSNR\tSSIM\tSSIMU2\tbytes\tPSNRend\tbytesend"
     );
     for ((target, discard), by) in &groups {
         for e in encoders {
@@ -473,12 +529,14 @@ fn summary(rows: &[Row], encoders: &[String]) -> String {
             };
             let _ = writeln!(
                 out,
-                "{t}\t{discard}\t{e}\t{}\t{:.3}\t{:.4}\t{:.2}\t{:.0}",
+                "{t}\t{discard}\t{e}\t{}\t{:.3}\t{:.4}\t{:.2}\t{:.0}\t{:.3}\t{:.0}",
                 rs.len(),
                 mean(&rs.iter().map(|r| r.psnr).collect::<Vec<_>>()),
                 mean(&rs.iter().map(|r| r.ssim).collect::<Vec<_>>()),
                 mean(&rs.iter().map(|r| r.ssimulacra2).collect::<Vec<_>>()),
                 mean(&rs.iter().map(|r| r.bytes as f64).collect::<Vec<_>>()),
+                mean(&rs.iter().map(|r| r.end_psnr).collect::<Vec<_>>()),
+                mean(&rs.iter().map(|r| r.end_bytes as f64).collect::<Vec<_>>()),
             );
         }
     }
@@ -491,14 +549,14 @@ fn summary(rows: &[Row], encoders: &[String]) -> String {
     );
     let _ = writeln!(
         out,
-        "target\tdiscard\tagainst\tn\tdPSNR\twin\tdSSIM\twin\tdSSIMU2\twin"
+        "target\tdiscard\tagainst\tn\tdPSNR\twin\tdSSIM\twin\tdSSIMU2\twin\tdPSNRend\twin"
     );
     for ((target, discard), by) in &groups {
         let Some(mine) = by.get(first) else { continue };
         let mine: BTreeMap<&str, &Row> = mine.iter().map(|r| (r.file.as_str(), *r)).collect();
         for e in encoders.iter().skip(1) {
             let Some(theirs) = by.get(e) else { continue };
-            let mut d = [Vec::new(), Vec::new(), Vec::new()];
+            let mut d = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
             for r in theirs {
                 let Some(m) = mine.get(r.file.as_str()) else {
                     continue;
@@ -506,6 +564,7 @@ fn summary(rows: &[Row], encoders: &[String]) -> String {
                 d[0].push(m.psnr - r.psnr);
                 d[1].push(m.ssim - r.ssim);
                 d[2].push(m.ssimulacra2 - r.ssimulacra2);
+                d[3].push(m.end_psnr - r.end_psnr);
             }
             let win = |v: &[f64]| {
                 let v: Vec<&f64> = v.iter().filter(|x| x.is_finite()).collect();
@@ -522,7 +581,7 @@ fn summary(rows: &[Row], encoders: &[String]) -> String {
             };
             let _ = writeln!(
                 out,
-                "{t}\t{discard}\t{e}\t{}\t{:+.3}\t{:.2}\t{:+.4}\t{:.2}\t{:+.2}\t{:.2}",
+                "{t}\t{discard}\t{e}\t{}\t{:+.3}\t{:.2}\t{:+.4}\t{:.2}\t{:+.2}\t{:.2}\t{:+.3}\t{:.2}",
                 d[0].len(),
                 mean(&d[0]),
                 win(&d[0]),
@@ -530,6 +589,8 @@ fn summary(rows: &[Row], encoders: &[String]) -> String {
                 win(&d[1]),
                 mean(&d[2]),
                 win(&d[2]),
+                mean(&d[3]),
+                win(&d[3]),
             );
         }
     }
@@ -597,12 +658,12 @@ fn main() -> ExitCode {
     });
     if let Some(raw) = &a.raw {
         let mut tsv = String::from(
-            "file\twidth\theight\tchannels\tencoder\tlayer\ttarget\tlast\tbytes\tdiscard\tpsnr\tssim\tssimulacra2\tencode_ms\n",
+            "file\twidth\theight\tchannels\tencoder\tlayer\ttarget\tlast\tbytes\tdiscard\tpsnr\tssim\tssimulacra2\tencode_ms\tend_bytes\tend_psnr\n",
         );
         for r in &rows {
             let _ = writeln!(
                 tsv,
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.6}\t{:.4}\t{:.2}",
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.6}\t{:.4}\t{:.2}\t{}\t{:.4}",
                 r.file,
                 r.width,
                 r.height,
@@ -616,7 +677,9 @@ fn main() -> ExitCode {
                 r.psnr,
                 r.ssim,
                 r.ssimulacra2,
-                r.encode_ms
+                r.encode_ms,
+                r.end_bytes,
+                r.end_psnr
             );
         }
         if let Err(e) = fs::write(raw, tsv) {
@@ -669,5 +732,36 @@ fn main() -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pnj2k::encode::Layer;
+
+    /// A layer whose encoder ended it past its byte target is scored cut
+    /// at the target and again to its end, which holds it whole; a layer
+    /// that ends before its target is cut there as it ends.
+    #[test]
+    fn a_layer_past_its_target_is_scored_to_its_end_too() {
+        let pixels: Vec<u8> = (0..64 * 64).map(|i| (i * 7 % 251) as u8).collect();
+        let params = EncodeParams::builder()
+            .layers(&[Layer::Bytes(20), Layer::All])
+            .build()
+            .unwrap();
+        let bytes = pnj2k::Encoder::new(params)
+            .encode(&ImageRef::new(&pixels, 64, 64, 64, 1))
+            .unwrap();
+        let ends = layer_ends(&bytes);
+        assert_eq!(ends.len(), 2);
+        // The main header alone passes 20 bytes, so the first layer ends
+        // past its target.
+        let (cut, end) = cuts(&bytes, &ends, 20, 0);
+        assert_eq!(cut, 20);
+        assert_eq!(end as u64, ends[0]);
+        assert!(end > cut);
+        let (cut, end) = cuts(&bytes, &ends, u32::MAX, 1);
+        assert_eq!((cut, end), (bytes.len(), bytes.len().min(ends[1] as usize)));
     }
 }
