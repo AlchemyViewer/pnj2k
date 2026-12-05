@@ -83,14 +83,22 @@ count what it read past that point too.
 The code-block style flags are named `bypass` (selective arithmetic coding
 bypass), `reset` (context reset on each pass), `termall` (termination on
 each pass), `vcausal` (vertically causal context), `pterm` (predictable
-termination), `segmark` (segmentation symbols) and `ht` (HTJ2K). The
-code-block style, the precincts, the quantisation and each component's
-levels are the main header's; tile-part headers may change them, and the
-`levels` line gives the fewest levels any tile-component has. They are
-read by a walk of their own that follows each segment's length and stops
-where a length leads to no marker, where the parse searches on: where that
-is before the main header's COD or QCD, what the segment holds is printed
-as unknown (in JSON, `null`).
+termination), `segmark` (segmentation symbols), `ht` (HTJ2K) and `mixed`
+(with `ht`, code-blocks of either kind). The code-block style, the
+precincts, the quantisation and each component's levels are the main
+header's; tile-part headers may change them, and the `levels` line gives
+the fewest levels any tile-component has. The code-block style, the
+precincts and the packet markers are what the library reads of the main
+header's COD (`pnj2k::Info`), past any damage the parse works around; the
+packet markers also count those a tile-part header's COD asks for. The
+quantisation, the levels a COC gives a component and the tile-part
+headers' packet markers are read by a walk of its own that follows each
+segment's length and stops where a length leads to no marker, where the
+parse searches on. Where that is in the main header,
+the quantisation, if the walk read no QCD, is printed as unknown (in
+JSON, `null`), and so are the levels of each component it read no COC
+for. Packet markers that only a tile-part header past that point asks
+for go unseen.
 
 ### `pnj2k decode <input> -o <output>`
 
@@ -429,18 +437,18 @@ these members, in this order:
 | `profile` | number | The capabilities field (Rsiz). |
 | `profile_number` | number or null | The profile number a PRF marker segment gives, past what Rsiz holds; `null` where there is none. |
 | `corresponding_profile` | number or null | For an HTJ2K codestream with a CPF marker segment, the Rsiz of the Part 1 codestream it corresponds to: 1 for Profile 0, 2 for Profile 1. |
-| `components` | array | Per component: `precision` (bits), `signed`, `dx` and `dy` (sub-sampling), and `levels` (the main header's decomposition levels, or `null` where its coding style could not be read). |
+| `components` | array | Per component: `precision` (bits), `signed`, `dx` and `dy` (sub-sampling), and `levels` (the main header's decomposition levels for it, a COC's or else COD's, or `null` where the walk above stopped before it could tell). |
 | `tiles` | object | `count`, nominal `width` and `height`, and `parts`, the tile-parts found. |
 | `levels` | number | The main header's decomposition levels. |
 | `min_levels` | number | The fewest levels any tile-component has: the most a decode can discard. |
 | `layers` | number | Quality layers. |
 | `progression` | string | `"LRCP"`, `"RLCP"`, `"RPCL"`, `"PCRL"` or `"CPRL"`. |
-| `code_block` | object | Nominal `width` and `height`, and `style`, an array of the flag names above, or `null` where the main header's coding style could not be read. |
-| `precincts` | array or null | Per resolution, lowest first, the precinct `[width, height]`; `null` where precincts are maximal, or where the coding style could not be read, which `code_block`'s `style` of `null` tells. |
+| `code_block` | object | Nominal `width` and `height`, and `style`, an array of the flag names above. |
+| `precincts` | array or null | Per resolution, lowest first, the precinct `[width, height]`; `null` where COD gives no sizes and precincts are maximal. |
 | `reversible` | boolean | Whether the wavelet is the reversible 5/3. |
 | `colour_transform` | boolean | Whether the first three components go through a colour transform. |
 | `quantisation` | object or null | `style` (`"none"`, `"derived"` or `"expounded"`) and `guard_bits`; `null` where the main header's QCD could not be read. |
-| `sop`, `eph` | boolean or null | Whether packets carry SOP markers before them and EPH markers after their headers; `null` where the main header's coding style could not be read. |
+| `sop`, `eph` | boolean | Whether the main header's coding style, or a tile-part header's, allows SOP markers before packets and puts EPH markers after their headers. |
 | `markers` | array | Per marker the headers hold, in the order each first appears: `name` (such as `"SIZ"`, or `"0xFF59"` for one without a name here) and `count`. |
 | `comments` | array | Per comment: `registration` (0 binary, 1 text), `length` in bytes, and `text`, or `null` where it is not text. |
 | `jp2` | object or null | JP2 header metadata, described below. `null` for raw codestreams. |

@@ -336,6 +336,85 @@ fn info_describes_codestreams_as_json() {
     assert!(stderr(&out).contains("g.bin"));
 }
 
+/// Of a codestream whose main header holds a segment of a wrong length
+/// before its COD, which the parse searches past, `info` prints the
+/// coding style the parse read, beside its warning: the code-block style,
+/// the precincts and the packet markers of the undamaged file, as text
+/// and as JSON. The quantisation and the components' levels, which lie
+/// past where its own walk of the header stops, it calls unknown.
+#[test]
+fn info_prints_the_coding_style_the_parse_read_past_damage() {
+    let dir = scratch("info_damaged_header");
+    let (input, j2c, damaged) = (dir.join("in.pgm"), dir.join("a.j2c"), dir.join("d.j2c"));
+    write_pnm(&input, 40, 30, 1, &gradient(40, 30, 1));
+    let out = pnj2k([
+        "encode",
+        path_str(&input),
+        "-o",
+        path_str(&j2c),
+        "--levels",
+        "2",
+        "--block-style",
+        "bypass,segmark",
+        "--precincts",
+        "64x64,32x32",
+        "--sop",
+        "--eph",
+    ]);
+    assert_exit(&out, 0);
+    let mut bytes = std::fs::read(&j2c).unwrap();
+    // COD follows SIZ, whose length is at byte 4.
+    let cod = 4 + usize::from(u16::from_be_bytes([bytes[4], bytes[5]]));
+    assert_eq!(bytes[cod..cod + 2], [0xFF, 0x52]);
+    // A comment whose length, 6, leaves two of its eight bytes out.
+    bytes.splice(cod..cod, [0xFF, 0x64, 0, 6, 0, 1, b'a', b'b', b'c', b'd']);
+    std::fs::write(&damaged, &bytes).unwrap();
+
+    for path in [&j2c, &damaged] {
+        let out = pnj2k(["info", path_str(path)]);
+        assert_exit(&out, 0);
+        let text = stdout(&out);
+        for want in [
+            "  code-blocks       64x64, bypass, segmark\n",
+            "  precincts         32x32 64x64 64x64\n",
+            "  packet markers    SOP yes, EPH yes\n",
+        ] {
+            assert!(text.contains(want), "{want:?} missing from:\n{text}");
+        }
+        let (whole, known) = (path == &j2c, ["2 levels\n", "  quantisation      scalar"]);
+        for want in known {
+            assert_eq!(text.contains(want), whole, "{want:?} in:\n{text}");
+        }
+        assert_eq!(text.contains("wrong length"), !whole, "{text}");
+
+        let out = pnj2k(["info", "--json", path_str(path)]);
+        assert_exit(&out, 0);
+        let json = json::parse(&stdout(&out));
+        let f = &json.array()[0];
+        let style: Vec<&str> = f
+            .get("code_block")
+            .get("style")
+            .array()
+            .iter()
+            .map(json::Value::str)
+            .collect();
+        assert_eq!(style, ["bypass", "segmark"]);
+        let precincts: Vec<Vec<f64>> = f
+            .get("precincts")
+            .array()
+            .iter()
+            .map(|p| p.array().iter().map(json::Value::num).collect())
+            .collect();
+        assert_eq!(precincts, [[32.0, 32.0], [64.0, 64.0], [64.0, 64.0]]);
+        assert_eq!(f.get("sop"), &json::Value::Bool(true));
+        assert_eq!(f.get("eph"), &json::Value::Bool(true));
+        let levels = f.get("components").array()[0].get("levels");
+        assert_eq!(levels == &json::Value::Null, !whole);
+        assert_eq!(f.get("quantisation") == &json::Value::Null, !whole);
+        assert_eq!(f.get("warnings").array().is_empty(), whole);
+    }
+}
+
 #[test]
 fn decode_reduce_halves_each_side() {
     let dir = scratch("reduce");

@@ -12,7 +12,7 @@ use pnj2k::{
 use crate::failure::{Failure, print, println};
 use crate::json::Value;
 use crate::layers::layer_ends;
-use crate::scan::{self, BLOCK_STYLES, Scan, Style};
+use crate::scan::{self, Scan};
 
 /// Arguments of `pnj2k info`.
 #[derive(clap::Args)]
@@ -145,6 +145,19 @@ fn profile_name(rsiz: u16) -> &'static str {
     }
 }
 
+/// The code-block style flags (T.800 Table A.19, T.814 Tables A.3 and
+/// A.4), by bit, with the names `info` gives them.
+const BLOCK_STYLES: [(u8, &str); 8] = [
+    (0x01, "bypass"),
+    (0x02, "reset"),
+    (0x04, "termall"),
+    (0x08, "vcausal"),
+    (0x10, "pterm"),
+    (0x20, "segmark"),
+    (0x40, "ht"),
+    (0x80, "mixed"),
+];
+
 /// The names of the code-block style flags set in `style`.
 fn block_style_names(style: u8) -> Vec<&'static str> {
     BLOCK_STYLES
@@ -187,10 +200,20 @@ fn reach_layers(reach: &Reach) -> Vec<u16> {
     (0..=32).map_while(|r| reach.layers(r)).collect()
 }
 
-/// The main header's coding style for component `c`, where the walk found
-/// it.
-fn component_style(scan: &Scan, c: usize) -> Option<&Style> {
-    scan.component_styles.get(c).and_then(Option::as_ref)
+/// Component `c`'s decomposition levels in the main header: those of a
+/// COC marker segment the walk read for it, or else COD's, where the walk
+/// read the whole main header and so every COC; `None` where neither.
+fn component_levels(f: &Facts, c: usize) -> Option<u8> {
+    match f.scan.component_levels.get(c).copied().flatten() {
+        Some(levels) => Some(levels),
+        None => f.scan.whole_main_header.then_some(f.info.levels),
+    }
+}
+
+/// The packet markers, SOP and EPH, that the main header's coding style
+/// or a tile-part header's asks for.
+fn packet_markers(f: &Facts) -> (bool, bool) {
+    (f.info.sop || f.scan.sop, f.info.eph || f.scan.eph)
 }
 
 // Text.
@@ -270,9 +293,9 @@ fn text(path: &Path, f: &Facts) -> String {
     }
     line(o, 2, "components", i.components);
     for (c, comp) in f.components.iter().enumerate() {
-        let levels = component_style(&f.scan, c).map_or_else(
+        let levels = component_levels(f, c).map_or_else(
             || ", levels unknown".to_owned(),
-            |s| format!(", {}", count(s.levels, "level")),
+            |l| format!(", {}", count(l, "level")),
         );
         line(
             o,
@@ -310,18 +333,11 @@ fn text(path: &Path, f: &Facts) -> String {
     );
     line(o, 2, "layers", i.layers);
     line(o, 2, "progression", i.progression);
-    // Where the walk stopped before the main header's COD, which the
-    // library may have read past damage the walk does not search past,
-    // what COD holds is unknown here, not absent.
-    let style = match f
-        .scan
-        .cod
-        .as_ref()
-        .map(|s| block_style_names(s.block_style))
-    {
-        None => "style unknown".to_owned(),
-        Some(names) if names.is_empty() => "no style flags".to_owned(),
-        Some(names) => names.join(", "),
+    let names = block_style_names(i.code_block_style);
+    let style = if names.is_empty() {
+        "no style flags".to_owned()
+    } else {
+        names.join(", ")
     };
     line(
         o,
@@ -329,10 +345,9 @@ fn text(path: &Path, f: &Facts) -> String {
         "code-blocks",
         format_args!("{}x{}, {style}", i.code_block_width, i.code_block_height),
     );
-    let precincts = match f.scan.cod.as_ref().map(|s| s.precincts.as_slice()) {
-        None => "unknown".to_owned(),
-        Some([]) => "maximal".to_owned(),
-        Some(p) => p
+    let precincts = match i.precincts() {
+        [] => "maximal".to_owned(),
+        p => p
             .iter()
             .map(|&(w, h)| format!("{}x{}", 1u32 << w, 1u32 << h))
             .collect::<Vec<_>>()
@@ -361,16 +376,13 @@ fn text(path: &Path, f: &Facts) -> String {
         },
     );
     line(o, 2, "quantisation", quantisation);
-    if f.scan.cod.is_some() {
-        line(
-            o,
-            2,
-            "packet markers",
-            format_args!("SOP {}, EPH {}", yes_no(f.scan.sop), yes_no(f.scan.eph)),
-        );
-    } else {
-        line(o, 2, "packet markers", "unknown");
-    }
+    let (sop, eph) = packet_markers(f);
+    line(
+        o,
+        2,
+        "packet markers",
+        format_args!("SOP {}, EPH {}", yes_no(sop), yes_no(eph)),
+    );
     let markers: Vec<String> = f
         .markers
         .iter()
@@ -603,24 +615,19 @@ fn json(path: &Path, facts: &Result<Facts, String>) -> Value {
                 ("signed", comp.signed.into()),
                 ("dx", comp.dx.into()),
                 ("dy", comp.dy.into()),
-                (
-                    "levels",
-                    component_style(&f.scan, c).map(|s| s.levels).into(),
-                ),
+                ("levels", component_levels(f, c).into()),
             ])
         })
         .collect();
-    // Where the walk did not reach COD, its members are `null`, which
-    // `code_block.style` tells from maximal precincts' `null`.
-    let cod = f.scan.cod.as_ref();
-    let precincts = match cod.map(|s| s.precincts.as_slice()) {
-        None | Some([]) => Value::Null,
-        Some(p) => Value::Array(
+    let precincts = match i.precincts() {
+        [] => Value::Null,
+        p => Value::Array(
             p.iter()
                 .map(|&(w, h)| Value::from(vec![1u32 << w, 1u32 << h]))
                 .collect(),
         ),
     };
+    let (sop, eph) = packet_markers(f);
     let quantisation = f.scan.quantisation.map_or(Value::Null, |q| {
         Value::Object(vec![
             ("style", quantisation_name(q.style).into()),
@@ -701,18 +708,15 @@ fn json(path: &Path, facts: &Result<Facts, String>) -> Value {
             Value::Object(vec![
                 ("width", i.code_block_width.into()),
                 ("height", i.code_block_height.into()),
-                (
-                    "style",
-                    cod.map(|s| block_style_names(s.block_style)).into(),
-                ),
+                ("style", block_style_names(i.code_block_style).into()),
             ]),
         ),
         ("precincts", precincts),
         ("reversible", i.reversible.into()),
         ("colour_transform", i.colour_transform.into()),
         ("quantisation", quantisation),
-        ("sop", cod.map(|_| f.scan.sop).into()),
-        ("eph", cod.map(|_| f.scan.eph).into()),
+        ("sop", sop.into()),
+        ("eph", eph.into()),
         ("markers", Value::Array(markers)),
         ("comments", Value::Array(comments)),
         ("jp2", f.jp2.as_ref().map_or(Value::Null, json_jp2)),
@@ -913,18 +917,22 @@ mod tests {
 
     /// Where the walk stops before the main header's COD, at a segment
     /// whose length leads to no marker and which the parse searches past,
-    /// the code-block style, precincts, quantisation, packet markers and
-    /// each component's levels are unknown, not the walk's defaults for
-    /// "not found": the text says "unknown" and the JSON gives `null`. The
-    /// undamaged file's are named.
+    /// the code-block style, precincts and packet markers are those the
+    /// parse read, as of the undamaged file; the quantisation and each
+    /// component's levels, which the walk reads, are unknown, not the
+    /// walk's defaults for "not found": the text says "unknown" and the
+    /// JSON gives `null`. The undamaged file's are all named.
     #[test]
-    fn a_coding_style_past_where_the_walk_stops_is_unknown() {
+    fn a_coding_style_past_where_the_walk_stops_is_the_parses() {
         let pixels: Vec<u8> = (0..32 * 32).map(|i| (i * 7 % 251) as u8).collect();
         let image = pnj2k::ImageRef::new(&pixels, 32, 32, 32, 1);
         let params = pnj2k::EncodeParams::builder()
+            .levels(2)
             .block_style(
                 pnj2k::encode::BlockStyle::BYPASS | pnj2k::encode::BlockStyle::SEGMENTATION,
             )
+            .precincts(&[(4, 5), (5, 6)])
+            .markers(pnj2k::encode::Markers::SOP | pnj2k::encode::Markers::EPH)
             .build()
             .unwrap();
         let whole = pnj2k::Encoder::new(params).encode(&image).unwrap();
@@ -935,44 +943,59 @@ mod tests {
         let comment = [0xFF, 0x64, 0, 6, 0, 1, b'a', b'b', b'c', b'd'];
         data.splice(cod..cod, comment);
         let f = facts(&data, Mode::Lenient, false).unwrap();
+        assert!(!f.scan.whole_main_header);
         assert!(
             f.warnings.iter().any(|w| w.contains("wrong length")),
             "{:?}",
             f.warnings
         );
+        let coding = [
+            "  code-blocks       64x64, bypass, segmark\n",
+            "  precincts         16x32 32x64 32x64\n",
+            "  packet markers    SOP yes, EPH yes\n",
+        ];
         let t = text(Path::new("d.j2c"), &f);
-        for want in [
-            "  code-blocks       64x64, style unknown\n",
-            "  precincts         unknown\n",
+        for want in coding.iter().chain(&[
             "  quantisation      unknown\n",
-            "  packet markers    unknown\n",
             "sub-sampling, levels unknown\n",
-        ] {
+        ]) {
             assert!(t.contains(want), "{want:?} in\n{t}");
         }
-        let j = json(Path::new("d.j2c"), &Ok(f)).to_pretty();
-        for want in [
-            "\"style\": null",
-            "\"precincts\": null",
-            "\"quantisation\": null",
-            "\"sop\": null",
-            "\"eph\": null",
-            "\"levels\": null",
-        ] {
+        let coded = [
+            "\"style\": [\"bypass\", \"segmark\"]",
+            "\"sop\": true",
+            "\"eph\": true",
+        ];
+        let precincts = Value::from(vec![vec![16u32, 32], vec![32, 64], vec![32, 64]]).to_pretty();
+        let v = json(Path::new("d.j2c"), &Ok(f));
+        let j = v.to_pretty();
+        for want in coded
+            .iter()
+            .chain(&["\"quantisation\": null", "\"levels\": null"])
+        {
             assert!(j.contains(want), "{want:?} in\n{j}");
         }
+        assert_eq!(member(&v, "precincts").to_pretty(), precincts);
         let f = facts(&whole, Mode::Lenient, false).unwrap();
         let t = text(Path::new("w.j2c"), &f);
-        for want in [
-            "  code-blocks       64x64, bypass, segmark\n",
-            "  precincts         maximal\n",
-            "  packet markers    SOP no, EPH no\n",
-        ] {
+        for want in coding.iter().chain(&["sub-sampling, 2 levels\n"]) {
             assert!(t.contains(want), "{want:?} in\n{t}");
         }
-        let j = json(Path::new("w.j2c"), &Ok(f)).to_pretty();
-        assert!(j.contains("\"style\": [\"bypass\", \"segmark\"]"), "{j}");
-        assert!(j.contains("\"sop\": false"), "{j}");
+        assert!(!t.contains("unknown"), "{t}");
+        let v = json(Path::new("w.j2c"), &Ok(f));
+        let j = v.to_pretty();
+        for want in coded.iter().chain(&["\"levels\": 2", "\"guard_bits\""]) {
+            assert!(j.contains(want), "{want:?} in\n{j}");
+        }
+        assert_eq!(member(&v, "precincts").to_pretty(), precincts);
+    }
+
+    /// The member `name` of the object `v`.
+    fn member<'a>(v: &'a Value, name: &str) -> &'a Value {
+        match v {
+            Value::Object(fields) => &fields.iter().find(|(k, _)| *k == name).unwrap().1,
+            _ => panic!("not an object"),
+        }
     }
 
     /// The member names of the README's table that follows the line

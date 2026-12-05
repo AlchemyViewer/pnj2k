@@ -1,20 +1,24 @@
 //! A walk over a codestream's marker segments, for what `info` reports
-//! beyond the library's summary: the code-block style, precincts,
-//! quantisation, packet markers and each component's decomposition levels
-//! in the main header. The markers and the tile-parts it counts are the
-//! library's own ([`pnj2k::Codestream::markers`]).
+//! beyond the library's summary ([`pnj2k::Info`], which gives the main
+//! header's coding style): the main header's quantisation and the
+//! decomposition levels its COC marker segments give components, and the
+//! packet markers a tile-part header's coding style turns on. The markers
+//! and the tile-parts it counts are the library's own
+//! ([`pnj2k::Codestream::markers`]).
 //!
 //! It runs only on data the library has parsed, reads every byte through a
 //! bounds check, steps over the codes 0xFF30 to 0xFF3F, which carry no
 //! segment (T.800 A.1.3), and follows the lengths the headers give. It
 //! stops where they lead to no marker, where the library searches on: a
-//! main header's COD or QCD past such damage goes unread, and `info` calls
-//! what it holds unknown rather than give the defaults of a [`Scan`] that
-//! found none; past damage in a tile-part, only packet markers a later
-//! tile-part's coding style turns on go unseen. A tile-part header segment
-//! that runs past its tile-part ends the header there, as the library ends
-//! it; one that cannot be read ends the walk's reading of the header;
-//! either way the walk goes on at the next tile-part, as the library does.
+//! main header's QCD or COC past such damage goes unread, the walk says it
+//! did not read the main header whole, and `info` calls what they hold
+//! unknown rather than give the defaults of a [`Scan`] that found none;
+//! past damage in the main header or a tile-part, only packet markers a
+//! later tile-part's coding style turns on go unseen. A tile-part header
+//! segment that runs past its tile-part ends the header there, as the
+//! library ends it; one that cannot be read ends the walk's reading of the
+//! header; either way the walk goes on at the next tile-part, as the
+//! library does.
 
 use std::ops::Range;
 
@@ -29,34 +33,6 @@ const EOC: u16 = 0xFFD9;
 /// The first twelve bytes of a JP2 file: its signature box.
 const JP2_SIGNATURE: &[u8; 12] = b"\x00\x00\x00\x0cjP  \r\n\x87\n";
 
-/// The code-block style flags (T.800 Table A.19), by bit, with the names
-/// `info` gives them.
-pub(crate) const BLOCK_STYLES: [(u8, &str); 7] = [
-    (0x01, "bypass"),
-    (0x02, "reset"),
-    (0x04, "termall"),
-    (0x08, "vcausal"),
-    (0x10, "pterm"),
-    (0x20, "segmark"),
-    (0x40, "ht"),
-];
-
-/// A coding style (COD or COC) as far as `info` reports it.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Style {
-    /// Decomposition levels.
-    pub(crate) levels: u8,
-    /// The code-block style flags.
-    #[expect(
-        clippy::struct_field_names,
-        reason = "`block style` is the standard's name for these flags of a coding style"
-    )]
-    pub(crate) block_style: u8,
-    /// Each resolution's precinct size as exponents (width, height),
-    /// lowest resolution first; empty where precincts are maximal.
-    pub(crate) precincts: Vec<(u8, u8)>,
-}
-
 /// The main header's quantisation (QCD).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Quantisation {
@@ -69,16 +45,19 @@ pub(crate) struct Quantisation {
 /// What the walk found.
 #[derive(Debug, Default)]
 pub(crate) struct Scan {
-    /// The main header's coding style.
-    pub(crate) cod: Option<Style>,
-    /// The main header's coding style for each component, COC over COD.
-    pub(crate) component_styles: Vec<Option<Style>>,
+    /// Whether the walk read the main header to its end, the first SOT
+    /// marker or an EOC marker, and so every COC and QCD it holds.
+    pub(crate) whole_main_header: bool,
+    /// Each component's decomposition levels where a COC marker segment
+    /// in the main header gives them.
+    pub(crate) component_levels: Vec<Option<u8>>,
     /// The main header's quantisation.
     pub(crate) quantisation: Option<Quantisation>,
-    /// Whether any coding style, main or tile, puts SOP markers before
+    /// Whether a tile-part header's coding style puts SOP markers before
     /// packets.
     pub(crate) sop: bool,
-    /// Whether any coding style puts EPH markers after packet headers.
+    /// Whether a tile-part header's coding style puts EPH markers after
+    /// packet headers.
     pub(crate) eph: bool,
 }
 
@@ -86,17 +65,6 @@ impl Scan {
     /// Reads a main header marker segment's body.
     fn main_segment(&mut self, marker: u16, body: &[u8], components: usize) {
         match marker {
-            COD => {
-                if let Some(style) = self.cod_segment(body) {
-                    for s in &mut self.component_styles {
-                        // A COC holds whether or not it comes first.
-                        if s.is_none() {
-                            *s = Some(style.clone());
-                        }
-                    }
-                    self.cod = Some(style);
-                }
-            }
             COC => {
                 // The component index takes two bytes past 256 components.
                 let wide = components > 256;
@@ -108,14 +76,11 @@ impl Scan {
                 let (Some(index), Some(rest)) = (index, rest) else {
                     return;
                 };
-                let Some((&scoc, spcoc)) = rest.split_first() else {
-                    return;
-                };
-                if let (Some(style), Some(slot)) = (
-                    parse_style(scoc & 1 != 0, spcoc),
-                    self.component_styles.get_mut(index),
-                ) {
-                    *slot = Some(style);
+                // Scoc, then SPcoc, whose first field is the levels.
+                if let (Some(&levels), Some(slot)) =
+                    (rest.get(1), self.component_levels.get_mut(index))
+                {
+                    *slot = Some(levels);
                 }
             }
             QCD => {
@@ -129,42 +94,13 @@ impl Scan {
             _ => {}
         }
     }
-
-    /// Reads a COD body, noting its packet markers.
-    fn cod_segment(&mut self, body: &[u8]) -> Option<Style> {
-        let scod = *body.first()?;
-        self.sop |= scod & 0x02 != 0;
-        self.eph |= scod & 0x04 != 0;
-        parse_style(scod & 1 != 0, body.get(5..)?)
-    }
-}
-
-/// Reads SPcod or SPcoc: levels, code-block size, style, wavelet, then the
-/// precincts where `custom` says they follow.
-fn parse_style(custom: bool, sp: &[u8]) -> Option<Style> {
-    let levels = *sp.first()?;
-    let block_style = *sp.get(3)?;
-    let precincts = if custom {
-        let count = usize::from(levels) + 1;
-        sp.get(5..5 + count)?
-            .iter()
-            .map(|&p| (p & 0x0F, p >> 4))
-            .collect()
-    } else {
-        Vec::new()
-    };
-    Some(Style {
-        levels,
-        block_style,
-        precincts,
-    })
 }
 
 /// Walks the codestream in `data`, a raw codestream or a JP2 file, whose
 /// image has `components` components.
 pub(crate) fn scan(data: &[u8], components: usize) -> Scan {
     let mut s = Scan {
-        component_styles: vec![None; components],
+        component_levels: vec![None; components],
         ..Scan::default()
     };
     if let Some(d) = codestream_range(data).and_then(|range| data.get(range)) {
@@ -187,8 +123,14 @@ fn walk(d: &[u8], components: usize, s: &mut Scan) {
             return;
         };
         match marker {
-            SOT => break,
-            EOC => return,
+            SOT => {
+                s.whole_main_header = true;
+                break;
+            }
+            EOC => {
+                s.whole_main_header = true;
+                return;
+            }
             _ if lengthless(marker) => {
                 pos += 2;
                 continue;
@@ -242,8 +184,10 @@ fn walk(d: &[u8], components: usize, s: &mut Scan) {
             let Some((body, next)) = segment(d, pos).filter(|&(_, next)| next <= end) else {
                 break;
             };
-            if marker == COD {
-                let _ = s.cod_segment(body);
+            // Scod: its second and third bits ask for SOP and EPH.
+            if let (COD, Some(&scod)) = (marker, body.first()) {
+                s.sop |= scod & 0x02 != 0;
+                s.eph |= scod & 0x04 != 0;
             }
             pos = next;
         }
@@ -405,7 +349,7 @@ mod tests {
         // Before the main header's COD.
         d.splice(45..45, [0xFF, 0x30]);
         let s = scan(&d, 1);
-        assert_eq!(s.cod.map(|c| c.levels), Some(1));
+        assert!(s.whole_main_header);
         assert!(s.quantisation.is_some());
     }
 
@@ -426,10 +370,33 @@ mod tests {
         assert!(!scan(&base, 1).sop);
     }
 
+    /// The sample's main header is read whole, its QCD with it, and has
+    /// no COC.
     #[test]
-    fn the_sample_holds_its_coding_style() {
+    fn the_sample_holds_its_quantisation() {
         let s = scan(&tiny_codestream(), 1);
-        assert_eq!(s.cod.map(|c| c.levels), Some(1));
-        assert_eq!(s.component_styles[0].as_ref().map(|c| c.levels), Some(1));
+        assert!(s.whole_main_header);
+        assert!(s.quantisation.is_some());
+        assert_eq!(s.component_levels, [None]);
+    }
+
+    /// A COC in the main header gives its component's levels and leaves
+    /// the other components' to COD; a walk that stops before the end of
+    /// the main header says so, and keeps what it read before.
+    #[test]
+    fn a_coc_gives_its_components_levels() {
+        let base = tiny_codestream();
+        let mut d = base.clone();
+        // Component 1 of 2, Scoc 0, three levels, then the rest of SPcoc.
+        d.splice(45..45, [0xFF, 0x53, 0, 9, 1, 0, 3, 4, 4, 0, 1]);
+        let s = scan(&d, 2);
+        assert!(s.whole_main_header);
+        assert_eq!(s.component_levels, [None, Some(3)]);
+        // A length that leads past the data stops the walk at COD.
+        d.truncate(45 + 11 + 4);
+        let s = scan(&d, 2);
+        assert!(!s.whole_main_header);
+        assert_eq!(s.component_levels, [None, Some(3)]);
+        assert!(s.quantisation.is_none());
     }
 }

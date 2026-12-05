@@ -742,8 +742,11 @@ as written.
   with its colour space marked unknown (UnkC), with a warning.
 - `decode` warns where it writes a JP2 file's premultiplied opacity to
   an alpha that is not premultiplied; `info` names a JPH file's
-  application-defined colours, and says a coding style its walk did
-  not reach is unknown.
+  application-defined colours, takes the main header's code-block
+  style, precincts and packet markers from `Info`, so that past damage
+  the parse works around it prints what the parse read, and says the
+  quantisation or a component's levels its own walk did not reach are
+  unknown.
 - Exit code 1 for a file that could not be read, parsed, decoded, encoded
   or written, and 2 for a usage error, an output that names an input
   file among them.
