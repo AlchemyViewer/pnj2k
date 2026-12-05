@@ -5917,6 +5917,64 @@ fn a_contribution_ending_with_ff_fails_strict_mode() {
     assert_eq!(integers(planes.planes()[0].samples()), [219]);
 }
 
+/// Strict mode's checks of a code-block's data hold wherever the block is
+/// decoded: on the decode's own thread, by the jobs that decode blocks
+/// ahead of the lines, by the jobs that fill a pipe's lines for the
+/// output, in one band of rows and in two, into pixels and into planes.
+/// Here every code-block of a lossless image is coded with its segment
+/// flushed (T.800 C.2.9) under a COD that says it ends predictably
+/// (D.4.2): a strict decode refuses it on every executor, and a lenient
+/// one, which does not look, decodes it as it decodes the same image
+/// without the flag. (A lossy encode leaves its blocks' last passes out,
+/// and a segment cut short of the block's last pass is not held.)
+#[test]
+fn strict_checks_of_code_blocks_hold_on_threads() {
+    use crate::{EncodeParams, Encoder, ImageRef};
+
+    let (width, height, channels) = (256u32, 192u32, 3u8);
+    let px = busy_image(width, height, channels, 11);
+    let image = ImageRef::new(&px, width, height, width as usize * 3, channels);
+    let params = EncodeParams::builder()
+        .reversible(true)
+        .levels(4)
+        .build()
+        .unwrap();
+    let plain = Encoder::new(params).encode(&image).unwrap();
+    let mut flagged = plain.clone();
+    let cod = flagged.windows(2).position(|w| w == [0xFF, 0x52]).unwrap();
+    assert_eq!(flagged[cod + 12], 0, "COD's code-block style");
+    flagged[cod + 12] = crate::codestream::block_style::ERTERM;
+    let parse = |data: &[u8], mode| Codestream::parse(data, mode).unwrap();
+    let (plain_cs, lenient) = (parse(&plain, Mode::Lenient), parse(&flagged, Mode::Lenient));
+    let strict = parse(&flagged, Mode::Strict);
+    let refused = Some(Error::Strict(Warning::BadTermination { tile: 0 }));
+    let mut decoder = Decoder::new();
+    let (ungrouped, grouped) = (executors(), grouped());
+    let mut on: Vec<Option<&dyn crate::decode::Executor>> = vec![None];
+    on.extend(ungrouped.iter().chain(&grouped).map(|e| Some(e.as_ref())));
+    // Tiles split into two bands however few their rows.
+    let small = SmallBands::new();
+    for (e, &ex) in on.iter().enumerate() {
+        // In full, and at the levels held whole alone.
+        for reduce in 0..=4 {
+            let at = format!("executor {e}, reduce {reduce}");
+            let mut req = DecodeRequest::new().reduce(reduce);
+            if let Some(ex) = ex {
+                req = req.executor(ex);
+            }
+            let pixels = decoder.decode(&strict, &flagged, &req);
+            assert_eq!(pixels.err(), refused, "{at}");
+            let planes = decoder.decode_planes(&strict, &flagged, &req);
+            assert_eq!(planes.err(), refused, "{at}");
+            let want = decoder.decode(&plain_cs, &plain, &req).unwrap();
+            let got = decoder.decode(&lenient, &flagged, &req).unwrap();
+            assert_eq!(got.warnings(), [], "{at}");
+            assert!(got.as_u8() == want.as_u8(), "{at}");
+        }
+    }
+    assert!(small.split() > 0, "no tile was decoded in two bands");
+}
+
 /// A code-block whose style terminates every coding pass gives each its
 /// own codeword segment, their lengths one after another in the packet
 /// header (T.800 Table D.8, B.10.7.2), alone and with the other styles of
