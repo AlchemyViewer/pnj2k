@@ -7,12 +7,14 @@
 //! 1. Parsed leniently, it transcodes, in every form and on one thread and
 //!    several, wherever a lenient decode of it succeeds. Only a limit and a
 //!    cancellation may stop it; an input whose lenient parse or decode
-//!    fails asks nothing, and nor does an HTJ2K codestream or a JPH file,
-//!    which are not Part 1.
+//!    fails asks nothing, and nor does an HTJ2K codestream (one with a CAP
+//!    marker segment, or HT code-blocks) or a JPH file, which are not
+//!    Part 1.
 //! 2. At every discard of levels the input decodes at, and every quality
 //!    layer the transcode keeps, the output decodes to the samples a
 //!    lenient decode of the input gives there, bit for bit in floating
-//!    point, and its decode holds every layer the output writes.
+//!    point; and its decode of every layer holds whole each layer the
+//!    input's held whole there (its reach), where the output keeps it.
 //! 3. Where nothing was carried, the output parses and decodes strictly
 //!    with no warning.
 //! 4. Where a colour transform over components of other bit depths was
@@ -208,15 +210,15 @@ pub(crate) struct Said {
 }
 
 // The report's warnings and what it repaired or carried come with the
-// never-fail transcoder. Until `TranscodeReport` has them, `said` gives
-// nothing and the check infers what was carried from the decode's
-// warnings; once it has them, turn `any()` into `all()` in both
-// attributes below (and fix the field names to the ones it chose).
+// never-fail transcoder (`TranscodeReport::warnings` and `repairs`). Until
+// `TranscodeReport` has them, `said` gives nothing and the check infers
+// what was carried from the decode's warnings; once it has them, turn
+// `any()` into `all()` in both attributes below.
 #[cfg(any())]
 pub(crate) fn said(report: &TranscodeReport) -> Said {
     Said {
         warnings: Some(report.warnings.clone()),
-        carried: Some(report.carried.colour_transform_depth()),
+        carried: Some(report.repairs.carried()),
     }
 }
 
@@ -238,6 +240,58 @@ fn limited(error: &Error) -> bool {
 /// Whether `error` refuses an input that is not Part 1.
 fn not_part_1(error: &Error) -> bool {
     matches!(error, Error::Unsupported(m) if *m == "an HTJ2K codestream" || m.starts_with("a JPH file"))
+}
+
+/// Whether the codestream of `data`, or of its first codestream box, has a
+/// CAP marker segment in its main header, as an HTJ2K codestream does
+/// (T.814 A.2, A.3): capabilities of a part beyond Part 1, which a Part 1
+/// transcoder does not take.
+fn has_cap(data: &[u8]) -> bool {
+    let be32 = |at: usize| -> Option<usize> {
+        let b = data.get(at..at + 4)?;
+        Some(u32::from_be_bytes(b.try_into().ok()?) as usize)
+    };
+    let be16 = |at: usize| -> Option<u16> {
+        let b = data.get(at..at + 2)?;
+        Some(u16::from_be_bytes([b[0], b[1]]))
+    };
+    // A JP2 file's boxes, to its codestream box.
+    let mut start = 0;
+    if data.get(4..8) == Some(b"jP  ") {
+        let mut at = 0;
+        loop {
+            let (Some(len), Some(kind)) = (be32(at), data.get(at + 4..at + 8)) else {
+                return false;
+            };
+            let (header, len) = match len {
+                0 => (8, data.len() - at),
+                1 => match (be32(at + 8), be32(at + 12)) {
+                    (Some(high), Some(low)) => (16, (high << 32 | low).max(16)),
+                    _ => return false,
+                },
+                len => (8, len.max(8)),
+            };
+            if kind == b"jp2c" {
+                start = at + header;
+                break;
+            }
+            at = at.saturating_add(len);
+        }
+    }
+    // The main header's marker segments, from SIZ to the first SOT.
+    if be16(start) != Some(0xFF4F) {
+        return false;
+    }
+    let mut at = start + 2;
+    while let (Some(marker), Some(len)) = (be16(at), be16(at + 2)) {
+        match marker {
+            0xFF50 => return true,
+            0xFF90 | 0xFFD9 => return false,
+            m if m >> 8 != 0xFF || len < 2 => return false,
+            _ => at += 2 + usize::from(len),
+        }
+    }
+    false
 }
 
 /// Every component of `layers` layers (all of them where `None`) at
@@ -360,6 +414,10 @@ fn lenient(data: &[u8], how: &How) -> Result<(Checked, Option<Transcoded>), Fail
             return Ok((Checked::NotAsked(why), None));
         }
     };
+    if has_cap(data) {
+        let why = "not Part 1: a CAP marker segment".to_owned();
+        return Ok((Checked::NotAsked(why), None));
+    }
     let truncated = cs.warnings().contains(&Warning::Truncated);
     // The flaw a transcode carries rather than mends.
     let depth = |w: &Warning| matches!(w, Warning::ColourTransformDepth { .. });
@@ -523,16 +581,26 @@ fn lenient(data: &[u8], how: &How) -> Result<(Checked, Option<Transcoded>), Fail
                     let detail = format!("{where_}: the output's decode warns {w:?}");
                     return Err(Failure::new(Kind::Conforms, f, detail));
                 }
-                // Every layer the output writes is whole in it.
-                let reach = output.reach();
-                if reach.layers(reduce) != Some(report.layers)
-                    || (reduce == 0 && !reach.is_complete())
-                {
-                    let detail = format!(
-                        "{where_}: the output's reach {reach:?} for {} layers",
-                        report.layers
-                    );
-                    return Err(Failure::new(Kind::Decodes, f, detail));
+                // The output holds whole, at this discard, every layer the
+                // input's decode held whole there that it keeps: its one
+                // layer, of [`Layers::One`], where the input held every
+                // layer transcoded.
+                if at_out.is_none() {
+                    let held = input.reach().layers(reduce).unwrap_or(0);
+                    let want = if form == Layers::One {
+                        u16::from(held >= report.layers_held)
+                    } else {
+                        held.min(report.layers)
+                    };
+                    let reach = output.reach();
+                    if reach.layers(reduce).unwrap_or(0) < want {
+                        let detail = format!(
+                            "{where_}: the output's decode holds {:?} layers whole, the \
+                             input's {held}",
+                            reach.layers(reduce)
+                        );
+                        return Err(Failure::new(Kind::Decodes, f, detail));
+                    }
                 }
             }
         }
@@ -558,6 +626,9 @@ fn strict(data: &[u8], how: &How, first: Option<&Transcoded>) -> Result<bool, Fa
     let Ok(strict) = Codestream::parse_with_limits(data, Mode::Strict, how.limits) else {
         return Ok(false);
     };
+    if has_cap(data) {
+        return Ok(true);
+    }
     let decoded = decode(&mut Decoder::new(), &strict, data, 0, None);
     for &form in &how.forms {
         let f = Some(form);
