@@ -2135,9 +2135,10 @@ fn damaged_header_reads_as_a_comment(
 /// After a damaged segment, a tile-part header's segments are passed by
 /// their lengths where those land on markers: a segment of a code Part 1
 /// does not define, holding a codestream's markers, as a comment is. A
-/// length that is wrong, landing on bytes that are no marker or below 2,
-/// stops the walk at its segment, from which the search for the
-/// tile-part's end begins, past the comment before it; one that runs past
+/// length that lands on bytes that are no marker is searched past from
+/// there, as in an undamaged header; one below 2 stops the walk at its
+/// segment, from which the search for the tile-part's end begins, past the
+/// comment before it; one that runs past
 /// the tile-part, and the end of the codestream, gives way to the
 /// tile-part's length, and the search begins where that lands, though a
 /// prefix that ends inside the segment is truncated there, unsearched;
@@ -2215,6 +2216,104 @@ fn lengths_after_a_damaged_tile_part_header_segment_are_taken_where_they_land_on
                 w.iter().all(|w| want.contains(w)
                     || matches!(w, Warning::Truncated | Warning::LengthPastEnd { .. })),
                 "{case}, cut at {cut}: {w:?}"
+            );
+        }
+    }
+}
+
+/// After a damaged segment in a tile-part header, a later segment's length
+/// that lands on bytes that are no marker is searched past from where it
+/// lands, as an undamaged header's is, not from where its segment begins:
+/// so a comment that holds a tile-part before where its short length lands
+/// gives none (T.800 A.4.2). With a tile-part before or after that place,
+/// the codestream reads the tiles after the damaged one as it does with
+/// the damaged segment taken out, and warns of the damage alone. Every
+/// prefix warns of nothing but the damage and the truncation, and
+/// extended to in turn warns, reaches and decodes as a fresh parse does.
+/// Strict mode fails on the damage.
+#[test]
+fn a_wrong_length_after_damage_is_searched_from_where_it_lands() {
+    let mut embedded = vec![0xFF, 0x90, 0, 10, 0, 1, 0, 0, 0, 15, 0, 1];
+    embedded.extend_from_slice(&[0xFF, 0x93, 0]);
+    let mut bad = Vec::new();
+    seg(&mut bad, markers::COC, &[5, 0, 1, 4, 4, 0, 1]);
+    let main = main_header(2);
+    let sot = main.len();
+    let second = tile_part(1, &[], &[0, 0], None);
+    let req = crate::DecodeRequest::new();
+    let parts = |cs: &Codestream, t: usize, shift: usize| -> Vec<(usize, usize)> {
+        let tile = cs.tiles[t].as_ref().unwrap();
+        let part = |&i: &u32| {
+            let p = &cs.tile_parts[i as usize];
+            (p.data_start - shift, p.claimed_end - shift)
+        };
+        tile.parts.iter().map(part).collect()
+    };
+    let invalid = Warning::InvalidSegment {
+        code: markers::COC,
+        offset: sot + 12,
+    };
+    // The comment's tile-part before where its length, four bytes short,
+    // lands, and after it.
+    for (case, before) in [("before", true), ("after", false)] {
+        let body = if before {
+            [&[0, 1][..], b"abcd", &embedded, b"efghijklmnop"].concat()
+        } else {
+            [&[0, 1][..], b"abcdefgh", &embedded, b"ijkl"].concat()
+        };
+        let mut com = Vec::new();
+        seg(&mut com, COM, &body);
+        let short = if before {
+            4
+        } else {
+            4 + embedded.len() as u16 + 2
+        };
+        let len = u16::from_be_bytes([com[2], com[3]]) - short;
+        com[2..4].copy_from_slice(&len.to_be_bytes());
+        let build = |header: &[u8]| {
+            let first = tile_part(0, header, &[0, 0], None);
+            eoc([main.clone(), first, second.clone()].concat())
+        };
+        let (b, plain) = (build(&[bad.as_slice(), &com].concat()), build(&com));
+        let (cs, read) = (lenient(&b), lenient(&plain));
+        if before {
+            assert_eq!(cs.warnings(), std::slice::from_ref(&invalid), "{case}");
+            let end = b.len() - second.len() - 2;
+            assert_eq!(parts(&cs, 1, 0), [(end + 14, end + 16)], "{case}");
+        } else {
+            assert_eq!(cs.warnings()[0], invalid, "{case}");
+        }
+        assert!(cs.tiles[0].as_ref().unwrap().parts.is_empty(), "{case}");
+        assert_eq!(parts(&cs, 1, bad.len()), parts(&read, 1, 0), "{case}");
+        assert_eq!(
+            Codestream::parse(&b, Mode::Strict).unwrap_err(),
+            Error::Strict(invalid.clone()),
+            "{case}"
+        );
+        if !before {
+            continue;
+        }
+        let mut grown: Option<Codestream> = None;
+        for cut in sot + 2..=b.len() {
+            let data = &b[..cut];
+            let fresh = lenient(data);
+            assert!(
+                fresh.warnings().iter().all(|w| *w == invalid
+                    || matches!(w, Warning::Truncated | Warning::LengthPastEnd { .. })),
+                "cut at {cut}: {:?}",
+                fresh.warnings()
+            );
+            match &mut grown {
+                Some(g) => g.extend(data).unwrap(),
+                None => grown = Some(fresh.clone()),
+            }
+            let g = grown.as_ref().unwrap();
+            assert_eq!(g.warnings(), fresh.warnings(), "cut at {cut}");
+            assert_eq!(g.reach(data), fresh.reach(data), "cut at {cut}");
+            assert_eq!(
+                crate::Decoder::new().decode(g, data, &req),
+                crate::Decoder::new().decode(&fresh, data, &req),
+                "cut at {cut}"
             );
         }
     }

@@ -374,6 +374,12 @@ as written.
   lands on an EOC marker or on an SOT marker segment a tile-part may
   begin with, it is taken as before, and the search begins where it
   lands, not in the segment.
+- After a tile-part header segment that holds a value T.800 does not
+  allow, a later segment's length that lands on bytes that are no marker
+  is searched past from where it lands, as in an undamaged header. The
+  search for the tile-part's end began where that segment does, through
+  its body, so that a tile-part a comment held before where its short
+  length landed was read as one of the codestream's.
 - Lenient mode discards a Part 2 marker segment (T.801 Table A.19) by its
   length, as T.800 A.1 has a decoder discard a segment it does not
   specify, where SIZ flags no Part 2 capability, and warns of it

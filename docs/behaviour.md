@@ -467,9 +467,11 @@ In lenient mode:
   and after it are read as usual. One that runs past its tile-part gives
   way to the tile-part's length, and the search for an SOT or EOC marker
   that ends the tile-part begins where that length lands, not in the
-  segment. After a value T.800 does not allow, the
-  header's segments are passed by their lengths, where those land on
-  markers, so that the search for an SOT or EOC marker that ends the
+  segment. After a value T.800 does not allow, the header's segments are
+  passed by their lengths, where those land on markers, and where one
+  lands on bytes that are no marker, the walk searches on from there for
+  the next marker, as in an undamaged header (Marker segment lengths,
+  above), so that the search for an SOT or EOC marker that ends the
   tile-part (Tile-part lengths, above) begins after them, never inside a
   body their lengths cover, which may hold any bytes (A.4.2).
 - **POC bounds.** A POC progression whose bounds Table A.32 does not

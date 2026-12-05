@@ -52,8 +52,10 @@
 //!   its tile-part gives way to the tile-part's length, and the search for
 //!   the tile-part's end begins where that length lands. After a value not
 //!   allowed, the segments that follow are passed by their lengths where
-//!   those land on markers, so that the search for the tile-part's end
-//!   begins after them, never in their bodies.
+//!   those land on markers, and searched past from where one lands on
+//!   bytes that are no marker, as in an undamaged header, so that the
+//!   search for the tile-part's end begins after them, never in their
+//!   bodies.
 //! - A POC progression whose bounds Table A.32 does not allow, in either
 //!   header, gives the packets its bounds cover in the tile
 //!   ([`Warning::InvalidSegment`]).
@@ -2681,7 +2683,7 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
                                 // still say where it ends.
                                 Err(Error::Invalid { .. }) => {
                                     self.w.push(Warning::InvalidSegment { code, offset: pos })?;
-                                    let (at, ended) = self.past_damage(pos, next, limit);
+                                    let (at, ended) = self.past_damage(next, limit);
                                     if ended {
                                         self.cut_short()?;
                                         cut = !self.whole;
@@ -3082,32 +3084,34 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
     }
 
     /// Where the search for the end of a tile-part begins whose header is
-    /// read no further from the damaged marker segment at `seg`, which
-    /// ends at `next`, before `limit`, and whether the data ends inside
-    /// the header.
+    /// read no further from a damaged marker segment, which ends at
+    /// `next`, before `limit`, and whether the data ends inside the header.
     ///
     /// The segments' bodies may hold any bytes, an embedded codestream's
     /// markers among them, and are no tile-part's (T.800 A.4.2): so the
-    /// segments from `seg` on are passed by their lengths, unread, as far
+    /// segments from `next` on are passed by their lengths, unread, as far
     /// as each lands on a marker, and the search begins where packet data
     /// begins, after SOD, or at an SOT or EOC marker that ends the header.
-    /// Where a length is wrong, landing on bytes that are no marker,
-    /// running past the end of the data or below 2, nothing says where its
-    /// segment's body ends, and the search begins where the segment does;
-    /// where the header reaches `limit`, it begins there. A `limit` the
-    /// tile-part's length sets, before the end of the data, is not the
-    /// header's end where the header's lengths run on past it, as in the
-    /// header walk ([`header_runs_on`]); where they do not, a length that
-    /// runs past it gives way to it, and the search begins there. The data
-    /// ends inside the header where it does inside a segment, its length,
-    /// or before the next marker, as in the header walk.
+    /// Where a length lands on bytes that are no marker, the walk goes on
+    /// from the next marker a header may hold, or SOT or EOC, found by
+    /// searching forward from where it lands, as the header walk searches
+    /// past such a length. Where one runs past the end of the data or is
+    /// below 2, nothing says where its segment's body ends, and the search
+    /// begins where the segment does; where the header reaches `limit`, it
+    /// begins there. A `limit` the tile-part's length sets, before the end
+    /// of the data, is not the header's end where the header's lengths run
+    /// on past it, as in the header walk ([`header_runs_on`]); where they
+    /// do not, a length that runs past it gives way to it, and the search
+    /// begins there. The data ends inside the header where it does inside a
+    /// segment, its length, or before the next marker, as in the header
+    /// walk.
     ///
     /// [`header_runs_on`]: Self::header_runs_on
     // Out of line, so that the header walk of a tile-part that holds no
     // damage is laid out as it was without it.
     #[cold]
     #[inline(never)]
-    fn past_damage(&mut self, mut seg: usize, mut next: usize, mut limit: usize) -> (usize, bool) {
+    fn past_damage(&mut self, mut next: usize, mut limit: usize) -> (usize, bool) {
         let (data, end) = (self.data, self.end);
         loop {
             if next + 2 > limit {
@@ -3119,7 +3123,11 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
             }
             let code = u16_at(data, next).unwrap_or(0);
             if code < 0xFF00 {
-                return (seg, false);
+                // The last length lands on bytes that are no marker: as the
+                // header walk does, the next marker it may meet is searched
+                // for from there, not from where that segment begins.
+                next = search(data, next + 1, limit, met_in_tile_part_header).unwrap_or(limit);
+                continue;
             }
             if code == SOT || code == EOC {
                 return (next, false);
@@ -3128,7 +3136,7 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
             if code == SOD {
                 return (next + 2, false);
             }
-            seg = next;
+            let seg = next;
             if is_lengthless(code) {
                 next += 2;
                 continue;
