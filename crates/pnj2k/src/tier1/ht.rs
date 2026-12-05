@@ -737,7 +737,7 @@ impl Decoder {
     /// coefficients are then read as either Part 1 decoder's are, the
     /// specialised one's where [`fast_used`](Self::fast_used) says so.
     pub(super) fn decode_ht(&mut self, data: &[u8], blk: &Block<'_>) -> Faults {
-        if let Some(faults) = self.decode_ht_fast(data, blk) {
+        if let Some((faults, _)) = self.decode_ht_fast(data, blk, None) {
             self.fast_used = true;
             self.dropped = 0;
             return faults;
@@ -745,11 +745,38 @@ impl Decoder {
         self.decode_ht_generic(data, blk)
     }
 
-    /// Decodes an HT code-block into the specialised decoder's rows, where
-    /// it is one that decoder takes ([`goes_fast`]) and its last set
-    /// decodes there; and otherwise gives nothing, and leaves the block to
+    /// [`decode_ht`](Self::decode_ht), where the specialised decoder writes
+    /// a block's samples itself to `held`, `(samples, stride)`, a strip's
+    /// from the block's first, rows `stride` apart, held as
+    /// [`held_i16`](crate::transform::kernels::held_i16) holds them, where
+    /// it can: a block it takes whose set has a cleanup pass alone, in a
+    /// lenient decode. Gives too whether it did, where its rows then hold
+    /// nothing of use; where it did not, `held` may hold some of them.
+    pub(crate) fn decode_ht_held(
+        &mut self,
+        data: &[u8],
+        blk: &Block<'_>,
+        held: Option<(&mut [i16], usize)>,
+    ) -> (Faults, bool) {
+        if let Some(decoded) = self.decode_ht_fast(data, blk, held) {
+            self.fast_used = true;
+            self.dropped = 0;
+            return decoded;
+        }
+        (self.decode_ht_generic(data, blk), false)
+    }
+
+    /// Decodes an HT code-block into the specialised decoder's rows, or
+    /// where it can into `held` ([`fast::decode`]), where it is one that
+    /// decoder takes ([`goes_fast`]) and its last set decodes there; and
+    /// otherwise gives nothing, and leaves the block to
     /// [`decode_ht_generic`](Self::decode_ht_generic).
-    fn decode_ht_fast(&mut self, data: &[u8], blk: &Block<'_>) -> Option<Faults> {
+    fn decode_ht_fast(
+        &mut self,
+        data: &[u8],
+        blk: &Block<'_>,
+        strip: Option<(&mut [i16], usize)>,
+    ) -> Option<(Faults, bool)> {
         if !goes_fast(blk.width, blk.height, blk.planes) || blk.width == 0 || blk.height == 0 {
             return None;
         }
@@ -823,12 +850,13 @@ impl Decoder {
             h,
             plane,
             (most, strict.is_some()),
+            strip,
         );
         self.buf = buf;
-        let (irregular, marker) = decoded?;
+        let (irregular, marker, wrote) = decoded?;
         faults.irregular |= irregular;
         faults.marker |= marker;
-        Some(faults)
+        Some((faults, wrote))
     }
 
     /// The generic HT decoder: every size and depth, every set where the

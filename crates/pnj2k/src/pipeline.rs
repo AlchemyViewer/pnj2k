@@ -48,6 +48,7 @@ use ahead::{Ahead, Cells, Feed};
 use fearless_simd::Level as Isa;
 
 pub(crate) mod ahead;
+mod held;
 pub(crate) mod relay;
 
 /// A sample type the synthesis runs in.
@@ -1381,11 +1382,19 @@ impl<T: Lane> Strip<T> {
         // zeroed only when one is: a row with none stays unwritten, as
         // all zeros ([`zero`](Self::zero)).
         let mut none = !self.celled;
+        // Held as Tier-1 gives them and decoded here, most HT blocks'
+        // samples Tier-1 writes into the row itself ([`held`]).
+        let direct = integers && !self.celled && self.style & block_style::HT != 0;
         for (i, cb) in blocks.iter().enumerate() {
             let ox = (cb.rect.x0 - band.rect.x0) as usize;
             let oy = (cb.rect.y0 - y0) as usize;
             let (bw, bh) = (cb.rect.width() as usize, cb.rect.height() as usize);
-            let decoded = ctx.decode_block(&band, cb, self.roi, self.style)?;
+            let (decoded, wrote) = if direct {
+                let held = (&mut self.ints[0][oy * self.stride + ox..], self.stride);
+                ctx.decode_block_held(&band, cb, (self.roi, self.style), held)?
+            } else {
+                (ctx.decode_block(&band, cb, self.roi, self.style)?, false)
+            };
             if none {
                 if !decoded {
                     continue;
@@ -1401,6 +1410,9 @@ impl<T: Lane> Strip<T> {
                         zero_block(&mut self.samples, self.stride, (ox, oy, bw, bh));
                     }
                 }
+            }
+            if wrote {
+                continue;
             }
             if integers {
                 // Into the row whole, or into the block's cell of it.

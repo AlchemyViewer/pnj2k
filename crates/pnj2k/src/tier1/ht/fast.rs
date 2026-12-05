@@ -202,6 +202,14 @@ const fn residuals() -> [u32; 320] {
 /// (7.3.2, 7.3.7), which the second sweep looks for; and whether the
 /// cleanup segment holds a marker, 0xFF and a byte above 0x8F (7.1.1).
 /// Where it did not, the rows hold nothing of use.
+///
+/// Of a lenient decode of a set whose cleanup pass no pass follows, the
+/// samples go instead to `held` where it is given: `(samples, stride)`, a
+/// strip's samples from the block's first, rows `stride` apart, each as
+/// [`held_i16`](crate::transform::kernels::held_i16) holds it, which a
+/// transfer of the rows would make of it. Gives too whether they went
+/// there, where the rows then hold nothing of use; and where the block is
+/// left to the generic decoder, `held` may hold some of them.
 #[expect(
     clippy::too_many_arguments,
     reason = "a block's buffers, its segments and its shape, from one caller"
@@ -217,15 +225,19 @@ pub(super) fn decode(
     h: usize,
     plane: u32,
     most: (u32, bool),
-) -> Option<(bool, bool)> {
-    let (mut irregular, marker) =
-        dispatch!(level, simd => decode_at(simd, rows, quads, d, len, passes, w, h, plane, most))?;
+    held: Option<(&mut [i16], usize)>,
+) -> Option<(bool, bool, bool)> {
+    let held = held.filter(|_| passes.passes == 0 && !most.1);
+    let wrote = held.is_some();
+    let (mut irregular, marker) = dispatch!(level, simd => decode_at(
+        simd, rows, quads, d, len, passes, w, h, plane, most, held
+    ))?;
     // The passes after the cleanup pass, in a kernel of their own, so that
     // what they are compiled to leaves the sweeps' code as it is.
     if passes.passes > 0 {
         irregular |= passes::refine_on(level, rows, &mut d[after(len)..], passes, w, h, plane - 1);
     }
-    Some((irregular, marker))
+    Some((irregular, marker, wrote))
 }
 
 #[expect(
@@ -244,6 +256,7 @@ fn decode_at<S: Simd>(
     h: usize,
     plane: u32,
     (widest, strict): (u32, bool),
+    strip: Option<(&mut [i16], usize)>,
 ) -> Option<(bool, bool)> {
     if w > SIDE || h > SIDE || d.len() < room(len, passes.len) {
         return None;
@@ -298,10 +311,20 @@ fn decode_at<S: Simd>(
     // at in a sweep of its own, so that a lenient one pays nothing.
     let (limit, bits, unstuffed_at, magsgn_marker) = unstuff_forward(&d[..prefix], true, unstuffed);
     marker |= magsgn_marker;
+    let shape = (w, h, plane, widest);
     let (used, reached) = if strict {
-        second_sweep::<S, true>(simd, rows, quads, unstuffed, limit, w, h, plane, widest)
+        second_sweep::<S, true>(simd, &mut Words { rows, w }, quads, unstuffed, limit, shape)
+    } else if let Some((out, stride)) = strip {
+        second_sweep::<S, false>(
+            simd,
+            &mut Held { out, stride },
+            quads,
+            unstuffed,
+            limit,
+            shape,
+        )
     } else {
-        second_sweep::<S, false>(simd, rows, quads, unstuffed, limit, w, h, plane, widest)
+        second_sweep::<S, false>(simd, &mut Words { rows, w }, quads, unstuffed, limit, shape)
     }
     .filter(|&(used, _)| used <= bits)?;
     // A byte of 0xFF last before the suffix, which an encoder drops (T.814
@@ -855,34 +878,150 @@ fn sixteen<S: Simd>(simd: S, d: &[u8], at: u32) -> u8x16<S> {
     u8x16::from_slice(simd, &d[at..at + 16])
 }
 
+/// Where the second sweep puts a block's samples, the specialised
+/// decoder's rows ([`Words`]) or a strip's ([`Held`]): eight of a row at a
+/// time, and of the row after it.
+trait Out<S: Simd> {
+    /// The first `columns` of the eight samples of row `y` from column
+    /// `x0`, `upper`, and where `lower`, of the row after it, `under`.
+    fn put(
+        &mut self,
+        simd: S,
+        at: (usize, usize, usize),
+        upper: u32x8<S>,
+        under: u32x8<S>,
+        lower: bool,
+    );
+
+    /// Zeros in their place.
+    fn zero(&mut self, at: (usize, usize, usize), lower: bool);
+}
+
+/// The specialised decoder's rows of a block `w` samples wide.
+struct Words<'a> {
+    rows: &'a mut [u32],
+    w: usize,
+}
+
+impl<S: Simd> Out<S> for Words<'_> {
+    #[inline(always)]
+    fn put(
+        &mut self,
+        _: S,
+        (y, x0, columns): (usize, usize, usize),
+        upper: u32x8<S>,
+        under: u32x8<S>,
+        lower: bool,
+    ) {
+        let w = self.w;
+        if columns == 8 {
+            upper.store_slice(&mut self.rows[y * w + x0..][..8]);
+            if lower {
+                under.store_slice(&mut self.rows[(y + 1) * w + x0..][..8]);
+            }
+        } else {
+            let mut line = [0u32; 8];
+            upper.store_slice(&mut line);
+            self.rows[y * w + x0..][..columns].copy_from_slice(&line[..columns]);
+            if lower {
+                under.store_slice(&mut line);
+                self.rows[(y + 1) * w + x0..][..columns].copy_from_slice(&line[..columns]);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn zero(&mut self, (y, x0, columns): (usize, usize, usize), lower: bool) {
+        let w = self.w;
+        self.rows[y * w + x0..][..columns].fill(0);
+        if lower {
+            self.rows[(y + 1) * w + x0..][..columns].fill(0);
+        }
+    }
+}
+
+/// Eight of the rows' samples as [`Held`] holds them, in the low 16 bits
+/// of each lane: the sign in bit 15, the magnitude's low 15 bits below. A
+/// function, as [`count`] is, since a closure is not always compiled with
+/// the instructions its caller has.
+#[inline(always)]
+fn held8<S: Simd>(simd: S, m: u32x8<S>) -> i32x8<S> {
+    let m: i32x8<S> = m.bitcast();
+    ((m >> 31) & i32x8::splat(simd, -0x8000)) | (m & i32x8::splat(simd, 0x7FFF))
+}
+
+/// A strip's samples from a block's first, its rows `stride` apart, each
+/// in 16 bits as [`held_i16`](crate::transform::kernels::held_i16) holds
+/// one of the rows' samples: the magnitude's low 15 bits, and the sign.
+struct Held<'a> {
+    out: &'a mut [i16],
+    stride: usize,
+}
+
+impl<S: Simd> Out<S> for Held<'_> {
+    #[inline(always)]
+    fn put(
+        &mut self,
+        simd: S,
+        (y, x0, columns): (usize, usize, usize),
+        upper: u32x8<S>,
+        under: u32x8<S>,
+        lower: bool,
+    ) {
+        // The narrowing keeps each lane's low 16 bits.
+        let both = held8(simd, upper).narrow(held8(simd, under));
+        let stride = self.stride;
+        if columns == 8 {
+            let (first, second) = both.split();
+            first.store_slice(&mut self.out[y * stride + x0..][..8]);
+            if lower {
+                second.store_slice(&mut self.out[(y + 1) * stride + x0..][..8]);
+            }
+        } else {
+            let mut line = [0i16; 16];
+            both.store_slice(&mut line);
+            self.out[y * stride + x0..][..columns].copy_from_slice(&line[..columns]);
+            if lower {
+                self.out[(y + 1) * stride + x0..][..columns].copy_from_slice(&line[8..8 + columns]);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn zero(&mut self, (y, x0, columns): (usize, usize, usize), lower: bool) {
+        let stride = self.stride;
+        self.out[y * stride + x0..][..columns].fill(0);
+        if lower {
+            self.out[(y + 1) * stride + x0..][..columns].fill(0);
+        }
+    }
+}
+
 /// The second sweep (T.814 7.3.7, 7.3.8): the samples' magnitudes and
-/// signs at bit-plane `plane` into `rows`, from the quads' words and the
+/// signs at bit-plane `plane` into `out`, from the quads' words and the
 /// MagSgn bit-stream unstuffed in `d`, whose bits take `limit` bytes with
-/// [`PAD`] of zeros after them. Gives the bits it read, and whether each
-/// quad whose exponent bound lies above its predictor has a sample whose
-/// exponent reaches it (T.814 7.3.2, 7.3.7), which it looks at only where
-/// `STRICT`; or nothing where a quad's samples take more than
-/// [`MAX_BOUND`] or a magnitude is wider than a row's samples hold or has
-/// more than `widest` bits.
+/// [`PAD`] of zeros after them, of a block `w` by `h`. Gives the bits it
+/// read, and whether each quad whose exponent bound lies above its
+/// predictor has a sample whose exponent reaches it (T.814 7.3.2, 7.3.7),
+/// which it looks at only where `STRICT`; or nothing where a quad's
+/// samples take more than [`MAX_BOUND`] or a magnitude is wider than a
+/// row's samples hold or has more than `widest` bits.
 ///
 /// Nothing a group of quads is made from goes through a scalar but the
 /// four places its bytes are read from: a vector read back from scalars
 /// just written waits for them to reach memory.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "a block's buffers, its bit-stream and its shape, from one caller"
-)]
-#[inline(always)]
+///
+/// In line only where debug assertions are off: an unoptimised build
+/// gives the decode's frame the stack of every copy put in line, and the
+/// decode takes three.
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn second_sweep<S: Simd, const STRICT: bool>(
     simd: S,
-    rows: &mut [u32],
+    out: &mut impl Out<S>,
     quads: &[u32],
     d: &[u8],
     limit: usize,
-    w: usize,
-    h: usize,
-    plane: u32,
-    widest: u32,
+    (w, h, plane, widest): (usize, usize, u32, u32),
 ) -> Option<(usize, bool)> {
     let qw = w.div_ceil(2);
     // The bits of twice a magnitude and one, from which none may be set:
@@ -936,10 +1075,7 @@ fn second_sweep<S: Simd, const STRICT: bool>(
             let x0 = 8 * group;
             let columns = (w - x0).min(8);
             if words.iter().all(|word| word & 15 << PATTERN == 0) {
-                rows[y * w + x0..][..columns].fill(0);
-                if lower {
-                    rows[(y + 1) * w + x0..][..columns].fill(0);
-                }
+                Out::<S>::zero(out, (y, x0, columns), lower);
                 below[x0 + 1..x0 + 9].fill(0);
                 continue;
             }
@@ -1058,20 +1194,7 @@ fn second_sweep<S: Simd, const STRICT: bool>(
             let float: u32x8<S> = f32x8::float_from(top).bitcast();
             let bias = u32x8::splat(simd, 126);
             ((float >> 23).max(bias) - bias).store_slice(&mut below[x0 + 1..x0 + 9]);
-            if columns == 8 {
-                upper.store_slice(&mut rows[y * w + x0..][..8]);
-                if lower {
-                    under.store_slice(&mut rows[(y + 1) * w + x0..][..8]);
-                }
-            } else {
-                let mut line = [0u32; 8];
-                upper.store_slice(&mut line);
-                rows[y * w + x0..][..columns].copy_from_slice(&line[..columns]);
-                if lower {
-                    under.store_slice(&mut line);
-                    rows[(y + 1) * w + x0..][..columns].copy_from_slice(&line[..columns]);
-                }
-            }
+            out.put(simd, (y, x0, columns), upper, under, lower);
         }
     }
     // A magnitude wider than a row's samples hold, the 29 planes of the

@@ -255,7 +255,11 @@ residual to T.814's rule that one of its samples reaches the quad's
 exponent bound (7.3.2, 7.3.7): the OR of each quad's four values, from
 the upper and lower samples' lanes and then the quad's two columns', is
 compared with the bound's top bit, four quads at once; a lenient
-decode's copy does not look. The two passes after the
+decode's copy does not look. Where a block's samples go to a strip that
+holds Tier-1's samples in 16 bits as they come, decoded on the thread
+that synthesises, the lenient second sweep of a set whose cleanup pass
+no pass follows writes them there itself, as the strip's transfer would
+hold the rows, eight of a row at a time. The two passes after the
 cleanup pass (`fast/passes.rs`), a kernel of their own so that their
 code leaves the sweeps' as it is, touch no sample as they read: which
 samples are significant is a word of bits for each row, the passes read

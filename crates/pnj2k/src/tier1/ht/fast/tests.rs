@@ -37,6 +37,20 @@ fn swept(
     (plane, widest): (u32, u32),
     change: impl FnOnce(&mut [u32]),
 ) -> Option<(Vec<u32>, Vec<u32>, bool)> {
+    swept_into(level, cup, (w, h), (plane, widest), change, None)
+}
+
+/// [`swept`], where a lenient second sweep writes the samples to `strip`
+/// as a strip holds them ([`Held`]), where it is given, and the rows are
+/// then left zeros.
+fn swept_into(
+    level: Level,
+    cup: &[u8],
+    (w, h): (usize, usize),
+    (plane, widest): (u32, u32),
+    change: impl FnOnce(&mut [u32]),
+    strip: Option<(&mut [i16], usize)>,
+) -> Option<(Vec<u32>, Vec<u32>, bool)> {
     let len = cup.len();
     let mut d = vec![0; room(len, 0)];
     d[..len].copy_from_slice(cup);
@@ -60,9 +74,15 @@ fn swept(
     change(&mut quads);
     let (limit, bits, _, _) = unstuff_forward(&d[..prefix], true, unstuffed);
     let mut rows = vec![0; w * h];
-    let (used, reached) = fearless_simd::dispatch!(level, simd => second_sweep::<_, true>(
-        simd, &mut rows, &quads, unstuffed, limit, w, h, plane, widest
-    ))?;
+    let shape = (w, h, plane, widest);
+    let (used, reached) = match strip {
+        Some((out, stride)) => fearless_simd::dispatch!(level, simd => second_sweep::<_, false>(
+            simd, &mut Held { out, stride }, &quads, unstuffed, limit, shape
+        )),
+        None => fearless_simd::dispatch!(level, simd => second_sweep::<_, true>(
+            simd, &mut Words { rows: &mut rows, w }, &quads, unstuffed, limit, shape
+        )),
+    }?;
     (used <= bits).then_some((rows, quads, reached))
 }
 
@@ -222,6 +242,54 @@ fn the_second_sweep_refuses_magnitudes_past_the_widest() {
     );
 }
 
+/// The second sweep writing a strip's samples itself ([`Held`]) gives
+/// each as [`held_i16`] holds the sample it gives the rows ([`Words`]),
+/// and leaves the strip's samples outside the block as they were, at
+/// every level: over blocks of every shape up to 64 by 64 and of up to 14
+/// bit-planes, each set's cleanup pass, groups of eight columns whole and
+/// cut by the block's edge, the strip's rows from the block's width to 40
+/// samples wider, and the block's first sample anywhere in a row.
+#[test]
+fn samples_the_sweep_holds_are_its_rows_held() {
+    let mut rng = Rng(0x0a6d_5eed);
+    let mut cut = 0;
+    for round in 0..300 {
+        let w = 1 + rng.below(64) as usize;
+        let h = 1 + rng.below(64) as usize;
+        let bits = 1 + rng.below(14) as u32;
+        let sparse = [1, 2, 3, 8][rng.below(4) as usize];
+        let data = samples(&mut rng, w, h, bits, sparse);
+        let planes = planes_of(&data);
+        if planes == 0 {
+            continue;
+        }
+        let (out, values) = code(&data, (w, h), planes, false);
+        let index = rng.below(u64::from(planes)) as usize;
+        let v = &values[SET_VALUES * index..][..SET_VALUES];
+        let cup = &out[v[0] as usize..][..v[1] as usize];
+        let plane = planes - 1 - index as u32;
+        let stride = w + rng.below(41) as usize;
+        let first = rng.below((stride - w + 1) as u64) as usize;
+        cut += usize::from(!w.is_multiple_of(8));
+        let at = format!("round {round}, {w}x{h}, plane {plane}, {first} of {stride}");
+        let all = (plane, u32::MAX);
+        let (rows, _, _) = swept(Level::new(), cup, (w, h), all, |_| {}).expect(&at);
+        let mut want = vec![-7i16; stride * h + 3];
+        for (y, row) in rows.chunks(w).enumerate() {
+            for (x, &m) in row.iter().enumerate() {
+                want[first + y * stride + x] = crate::transform::kernels::held_i16(m);
+            }
+        }
+        for level in levels() {
+            let mut got = vec![-7i16; stride * h + 3];
+            let strip = Some((&mut got[first..], stride));
+            swept_into(level, cup, (w, h), all, |_| {}, strip).expect(&at);
+            assert_eq!(got, want, "{at}, {level:?}");
+        }
+    }
+    assert!(cut > 200, "{cut} blocks cut in a group");
+}
+
 /// The specialised decoder finds a marker in a cleanup segment (T.814
 /// 7.1.1), 0xFF and a byte above 0x8F, as it unstuffs the segment's
 /// bit-streams, where a search of the whole segment finds one: a pair put
@@ -280,9 +348,9 @@ fn a_marker_anywhere_in_a_cleanup_segment_is_found() {
                 let most = (u32::MAX, false);
                 let level = Level::new();
                 let got = decode(
-                    level, &mut rows, &mut quads, &mut d, len, &alone, w, h, plane, most,
+                    level, &mut rows, &mut quads, &mut d, len, &alone, w, h, plane, most, None,
                 );
-                let Some((_, marker)) = got else {
+                let Some((_, marker, _)) = got else {
                     continue;
                 };
                 let what = format!("{w}x{h}, 0xFF {second:#04x} at {at} of {len}, Pcup {prefix}");
