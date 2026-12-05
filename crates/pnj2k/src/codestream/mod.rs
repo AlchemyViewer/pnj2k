@@ -58,8 +58,8 @@
 //!   decoded all the same. So is an HTJ2K codestream that breaks a
 //!   restriction of T.814 Annex A a parse can see: an RGN shift past 37,
 //!   or a set its CAP marker segment says it belongs to and its
-//!   tile-components' coding styles or its RGN marker segments show it
-//!   does not ([`Warning::HtRestriction`]).
+//!   tile-components' coding styles, its RGN marker segments or its
+//!   tile-part headers show it does not ([`Warning::HtRestriction`]).
 //! - A PPM marker segment that ends inside a tile-part's Nppm, which A.7.4
 //!   does not allow, is read across ([`Warning::PackedHeaderSplit`]); one
 //!   that ends inside a packet header is found as the packets are read.
@@ -297,6 +297,10 @@ pub struct Codestream {
     /// declares of an HTJ2K codestream's HT cleanup magnitudes (T.814
     /// A.3.7), where it gives Part 15's capabilities.
     pub(crate) magnitude_bound: Option<u8>,
+    /// Whether that CAP marker segment says the codestream belongs to the
+    /// SINGLEHT set (T.814 A.3.3, bit 13 of Ccap15 clear), which Tier-2
+    /// holds it to as it reads the packets.
+    pub(crate) single_ht: bool,
     warnings: Few<Warning>,
     /// Whether the data ends before the codestream does, so that a longer
     /// prefix may hold more of it: what [`Warning::Truncated`] says, kept
@@ -1833,6 +1837,9 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
             magnitude_bound: cap
                 .and_then(|cap| cap.ccap15)
                 .map(segments::magnitude_bound),
+            single_ht: cap
+                .and_then(|cap| cap.ccap15)
+                .is_some_and(|ccap15| ccap15 & 1 << 13 == 0),
             comments: self.comments,
             registration: self.registration.unwrap_or_default(),
             cpf: self.cpf,

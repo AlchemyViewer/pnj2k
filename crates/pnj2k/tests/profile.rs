@@ -554,10 +554,11 @@ fn a_codestream_that_breaks_its_profile_decodes_leniently() {
 fn an_htj2k_codestream_holds_the_rgn_shift_to_37() {
     // Rsiz's bit 14, a CAP marker segment giving Part 15's capabilities
     // (Pcap15, and a Ccap15 whose bit 12 says an RGN marker segment may be
-    // present, T.814 A.3.4), and HT code-blocks.
+    // present, T.814 A.3.4, and bit 11 that a tile-part header may hold
+    // one, A.3.5), and HT code-blocks.
     let ht = Stream {
         style: 0x40,
-        main: vec![(0xFF50, vec![0, 2, 0, 0, 0x10, 0])],
+        main: vec![(0xFF50, vec![0, 2, 0, 0, 0x18, 0])],
         ..Stream::new(1 << 14)
     };
     let rgn = |shift: u8| (0xFF5E, vec![0, 0, shift]);

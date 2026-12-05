@@ -571,6 +571,9 @@ struct Reader<'a, 'w> {
     /// Whether the header being read gives a code-block more coding passes
     /// than its bit-planes allow.
     too_many_passes: bool,
+    /// Whether the header being read gives an HT code-block passes past
+    /// its first HT set.
+    past_first_set: bool,
     /// Where a longer prefix reads again from: the start of the first
     /// packet the data's end cut short, or of the packet the walk stopped
     /// at for more data. From there every change stays logged.
@@ -820,6 +823,7 @@ pub(crate) fn read(
         truncated: cs.truncated,
         logging: resume.is_some(),
         too_many_passes: false,
+        past_first_set: false,
         reread: None,
         contributions_before: 0,
         warnings_before: 0,
@@ -1436,6 +1440,7 @@ impl Reader<'_, '_> {
         self.s.entries.clear();
         self.s.lens.clear();
         self.too_many_passes = false;
+        self.past_first_set = false;
         let packed = std::mem::take(&mut self.s.packed);
         let header = match self.headers {
             Headers::Inline => &data[self.pos..part.end],
@@ -1494,6 +1499,14 @@ impl Reader<'_, '_> {
         }
         if self.too_many_passes {
             self.warn(Warning::TooManyPasses { tile: self.tile })?;
+        }
+        // Bit 13 of Ccap15 clear puts the codestream in the SINGLEHT set
+        // (T.814 A.3.3), whose HT code-blocks hold one HT set at most (8.3).
+        // Warnings are recorded once.
+        if self.past_first_set && self.cs.single_ht {
+            self.warn(Warning::HtRestriction {
+                restriction: "SINGLEHT set",
+            })?;
         }
 
         // The bodies: each code-block's contributions, in header order.
@@ -1811,6 +1824,8 @@ impl Reader<'_, '_> {
         let mut left = passes;
         let mixed = style & block_style::MIXED != 0;
         let mut kind = cb.kind;
+        // The passes of its first HT set, from its first HT cleanup pass.
+        let mut set = 0;
         if style & block_style::HT != 0 && kind == Kind::Unknown {
             // No HT cleanup pass has come yet: the passes before the first are
             // placeholders, three to a bit-plane skipped, that hold no bytes,
@@ -1851,6 +1866,7 @@ impl Reader<'_, '_> {
                 } else {
                     Kind::Ht
                 };
+                set = passes - first + 1;
                 (first, len)
             } else {
                 // The rest of the one length, which must fit 32 bits.
@@ -1871,6 +1887,8 @@ impl Reader<'_, '_> {
             self.s.lens.push((take, len));
             done = done.saturating_add(take);
             left -= take;
+        } else if kind.lies_as_ht() {
+            set = u32::from(cb.set_passes).saturating_add(passes);
         }
         // The segments after: an HT code-block's lie by its passes' places,
         // T.800's by the style's flags.
@@ -1886,6 +1904,9 @@ impl Reader<'_, '_> {
         if kind == Kind::Either && left > segment_end(segments, done).saturating_sub(done).max(1) {
             kind = Kind::Ht;
         }
+        // An HT set holds three passes (T.814 B.1): past them, an HT
+        // code-block holds a second set.
+        self.past_first_set |= set > 3 && kind == Kind::Ht;
         while left > 0 {
             let take = left
                 .min(segment_end(segments, done).saturating_sub(done))
@@ -1912,6 +1933,7 @@ impl Reader<'_, '_> {
         cb.lblock = lblock as u16;
         cb.zero_planes = zero as u16;
         cb.kind = kind;
+        cb.set_passes = set.min(u32::from(u8::MAX)) as u8;
         cb.signalled = done;
         self.s.entries.push(Entry {
             block: index,

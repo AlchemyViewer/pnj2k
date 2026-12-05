@@ -551,11 +551,16 @@ pub enum Warning {
         /// The restriction broken: "RGN marker segment", whose shift
         /// (SPrgn) is at most 37 (A.5); or the set of T.814 clause 8 its
         /// CAP marker segment's Ccap15 says the codestream belongs to, and
-        /// the coding style a tile-component takes, or an RGN marker
-        /// segment, shows it does not (A.3): "HTONLY set" (bits 14 and 15
-        /// clear, and a tile-component whose SPcod or SPcoc has bit 6
-        /// clear, of no HT code-block), "HTDECLARED set" (bit 15 alone, and
-        /// one of bit 7 set), "RGNFREE set" (bit 12 clear, and an RGN
+        /// the coding style a tile-component takes, an RGN marker segment,
+        /// a tile-part header or an HT code-block shows it does not (A.3):
+        /// "HTONLY set" (bits 14 and 15 clear, and a tile-component whose
+        /// SPcod or SPcoc has bit 6 clear, of no HT code-block),
+        /// "HTDECLARED set" (bit 15 alone, and one of bit 7 set),
+        /// "SINGLEHT set" (bit 13 clear, and an HT code-block whose packet
+        /// headers give it passes past its first HT set, found as a decode
+        /// reads them), "RGNFREE set" (bit 12 clear, and an RGN marker
+        /// segment), "HOMOGENEOUS set" (bit 11 clear, and a COD, COC, RGN,
+        /// QCD, QCC or POC marker segment in a tile-part header, or a PPT
         /// marker segment) or "HTREV set" (bit 5 clear, and one of HT
         /// code-blocks and the irreversible transform).
         restriction: &'static str,

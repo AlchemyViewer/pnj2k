@@ -3991,10 +3991,12 @@ fn rsiz_and_cap_declare_ht_code_blocks() {
 /// clear) has no tile-component whose SPcod or SPcoc has bit 6 clear; one
 /// where each tile-component's are of one kind (HTDECLARED, bit 15 alone)
 /// none of bit 7 set; one free of regions (RGNFREE, bit 12 clear) no RGN;
-/// and one whose HT code-blocks are reversible (HTREV, bit 5 clear) none
-/// of HT code-blocks and the irreversible transform. A COD or COC whose
-/// style no tile-component takes says nothing of them. Each set broken is
-/// warned of once, naming it, and strict mode refuses it.
+/// one configured in its main header alone (HOMOGENEOUS, bit 11 clear) no
+/// coding segment in a tile-part header; and one whose HT code-blocks are
+/// reversible (HTREV, bit 5 clear) none of HT code-blocks and the
+/// irreversible transform. A COD or COC whose style no tile-component
+/// takes says nothing of them. Each set broken is warned of once, naming
+/// it, and strict mode refuses it.
 #[test]
 fn ccap15_is_held_to_the_tile_components_and_rgn_segments() {
     fn slices(s: &[(u16, Vec<u8>)]) -> Vec<(u16, &[u8])> {
@@ -4035,7 +4037,7 @@ fn ccap15_is_held_to_the_tile_components_and_rgn_segments() {
             vec![cod(mixed, true), coc_of(0, ht), coc(part_1)],
             vec![],
         ),
-        (0, vec![cod(mixed, false)], vec![cod(ht, true)]),
+        (0x0800, vec![cod(mixed, false)], vec![cod(ht, true)]),
     ] {
         strict(&stream(ccap15, &main, &header));
     }
@@ -4048,7 +4050,12 @@ fn ccap15_is_held_to_the_tile_components_and_rgn_segments() {
             &["HTONLY set"][..],
         ),
         (0, vec![cod(part_1, true), coc(ht)], vec![], &["HTONLY set"]),
-        (0, vec![cod(ht, true)], vec![coc(part_1)], &["HTONLY set"]),
+        (
+            0x0800,
+            vec![cod(ht, true)],
+            vec![coc(part_1)],
+            &["HTONLY set"],
+        ),
         (0x8000, vec![cod(mixed, true)], vec![], &["HTDECLARED set"]),
         (
             0x8000,
@@ -4062,14 +4069,36 @@ fn ccap15_is_held_to_the_tile_components_and_rgn_segments() {
             vec![],
             &["RGNFREE set"],
         ),
-        (0, vec![cod(ht, true)], vec![rgn.clone()], &["RGNFREE set"]),
+        (
+            0x0800,
+            vec![cod(ht, true)],
+            vec![rgn.clone()],
+            &["RGNFREE set"],
+        ),
         (0, vec![cod(ht, false)], vec![], &["HTREV set"]),
-        (0, vec![cod(ht, true)], vec![cod(ht, false)], &["HTREV set"]),
+        (
+            0x0800,
+            vec![cod(ht, true)],
+            vec![cod(ht, false)],
+            &["HTREV set"],
+        ),
         (
             0,
             vec![cod(ht, false), coc(part_1), rgn.clone()],
             vec![],
             &["HTONLY set", "RGNFREE set", "HTREV set"],
+        ),
+        (
+            0x1000,
+            vec![cod(ht, true)],
+            vec![rgn.clone()],
+            &["HOMOGENEOUS set"],
+        ),
+        (
+            0,
+            vec![cod(ht, true)],
+            vec![coc(part_1)],
+            &["HTONLY set", "HOMOGENEOUS set"],
         ),
     ] {
         let b = stream(ccap15, &main, &header);
@@ -4087,6 +4116,116 @@ fn ccap15_is_held_to_the_tile_components_and_rgn_segments() {
     }
 }
 
+/// An HTJ2K codestream whose Ccap15 has bit 11 clear belongs to the
+/// HOMOGENEOUS set (T.814 A.3.5): no tile-part header holds a COD, COC,
+/// RGN, QCD, QCC or POC marker segment, and no PPT marker segment is
+/// present (8.5), so that a decoder may take its configuration from the
+/// main header alone. Each such segment in a tile-part header is warned
+/// of, naming the set, and strict mode refuses it; with bit 11 set, the
+/// same codestream parses strictly.
+#[test]
+fn a_homogeneous_codestream_holds_no_coding_segment_in_a_tile_part_header() {
+    let expounded = [0x22, 0x40, 0, 0x48, 0, 0x48, 0, 0x50, 0];
+    let cod = [0, 0, 0, 1, 0, 1, 4, 4, 0x40, 1];
+    let stream = |ccap15: u16, header: &[(u16, &[u8])]| {
+        let mut body = siz(8, 8, 8, 2);
+        body[..2].copy_from_slice(&RSIZ_HT.to_be_bytes());
+        let cap = segments::cap_body(ccap15);
+        let main = [
+            (markers::CAP, &cap[..]),
+            (markers::COD, &cod[..]),
+            (markers::QCD, &expounded[..]),
+        ];
+        codestream_of(&body, &main, header)
+    };
+    let qcc = [&[1][..], &expounded].concat();
+    let homogeneous = Warning::HtRestriction {
+        restriction: "HOMOGENEOUS set",
+    };
+    strict(&stream(0, &[]));
+    for (code, body) in [
+        (markers::COD, &cod[..]),
+        (COC, &[1, 0, 1, 4, 4, 0x40, 1][..]),
+        (markers::RGN, &[0, 0, 3][..]),
+        (markers::QCD, &expounded[..]),
+        (markers::QCC, &*qcc),
+        (POC, &[0, 0, 0, 1, 2, 2, 0][..]),
+        (PPT, &[0, 0][..]),
+    ] {
+        // RGNFREE (bit 12) set, so that an RGN breaks HOMOGENEOUS alone.
+        let b = stream(1 << 12, &[(code, body)]);
+        assert_eq!(
+            lenient(&b).warnings(),
+            std::slice::from_ref(&homogeneous),
+            "{code:04X}"
+        );
+        assert_eq!(
+            Codestream::parse(&b, Mode::Strict).unwrap_err(),
+            Error::Strict(homogeneous.clone()),
+            "{code:04X}"
+        );
+        strict(&stream(1 << 12 | 1 << 11, &[(code, body)]));
+    }
+}
+
+/// An HTJ2K codestream whose Ccap15 has bit 13 clear belongs to the
+/// SINGLEHT set (T.814 A.3.3): no HT code-block holds more than one HT set
+/// (8.3), so that its packet headers give it no passes past the three of
+/// its first (B.1). An encode that may give a code-block several sets over
+/// its layers says so in bit 13; with the bit cleared, a decode finds the
+/// second set as it reads the packets and warns of it, naming the set,
+/// and decodes as before, and strict mode refuses it. A parse, which reads
+/// no packet, does not. An encode of one set to a code-block keeps the
+/// bit clear and decodes strictly.
+#[test]
+fn a_singleht_codestream_gives_no_ht_code_block_a_second_set() {
+    use crate::encode::{BlockStyle, HtSets, Layer};
+    let (w, h) = (128u32, 96u32);
+    let px: Vec<u8> = (0..w * h)
+        .map(|i| ((i % w) * 3 + (i / w) * 5 + (i * 7919) % 23) as u8)
+        .collect();
+    let image = crate::ImageRef::new(&px, w, h, w as usize, 1);
+    let encode = |sets: HtSets| {
+        let params = crate::EncodeParams::builder()
+            .reversible(true)
+            .block_style(BlockStyle::HT)
+            .ht_sets(sets)
+            .layers(&[Layer::Bytes(1_000), Layer::Bytes(3_000), Layer::All])
+            .build()
+            .unwrap();
+        crate::Encoder::new(params).encode(&image).unwrap()
+    };
+    // Ccap15 follows SOC, SIZ, and CAP's marker, length and Pcap.
+    let ccap15_at = |b: &[u8]| {
+        let cap = 4 + usize::from(u16::from_be_bytes([b[4], b[5]]));
+        assert_eq!(b[cap..cap + 2], [0xFF, 0x50]);
+        cap + 8
+    };
+    // A decode's warnings, its samples held to the image.
+    let decode = |b: &[u8], mode: Mode| {
+        let cs = Codestream::parse(b, mode).unwrap();
+        let req = crate::DecodeRequest::new();
+        let image = crate::Decoder::new().decode(&cs, b, &req)?;
+        assert!(image.as_u8().unwrap() == px, "{mode:?}");
+        Ok::<_, Error>(image.warnings().to_vec())
+    };
+    let single = encode(HtSets::Single);
+    assert_eq!(single[ccap15_at(&single)] & 0x20, 0);
+    assert_eq!(decode(&single, Mode::Strict), Ok(vec![]));
+
+    let mut several = encode(HtSets::Multiple);
+    let at = ccap15_at(&several);
+    assert_eq!(several[at] & 0x20, 0x20);
+    assert_eq!(decode(&several, Mode::Strict), Ok(vec![]));
+    several[at] &= !0x20;
+    let singleht = Warning::HtRestriction {
+        restriction: "SINGLEHT set",
+    };
+    assert_eq!(strict(&several).warnings(), []);
+    assert_eq!(decode(&several, Mode::Lenient), Ok(vec![singleht.clone()]));
+    assert_eq!(decode(&several, Mode::Strict), Err(Error::Strict(singleht)));
+}
+
 /// Ccap15 is held to the coding style each tile-component of an image of
 /// several tiles takes: a main header's COC is taken by a tile whose
 /// headers leave its component to the main header's, which a tile with no
@@ -4094,7 +4233,9 @@ fn ccap15_is_held_to_the_tile_components_and_rgn_segments() {
 /// tile names the component itself or gives its own COD. Here an HT
 /// codestream that says each code-block is an HT one (HTONLY), whose main
 /// header's COC gives component 2 of 3 T.800's code-blocks; tile 0 names
-/// component 2 in a COC of HT code-blocks, and tile 1 varies.
+/// component 2 in a COC of HT code-blocks, and tile 1 varies. Its
+/// tile-part headers hold segments a codestream of the HOMOGENEOUS set
+/// holds none of, so its Ccap15 says it is not one (bit 11).
 #[test]
 fn ccap15_is_held_to_what_each_of_several_tiles_takes() {
     let (ht, part_1) = (0x40, 0);
@@ -4106,7 +4247,7 @@ fn ccap15_is_held_to_what_each_of_several_tiles_takes() {
         let mut body = siz(16, 8, 8, 3);
         body[..2].copy_from_slice(&RSIZ_HT.to_be_bytes());
         seg(&mut b, SIZ, &body);
-        seg(&mut b, markers::CAP, &segments::cap_body(0));
+        seg(&mut b, markers::CAP, &segments::cap_body(1 << 11));
         seg(&mut b, markers::COD, &cod(ht));
         seg(&mut b, COC, &coc(2, part_1));
         seg(&mut b, markers::QCD, &expounded);

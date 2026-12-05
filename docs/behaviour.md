@@ -644,13 +644,19 @@ In lenient mode:
   marker segment gives a shift past 37, which T.814 A.5 does not allow
   where Part 1 allows 255 (`Warning::HtRestriction`, which names the
   segment), and one whose CAP marker segment's Ccap15 says it belongs to
-  a set of T.814 clause 8 that it does not (A.3.2, A.3.4, A.3.6; the
-  warning names the set): HTONLY, where a tile-component takes an SPcod
-  or SPcoc of bit 6 clear; HTDECLARED, where one takes one of bit 7 set;
-  RGNFREE, where an RGN marker segment is present; HTREV, where one takes
-  HT code-blocks and the irreversible transform. The coding style a
-  tile-component takes, under A.6's precedence, is what counts: a COD
-  whose every component a COC overrides says nothing of them. A CPF
+  a set of T.814 clause 8 that it does not (A.3.2 to A.3.6; the warning
+  names the set): HTONLY, where a tile-component takes an SPcod or SPcoc
+  of bit 6 clear; HTDECLARED, where one takes one of bit 7 set; SINGLEHT,
+  where an HT code-block's packet headers give it passes past its first
+  HT set's three, a second set (B.1); RGNFREE, where an RGN marker
+  segment is present; HOMOGENEOUS, where a tile-part header holds a COD,
+  COC, RGN, QCD, QCC or POC marker segment, or a PPT marker segment is
+  present (8.5); HTREV, where one takes HT code-blocks and the
+  irreversible transform. The coding style a tile-component takes, under
+  A.6's precedence, is what counts: a COD whose every component a COC
+  overrides says nothing of them. All but SINGLEHT are found as the
+  codestream is parsed; SINGLEHT as a decode reads the packets, so in
+  those a decode reads, like a damaged packet header. A CPF
   marker segment's corresponding profile is reported
   (`Info::corresponding_profile`) and the codestream not held to it.
 - **Tile-components of both kinds of code-block** (code-block style bits

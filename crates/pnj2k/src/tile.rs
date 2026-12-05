@@ -428,6 +428,12 @@ pub(crate) struct CodeBlock {
     /// Which coder its bytes are for, where its tile-component's style
     /// leaves that to them.
     pub(crate) kind: Kind,
+    /// The passes its packet headers have given its first HT set, from
+    /// its first HT cleanup pass on, up to 255: 0 before that pass has
+    /// come. An HT set holds three (T.814 B.1), so that one more gives it a
+    /// second set, which a codestream of the SINGLEHT set holds none of
+    /// (8.3).
+    pub(crate) set_passes: u8,
     /// Its first and last contributions in [`Tile::contributions`].
     pub(crate) first: u32,
     pub(crate) last: u32,
@@ -445,6 +451,7 @@ impl Default for CodeBlock {
             passes: 0,
             segment_passes: 0,
             kind: Kind::Unknown,
+            set_passes: 0,
             first: NONE,
             last: NONE,
         }

@@ -136,11 +136,13 @@ pub(super) fn check(p: &Parsed<'_>, w: &mut Warnings) -> Result<(), Error> {
 /// that `p`, one, breaks, once: an RGN marker segment's shift past 37
 /// (A.5), where Part 1 allows 255; and, where its CAP marker segment
 /// gives Part 15's capabilities, `ccap15`, each set of T.814 clause 8 they
-/// say the codestream belongs to and its tile-components' coding styles
-/// or its RGN marker segments show it does not (A.3.2, A.3.4, A.3.6).
+/// say the codestream belongs to and its tile-components' coding styles,
+/// its RGN marker segments or its tile-part headers show it does not
+/// (A.3.2, A.3.4, A.3.5, A.3.6). The SINGLEHT set (A.3.3) is one of the
+/// code-blocks' HT sets, which Tier-2 reads.
 pub(super) fn check_ht(p: &Parsed<'_>, ccap15: Option<u16>, w: &mut Warnings) -> Result<(), Error> {
     let shift = shift_over_37(p).then_some("RGN marker segment");
-    let sets = ccap15.map_or([None; 4], |c| sets_left(p, c));
+    let sets = ccap15.map_or([None; 5], |c| sets_left(p, c));
     for restriction in std::iter::once(shift).chain(sets).flatten() {
         w.push(Warning::HtRestriction { restriction })?;
     }
@@ -156,7 +158,7 @@ pub(super) fn check_ht(p: &Parsed<'_>, ccap15: Option<u16>, w: &mut Warnings) ->
 /// or COC marker segment: a main header's COD of the irreversible
 /// transform whose every component a COC gives the reversible one, as
 /// the transcoder writes T.803's p0_02, signals it for no tile-component.
-fn sets_left(p: &Parsed<'_>, ccap15: u16) -> [Option<&'static str>; 4] {
+fn sets_left(p: &Parsed<'_>, ccap15: u16) -> [Option<&'static str>; 5] {
     let ht = |s: &CodingStyle| s.block_style & block_style::HT != 0;
     let mixed = |s: &CodingStyle| s.block_style & block_style::MIXED != 0;
     [
@@ -170,6 +172,17 @@ fn sets_left(p: &Parsed<'_>, ccap15: u16) -> [Option<&'static str>; 4] {
         (ccap15 >> 14 == 0b10 && p.any_tile_style(mixed)).then_some("HTDECLARED set"),
         // A.3.4: bit 12 clear, no RGN marker segment (RGNFREE).
         (ccap15 & 1 << 12 == 0 && p.headers().any(|h| !h.rgn.is_empty())).then_some("RGNFREE set"),
+        // A.3.5: bit 11 clear, no COD, COC, RGN, QCD, QCC or POC marker
+        // segment in a tile-part header, and no PPT marker segment
+        // (HOMOGENEOUS, 8.5), so that a decoder may take its configuration
+        // from the main header alone. Those a tile-part header after a
+        // tile's first holds are warned of as misplaced, and not kept.
+        (ccap15 & 1 << 11 == 0
+            && p.tiles
+                .iter()
+                .flatten()
+                .any(|t| t.params.any() || !t.ppt.is_empty()))
+        .then_some("HOMOGENEOUS set"),
         // A.3.6: bit 5 clear, HT code-blocks with reversible transforms
         // alone (HTREV): a tile-component of the irreversible transform
         // has bit 6 of its SPcod or SPcoc clear.
