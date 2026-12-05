@@ -3,18 +3,19 @@
 //! peak error and mean squared error limits.
 //!
 //! The streams and references are fetched by `cargo xtask conformance`;
-//! `PNJ2K_CONFORMANCE` names the directory. The limits are those of T.803
-//! (06/2021). Class 1 (Tables C.6 and C.7) compares every listed component
-//! at full resolution, or nearly; class 0 (Tables C.1 and C.4) compares
-//! component 0 at reduced resolution, converted as its Annex B.2.3 has a
-//! decoder's output converted.
+//! `PNJ2K_CONFORMANCE` names the directory. Clause and table numbers, and
+//! the limits, are those of T.803 (02/2024), but for `p0_05` and `p1_03`
+//! at class 1, held to the smaller mean squared error of T.803 (06/2021),
+//! under which the tests were first written: 02/2024 allows those two
+//! more, so that a 16-bit fixed-point inverse transform should pass.
+//! Class 1 (Tables C.6 and C.7) compares every listed component at full
+//! resolution, or nearly; class 0 (Tables C.1 and C.4) compares component
+//! 0 at reduced resolution, converted as its Annex B.2.3 has a decoder's
+//! output converted.
 //!
-//! T.803 (02/2024) allows `p0_05` and `p1_03` more mean squared error at
-//! class 1, so that a 16-bit fixed-point inverse transform should pass,
-//! and changes no other limit here: what meets 2021's meets its own. It
-//! adds classes 1HF and 1HFh (C.2.5): a Part 1 and an HTJ2K codestream of
-//! 12 bits, held to Table C.8's limits. They are in the HTJ2K repository
-//! below, which `PNJ2K_HTJ2K_CONFORMANCE` names.
+//! T.803 (02/2024) adds classes 1HF and 1HFh (C.2.5): a Part 1 and an
+//! HTJ2K codestream of 12 bits, held to Table C.8's limits. They are in
+//! the HTJ2K repository below, which `PNJ2K_HTJ2K_CONFORMANCE` names.
 //!
 //! Class 1 is held in floating point and in the 16-bit fixed point a
 //! decode runs the 9/7 of components of up to 8 bits in by default.
@@ -501,9 +502,9 @@ fn profile_0_and_1_streams_decode_in_strict_mode() {
 }
 
 /// A decode left to its default, the 9/7 of components of up to 8 bits in
-/// 16-bit fixed point, meets the class 1 limits too, T.803 (06/2021)'s and
-/// so the later edition's: those of the Part 1 streams and of the HTJ2K
-/// streams transcoded from them.
+/// 16-bit fixed point, meets the class 1 limits too, with `p0_05` and
+/// `p1_03` held to T.803 (06/2021)'s as above: those of the Part 1 streams
+/// and of the HTJ2K streams transcoded from them.
 ///
 /// `p0_05` and `p1_03` are quantised finely enough that their limits are
 /// near what any decoder's rounding costs. Floating point is at a mean

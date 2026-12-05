@@ -4087,7 +4087,7 @@ fn ccap15_is_held_to_what_each_of_several_tiles_takes() {
     }
 }
 
-// A PRF marker segment gives the number of a profile Rsiz has no room
+/// A PRF marker segment gives the number of a profile Rsiz has no room
 /// for, where Rsiz's twelve bits for one are all set, and a parse and a
 /// probe report it. Where Rsiz names a profile itself the segment has no
 /// place; one that holds no number says nothing, and of two the first
