@@ -11,7 +11,8 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4.12"
-pnj2k = { path = "../crates/pnj2k", features = ["unstable-measure"] }
+# `markers` for the parse target's Codestream::markers.
+pnj2k = { path = "../crates/pnj2k", features = ["unstable-measure", "markers"] }
 
 # A workspace of its own: fuzzing builds on nightly with sanitizers, apart
 # from the library's own workspace.
@@ -64,6 +65,13 @@ bench = false
 [[bin]]
 name = "icc"
 path = "fuzz_targets/icc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "transcode"
+path = "fuzz_targets/transcode.rs"
 test = false
 doc = false
 bench = false

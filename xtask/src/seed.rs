@@ -1,12 +1,15 @@
-//! `cargo xtask seed`: the fuzz targets' corpora, seeded with every JPEG
-//! 2000 file of the test data `cargo xtask testdata` fetches, the
-//! conformance files, the nonregression files, and the HTJ2K test
-//! codestreams and JPH files, each in the layout its target reads
-//! (CONTRIBUTING.md, "Fuzzing").
+//! `cargo xtask seed`: the corpora of the fuzz targets that read
+//! codestreams (`parse`, `decode`, `extend`, `region` and `transcode`),
+//! seeded with every JPEG 2000 file of the test data `cargo xtask
+//! testdata` fetches, the conformance files, the nonregression files, and
+//! the HTJ2K test codestreams, HiFi codestreams and JPH files, each in the
+//! layout its target reads (CONTRIBUTING.md, "Fuzzing").
 //!
 //! `parse` takes a file as it is; `decode`, `extend` and `region` take it
 //! behind parameter bytes that decode it at full resolution in lenient
-//! mode; `encode` reads images, not codestreams, and is left alone. A seed
+//! mode, and `transcode` behind bytes that transcode it whole to one
+//! layer; `encode` reads images, `icc` ICC profiles and `capi` its own
+//! layout, and are left alone. A seed
 //! is named after its directory and file, so seeding again overwrites the
 //! same seeds and keeps the rest of a corpus. Files larger than
 //! `--max-bytes` are skipped: libFuzzer sizes its inputs by its corpus,
@@ -16,7 +19,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Each target's parameter bytes, put before the codestream.
-const TARGETS: [(&str, &[u8]); 4] = [
+const TARGETS: [(&str, &[u8]); 5] = [
     ("parse", &[]),
     // Lenient, pixels, every layer, the whole data; 255 also sets the bit
     // that asks for the 9/7 in fixed point.
@@ -27,15 +30,18 @@ const TARGETS: [(&str, &[u8]); 4] = [
     // high, from a third of the way across and a quarter of the way down,
     // on two threads.
     ("region", &[0x00, 0xff, 0x55, 0x40, 0x55, 0x80, 0x01]),
+    // One layer, no magnitude bound, one thread; the whole data.
+    ("transcode", &[0x00, 0xff]),
 ];
 
 /// The directories of the test data that hold JPEG 2000 files, and those
 /// of the HTJ2K test codestreams.
 const SOURCES: [&str; 2] = ["input/conformance", "input/nonregression"];
-const HTJ2K_SOURCES: [&str; 3] = [
+const HTJ2K_SOURCES: [&str; 4] = [
     "htj2k_bsets_profile0",
     "htj2k_bsets_profile1",
     "testfiles_jph",
+    "codestreams_hifi",
 ];
 
 const EXTENSIONS: [&str; 6] = ["j2k", "j2c", "jpc", "jp2", "jph", "jhc"];

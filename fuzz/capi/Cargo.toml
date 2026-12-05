@@ -11,7 +11,9 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4.12"
-pnj2k-capi = { path = "../../crates/pnj2k-capi" }
+# `parallel`: decodes and encodes of more than one thread go to rayon's
+# executors, which no other target reaches.
+pnj2k-capi = { path = "../../crates/pnj2k-capi", features = ["parallel"] }
 
 # Apart from the other targets: the C API's crate builds a DLL beside its
 # library, which on MSVC links only without cargo fuzz's `/include:main`

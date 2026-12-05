@@ -39,8 +39,10 @@ tasks:
                     target/test-data/htj2k-codestreams);
                     `conformance` is the same task under its older name
   seed [--data <dir>] [--htj2k-data <dir>] [--out <dir>] [--max-bytes <n>]
-                    seed every fuzz target's corpus with the JPEG 2000
-                    files of the test data at <dir> (default:
+                    seed the corpora of the fuzz targets that read
+                    codestreams (parse, decode, extend, region,
+                    transcode) with the JPEG 2000 files of the test data
+                    at <dir> (default:
                     PNJ2K_CONFORMANCE, else target/test-data/openjpeg-data)
                     and of the HTJ2K test codestreams (default:
                     PNJ2K_HTJ2K_CONFORMANCE, else
