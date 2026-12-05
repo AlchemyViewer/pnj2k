@@ -62,7 +62,9 @@ otherwise than the predictable termination their style declares, is
 written again conforming, and a colour transform that a decode skips, as
 one named for a single component, is written as none. A colour transform
 of components of other bit depths, which a lenient decode applies all the
-same, is refused in either mode.
+same, is refused in either mode, and so is a code-block that gives a
+coefficient of the background bits past Mb under a region-of-interest
+shift, which a decode cuts and the block coded again would carry.
 
 A JP2 file gives a JPH file (T.814 Annex D): its codestream transcoded,
 in a file of the JPH brand whose header box says what the input's does,

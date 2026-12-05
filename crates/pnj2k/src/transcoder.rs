@@ -412,9 +412,12 @@ impl Transcoder {
     /// - [`Error::Strict`], with the warning a decode gives, for anything a
     ///   decode in the codestream's mode would fail at, or work around and
     ///   the transcode does not mend (above): a transcode copies only what
-    ///   it can read whole. Among it, in a lenient transcode, a colour
-    ///   transform of components of other bit depths
-    ///   ([`Warning::ColourTransformDepth`], above), and one in the main
+    ///   it can read whole. Among it, in a lenient transcode, a code-block
+    ///   that gives a coefficient of the background bits from 2^Mb under a
+    ///   region-of-interest shift past Mb ([`Warning::BackgroundPastMb`]),
+    ///   which a decode cuts (T.800 H.1) and the block coded again would
+    ///   carry; a colour transform of components of other bit depths
+    ///   ([`Warning::ColourTransformDepth`], above); and one in the main
     ///   header that some tiles apply and others skip: no one COD says
     ///   both, and the transcoder adds no COD to a tile-part header, which
     ///   T.814 8.8 does not let a transcoding introduce.

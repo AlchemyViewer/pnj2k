@@ -1131,6 +1131,107 @@ fn a_colour_transform_over_other_bit_depths_is_refused() {
     }
 }
 
+/// An 8 by 8 image of one 8-bit component and no decomposition level,
+/// coded reversibly or under the 9/7 at a step of one code value, with a
+/// region of interest over its first four columns, which hold a ramp, and
+/// a background 5 above mid-grey: its codestream, the offset of the RGN
+/// marker segment's shift, that shift, and its one subband's Mb.
+fn region_over_a_flat_background(reversible: bool) -> (Vec<u8>, usize, u8, u8) {
+    let (w, h) = (8u32, 8u32);
+    let px: Vec<u8> = (0..h)
+        .flat_map(|y| (0..w).map(move |x| (x, y)))
+        .map(|(x, y)| if x < 4 { (16 * x + 20 * y) as u8 } else { 133 })
+        .collect();
+    let params = EncodeParams::builder()
+        .reversible(reversible)
+        .levels(0)
+        .quantisation(Quantisation::new().step(1.0 / 256.0))
+        .roi(Roi::new().rect(0, 0, 4, 8))
+        .build()
+        .unwrap();
+    let bytes = Encoder::new(params)
+        .encode(&ImageRef::new(&px, w, h, w as usize, 1))
+        .unwrap();
+    let find = |marker: u8| {
+        (0..bytes.len() - 1)
+            .find(|&i| bytes[i] == 0xFF && bytes[i + 1] == marker)
+            .unwrap()
+    };
+    // Lrgn, Crgn of one byte, Srgn (Maxshift), then SPrgn.
+    let rgn = find(0x5E);
+    assert_eq!(bytes[rgn + 5], 0, "Maxshift");
+    // Sqcd's guard bits, and the exponent in SPqcd's first five bits.
+    let qcd = find(0x5C);
+    let mb = (bytes[qcd + 4] >> 5) + (bytes[qcd + 5] >> 3) - 1;
+    let shift = bytes[rgn + 6];
+    (bytes, rgn + 6, shift, mb)
+}
+
+/// Under a region-of-interest shift past Mb, which T.800 H.2.2 allows, a
+/// code-block's passes can give a coefficient of the background bits from
+/// 2^Mb, which no conforming encoder writes (E-2) and H.1 discards: a
+/// decode cuts them and warns. A transcode, which codes each block's
+/// magnitudes again, would carry them into the output, so it refuses such
+/// a block in either mode, with the warning a strict decode refuses it
+/// with, in every form, alone and on threads. This is the reviewer's case:
+/// a background 5 above mid-grey, its RGN shift raised from 4 by Mb, so
+/// that every coefficient decodes 2^Mb times larger, reversibly and under
+/// the 9/7. The same image transcodes exactly, parsed either way, with its
+/// shift as written, raised to Mb, which leaves no room for such a bit,
+/// and raised past Mb by less than takes the background's three bits
+/// there.
+#[test]
+fn background_bits_past_mb_under_a_region_shift_are_refused() {
+    let threads = ScopedThreads::new(3);
+    let warning = Warning::BackgroundPastMb { tile: 0 };
+    let refused = Some(Error::Strict(warning.clone()));
+    // A lenient decode's warnings of `bytes`, a strict decode's error, and
+    // the error of each transcode, parsed in either mode, in every form,
+    // alone and on threads.
+    let transcodes = |bytes: &[u8], what: &str| {
+        let lenient = Codestream::parse(bytes, Mode::Lenient).unwrap();
+        let decoded = Decoder::new().decode_planes(&lenient, bytes, &DecodeRequest::new());
+        let warnings = decoded.unwrap().warnings().to_vec();
+        let strict = Codestream::parse(bytes, Mode::Strict).unwrap();
+        assert!(strict.warnings().is_empty(), "{what}");
+        let decoded = Decoder::new().decode_planes(&strict, bytes, &DecodeRequest::new());
+        let mut errors = vec![decoded.err()];
+        for form in FORMS {
+            for cs in [&strict, &lenient] {
+                let mut transcoder = Transcoder::new(TranscodeParams::new().layers(form));
+                errors.push(transcoder.transcode(cs, bytes).err());
+                errors.push(transcoder.on(&threads).transcode(cs, bytes).err());
+            }
+        }
+        (warnings, errors)
+    };
+    for reversible in [true, false] {
+        let (bytes, at, shift, mb) = region_over_a_flat_background(reversible);
+        // The background's coefficient, 5, has three bits.
+        assert!(shift > 3 && shift < mb, "Mb {mb}, shift {shift}");
+        for (raised, past) in [
+            (shift, false),
+            (mb, false),
+            (shift + mb - 3, false),
+            (shift + mb, true),
+        ] {
+            let what =
+                format!("reversible {reversible}, Mb {mb}, shift {shift} raised to {raised}");
+            let mut bytes = bytes.clone();
+            bytes[at] = raised;
+            let (warnings, errors) = transcodes(&bytes, &what);
+            if past {
+                assert_eq!(warnings, std::slice::from_ref(&warning), "{what}");
+                assert!(errors.iter().all(|e| *e == refused), "{what}: {errors:?}");
+            } else {
+                assert_eq!(warnings, [], "{what}");
+                assert!(errors.iter().all(Option::is_none), "{what}: {errors:?}");
+                assert_exact(&bytes, &what);
+            }
+        }
+    }
+}
+
 #[test]
 fn what_cannot_be_transcoded_is_refused() {
     let ht = EncodeParams::builder()

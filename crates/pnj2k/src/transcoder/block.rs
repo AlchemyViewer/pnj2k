@@ -45,6 +45,8 @@ pub(super) struct BlockIn {
     /// Mb plus the region-of-interest shift, less its zero bit-planes.
     pub(super) planes: u32,
     pub(super) zero_planes: u32,
+    /// Its tile-component's region-of-interest shift.
+    pub(super) roi_shift: u32,
     pub(super) reversible: bool,
     /// Its tile, for what a fault is reported against.
     pub(super) tile: u32,
@@ -246,6 +248,8 @@ fn fault(faults: Faults, tile: u32) -> Option<Warning> {
         Some(Warning::BadTermination { tile })
     } else if faults.damaged {
         Some(Warning::BadHtCodeBlock { tile })
+    } else if faults.background {
+        Some(Warning::BackgroundPastMb { tile })
     } else {
         None
     }
@@ -548,6 +552,12 @@ fn cut(contributions: &[Contribution], l: usize) -> usize {
 /// ([`tier1::Strict`]; the magnitude bound is an HT block's alone), and
 /// its contributions to bytes that do not end with 0xFF (B.10.7), as the
 /// decoder's pipeline looks.
+///
+/// Under a region-of-interest shift past Mb, the decode that `check` says
+/// is held, in either mode, to background coefficients without bits from
+/// 2^Mb ([`tier1::Decoder::keep_background`]), which T.800 H.1 discards and
+/// a decode cuts and warns of ([`Warning::BackgroundPastMb`]): coded again
+/// as they are, an HT block would carry them into the output.
 fn decode(
     blk: &BlockIn,
     data: &[u8],
@@ -585,6 +595,12 @@ fn decode(
         faults.termination |= contributions
             .iter()
             .any(|c| data[c.range()].last() == Some(&0xFF));
+    }
+    // A shift that passes Mb leaves a background coefficient room for bits
+    // from 2^Mb. Without one, the compare, once a block, is all it costs.
+    let mb = i64::from(tb.top) - i64::from(blk.roi_shift);
+    if check && i64::from(blk.roi_shift) > mb {
+        faults.background = t1.keep_background(blk.roi_shift, mb.max(0) as u32);
     }
     if let Some(w) = fault(faults, blk.tile).filter(|_| check) {
         return Err(Error::Strict(w));

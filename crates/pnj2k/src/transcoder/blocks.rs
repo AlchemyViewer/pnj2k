@@ -482,6 +482,7 @@ impl Sweep<'_> {
             style: lane.style,
             planes,
             zero_planes: u32::from(cb.zero_planes),
+            roi_shift: u32::from(lane.roi_shift),
             reversible: lane.reversible,
             tile: self.t,
             strict: self.strict,

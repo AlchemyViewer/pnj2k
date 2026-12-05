@@ -417,6 +417,21 @@ declares no termination, and SOP numbers the packets written.
 `a_strict_codestream_transcodes_strictly` holds an input of each, in
 every form and on threads, to both.
 
+Under a region-of-interest shift past a subband's Mb, which T.800 H.2.2
+allows, a code-block's passes can give a coefficient of the background
+bits from 2^Mb, which no conforming encoder writes (E-2) and H.1
+discards: a decode cuts them and warns (`Warning::BackgroundPastMb`).
+The transcoder decodes and codes each code-block itself, and would carry
+such bits into the HT block, so it holds each block's decode of every
+contribution to the same compare, in either mode, and refuses a block
+that has one, with `Error::Strict(BackgroundPastMb)`. A transcode
+without such a shift pays one compare a code-block.
+`background_bits_past_mb_under_a_region_shift_are_refused` holds the
+reviewer's case, an 8 by 8 image whose RGN shift is raised from 4 by its
+Mb of 8, under the 5/3 and the 9/7, to the refusal in every form, parsed
+either way and on threads, and the same image, its shift raised to Mb or
+past it without reaching the background's bits, to an exact transcode.
+
 T.800 G.2 and G.3 give the colour transform three components of the
 same separation on the reference grid and the same bit depth, and the
 RCT the 5-3 wavelet and the ICT the 9-7. Where a COD names it for fewer

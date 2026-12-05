@@ -700,7 +700,10 @@ as written.
 - A codestream with an RGN marker segment whose shift passes T.814
   A.5's 37 is refused, the output copying every RGN segment: one in a
   main header that every tile overrides with a shift within it among
-  them.
+  them. A code-block that gives a coefficient of the background bits
+  from 2^Mb, under a shift past Mb, is refused in either mode
+  (`Warning::BackgroundPastMb`): a decode cuts them (T.800 H.1), and the
+  block coded again would carry them.
 - `Transcoder::on` spreads a transcode over the threads of an `Executor`,
   which `transcode` names as `decode` and `encode` do, with
   `ScopedThreads`. It gives a `Threaded` transcoder with the
