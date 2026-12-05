@@ -3049,7 +3049,6 @@ impl Decoder {
             cancel: req.cancel,
             level: self.level,
         };
-        let mode = cs.mode;
         let main = Slot::new(Some((&mut parts, &mut ctx, target)));
         let result = Slot::new(None);
         let count = ahead.threads_for(jobs);
@@ -3061,7 +3060,6 @@ impl Decoder {
                         ahead,
                         shared: &shared,
                         tile_index: t,
-                        mode,
                         t1: &mut *t1,
                         gather: &mut *gather,
                         band: 0,
@@ -3410,7 +3408,6 @@ impl Decoder {
                     ahead,
                     shared: &shared,
                     tile_index: t,
-                    mode,
                     t1: &mut *t1,
                     gather: &mut *gather,
                     band: band as u8,

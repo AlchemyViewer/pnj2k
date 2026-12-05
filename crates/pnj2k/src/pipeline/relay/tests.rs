@@ -131,7 +131,6 @@ fn help(pipe: &Pipe<i16>, source: &Mutex<Fake>, ahead: &Ahead, tile: &Tile, mode
         ahead,
         shared: &shared,
         tile_index: 0,
-        mode,
         t1: &mut t1,
         gather: &mut gather,
         band: 0,

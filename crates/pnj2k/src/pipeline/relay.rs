@@ -239,9 +239,10 @@ impl<T> Default for Tap<T> {
 /// What a thread that fills batches decodes code-blocks with and from.
 pub(crate) struct Crew<'a> {
     pub(crate) ahead: &'a Ahead,
+    /// The decode's input, whose strict flag is the mode of the batches
+    /// filled, and so of the code-blocks decoded to fill them.
     pub(crate) shared: &'a Shared<'a>,
     pub(crate) tile_index: u32,
-    pub(crate) mode: Mode,
     pub(crate) t1: &'a mut tier1::Decoder,
     pub(crate) gather: &'a mut Vec<Contribution>,
     /// The band of the tile's rows whose chain it fills batches from.
@@ -261,8 +262,11 @@ impl Crew<'_> {
         width: usize,
     ) {
         // Its own warnings, which the output thread records as it comes
-        // to each line: in strict mode the first is the line's error.
-        let mut w = Warnings::new(self.mode);
+        // to each line: in strict mode the first is the line's error. The
+        // code-blocks decoded under them take their mode, which holds them
+        // to what a strict decode alone looks for.
+        let strict = self.shared.input.strict;
+        let mut w = Warnings::new(if strict { Mode::Strict } else { Mode::Lenient });
         let mut ctx = Ctx {
             data: self.shared.input.data,
             tile: self.shared.input.tile,
@@ -553,13 +557,13 @@ impl<T: Lane> Tap<T> {
                             data: ctx.data,
                             tile: ctx.tile,
                             layers: ctx.layers,
+                            // The mode of the batch and its code-blocks.
                             strict: ctx.w.mode() == Mode::Strict,
                         },
                         cancel: ctx.cancel,
                         level: ctx.level,
                     },
                     tile_index: ctx.tile_index,
-                    mode: ctx.w.mode(),
                     t1: &mut *ctx.t1,
                     gather: &mut *ctx.gather,
                     band: ctx.band,
