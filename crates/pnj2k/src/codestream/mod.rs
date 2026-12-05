@@ -41,7 +41,10 @@
 //!   another, and with it the tile-parts after it.
 //! - A tile-part header segment that runs past the end of its tile-part,
 //!   has a length below 2, or holds a value the standard does not allow
-//!   ends that header, and the tile-part has no packet data.
+//!   ends that header, and the tile-part has no packet data. After a value
+//!   not allowed, the segments that follow are passed by their lengths
+//!   where those land on markers, so that the search for the tile-part's
+//!   end begins after them, never in their bodies.
 //! - A POC progression whose bounds Table A.32 does not allow, in either
 //!   header, gives the packets its bounds cover in the tile
 //!   ([`Warning::InvalidSegment`]).
@@ -2563,9 +2566,16 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
                                 Ok(()) => {}
                                 // A value the standard does not allow ends
                                 // this header alone, sparing the tiles
-                                // already read.
+                                // already read. Its segments' lengths
+                                // still say where it ends.
                                 Err(Error::Invalid { .. }) => {
                                     self.w.push(Warning::InvalidSegment { code, offset: pos })?;
+                                    let (at, ended) = self.past_damage(pos, next, limit);
+                                    if ended {
+                                        self.cut_short()?;
+                                        cut = !self.whole;
+                                    }
+                                    pos = at;
                                     break;
                                 }
                                 Err(e) => return Err(e),
@@ -2626,6 +2636,8 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
         // bodies of its segments, which may hold any bytes, an embedded
         // codestream's markers among them, are no tile-part's (T.800
         // A.4.2): the tile-part is cut short where the data ends, unsearched.
+        // One that a damaged segment ended is searched from past its
+        // segments (`past_damage`).
         let from = if cut { end } else { sod.unwrap_or(pos) };
         // Where the codestream's one tile's tile-parts follow on, by their
         // index and count, from this one to where its length lands, no
@@ -2811,6 +2823,59 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
     fn cut_short(&mut self) -> Result<(), Error> {
         self.truncated = true;
         self.w.push(Warning::Truncated)
+    }
+
+    /// Where the search for the end of a tile-part begins whose header is
+    /// read no further from the damaged marker segment at `seg`, which
+    /// ends at `next`, before `limit`, and whether the data ends inside
+    /// the header.
+    ///
+    /// The segments' bodies may hold any bytes, an embedded codestream's
+    /// markers among them, and are no tile-part's (T.800 A.4.2): so the
+    /// segments from `seg` on are passed by their lengths, unread, as far
+    /// as each lands on a marker, and the search begins where packet data
+    /// begins, after SOD, or at an SOT or EOC marker that ends the header.
+    /// Where a length is wrong, landing on bytes that are no marker,
+    /// running past `limit` or below 2, nothing says where its segment's
+    /// body ends, and the search begins where the segment does; where the
+    /// header reaches `limit`, it begins there. The data ends inside the
+    /// header where it does inside a segment, its length, or before the
+    /// next marker, as in the header walk.
+    // Out of line, so that the header walk of a tile-part that holds no
+    // damage is laid out as it was without it.
+    #[cold]
+    #[inline(never)]
+    fn past_damage(&mut self, mut seg: usize, mut next: usize, limit: usize) -> (usize, bool) {
+        let (data, end) = (self.data, self.end);
+        loop {
+            if next + 2 > limit {
+                return (next, limit == end);
+            }
+            let code = u16_at(data, next).unwrap_or(0);
+            if code < 0xFF00 {
+                return (seg, false);
+            }
+            if code == SOT || code == EOC {
+                return (next, false);
+            }
+            self.log.met(code);
+            if code == SOD {
+                return (next + 2, false);
+            }
+            seg = next;
+            if is_lengthless(code) {
+                next += 2;
+                continue;
+            }
+            let len = u16_at(data, seg + 2)
+                .filter(|_| seg + 4 <= limit)
+                .map(usize::from);
+            match len {
+                Some(l) if l < 2 => return (seg, false),
+                Some(l) if seg + 2 + l <= limit => next = seg + 2 + l,
+                _ => return (seg, limit == end),
+            }
+        }
     }
 
     /// Where a tile-part's packet data ends within the data, where its

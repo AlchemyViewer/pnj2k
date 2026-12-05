@@ -1434,6 +1434,18 @@ fn a_prefix_ending_between_main_header_segments_is_truncated() {
     );
 }
 
+/// A segment body, a comment's Rcom first, that holds the markers of a
+/// codestream's tile-parts: an SOT marker segment of tile 1, a COD marker
+/// segment, SOD, an SOT marker segment of tile 0 and EOC.
+fn marker_like_body() -> Vec<u8> {
+    let mut body = vec![0, 0];
+    body.extend_from_slice(&[0xFF, 0x90, 0, 10, 0, 1, 0, 0, 0, 14, 0, 1]);
+    body.extend_from_slice(&[0xFF, 0x52, 0, 12, 0, 0, 0, 1, 0, 1, 4, 4, 0, 1]);
+    body.extend_from_slice(&[0xFF, 0x93, 0xFF, 0x90, 0, 10, 0, 0, 0, 0, 0, 0]);
+    body.extend_from_slice(&[0, 1, 0xFF, 0xD9]);
+    body
+}
+
 /// A prefix that ends inside a tile-part header's marker segment, or its
 /// length, is truncated where the data ends, whatever byte pairs a marker
 /// begins with the segment holds: here a comment holding a codestream's
@@ -1446,11 +1458,7 @@ fn a_prefix_ending_between_main_header_segments_is_truncated() {
 /// it as the whole codestream does, which parses clean.
 #[test]
 fn a_prefix_ending_in_a_tile_part_header_segment_is_truncated() {
-    let mut inner = vec![0, 0];
-    inner.extend_from_slice(&[0xFF, 0x90, 0, 10, 0, 1, 0, 0, 0, 14, 0, 1]);
-    inner.extend_from_slice(&[0xFF, 0x52, 0, 12, 0, 0, 0, 1, 0, 1, 4, 4, 0, 1]);
-    inner.extend_from_slice(&[0xFF, 0x93, 0xFF, 0x90, 0, 10, 0, 0, 0, 0, 0, 0]);
-    inner.extend_from_slice(&[0, 1, 0xFF, 0xD9]);
+    let inner = marker_like_body();
     for (code, tiles, psot) in [
         (COM, 2, None),
         (COM, 1, None),
@@ -1631,6 +1639,356 @@ fn an_invalid_tile_part_segment_ends_only_its_header() {
     );
     let b = eoc([main_header(1), tile_part(0, &header, &[0, 0], None)].concat());
     assert!(matches!(lenient_err(&b), Error::Unsupported(_)));
+}
+
+/// A tile-part length (Psot) a test sets, named, worked out from the
+/// tile-part's own length: `None` keeps that.
+type Length = (&'static str, fn(u32) -> Option<u32>);
+
+/// The tile-part lengths tests set: a tile-part's own, 0, one byte past
+/// its end and one byte short of it.
+const LENGTHS: [Length; 4] = [
+    ("its own", |_| None),
+    ("0", |_| Some(0)),
+    ("one past", |len| Some(len + 1)),
+    ("one short", |len| Some(len - 1)),
+];
+
+/// A tile-part header ended by a segment that holds a value the standard
+/// does not allow, here a COC for a component the image lacks or a POC
+/// whose first progression has an order Table A.32 does not define and
+/// whose later ones hold SOT and EOC codes, goes on with a comment that
+/// holds a codestream's markers ([`marker_like_body`]), as the comment in
+/// tile 29's header of T.803's `p1_04` holds a codestream, with codes
+/// 0xFF30 to 0xFF3F about it or not. Neither body is searched for the
+/// tile-part's end (T.800 A.4.2): the segments are passed by their lengths
+/// to SOD. So the parse warns of what it warns of with the damaged segment
+/// made a comment, after `InvalidSegment` once the damaged segment is
+/// whole, and has the same tile-parts but the damaged one's: in an image
+/// of one tile and of two, whatever the tile-part's length, where the
+/// tile-parts' counts spare the search, and for every prefix, raw or in a
+/// codestream box that is whole. Strict mode fails on the damage. Extended
+/// to each raw prefix in turn, the codestream warns, reaches and decodes as
+/// a fresh parse of the prefix does.
+#[test]
+fn a_tile_part_header_segment_after_a_damaged_one_is_not_searched() {
+    let mut poc = vec![0, 0, 0, 1, 2, 1, 9];
+    poc.extend_from_slice(&[0xFF, 0x90, 0, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xD9]);
+    let damage: [(u16, &[u8]); 2] = [(markers::COC, &[5, 0, 1, 4, 4, 0, 1]), (POC, &poc)];
+    for (code, body) in damage {
+        for around in [false, true] {
+            let mut segments = Vec::new();
+            seg(&mut segments, code, body);
+            let damaged = segments.len();
+            if around {
+                segments.extend_from_slice(&[0xFF, 0x30]);
+            }
+            seg(&mut segments, COM, &marker_like_body());
+            if around {
+                segments.extend_from_slice(&[0xFF, 0x3F]);
+            }
+            let len = (12 + segments.len() + 4) as u32;
+            for tiles in [1, 2] {
+                for count in [0, 1] {
+                    for (_, psot) in LENGTHS {
+                        damaged_header_reads_as_a_comment(
+                            &segments,
+                            damaged,
+                            tiles,
+                            count,
+                            psot(len),
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Checks what [`a_tile_part_header_segment_after_a_damaged_one_is_not_searched`]
+/// holds of a tile-part header of `segments`, whose first `damaged` bytes
+/// are the damaged segment, in an image of `tiles` tiles of 8x8 whose
+/// tile-parts give `count` as their tile's count of them, the first of
+/// which has the length `psot`, or its own where that is `None`.
+fn damaged_header_reads_as_a_comment(
+    segments: &[u8],
+    damaged: usize,
+    tiles: u32,
+    count: u8,
+    psot: Option<u32>,
+) {
+    let code = u16::from_be_bytes([segments[0], segments[1]]);
+    let mut comment = segments.to_vec();
+    comment[..2].copy_from_slice(&COM.to_be_bytes());
+    let build = |segments: &[u8]| {
+        let mut first = tile_part(0, segments, &[0, 0], psot);
+        first[11] = count;
+        let mut b = [main_header(tiles), first].concat();
+        if tiles == 2 {
+            let mut second = tile_part(1, &[], &[0, 0], None);
+            second[11] = count;
+            b.extend(second);
+        }
+        eoc(b)
+    };
+    let (b, made) = (build(segments), build(&comment));
+    let ihdr = [
+        &8u32.to_be_bytes()[..],
+        &(8 * tiles).to_be_bytes(),
+        &[0, 1, 7, 7, 0, 0],
+    ]
+    .concat();
+    let jp2h = header(&[jp2_box(b"ihdr", &ihdr), jp2_box(b"colr", &GREY)]);
+    let boxed = |data: &[u8]| jp2_file(&[file_type(), jp2h.clone(), jp2_box(b"jp2c", data)]);
+    // Each tile's tile-parts, as where their packet data starts and ends.
+    let parts = |cs: &Codestream, t: usize| -> Vec<(usize, usize)> {
+        let part = |&i: &u32| {
+            let p = &cs.tile_parts[i as usize];
+            (p.data_start, p.claimed_end)
+        };
+        let tile = cs.tiles.get(t).and_then(|t| t.as_deref());
+        tile.map_or_else(Vec::new, |tile| tile.parts.iter().map(part).collect())
+    };
+    let req = crate::DecodeRequest::new();
+    let sot = main_header(tiles).len();
+    let mut grown: Option<Codestream> = None;
+    for cut in sot..=b.len() {
+        for in_box in [false, true] {
+            let at = format!(
+                "{code:04X}, {tiles} tiles, count {count}, length {psot:?}, cut at {cut}{}",
+                if in_box { ", in a box" } else { "" }
+            );
+            let (data, other) = if in_box {
+                (boxed(&b[..cut]), boxed(&made[..cut]))
+            } else {
+                (b[..cut].to_vec(), made[..cut].to_vec())
+            };
+            let invalid = Warning::InvalidSegment {
+                code,
+                offset: data.len() - cut + sot + 12,
+            };
+            let whole = cut >= sot + 12 + damaged;
+            let lenient = |d: &[u8]| Codestream::parse(d, Mode::Lenient);
+            match (lenient(&data), lenient(&other)) {
+                (Ok(cs), Ok(read)) => {
+                    let mut want = read.warnings().to_vec();
+                    if whole {
+                        want.insert(0, invalid.clone());
+                    }
+                    assert_eq!(cs.warnings(), want, "{at}");
+                    let first = if whole { vec![] } else { parts(&read, 0) };
+                    assert_eq!(parts(&cs, 0), first, "{at}");
+                    for t in 1..tiles as usize {
+                        assert_eq!(parts(&cs, t), parts(&read, t), "{at}");
+                    }
+                    if !in_box {
+                        match &mut grown {
+                            Some(g) => g.extend(&data).unwrap(),
+                            None => grown = Some(cs.clone()),
+                        }
+                        let g = grown.as_ref().unwrap();
+                        assert_eq!(g.warnings(), cs.warnings(), "{at}");
+                        assert_eq!(g.reach(&data), cs.reach(&data), "{at}");
+                        assert_eq!(
+                            crate::Decoder::new().decode(g, &data, &req),
+                            crate::Decoder::new().decode(&cs, &data, &req),
+                            "{at}"
+                        );
+                    }
+                }
+                (Err(e), Err(read)) => assert_eq!(e, read, "{at}"),
+                (cs, read) => panic!("{at}: {:?} and {:?}", cs.map(|_| ()), read.map(|_| ())),
+            }
+            let strict = |d: &[u8]| Codestream::parse(d, Mode::Strict).map(|_| ());
+            if whole {
+                assert_eq!(strict(&data), Err(Error::Strict(invalid)), "{at}");
+            } else {
+                assert_eq!(strict(&data), strict(&other), "{at}");
+            }
+        }
+    }
+}
+
+/// After a damaged segment, a tile-part header's segments are passed by
+/// their lengths where those land on markers: a segment of a code Part 1
+/// does not define, holding a codestream's markers, as a comment is. A
+/// length that is wrong, landing on bytes that are no marker, below 2 or
+/// running past the tile-part, stops the walk at its segment, from which
+/// the search for the tile-part's end begins, past the comment before it;
+/// and a header without SOD ends where its length does, or, where that is
+/// 0, at the next SOT marker. In each, the parse warns of the damage alone,
+/// and of that length of 0, and reads the next tile's tile-part where it
+/// lies; and a prefix warns of nothing more than those and the truncation.
+#[test]
+fn lengths_after_a_damaged_tile_part_header_segment_are_taken_where_they_land_on_markers() {
+    let mut bad = Vec::new();
+    seg(&mut bad, markers::COC, &[5, 0, 1, 4, 4, 0, 1]);
+    let mut comment = Vec::new();
+    seg(&mut comment, COM, &marker_like_body());
+    let mut unknown = Vec::new();
+    seg(&mut unknown, 0xFF67, &marker_like_body());
+    // A comment whose length counts two bytes fewer than it holds.
+    let short = [0xFF, 0x64, 0, 6, 0, 1, b'a', b'b', b'c', b'd'];
+    // A comment whose length runs past its tile-part.
+    let long = [0xFF, 0x64, 1, 0, 0, 1, b'a'];
+    let main = main_header(2);
+    let invalid = Warning::InvalidSegment {
+        code: markers::COC,
+        offset: main.len() + 12,
+    };
+    // A length of 0 for a tile-part before the last is wrong.
+    let zero = Warning::LengthMismatch { offset: main.len() };
+    // The damaged segment and the comment, then `rest`.
+    let then = |rest: &[u8]| [bad.as_slice(), &comment, rest].concat();
+    for (case, segments, sod, length) in [
+        (
+            "unknown",
+            [bad.as_slice(), &unknown, &comment].concat(),
+            true,
+            None,
+        ),
+        ("short", then(&short), true, None),
+        ("zero", then(&[0xFF, 0x64, 0, 0]), true, None),
+        ("long", then(&long), true, None),
+        ("no SOD", then(&[]), false, None),
+        ("no SOD, length 0", then(&[]), false, Some(0)),
+    ] {
+        let mut first = tile_part(0, &segments, &[0, 0], None);
+        if !sod {
+            // Its length ends where its header does, on the next SOT.
+            let len = 12 + segments.len();
+            first.truncate(len);
+            let len = length.unwrap_or(len as u32);
+            first[6..10].copy_from_slice(&len.to_be_bytes());
+        }
+        let next = main.len() + first.len();
+        let b = eoc([main.clone(), first, tile_part(1, &[], &[0, 0], None)].concat());
+        let cs = lenient(&b);
+        let want = match length {
+            None => vec![invalid.clone()],
+            Some(_) => vec![invalid.clone(), zero.clone()],
+        };
+        assert_eq!(cs.warnings(), want, "{case}");
+        assert!(cs.tiles[0].as_ref().unwrap().parts.is_empty(), "{case}");
+        let tile = cs.tiles[1].as_ref().unwrap();
+        assert_eq!(tile.parts.len(), 1, "{case}");
+        let part = &cs.tile_parts[tile.parts[0] as usize];
+        assert_eq!(
+            (part.data_start, part.claimed_end),
+            (next + 14, next + 16),
+            "{case}"
+        );
+        assert_eq!(
+            Codestream::parse(&b, Mode::Strict).unwrap_err(),
+            Error::Strict(invalid.clone()),
+            "{case}"
+        );
+        for cut in main.len() + 12 + bad.len()..b.len() {
+            let w = lenient(&b[..cut]).warnings().to_vec();
+            assert!(
+                w.iter().all(|w| want.contains(w)
+                    || matches!(w, Warning::Truncated | Warning::LengthPastEnd { .. })),
+                "{case}, cut at {cut}: {w:?}"
+            );
+        }
+    }
+}
+
+/// A comment after a damaged segment in a tile-part header that holds a
+/// whole codestream of an image of the same size and tiles, as the comment
+/// in tile 29's header of T.803's `p1_04` holds one, gives none of its
+/// tile-parts: the image decodes as it does with the comment taken out,
+/// its other tile as the codestream was encoded, whatever the damaged
+/// tile-part's length. Each prefix warns of nothing but the damage, the
+/// truncation and that length, and extended to in turn decodes as a fresh
+/// parse of it does.
+#[test]
+fn a_codestream_in_a_comment_after_a_damaged_segment_gives_no_tile_part() {
+    use crate::encode::Tiles;
+    let (width, height) = (32u32, 16u32);
+    let encode = |seed: u32| {
+        let px: Vec<u8> = (0..width * height)
+            .map(|i| ((i * 37 + seed) % 251) as u8)
+            .collect();
+        let params = crate::EncodeParams::builder()
+            .tiles(Tiles::new(16, 16))
+            .levels(1)
+            .reversible(true)
+            .build()
+            .unwrap();
+        let image = crate::ImageRef::new(&px, width, height, width as usize, 1);
+        crate::Encoder::new(params).encode(&image).unwrap()
+    };
+    let (a, other) = (encode(0), encode(100));
+    let (main, parts, tail) = tile_parts_of(&a);
+    assert_eq!(parts.len(), 2);
+    let mut bad = Vec::new();
+    seg(&mut bad, markers::COC, &[5, 0, 1, 4, 4, 0, 1]);
+    let mut comment = bad.clone();
+    seg(&mut comment, COM, &[&[0, 0][..], &other].concat());
+    // `a` with `segments` after the SOT marker segment of its first
+    // tile-part, whose length is then `psot` of its own, and with no
+    // tile-part counting its tile's.
+    let with = |segments: &[u8], psot: fn(u32) -> Option<u32>| {
+        let tp = parts[0].1;
+        let mut first = [&tp[..12], segments, &tp[12..]].concat();
+        let len = first.len() as u32;
+        first[6..10].copy_from_slice(&psot(len).unwrap_or(len).to_be_bytes());
+        first[11] = 0;
+        let mut second = parts[1].1.to_vec();
+        second[11] = 0;
+        [main, &first, &second, tail].concat()
+    };
+    let samples = |cs: &Codestream, data: &[u8]| {
+        let req = crate::DecodeRequest::new();
+        let image = crate::Decoder::new().decode(cs, data, &req).unwrap();
+        (image.as_u8().unwrap().to_vec(), image.reach().clone())
+    };
+    let right = |px: &[u8]| -> Vec<u8> {
+        let rows = px.chunks(width as usize);
+        rows.flat_map(|r| r[16..].to_vec()).collect()
+    };
+    let encoded = samples(&strict(&a), &a).0;
+    let sot = main.len();
+    for (name, psot) in LENGTHS {
+        let (b, plain) = (with(&comment, psot), with(&bad, psot));
+        let at = format!("length {name}");
+        let (cs, read) = (lenient(&b), lenient(&plain));
+        assert_eq!(cs.warnings(), read.warnings(), "{at}");
+        let invalid = Warning::InvalidSegment {
+            code: markers::COC,
+            offset: sot + 12,
+        };
+        assert_eq!(cs.warnings()[0], invalid, "{at}");
+        let (got, want) = (samples(&cs, &b), samples(&read, &plain));
+        assert_eq!(got, want, "{at}");
+        assert_eq!(right(&got.0), right(&encoded), "{at}");
+        let mut grown: Option<Codestream> = None;
+        for cut in sot + 2..=b.len() {
+            let data = &b[..cut];
+            let fresh = lenient(data);
+            assert!(
+                fresh.warnings().iter().all(|w| matches!(
+                    w,
+                    Warning::InvalidSegment { .. }
+                        | Warning::Truncated
+                        | Warning::LengthPastEnd { .. }
+                ) || *w == Warning::LengthMismatch { offset: sot }),
+                "{at}, cut at {cut}: {:?}",
+                fresh.warnings()
+            );
+            match &mut grown {
+                Some(g) => g.extend(data).unwrap(),
+                None => grown = Some(fresh.clone()),
+            }
+            let g = grown.as_ref().unwrap();
+            assert_eq!(
+                samples(g, data),
+                samples(&fresh, data),
+                "{at}, cut at {cut}"
+            );
+        }
+    }
 }
 
 /// A POC progression outside Table A.32's bounds is warned of wherever it

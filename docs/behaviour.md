@@ -444,7 +444,11 @@ In lenient mode:
   as a COC for a component the image lacks or a POC with a reserved
   progression (`Warning::InvalidSegment`), ends that tile-part's header.
   The tile-part then has no packet data; the tiles and tile-parts before
-  and after it are read as usual.
+  and after it are read as usual. After a value T.800 does not allow, the
+  header's segments are passed by their lengths, where those land on
+  markers, so that the search for an SOT or EOC marker that ends the
+  tile-part (Tile-part lengths, above) begins after them, never inside a
+  body their lengths cover, which may hold any bytes (A.4.2).
 - **POC bounds.** A POC progression whose bounds Table A.32 does not
   allow (a start resolution past 32, an end resolution past 33 or not past
   its start, an end component not past its start, or no layer) gives the
