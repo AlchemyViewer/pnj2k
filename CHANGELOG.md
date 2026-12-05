@@ -70,7 +70,8 @@ as written.
   its format, for any request. `parse` refuses such a prefix as
   `Error::Truncated` until the SOT marker that ends the main header comes,
   since a longer one may hold more of its segments; before that refusal
-  it parsed, and decoded so.
+  it parsed, and decoded so. `Codestream::markers` of such a codestream
+  reads the main header alone again, as it was parsed.
 - `probe_with_limits`, a probe under the `Limits` a parse is given
   (`pnj2k_probe_with_limits` in C).
 - `Info` gives the main header's whole coding style (COD, T.800 A.6.1):

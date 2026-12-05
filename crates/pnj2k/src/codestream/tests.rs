@@ -6400,6 +6400,63 @@ fn markers_follow_the_data_parsed() {
     ));
 }
 
+/// The markers of a main header read alone
+/// ([`Codestream::parse_main_header`]) are those that parse read: the
+/// marker segments the data holds whole, up to the first SOT or EOC
+/// marker, raw or in a JP2 file. `markers` parses the data again as the
+/// codestream was parsed, alone, where a parse of the whole codestream
+/// would find the data truncated.
+#[cfg(feature = "markers")]
+#[test]
+fn markers_of_a_main_header_read_alone_are_its_own() {
+    let mut b = vec![0xFF, 0x4F];
+    seg(&mut b, SIZ, &siz(8, 8, 8, 1));
+    seg(&mut b, markers::COD, &COD);
+    seg(&mut b, markers::QCD, &QCD);
+    let qcd_end = b.len();
+    seg(&mut b, COC, &[0, 0, 0, 4, 4, 0, 1]);
+    let coc_end = b.len();
+    seg(&mut b, COM, &[0, 1, b'h', b'i']);
+    let header_end = b.len();
+    let whole = eoc([b.clone(), tile_part(0, &[], &[0, 0], None)].concat());
+    let main = [(SOC, 1), (SIZ, 1), (markers::COD, 1), (markers::QCD, 1)];
+    let file = |codestream: &[u8]| {
+        let ihdr = [
+            &8u32.to_be_bytes()[..],
+            &8u32.to_be_bytes(),
+            &[0, 1, 7, 7, 0, 0],
+        ]
+        .concat();
+        let jp2h = header(&[jp2_box(b"ihdr", &ihdr), jp2_box(b"colr", &GREY)]);
+        jp2_file(&[file_type(), jp2h, jp2_box(b"jp2c", codestream)])
+    };
+    for (cut, read) in [
+        (qcd_end, &[][..]),
+        (qcd_end + 3, &[]),
+        (coc_end, &[(COC, 1)]),
+        (header_end - 1, &[(COC, 1)]),
+        (header_end, &[(COC, 1), (COM, 1)]),
+        (header_end + 5, &[(COC, 1), (COM, 1)]),
+    ] {
+        let want = [&main[..], read].concat();
+        let mut inputs = vec![("raw", whole[..cut].to_vec())];
+        // A codestream box that is whole ends the main header between its
+        // segments.
+        if [qcd_end, coc_end, header_end].contains(&cut) {
+            inputs.push(("JP2", file(&whole[..cut])));
+        }
+        for (name, data) in inputs {
+            let cs = Codestream::parse_main_header(&data, Mode::Lenient).unwrap();
+            assert_eq!(marker_counts(&cs, &data), want, "{name}, cut at {cut}");
+        }
+    }
+    // A main header the EOC marker ends.
+    let empty = eoc(b);
+    let cs = Codestream::parse_main_header(&empty, Mode::Lenient).unwrap();
+    let want = [&main[..], &[(COC, 1), (COM, 1), (EOC, 1)]].concat();
+    assert_eq!(marker_counts(&cs, &empty), want);
+}
+
 /// Tile-parts whose lengths end at their headers' ends, with no SOD, each
 /// holding a comment: every one is met once, its SOT and its comment
 /// counted, however many there are.

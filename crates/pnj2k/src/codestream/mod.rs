@@ -384,6 +384,10 @@ pub struct Codestream {
     /// Where the main header ends: at its first SOT or EOC marker, or at
     /// the end of a codestream box that is whole.
     main_end: usize,
+    /// Whether the main header was read alone
+    /// ([`parse_main_header`](Self::parse_main_header)), as
+    /// [`markers`](Self::markers) reads it again.
+    alone: bool,
     /// The length of the data parsed, and its [`digest`].
     data_len: usize,
     data_digest: u64,
@@ -1007,7 +1011,9 @@ impl Codestream {
     /// gives those its bytes hold.
     ///
     /// A parse keeps no such list: this parses `data` again, as far as the
-    /// codestream was parsed, noting each marker. It costs a parse. It
+    /// codestream was parsed and as it was, a main header read alone
+    /// ([`parse_main_header`](Self::parse_main_header)) alone again, noting
+    /// each marker. It costs a parse. It
     /// comes with the `markers` feature: that parse is a second
     /// instantiation of the parser, and without the feature every other
     /// parse and decode compiles as though it did not exist.
@@ -1036,7 +1042,9 @@ impl Codestream {
         self.check_data(data)?;
         let data = &data[..self.data_len];
         let mut log = Markers::default();
-        Parser::new(data, self.mode, self.limits)?.logged(None, &mut log)?;
+        let mut parser = Parser::new(data, self.mode, self.limits)?;
+        parser.alone = self.alone;
+        parser.logged(None, &mut log)?;
         Ok(log.0)
     }
 
@@ -1940,6 +1948,7 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
             prf: self.prf,
             jp2: self.jp2.map(|(header, _)| header),
             main_end,
+            alone: self.alone,
             data_len: data.len(),
             data_digest: digest(data),
             packets: None,
