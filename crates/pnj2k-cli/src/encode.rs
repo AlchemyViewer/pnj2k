@@ -20,6 +20,7 @@ use crate::info::count;
 use crate::layers::layer_ends;
 use crate::pgx::{self, Pgx};
 use crate::raster::{self, Input, InputSamples};
+use crate::scan::BLOCK_STYLES;
 
 /// The most samples per side the encoder takes.
 const MAX_SIDE: u32 = 32768;
@@ -475,22 +476,14 @@ fn parse_blocks(s: &str) -> Result<(u32, u32), String> {
     parse_dims(s).ok_or_else(|| "the code-blocks are WxH".to_owned())
 }
 
-/// Parses comma-separated code-block style flags.
+/// Parses comma-separated code-block style flags, by the names `info`
+/// gives them.
 fn parse_block_style(s: &str) -> Result<BlockStyle, String> {
     s.split(',').try_fold(BlockStyle::NONE, |style, flag| {
-        let f = match flag {
-            "bypass" => BlockStyle::BYPASS,
-            "reset" => BlockStyle::RESET,
-            "termall" => BlockStyle::TERMINATE_ALL,
-            "vcausal" => BlockStyle::VERTICALLY_CAUSAL,
-            "ht" => BlockStyle::HT,
-            "pterm" => BlockStyle::PREDICTABLE,
-            "segmark" => BlockStyle::SEGMENTATION,
-            _ => {
-                return Err(format!(
-                    "{flag:?} is not bypass, reset, termall, vcausal, pterm, segmark or ht"
-                ));
-            }
+        let Some(&(f, _)) = BLOCK_STYLES.iter().find(|&&(_, name)| name == flag) else {
+            let names: Vec<&str> = BLOCK_STYLES.iter().map(|&(_, name)| name).collect();
+            let (last, rest) = names.split_last().expect("flags have names");
+            return Err(format!("{flag:?} is not {} or {last}", rest.join(", ")));
         };
         Ok(style | f)
     })
@@ -1125,7 +1118,17 @@ mod tests {
             parse_block_style("bypass,segmark"),
             Ok(BlockStyle::BYPASS | BlockStyle::SEGMENTATION)
         );
-        parse_block_style("bypass,fast").unwrap_err();
+        assert_eq!(
+            parse_block_style("bypass,reset,termall,vcausal,pterm,segmark,ht")
+                .map(BlockStyle::bits),
+            Ok(0x7F)
+        );
+        assert_eq!(
+            parse_block_style("bypass,fast"),
+            Err(
+                r#""fast" is not bypass, reset, termall, vcausal, pterm, segmark or ht"#.to_owned()
+            )
+        );
         assert_eq!(
             parse_precincts("256x256,128x64"),
             Ok(List(vec![(7, 6), (8, 8)]))

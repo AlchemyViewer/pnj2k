@@ -12,7 +12,7 @@ use pnj2k::{
 use crate::failure::{Failure, print, println};
 use crate::json::Value;
 use crate::layers::layer_ends;
-use crate::scan::{self, Scan};
+use crate::scan::{self, BLOCK_STYLES, Scan};
 
 /// Arguments of `pnj2k info`.
 #[derive(clap::Args)]
@@ -154,26 +154,23 @@ fn profile_name(rsiz: u16) -> &'static str {
     }
 }
 
-/// The code-block style flags (T.800 Table A.19, T.814 Tables A.3 and
-/// A.4), by bit, with the names `info` gives them.
-const BLOCK_STYLES: [(u8, &str); 8] = [
-    (0x01, "bypass"),
-    (0x02, "reset"),
-    (0x04, "termall"),
-    (0x08, "vcausal"),
-    (0x10, "pterm"),
-    (0x20, "segmark"),
-    (0x40, "ht"),
-    (0x80, "mixed"),
-];
+/// T.814 Tables A.3 and A.4's mixed code-blocks: the bit beside HT's in a
+/// code-block style, which a decode reads and an encode never sets, so it
+/// has no `BlockStyle` flag and no name `encode --block-style` takes.
+const MIXED: u8 = 0x80;
 
-/// The names of the code-block style flags set in `style`.
+/// The names of the code-block style flags set in `style`, the shared
+/// table's (`scan::BLOCK_STYLES`) and then "mixed".
 fn block_style_names(style: u8) -> Vec<&'static str> {
-    BLOCK_STYLES
+    let mut names: Vec<&'static str> = BLOCK_STYLES
         .iter()
-        .filter(|(bit, _)| style & bit != 0)
+        .filter(|(flag, _)| style & flag.bits() != 0)
         .map(|&(_, name)| name)
-        .collect()
+        .collect();
+    if style & MIXED != 0 {
+        names.push("mixed");
+    }
+    names
 }
 
 /// The quantisation style's name.

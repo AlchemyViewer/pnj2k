@@ -23,6 +23,8 @@
 
 use std::ops::Range;
 
+use pnj2k::encode::BlockStyle;
+
 const SOC: u16 = 0xFF4F;
 const COD: u16 = 0xFF52;
 const COC: u16 = 0xFF53;
@@ -33,6 +35,18 @@ const EOC: u16 = 0xFFD9;
 
 /// The first twelve bytes of a JP2 file: its signature box.
 const JP2_SIGNATURE: &[u8; 12] = b"\x00\x00\x00\x0cjP  \r\n\x87\n";
+
+/// The code-block style flags (T.800 Table A.19), with the names `info`
+/// gives them and `encode --block-style` takes.
+pub(crate) const BLOCK_STYLES: [(BlockStyle, &str); 7] = [
+    (BlockStyle::BYPASS, "bypass"),
+    (BlockStyle::RESET, "reset"),
+    (BlockStyle::TERMINATE_ALL, "termall"),
+    (BlockStyle::VERTICALLY_CAUSAL, "vcausal"),
+    (BlockStyle::PREDICTABLE, "pterm"),
+    (BlockStyle::SEGMENTATION, "segmark"),
+    (BlockStyle::HT, "ht"),
+];
 
 /// The main header's quantisation (QCD).
 #[derive(Clone, Copy, Debug)]

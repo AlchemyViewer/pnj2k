@@ -4462,6 +4462,25 @@ fn codestream_and_jp2_params_out_of_range_are_refused() {
     assert_eq!(s, PNJ2K_INVALID_REQUEST, "{m}");
 }
 
+/// Each `PNJ2K_BLOCK_*` flag is the library's code-block style flag of
+/// its name, bit for bit, as T.800 Table A.19 and T.814 number them: an
+/// encode hands `block_style` to `BlockStyle::from_bits` as it is.
+#[test]
+fn block_style_flags_are_the_librarys() {
+    use pnj2k::encode::BlockStyle as B;
+    for (c, flag) in [
+        (PNJ2K_BLOCK_BYPASS, B::BYPASS),
+        (PNJ2K_BLOCK_RESET, B::RESET),
+        (PNJ2K_BLOCK_TERMINATE_ALL, B::TERMINATE_ALL),
+        (PNJ2K_BLOCK_VERTICALLY_CAUSAL, B::VERTICALLY_CAUSAL),
+        (PNJ2K_BLOCK_PREDICTABLE, B::PREDICTABLE),
+        (PNJ2K_BLOCK_SEGMENTATION, B::SEGMENTATION),
+        (PNJ2K_BLOCK_HT, B::HT),
+    ] {
+        assert_eq!(c, u32::from(flag.bits()), "{flag:?}");
+    }
+}
+
 /// A NULL pointer whose count, size or field bit says it holds something
 /// is refused, as everywhere else, rather than read as none: an encode
 /// would lose the palette, mask, components, region or profile asked for.
