@@ -562,6 +562,7 @@ pub enum Warning {
     /// allows one). A second
     /// header box, or a second image header, bits per component, palette,
     /// component mapping, channel definition or resolution box in one header
+    /// box, or a second capture or display resolution box in one resolution
     /// box, is ignored.
     MisplacedBox {
         /// The box's type.
@@ -622,13 +623,30 @@ pub enum Warning {
     ///   brands it is compatible with, or lists 'jph\x20', which goes only
     ///   with a JPH brand; or of a JPH brand lists no 'jph\x20' (T.800
     ///   I.5.2, T.814 D.3). The file is read as its brands say.
+    /// - The file type box lists 'J2P0' and the codestream's Rsiz is not
+    ///   Profile 0's (1), or 'J2P1' and it is neither Profile 0's nor
+    ///   Profile 1's (2): either says the codestream keeps to the profile
+    ///   (T.800 I.5.2, Table A.45).
+    /// - The palette box holds bytes after its values, or a value with bits
+    ///   set above its column's, which I.5.3.4 has padded with zeros. The
+    ///   values are read from their columns' bits.
     /// - A JPH file's codestream is not an HTJ2K one: its Rsiz lacks bit
     ///   14 (T.814 D.5 and A.2). The codestream box is named, and the
     ///   codestream decoded.
     /// - A box in the header box, or in its resolution box, gives a length
     ///   of 0 where the box around it gives another (I.4); it is read to
     ///   that box's end. A resolution box holds neither a capture nor a
-    ///   display resolution box whole (I.5.3.7).
+    ///   display resolution box (I.5.3.7), or bytes that are not whole
+    ///   boxes (I.4), which are not read; a capture or display resolution
+    ///   box holds other than its six fields, or a numerator or denominator
+    ///   of 0 (Tables I.20 and I.21), and is read where it holds them.
+    /// - In strict mode alone, which reads past the codestream box: bytes
+    ///   after a whole codestream box are not whole boxes, each byte of a
+    ///   file being in one and its last box ending it (I.2.2), the first
+    ///   named by its type as far as the data holds it; or the image
+    ///   header's IPR says the file holds an intellectual property box at
+    ///   the top level where it holds none, or none where it holds one
+    ///   (I.5.3.1), the image header box named.
     ///
     /// Definitions are read as supplied. Definitions for missing channels
     /// are ignored.

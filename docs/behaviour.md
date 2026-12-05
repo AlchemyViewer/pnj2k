@@ -672,11 +672,17 @@ In lenient mode:
   box, a second signature box before the codestream box (I.5.1 allows
   one), and a second image header, bits per component, palette,
   component mapping, channel definition or resolution box in one header
+  box, or a second capture or display resolution box in one resolution
   box, are ignored. Each is
   `Warning::MisplacedBox`, naming the box's type and where it starts.
   Boxes after the codestream box are read only to find a header box the
   file holds nowhere else, and damage there ends the search, not the
-  parse.
+  parse. A strict parse alone also walks them: bytes after a whole
+  codestream box that are not whole boxes, which I.2.2 does not allow,
+  are `Warning::InvalidBox` at the first, naming its type as far as the
+  data holds it, and so is an image header whose IPR says the file
+  holds an intellectual property box at the top level where it holds
+  none, or the reverse (I.5.3.1), naming the image header box.
 - **Boxes that disagree with the codestream.** An image header box whose
   height, width, component count or bits per component (BPC) is not that
   of SIZ's image, or that is not 22 bytes long, or whose compression type
@@ -740,7 +746,10 @@ In lenient mode:
   list lacks JP2's, or holds JPH's, which goes only with the JPH brand,
   and one of the JPH brand whose list lacks JPH's (I.5.2, T.814 D.3),
   are `Warning::InvalidBox`; the file is read as its brands say, a file
-  that names JPH anywhere as a JPH file. So is the codestream box of a
+  that names JPH anywhere as a JPH file. So is a file type box that
+  lists 'J2P0' over a codestream whose Rsiz is not Profile 0's, or
+  'J2P1' over one of neither Profile 0's nor Profile 1's (I.5.2, Table
+  A.45). So is the codestream box of a
   JPH file whose codestream's Rsiz lacks bit 14, which makes it no HTJ2K
   codestream (T.814 D.5 and A.2); it is decoded all the same. A file of
   another brand that lists JP2 or JPH is read without a warning; so is a
@@ -749,7 +758,13 @@ In lenient mode:
   resolution box, where that box gives a length of its own, which I.4
   does not allow, is read to the end of the box around it, and a
   resolution box of neither a capture nor a display resolution box
-  whole (I.5.3.7) is read as one of none; each is `Warning::InvalidBox`.
+  (I.5.3.7) is read as one of none; a resolution box of bytes that are
+  not whole boxes is read up to them, and a capture or display
+  resolution box of other than its six fields, or of a numerator or
+  denominator of 0 (Tables I.20 and I.21), is read where it holds the
+  fields; a palette box of bytes after its values, or of a value with
+  bits set above its column's, which I.5.3.4 pads with zeros, is read
+  from its columns' bits. Each is `Warning::InvalidBox`.
 
 ## Refused in either mode
 

@@ -30,6 +30,8 @@ const BPCC: [u8; 4] = *b"bpcc";
 const RES: [u8; 4] = *b"res ";
 const RESC: [u8; 4] = *b"resc";
 const RESD: [u8; 4] = *b"resd";
+/// The intellectual property box's type (I.6).
+const JP2I: [u8; 4] = *b"jp2i";
 
 /// What a JP2 file's header box says about the image.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -499,6 +501,10 @@ struct FileType {
     /// not hold. True of a box the data cuts short, whose list may go on,
     /// and of a file of another brand, which only says what reads it.
     listed: bool,
+    /// Whether the compatibility list holds "J2P0", and "J2P1": the
+    /// first codestream "is restricted as described for Profile-0 [or
+    /// Profile-1] from Table A.45" (T.800 I.5.2).
+    profiles: [bool; 2],
 }
 
 /// Checks a file type box: a JP2 reader reads a file that names JP2 as its
@@ -523,11 +529,14 @@ fn check_file_type(data: &[u8], pos: usize, b: &JBox) -> Result<FileType, Error>
             Some(JPH) => compatible.contains(JPH),
             _ => true,
         };
-    if brand == Some(JPH) || compatible.contains(JPH) {
-        return Ok(FileType { jph: true, listed });
-    }
-    if brand == Some(JP2) || compatible.contains(JP2) {
-        return Ok(FileType { jph: false, listed });
+    let profiles = [compatible.contains(b"J2P0"), compatible.contains(b"J2P1")];
+    let jph = brand == Some(JPH) || compatible.contains(JPH);
+    if jph || brand == Some(JP2) || compatible.contains(JP2) {
+        return Ok(FileType {
+            jph,
+            listed,
+            profiles,
+        });
     }
     if b.cut {
         return Err(Error::Truncated);
@@ -600,6 +609,9 @@ pub(crate) struct Places {
     codestream_whole: bool,
     /// Where the codestream box starts.
     jp2c: usize,
+    /// Where the file type box a reader checks starts, and the profiles
+    /// its compatibility list names ([`FileType::profiles`]).
+    ftyp: Option<(usize, [bool; 2])>,
 }
 
 impl Places {
@@ -617,7 +629,9 @@ pub(crate) fn read(
 ) -> Result<(Range<usize>, Jp2Header, Places), Error> {
     let mut header = None;
     let mut file_type = false;
+    let mut ftyp = None;
     let mut jph = false;
+    let mut rights = false;
     let mut pos = SIGNATURE.len();
     let mut whole = false;
     while let Some(b) = read_box(data, pos, data.len(), false)? {
@@ -629,10 +643,12 @@ pub(crate) fn read(
                 offset: pos,
             })?;
         }
+        rights |= b.kind == JP2I;
         if b.kind == FTYP {
             if !file_type {
                 let checked = check_file_type(data, pos, &b)?;
                 jph = checked.jph;
+                ftyp = Some((pos, checked.profiles));
                 if !checked.listed {
                     w.push(Warning::InvalidBox {
                         kind: FTYP,
@@ -659,6 +675,10 @@ pub(crate) fn read(
             };
             places.codestream_whole = !b.cut && !b.to_end;
             places.jp2c = pos;
+            places.ftyp = ftyp;
+            if w.mode() == Mode::Strict {
+                check_after(data, &b, rights, &header, places, w)?;
+            }
             return Ok((b.contents, header, places));
         }
         if b.kind == JP2H && !b.cut {
@@ -728,6 +748,56 @@ fn header_after(
     }
     w.push(Warning::MissingBox { kind: JP2H })?;
     Ok((Jp2Header::default(), Places::default()))
+}
+
+/// Holds what follows the codestream box `cs` to I.2.2, and the image
+/// header's IPR field to the file's intellectual property boxes: for a
+/// strict parse alone, as a decode needs neither. `rights` says whether a
+/// box before `cs` is one; `h` and `places` are what the header box gave.
+///
+/// "All information contained within a JP2 file shall be in the box
+/// format", and "the last byte of the last box shall be the last byte of
+/// the file" (I.2.2): after a whole codestream box the data holds whole
+/// boxes, the first that is not, or bytes too few for a box's header, is
+/// `InvalidBox` (its type as far as the data holds it). IPR 0 says "the
+/// file does not contain an IPR box", and 1 that it does (I.5.3.1): one
+/// that says otherwise of the boxes at the top level is `InvalidBox` of
+/// the image header box. A file that ends inside its codestream box may
+/// hold such a box past the data, so its IPR 1 is not held.
+fn check_after(
+    data: &[u8],
+    cs: &JBox,
+    mut rights: bool,
+    h: &Jp2Header,
+    places: Places,
+    w: &mut Warnings,
+) -> Result<(), Error> {
+    let mut pos = cs.contents.end;
+    let mut more = !cs.cut && !cs.to_end;
+    while more {
+        match read_box(data, pos, data.len(), true) {
+            Ok(Some(b)) => {
+                rights |= b.kind == JP2I;
+                more = !b.to_end;
+                pos = b.contents.end;
+            }
+            Ok(None) => more = false,
+            Err(_) => {
+                let mut kind = [0; 4];
+                let held = data.get(pos + 4..).unwrap_or_default();
+                let n = held.len().min(4);
+                kind[..n].copy_from_slice(&held[..n]);
+                return w.push(Warning::InvalidBox { kind, offset: pos });
+            }
+        }
+    }
+    if let Some(offset) = places.ihdr
+        && h.intellectual_property != rights
+        && (rights || !cs.cut)
+    {
+        w.push(Warning::InvalidBox { kind: IHDR, offset })?;
+    }
+    Ok(())
 }
 
 /// Reads a header box, of a JPH file where `jph`, that runs to the end of
@@ -887,7 +957,16 @@ fn read_header(
                     None => {}
                 }
             }
-            PCLR => h.palette = Some(read_palette(&mut r).ok_or(invalid("JP2 palette"))?),
+            PCLR => {
+                let (palette, laid_out) = read_palette(&mut r).ok_or(invalid("JP2 palette"))?;
+                h.palette = Some(palette);
+                if !laid_out {
+                    w.push(Warning::InvalidBox {
+                        kind: PCLR,
+                        offset: pos,
+                    })?;
+                }
+            }
             CMAP => {
                 places.cmap = Some(pos);
                 // Whole entries of four bytes, the number of channels "determined
@@ -1011,6 +1090,17 @@ pub(crate) fn check_against(
             kind: JP2C,
             offset: places.jp2c,
         })?;
+    }
+    // "J2P0" in the compatibility list says the codestream "is restricted
+    // as described for Profile-0 from Table A.45", and "J2P1" for
+    // Profile-1 (I.5.2), whose first restriction is Rsiz 1, or 2. A
+    // codestream of Profile 0 keeps to every other restriction of Profile
+    // 1, so it is taken for J2P1 too. The rest of the profile's
+    // restrictions are held where Rsiz declares it.
+    if let Some((offset, [zero, one])) = places.ftyp
+        && (zero && siz.rsiz != 1 || one && !matches!(siz.rsiz, 1 | 2))
+    {
+        w.push(Warning::InvalidBox { kind: FTYP, offset })?;
     }
     // Each component's bits as BPC and BPCi give them: its precision less
     // 1, and its sign in the high bit. BPC is the components' bits where
@@ -1281,11 +1371,17 @@ fn one_opacity(defs: &[ChannelDefinition]) -> bool {
 
 /// Reads the capture and display resolution boxes of resolution box `res`,
 /// which starts at `at`. They describe the image without changing what is
-/// decoded, so a box that does not fit, and what follows it, is ignored.
-/// A resolution box "shall contain either a Capture Resolution box, or a
-/// Default Display Resolution box, or both" (I.5.3.7): one that holds
-/// neither whole is warned of, and so is a box of length 0 in one of
-/// another length (I.4).
+/// decoded, so damage is warned of and passed over:
+///
+/// - A resolution box "shall contain either a Capture Resolution box, or a
+///   Default Display Resolution box, or both" (I.5.3.7): one that holds
+///   neither, or bytes that are not whole boxes (I.4), which are not
+///   read, is `InvalidBox` of the resolution box, and a second capture or
+///   display resolution box, which is ignored, `MisplacedBox`.
+/// - Each holds its six fields alone, its numerators and denominators 1
+///   to 65,535 (Tables I.20 and I.21): one of other contents is
+///   `InvalidBox` of it, and read where it holds the fields; and so is a
+///   box of length 0 in a resolution box of another length (I.4).
 fn read_resolutions(
     data: &[u8],
     at: usize,
@@ -1294,34 +1390,65 @@ fn read_resolutions(
     w: &mut Warnings,
 ) -> Result<(), Error> {
     let mut pos = res.contents.start;
-    while let Ok(Some(b)) = read_box(data, pos, res.contents.end, true) {
+    let mut seen = [false; 2];
+    loop {
+        let b = match read_box(data, pos, res.contents.end, true) {
+            Ok(Some(b)) => b,
+            Ok(None) => break,
+            Err(_) => {
+                w.push(Warning::InvalidBox {
+                    kind: RES,
+                    offset: at,
+                })?;
+                break;
+            }
+        };
+        let invalid = Warning::InvalidBox {
+            kind: b.kind,
+            offset: pos,
+        };
         if b.to_end && !res.to_end {
-            w.push(Warning::InvalidBox {
+            w.push(invalid.clone())?;
+        }
+        let (i, resolution) = match b.kind {
+            RESC => (0, &mut h.capture_resolution),
+            RESD => (1, &mut h.display_resolution),
+            _ => {
+                pos = b.contents.end;
+                continue;
+            }
+        };
+        if seen[i] {
+            w.push(Warning::MisplacedBox {
                 kind: b.kind,
                 offset: pos,
             })?;
-        }
-        let mut r = Reader::new(&data[b.contents.clone()]);
-        let read = |r: &mut Reader<'_>| {
-            let (vn, vd, hn, hd) = (r.u16()?, r.u16()?, r.u16()?, r.u16()?);
-            let (ve, he) = (r.u8()? as i8, r.u8()? as i8);
-            Some(Resolution {
-                vertical_numerator: vn,
-                vertical_denominator: vd,
-                vertical_exponent: ve,
-                horizontal_numerator: hn,
-                horizontal_denominator: hd,
-                horizontal_exponent: he,
-            })
-        };
-        match b.kind {
-            RESC => h.capture_resolution = read(&mut r),
-            RESD => h.display_resolution = read(&mut r),
-            _ => {}
+        } else {
+            seen[i] = true;
+            let mut r = Reader::new(&data[b.contents.clone()]);
+            let read = (|| {
+                let (vn, vd, hn, hd) = (r.u16()?, r.u16()?, r.u16()?, r.u16()?);
+                let (ve, he) = (r.u8()? as i8, r.u8()? as i8);
+                Some(Resolution::new((vn, vd, ve), (hn, hd, he)))
+            })();
+            let fields = read.is_some_and(|r| {
+                [
+                    r.vertical_numerator,
+                    r.vertical_denominator,
+                    r.horizontal_numerator,
+                    r.horizontal_denominator,
+                ]
+                .iter()
+                .all(|&v| v != 0)
+            });
+            if !fields || r.remaining() != 0 {
+                w.push(invalid)?;
+            }
+            *resolution = read;
         }
         pos = b.contents.end;
     }
-    if h.capture_resolution.is_none() && h.display_resolution.is_none() {
+    if seen == [false; 2] {
         w.push(Warning::InvalidBox {
             kind: RES,
             offset: at,
@@ -1330,7 +1457,13 @@ fn read_resolutions(
     Ok(())
 }
 
-fn read_palette(r: &mut Reader<'_>) -> Option<Palette> {
+/// Reads a palette box's contents: the palette, and whether the box holds
+/// it as I.5.3.4 lays it out, its values "padded with zeros" above their
+/// bits and "the number of palette columns ... times the number of
+/// entries" of them, with no byte after. `None` where the box is too short
+/// for its values, or gives no entry or column, more than 1024 entries or
+/// a column deeper than 38 bits (Tables I.12 and I.13).
+fn read_palette(r: &mut Reader<'_>) -> Option<(Palette, bool)> {
     let entries = r.u16()?;
     let count = r.u8()?;
     if entries == 0 || entries > 1024 || count == 0 {
@@ -1352,11 +1485,14 @@ fn read_palette(r: &mut Reader<'_>) -> Option<Palette> {
         return None;
     }
     let mut values = Vec::with_capacity(usize::from(entries) * usize::from(count));
+    let mut padded = true;
     for _ in 0..entries {
         for &(precision, signed) in &columns {
             let raw = r.bytes(usize::from(precision).div_ceil(8))?;
             // A value lies in the low bits of its bytes (T.800 I.5.3.4).
-            let v = raw.iter().fold(0u64, |v, &b| v << 8 | u64::from(b)) & ((1 << precision) - 1);
+            let raw = raw.iter().fold(0u64, |v, &b| v << 8 | u64::from(b));
+            let v = raw & ((1 << precision) - 1);
+            padded &= raw == v;
             let v = if signed && v >> (precision - 1) == 1 {
                 v as i64 - (1i64 << precision)
             } else {
@@ -1365,11 +1501,12 @@ fn read_palette(r: &mut Reader<'_>) -> Option<Palette> {
             values.push(v);
         }
     }
-    Some(Palette {
+    let palette = Palette {
         entries,
         columns,
         values,
-    })
+    };
+    Some((palette, padded && r.remaining() == 0))
 }
 
 #[cfg(test)]
@@ -1757,19 +1894,24 @@ mod tests {
     #[test]
     fn palettes_sign_extend_their_columns() {
         let bytes = [0, 2, 2, 0x87, 0x03, 0x05, 0x00, 0xFF, 0x0F];
-        let p = read_palette(&mut Reader::new(&bytes)).unwrap();
+        let (p, laid_out) = read_palette(&mut Reader::new(&bytes)).unwrap();
         assert_eq!(p.columns, vec![(8, true), (4, false)]);
         assert_eq!(p.values, vec![5, 0, -1, 15]);
+        assert!(laid_out);
     }
 
+    /// T.800 I.5.3.4: a value lies in the low bits of its bytes, "padded
+    /// with zeros"; the bits above are not read, and the box is not as
+    /// I.5.3.4 lays it out.
     #[test]
     fn palette_values_keep_only_their_columns_bits() {
         // Columns of 5 bits unsigned, 4 bits signed and 31 bits unsigned,
         // each value with every bit of its bytes set above its own.
         let mut bytes = vec![0, 1, 3, 0x04, 0x83, 0x1E];
         bytes.extend_from_slice(&[0xFF, 0xF8, 0xFF, 0xFF, 0xFF, 0xFF]);
-        let p = read_palette(&mut Reader::new(&bytes)).unwrap();
+        let (p, laid_out) = read_palette(&mut Reader::new(&bytes)).unwrap();
         assert_eq!(p.values, vec![31, -8, 0x7FFF_FFFF]);
+        assert!(!laid_out);
     }
 
     const FILE_TYPE: &[u8] = b"jp2 \0\0\0\0jp2 ";
@@ -1857,10 +1999,16 @@ mod tests {
         for (tail, unknown, ipr) in [([1, 0], true, false), ([0, 1], false, true)] {
             let mut ihdr = vec![0, 0, 0, 5, 0, 0, 0, 6, 0, 3, 7, 7];
             ihdr.extend_from_slice(&tail);
+            // IPR 1 says the file holds an intellectual property box.
+            let rights = if ipr {
+                boxed(b"jp2i", &[0; 4])
+            } else {
+                Vec::new()
+            };
             let f = file_of(&[
                 boxed(b"ftyp", FILE_TYPE),
                 header_box(&[boxed(b"ihdr", &ihdr), boxed(b"colr", &SRGB)]),
-                boxed(b"jp2i", &[0; 4]),
+                rights,
                 boxed(b"jp2c", &cs),
             ]);
             let parsed = strict(&f);
@@ -1917,7 +2065,7 @@ mod tests {
     /// bits of as many whole bytes as its column's depth needs.
     #[test]
     fn palette_fields_and_values_are_read_as_table_i12_lays_them_out() {
-        let palette = |bytes: &[u8]| read_palette(&mut Reader::new(bytes)).unwrap();
+        let palette = |bytes: &[u8]| read_palette(&mut Reader::new(bytes)).unwrap().0;
         let p = palette(&[0, 1, 1, 0x09, 0x02, 0x01]);
         assert_eq!((p.entries, &*p.columns), (1, &[(10, false)][..]));
         assert_eq!(p.values, [513]);
@@ -2380,8 +2528,9 @@ mod tests {
     /// box"; I.5.3.7: a resolution box "shall contain either a Capture
     /// Resolution box, or a Default Display Resolution box, or both". A
     /// file that breaks one is warned of (`InvalidBox` of the box of
-    /// length 0 or of the resolution box, `MisplacedBox` of the second
-    /// signature box), refused in strict mode and decoded as before.
+    /// length 0, of the resolution box, or of a capture resolution box
+    /// cut short, `MisplacedBox` of the second signature box), refused in
+    /// strict mode and decoded as before.
     #[test]
     fn boxes_are_held_to_annex_is_structure() {
         let px = samples(1);
@@ -2401,7 +2550,7 @@ mod tests {
             (to_end(b"free", &[1, 2]), b"free"),
             (boxed(b"res ", &to_end(b"resd", &resolution[8..])), b"resd"),
             (boxed(b"res ", &[]), b"res "),
-            (boxed(b"res ", &boxed(b"resc", &[0, 1, 0, 1])), b"res "),
+            (boxed(b"res ", &boxed(b"resc", &[0, 1, 0, 1])), b"resc"),
         ] {
             let f = jp2(&[ihdr(1), grey.clone(), last], &cs);
             let invalid = Warning::InvalidBox {
@@ -2440,6 +2589,204 @@ mod tests {
         };
         assert_eq!(warned(&f), (vec![second], true));
         assert_eq!(pixels_lenient(&f), px);
+    }
+
+    /// T.800 I.2.2: "all information contained within a JP2 file shall be
+    /// in the box format", and "the last byte of the last box shall be the
+    /// last byte of the file"; I.5.3.1: IPR 0 says the file "does not
+    /// contain an IPR box", and 1 that it does. A strict parse, which alone
+    /// reads past the codestream box, refuses bytes after it that are not
+    /// whole boxes (`InvalidBox`, at the first, of its type as far as the
+    /// data holds it), and an IPR that says otherwise of the file's boxes
+    /// (`InvalidBox` of the image header box). A box of length 0 and type
+    /// 0 is a box; a lenient parse decodes each file.
+    #[test]
+    fn the_boxes_after_the_codestream_box_and_ipr_are_held_strictly() {
+        let px = samples(1);
+        let cs = lossless(&px, 8, 1);
+        let header = |ipr: u8| {
+            let fields = [0, 0, 0, 8, 0, 0, 0, 8, 0, 1, 7, 7, 0, ipr];
+            header_box(&[boxed(b"ihdr", &fields), boxed(b"colr", &GREYSCALE)])
+        };
+        let file = |ipr: u8, before: &[u8], after: &[u8]| {
+            let ftyp = boxed(b"ftyp", FILE_TYPE);
+            let jp2c = boxed(b"jp2c", &cs);
+            file_of(&[ftyp, header(ipr), before.to_vec(), jp2c, after.to_vec()])
+        };
+        let codestream_end = file(0, &[], &[]).len();
+        let rights = boxed(b"jp2i", &[0; 4]);
+        let past_end = &boxed(b"xml ", b"<a/>")[..10];
+        for (f, kind, name) in [
+            (file(0, &[], &[1, 2, 3]), [0; 4], "three bytes"),
+            (file(0, &[], b"\0\0\0\x05free\0"), *b"free", "a length of 5"),
+            (file(0, &[], past_end), *b"xml ", "a box past the end"),
+        ] {
+            let invalid = Warning::InvalidBox {
+                kind,
+                offset: codestream_end,
+            };
+            let refused = crate::Codestream::parse(&f, Mode::Strict).err();
+            assert_eq!(refused, Some(Error::Strict(invalid)), "{name}");
+            assert_eq!(pixels_lenient(&f), px, "{name}");
+        }
+        let ihdr_at = SIGNATURE.len() + 20 + 8;
+        let ipr_wrong = Some(Error::Strict(Warning::InvalidBox {
+            kind: IHDR,
+            offset: ihdr_at,
+        }));
+        for (f, name) in [
+            (file(1, &[], &[]), "IPR 1 and no box"),
+            (file(0, &rights, &[]), "IPR 0 and a box before"),
+            (file(0, &[], &rights), "IPR 0 and a box after"),
+        ] {
+            let refused = crate::Codestream::parse(&f, Mode::Strict).err();
+            assert_eq!(refused, ipr_wrong, "{name}");
+            assert_eq!(pixels_lenient(&f), px, "{name}");
+        }
+        strict(&file(1, &rights, &[]));
+        strict(&file(1, &[], &rights));
+        strict(&file(0, &[], &[0; 8]));
+        strict(&file(
+            0,
+            &[],
+            &[boxed(b"xml ", b"<a/>"), boxed(b"free", &[])].concat(),
+        ));
+    }
+
+    /// T.800 I.5.3.7 and Tables I.20 and I.21: a capture or display
+    /// resolution box holds its six fields alone, numerators and
+    /// denominators 1 to 65,535, and a resolution box holds one of each at
+    /// most, and boxes alone (I.4). One that departs from them is warned of
+    /// (`InvalidBox` of the box, `MisplacedBox` of a second of a kind, which
+    /// is ignored) and refused in strict mode; the first of each, whole, is
+    /// read.
+    #[test]
+    fn resolution_boxes_are_held_to_tables_i20_and_i21() {
+        let cs = lossless(&samples(1), 8, 1);
+        let grey = boxed(b"colr", &GREYSCALE);
+        let fields = [0, 3, 0, 1, 0, 0x0B, 0, 2, 0x02, 0xFE];
+        let resc = boxed(b"resc", &fields);
+        let read = Resolution::new((3, 1, 2), (11, 2, -2));
+        let at = |f: &[u8], kind: &[u8; 4]| f.windows(4).rposition(|w| w == kind).unwrap() - 4;
+        let with = |res: &[u8]| jp2(&[ihdr(1), grey.clone(), boxed(b"res ", res)], &cs);
+        let header = |f: &[u8]| {
+            let parsed = crate::Codestream::parse(f, Mode::Lenient).unwrap();
+            let h = parsed.jp2_header().unwrap();
+            (h.capture_resolution, h.display_resolution)
+        };
+        // Denominators of 0, numerators of 0, a byte over, and three bytes
+        // after a whole box.
+        let zero_d = boxed(b"resc", &[0, 3, 0, 0, 0, 0x0B, 0, 0, 0x02, 0xFE]);
+        let zero_n = boxed(b"resd", &[0, 0, 0, 1, 0, 0, 0, 2, 0, 0]);
+        let long = boxed(b"resc", &[&fields[..], &[0]].concat());
+        let junk = [&*resc, &[1, 2, 3]].concat();
+        for (res, kind) in [
+            (zero_d, b"resc"),
+            (zero_n, b"resd"),
+            (long, b"resc"),
+            (junk, b"res "),
+        ] {
+            let f = with(&res);
+            let invalid = Warning::InvalidBox {
+                kind: *kind,
+                offset: at(&f, kind),
+            };
+            assert_eq!(warned(&f), (vec![invalid], true), "{kind:?}");
+        }
+        assert_eq!(header(&with(&[&*resc, &[1, 2, 3]].concat())).0, Some(read));
+        // A second capture resolution box, whole and cut short.
+        let other = boxed(b"resc", &[0, 1, 0, 1, 0, 1, 0, 1, 0, 0]);
+        let short = boxed(b"resc", &[0, 1]);
+        for second in [other, short] {
+            let f = with(&[&*resc, &second].concat());
+            let misplaced = Warning::MisplacedBox {
+                kind: RESC,
+                offset: at(&f, b"resc"),
+            };
+            assert_eq!(warned(&f), (vec![misplaced], true));
+            assert_eq!(header(&f), (Some(read), None));
+        }
+        strict(&with(&resc));
+    }
+
+    /// T.800 I.5.3.4: "The number of Cji values shall be the number of
+    /// palette columns ... times the number of entries", each "padded with
+    /// zeros to a multiple of 8 bits"; T.800 I.5.2: "J2P0" or "J2P1" among
+    /// the brands a file is compatible with says its codestream is
+    /// restricted as Profile 0 or Profile 1 (Table A.45), whose Rsiz is 1
+    /// or 2. A palette box of a byte over or of bits set above a value's
+    /// (`InvalidBox` of the palette box), and a file type box naming a
+    /// profile the codestream does not declare (of the file type box), are
+    /// warned of and refused in strict mode; the palette's values are read
+    /// from their bits.
+    #[test]
+    fn palette_padding_and_profile_brands_are_held_strictly() {
+        use crate::encode::Profile;
+        let index = lossless(&samples(1), 8, 1);
+        let grey = boxed(b"colr", &GREYSCALE);
+        let cmap = boxed(b"cmap", &[0, 0, 1, 0]);
+        // Two entries of a 4-bit column.
+        let file = |pclr: &[u8]| {
+            let pclr = boxed(b"pclr", pclr);
+            jp2(&[ihdr(1), grey.clone(), pclr, cmap.clone()], &index)
+        };
+        let invalid = |f: &[u8], kind: &[u8; 4]| Warning::InvalidBox {
+            kind: *kind,
+            offset: f.windows(4).position(|w| w == kind).unwrap() - 4,
+        };
+        for pclr in [&[0, 2, 1, 3, 0x05, 0x0A, 0][..], &[0, 2, 1, 3, 0xF5, 0x0A]] {
+            let f = file(pclr);
+            assert_eq!(warned(&f), (vec![invalid(&f, b"pclr")], true), "{pclr:?}");
+            let parsed = crate::Codestream::parse(&f, Mode::Lenient).unwrap();
+            let p = parsed.jp2_header().unwrap().palette.clone().unwrap();
+            assert_eq!(p.values, [5, 10]);
+        }
+        strict(&file(&[0, 2, 1, 3, 0x05, 0x0A]));
+        // The profiles' brands over codestreams of Rsiz 0, 1 and 2.
+        let px = samples(1);
+        let image = crate::ImageRef::new(&px, 8, 8, 8, 1);
+        let encode = |profile: Profile| {
+            let params = crate::EncodeParams::builder()
+                .reversible(true)
+                .profile(profile)
+                .code_blocks(32, 32)
+                .block_style(
+                    crate::encode::BlockStyle::TERMINATE_ALL
+                        | crate::encode::BlockStyle::SEGMENTATION
+                        | crate::encode::BlockStyle::PREDICTABLE,
+                )
+                .precincts(&[(7, 7)])
+                .build()
+                .unwrap();
+            crate::Encoder::new(params).encode(&image).unwrap()
+        };
+        let streams = [
+            encode(Profile::Unrestricted),
+            encode(Profile::Zero),
+            encode(Profile::One),
+        ];
+        let branded = |list: &[u8], cs: &[u8]| {
+            file_of(&[
+                boxed(b"ftyp", &[&b"jp2 \0\0\0\0jp2 "[..], list].concat()),
+                header_box(&[ihdr(1), grey.clone()]),
+                boxed(b"jp2c", cs),
+            ])
+        };
+        let ftyp = Warning::InvalidBox {
+            kind: FTYP,
+            offset: SIGNATURE.len(),
+        };
+        for (list, allowed) in [
+            (&b"J2P0"[..], [false, true, false]),
+            (b"J2P1", [false, true, true]),
+            (b"J2P0J2P1", [false, true, false]),
+        ] {
+            for (cs, allowed) in streams.iter().zip(allowed) {
+                let f = branded(list, cs);
+                let want = if allowed { vec![] } else { vec![ftyp.clone()] };
+                assert_eq!(warned(&f), (want, !allowed), "{list:?}");
+            }
+        }
     }
 
     /// The pixels of `f`, parsed leniently and decoded as they come.
