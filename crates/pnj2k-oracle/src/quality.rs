@@ -37,8 +37,18 @@ impl Image {
 }
 
 /// PSNR over every channel, in dB; infinite for identical images.
+///
+/// # Panics
+///
+/// Where the two differ in shape, which would score samples of one against
+/// a part of the other's.
 #[must_use]
 pub fn psnr(a: &Image, b: &Image) -> f64 {
+    assert_eq!(
+        (a.width, a.height, a.channels, a.samples.len()),
+        (b.width, b.height, b.channels, b.samples.len()),
+        "PSNR of images of different shapes"
+    );
     let mse = a
         .samples
         .iter()
@@ -281,5 +291,25 @@ mod tests {
         };
         assert_eq!(psnr(&img, &img), f64::INFINITY);
         assert!((ssim(&img, &img).unwrap() - 1.0).abs() < 1e-12);
+    }
+
+    /// Images of different shapes have no PSNR: 16 samples scored against
+    /// 4 gave a number, from the 4 the two have in common over the 16.
+    #[test]
+    #[should_panic(expected = "PSNR of images of different shapes")]
+    fn images_of_different_shapes_have_no_psnr() {
+        let small = Image {
+            width: 2,
+            height: 2,
+            channels: 1,
+            samples: vec![10; 4],
+        };
+        let large = Image {
+            width: 4,
+            height: 4,
+            channels: 1,
+            samples: vec![0; 16],
+        };
+        let _ = psnr(&large, &small);
     }
 }

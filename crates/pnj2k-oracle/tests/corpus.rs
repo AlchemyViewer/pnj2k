@@ -69,6 +69,17 @@ fn pnj2k_matches_openjpeg_at_every_discard() {
                     s.name
                 ));
             }
+            // A component missing on either side is a difference, which the
+            // zip below would pass over.
+            if ours.planes().len() != theirs.len() {
+                failures.push(format!(
+                    "{} at {reduce}: {} components against OpenJPEG's {}",
+                    s.name,
+                    ours.planes().len(),
+                    theirs.len()
+                ));
+                continue;
+            }
             for (c, (a, b)) in ours.planes().iter().zip(&theirs).enumerate() {
                 if (a.width(), a.height()) != (b.width, b.height) {
                     failures.push(format!(

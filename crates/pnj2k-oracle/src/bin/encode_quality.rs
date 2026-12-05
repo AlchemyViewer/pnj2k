@@ -320,7 +320,7 @@ fn texture(
             }
         };
         if a.check && name.starts_with("pnj2k") {
-            check(a, w, t, name, &bytes, problems);
+            check(w, t, name, &bytes, problems);
         }
         for (l, &target) in targets.iter().enumerate() {
             let last = l + 1 == targets.len();
@@ -373,15 +373,11 @@ fn texture(
 
 /// Decodes a pnj2k codestream everywhere: pnj2k strict, OpenJPEG, the
 /// resilience reference; every layer's prefix in OpenJPEG too.
-fn check(
-    a: &Args,
-    w: &mut Worker,
-    t: &Texture,
-    name: &str,
-    bytes: &[u8],
-    problems: &mut Vec<String>,
-) {
-    let _ = a;
+///
+/// The decodes agree within 2 code values, as decodes of the 9/7 do, and
+/// exactly for a reversible codestream, whose last layer holds every pass
+/// (the encoder's lossless encodes).
+fn check(w: &mut Worker, t: &Texture, name: &str, bytes: &[u8], problems: &mut Vec<String>) {
     let ours = match decode_pnj2k(&mut w.decoder, bytes, 0, Mode::Strict) {
         Ok(img) => img,
         Err(e) => {
@@ -389,11 +385,13 @@ fn check(
             return;
         }
     };
+    let lossless = Codestream::parse(bytes, Mode::Strict).is_ok_and(|cs| cs.info().reversible);
+    let allowed = if lossless { 0 } else { 2 };
     match openjpeg::OpenJpeg::default().decode(bytes, 0) {
         Ok(px) => {
             let img = to_image(px, ours.width, ours.height);
             match img.as_ref().and_then(|i| largest_difference(&ours, i)) {
-                Some(d) if d <= 2 => {}
+                Some(d) if d <= allowed => {}
                 other => problems.push(format!("{} {name}: OpenJPEG differs by {other:?}", t.file)),
             }
         }
@@ -404,7 +402,7 @@ fn check(
             Ok(px) => {
                 let img = to_image(px, ours.width, ours.height);
                 match img.as_ref().and_then(|i| largest_difference(&ours, i)) {
-                    Some(d) if d <= 2 => {}
+                    Some(d) if d <= allowed => {}
                     other => {
                         problems.push(format!("{} {name}: reference differs by {other:?}", t.file));
                     }

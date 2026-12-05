@@ -68,13 +68,13 @@ proptest! {
             // OpenJPEG also derives reduced dimensions from the component's
             // full size instead of the reference grid in T.800 B.5. Compare
             // only components that both codecs decode at matching dimensions.
-            let empty = ours
-                .as_ref()
-                .is_ok_and(|p| p.planes().iter().any(|p| p.width() == 0 || p.height() == 0));
-            if reduce > 0 && (ours.is_err() || empty) {
+            // pnj2k failing to decode its own encode fails the case at any
+            // discard.
+            let ours = ours.map_err(|e| TestCaseError::fail(format!("pnj2k, reduce {reduce}: {e}")))?;
+            let empty = ours.planes().iter().any(|p| p.width() == 0 || p.height() == 0);
+            if reduce > 0 && empty {
                 continue;
             }
-            let ours = ours.map_err(|e| TestCaseError::fail(format!("pnj2k, reduce {reduce}: {e}")))?;
             let theirs = openjpeg::decode_planes(&bytes, u32::from(reduce), 0)
                 .map_err(|e| TestCaseError::fail(format!("OpenJPEG, reduce {reduce}: {}", e.0)))?;
             prop_assert_eq!(ours.planes().len(), theirs.len());

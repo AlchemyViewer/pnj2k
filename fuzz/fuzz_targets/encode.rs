@@ -292,6 +292,9 @@ fn part1(input: &[u8]) {
         let decoded = decoder
             .decode_planes(&cs, &bytes, &DecodeRequest::new())
             .expect("decodes to planes");
+        // As many planes as components encoded: the zip would pass over one
+        // missing.
+        assert_eq!(decoded.planes().len(), planes.len(), "planes decoded");
         for (k, (plane, want)) in decoded.planes().iter().zip(&planes).enumerate() {
             for (i, &v) in want.iter().enumerate() {
                 let i = i as u32;

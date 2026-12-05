@@ -45,19 +45,27 @@ pub(crate) fn corpus() -> Vec<Sample> {
     };
     let (file, wavelet, levels, oddities) =
         (col("file"), col("wavelet"), col("levels"), col("oddities"));
-    lines
+    let samples: Vec<Sample> = lines
         .filter(|l| !l.is_empty())
         .map(|l| {
             let f: Vec<&str> = l.split('\t').collect();
+            // A levels column that does not parse would test discard 0
+            // alone, quietly.
+            let levels = f[levels]
+                .parse()
+                .unwrap_or_else(|_| panic!("{}: levels {:?} is not a number", f[file], f[levels]));
             Sample {
                 name: f[file].to_owned(),
                 path: dir.join(f[file]),
                 reversible: f[wavelet] == "1",
-                levels: f[levels].parse().unwrap_or(0),
+                levels,
                 oddities: f.get(oddities).copied().unwrap_or("").to_owned(),
             }
         })
-        .collect()
+        .collect();
+    // An empty manifest would pass every test having compared nothing.
+    assert!(!samples.is_empty(), "the manifest lists no textures");
+    samples
 }
 
 /// Runs `f` on every item on all cores, giving the results in order.

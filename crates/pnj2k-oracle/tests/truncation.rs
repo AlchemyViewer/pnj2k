@@ -151,20 +151,32 @@ fn fixed_and_floating(
     match decoder.decode(cs, data, &fixed) {
         Ok(a) => {
             let b = decoder.decode(cs, data, &floating)?;
+            // Pixels of another width, or of other lengths, would compare
+            // nothing, or less than they hold, and report the two alike.
             if let (Some(a), Some(b)) = (a.as_u8(), b.as_u8()) {
+                assert_eq!(a.len(), b.len(), "fixed and floating point pixels");
                 for (&a, &b) in a.iter().zip(b) {
                     apart.add(i64::from(a), i64::from(b), allowed);
                 }
             } else if let (Some(a), Some(b)) = (a.as_u16(), b.as_u16()) {
+                assert_eq!(a.len(), b.len(), "fixed and floating point pixels");
                 for (&a, &b) in a.iter().zip(b) {
                     apart.add(i64::from(a), i64::from(b), allowed);
                 }
+            } else {
+                panic!("fixed and floating point pixels of 8 and 16 bits, or of neither");
             }
         }
         Err(pnj2k::Error::InvalidRequest(_)) => {
             let a = decoder.decode_planes(cs, data, &fixed)?;
             let b = decoder.decode_planes(cs, data, &floating)?;
+            assert_eq!(a.planes().len(), b.planes().len(), "planes decoded");
             for (a, b) in a.planes().iter().zip(b.planes()) {
+                assert_eq!(
+                    (a.width(), a.height()),
+                    (b.width(), b.height()),
+                    "a plane's size"
+                );
                 for y in 0..a.height() {
                     for x in 0..a.width() {
                         apart.add(a.get(x, y), b.get(x, y), allowed);
