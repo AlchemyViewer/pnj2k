@@ -79,7 +79,9 @@ pub mod transcode {
     #[doc(inline)]
     pub use crate::executor::{Executor, ScopedThreads};
     #[doc(inline)]
-    pub use crate::transcoder::{Layers, Threaded, TranscodeParams, TranscodeReport, Transcoder};
+    pub use crate::transcoder::{
+        Layers, Repairs, Threaded, TranscodeParams, TranscodeReport, Transcoder,
+    };
 }
 
 pub mod jp2 {

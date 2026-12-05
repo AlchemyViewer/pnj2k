@@ -15,10 +15,10 @@ use crate::{
     Progression, Warning,
 };
 
-const FORMS: [Layers; 3] = [Layers::One, Layers::Kept, Layers::Exact];
+pub(super) const FORMS: [Layers; 3] = [Layers::One, Layers::Kept, Layers::Exact];
 
 /// A noisy gradient with edges, as the encoder's tests draw.
-fn texture(w: u32, h: u32, channels: u8, seed: u32) -> Vec<u8> {
+pub(super) fn texture(w: u32, h: u32, channels: u8, seed: u32) -> Vec<u8> {
     let mut s = seed.wrapping_mul(2_654_435_761).wrapping_add(1);
     let mut out = Vec::with_capacity((w * h * u32::from(channels)) as usize);
     for y in 0..h {
@@ -37,13 +37,16 @@ fn texture(w: u32, h: u32, channels: u8, seed: u32) -> Vec<u8> {
     out
 }
 
-fn encode(params: EncodeParams, w: u32, h: u32, channels: u8, seed: u32) -> Vec<u8> {
+pub(super) fn encode(params: EncodeParams, w: u32, h: u32, channels: u8, seed: u32) -> Vec<u8> {
     let px = texture(w, h, channels, seed);
     let image = ImageRef::new(&px, w, h, (w * u32::from(channels)) as usize, channels);
     Encoder::new(params).encode(&image).unwrap()
 }
 
-fn transcode(data: &[u8], params: TranscodeParams) -> Result<(Vec<u8>, TranscodeReport), Error> {
+pub(super) fn transcode(
+    data: &[u8],
+    params: TranscodeParams,
+) -> Result<(Vec<u8>, TranscodeReport), Error> {
     let cs = Codestream::parse(data, Mode::Lenient)?;
     let mut out = Vec::new();
     let report = Transcoder::new(params).transcode_into(&cs, data, &mut out)?;
@@ -52,7 +55,7 @@ fn transcode(data: &[u8], params: TranscodeParams) -> Result<(Vec<u8>, Transcode
 
 /// Every component's samples, unrounded, of a decode of `layers` layers:
 /// of a prefix too.
-fn planes(data: &[u8], layers: u16) -> Vec<Vec<u64>> {
+pub(super) fn planes(data: &[u8], layers: u16) -> Vec<Vec<u64>> {
     let cs = Codestream::parse(data, Mode::Lenient).unwrap();
     let req = DecodeRequest::new().layers(layers).float_planes(true);
     let planes = Decoder::new().decode_planes(&cs, data, &req).unwrap();
@@ -114,7 +117,7 @@ fn assert_exact(data: &[u8], what: &str) {
 }
 
 /// The body of the main header's first marker segment `marker`.
-fn segment(bytes: &[u8], marker: u16) -> Option<&[u8]> {
+pub(super) fn segment(bytes: &[u8], marker: u16) -> Option<&[u8]> {
     let mut at = 2;
     while at + 4 <= bytes.len() {
         let m = u16::from_be_bytes([bytes[at], bytes[at + 1]]);
@@ -222,21 +225,21 @@ fn tiles_tile_parts_and_marker_segments_are_kept() {
 
 /// A codestream taken apart: the main header's marker segments, SOC's
 /// marker first, and each tile-part.
-struct Apart {
-    main: Vec<Vec<u8>>,
-    parts: Vec<PartBytes>,
+pub(super) struct Apart {
+    pub(super) main: Vec<Vec<u8>>,
+    pub(super) parts: Vec<PartBytes>,
 }
 
 /// A tile-part: its tile, its header's marker segments and its bytes
 /// after SOD.
 #[derive(Clone)]
-struct PartBytes {
-    tile: u16,
-    header: Vec<Vec<u8>>,
-    body: Vec<u8>,
+pub(super) struct PartBytes {
+    pub(super) tile: u16,
+    pub(super) header: Vec<Vec<u8>>,
+    pub(super) body: Vec<u8>,
 }
 
-fn marker_of(seg: &[u8]) -> u16 {
+pub(super) fn marker_of(seg: &[u8]) -> u16 {
     u16::from_be_bytes([seg[0], seg[1]])
 }
 
@@ -252,7 +255,7 @@ fn segments_to(bytes: &[u8], mut at: usize, stop: u16) -> (Vec<Vec<u8>>, usize) 
     (segs, at)
 }
 
-fn take_apart(bytes: &[u8]) -> Apart {
+pub(super) fn take_apart(bytes: &[u8]) -> Apart {
     let (mut main, mut at) = segments_to(bytes, 2, 0xFF90);
     main.insert(0, bytes[..2].to_vec());
     let mut parts = Vec::new();
@@ -274,7 +277,7 @@ fn take_apart(bytes: &[u8]) -> Apart {
 /// The codestream again, each tile-part numbered in its tile in the order
 /// they come, each tile's count given, and its PPT segments numbered in
 /// each header.
-fn put_together(a: &Apart) -> Vec<u8> {
+pub(super) fn put_together(a: &Apart) -> Vec<u8> {
     let mut out: Vec<u8> = a.main.concat();
     let count = |t: u16| a.parts.iter().filter(|p| p.tile == t).count() as u8;
     let mut seen = Vec::new();
@@ -433,15 +436,15 @@ fn packet_headers_transcode_wherever_they_lie() {
 
 /// The one code-block of a codestream of one layer: its zero bit-planes,
 /// its passes and its codeword.
-struct OneBlock {
-    zero_planes: u32,
-    passes: u32,
-    codeword: Vec<u8>,
+pub(super) struct OneBlock {
+    pub(super) zero_planes: u32,
+    pub(super) passes: u32,
+    pub(super) codeword: Vec<u8>,
 }
 
 /// Reads the one packet of a codestream of one tile-part, one layer and one
 /// code-block (B.10).
-fn one_block(a: &Apart) -> OneBlock {
+pub(super) fn one_block(a: &Apart) -> OneBlock {
     let body = &a.parts[0].body;
     // The header's bits, a zero bit stuffed after each 0xFF left out
     // (B.10.1), each with the byte it lies in.
@@ -505,7 +508,7 @@ fn two_layers(a: &Apart, blk: &OneBlock, p0: u32, l0: usize, p1: u32) -> Vec<u8>
 
 /// The codestream `a`, of one code-block `blk`, in a layer for each of
 /// `layers`, which gives the passes and the bytes the block has in it.
-fn in_layers(a: &Apart, blk: &OneBlock, layers: &[(u32, &[u8])]) -> Vec<u8> {
+pub(super) fn in_layers(a: &Apart, blk: &OneBlock, layers: &[(u32, &[u8])]) -> Vec<u8> {
     use crate::encoder::packets::{BitWriter, TagTree, UNKNOWN};
     let mut a = Apart {
         main: a.main.clone(),
@@ -908,14 +911,14 @@ fn colour_transforms(bytes: &[u8]) -> (u8, Vec<(u16, u8)>) {
 }
 
 /// `a` with its main header's COD giving colour transform `mct`.
-fn main_mct(a: &mut Apart, mct: u8) {
+pub(super) fn main_mct(a: &mut Apart, mct: u8) {
     let cod = a.main.iter_mut().find(|s| marker_of(s) == 0xFF52).unwrap();
     cod[8] = mct;
 }
 
 /// The main header's COD of `a` with colour transform `mct`, for a
 /// tile-part header.
-fn tile_cod(a: &Apart, mct: u8) -> Vec<u8> {
+pub(super) fn tile_cod(a: &Apart, mct: u8) -> Vec<u8> {
     let mut cod = a
         .main
         .iter()
@@ -928,7 +931,7 @@ fn tile_cod(a: &Apart, mct: u8) -> Vec<u8> {
 
 /// A COC marker segment that gives component `c` of fewer than 257 the
 /// main header's coding style of `a`, of the irreversible wavelet.
-fn irreversible_coc(a: &Apart, c: u8) -> Vec<u8> {
+pub(super) fn irreversible_coc(a: &Apart, c: u8) -> Vec<u8> {
     let cod = a.main.iter().find(|s| marker_of(s) == 0xFF52).unwrap();
     // Scod's precinct flag, then SPcod: levels, xcb, ycb, style, wavelet
     // and any precincts.
@@ -1136,7 +1139,7 @@ fn a_colour_transform_over_other_bit_depths_is_refused() {
 /// region of interest over its first four columns, which hold a ramp, and
 /// a background 5 above mid-grey: its codestream, the offset of the RGN
 /// marker segment's shift, that shift, and its one subband's Mb.
-fn region_over_a_flat_background(reversible: bool) -> (Vec<u8>, usize, u8, u8) {
+pub(super) fn region_over_a_flat_background(reversible: bool) -> (Vec<u8>, usize, u8, u8) {
     let (w, h) = (8u32, 8u32);
     let px: Vec<u8> = (0..h)
         .flat_map(|y| (0..w).map(move |x| (x, y)))
@@ -1421,7 +1424,7 @@ impl Executor for Idle {
 
 /// Transcodes `data` as `params` says, its blocks spread over every
 /// thread `executor` has, however few they are.
-fn on_every(
+pub(super) fn on_every(
     data: &[u8],
     params: TranscodeParams,
     executor: &dyn Executor,

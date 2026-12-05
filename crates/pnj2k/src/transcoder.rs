@@ -6,6 +6,8 @@
 
 mod block;
 mod blocks;
+#[cfg(test)]
+mod lenient_tests;
 mod markers;
 mod packets;
 #[cfg(test)]
@@ -151,6 +153,97 @@ pub struct TranscodeReport {
     /// holds every HT cleanup pass written, as
     /// [`TranscodeParams::magnitude_bound`] holds them.
     pub magnitude_bound: u8,
+    /// What a lenient decode of the input warns of, of the layers the
+    /// transcode keeps: the parse's warnings, then each tile's, in the
+    /// tiles' order, as the decode gives them, and as it does each once and
+    /// no more than 256. Empty for a transcode of a codestream parsed in
+    /// [`Mode::Strict`], which refuses what a strict decode refuses.
+    ///
+    /// A tile's warnings come as a decode gives them: those of its packets,
+    /// then of its colour transform, then of its code-blocks, of which a
+    /// decode gives each kind the first time a code-block it decodes has
+    /// it. The transcode looks at the code-blocks in the order the tile
+    /// lays them out, by component, resolution, subband and place, and a
+    /// decode, whose wavelet takes them by rows, may meet two kinds the
+    /// other way round.
+    pub warnings: Vec<Warning>,
+    /// What the transcode repaired of what [`warnings`](Self::warnings)
+    /// says, so that the output conforms and decodes as the input does, and
+    /// what it carried into the output, which then decodes as the input
+    /// does in lenient mode alone.
+    pub repairs: Repairs,
+}
+
+/// What a lenient transcode repaired, or carried into its output, of what a
+/// lenient decode of its input works around ([`TranscodeReport::repairs`]).
+///
+/// It is a set of flags, each a bit of [`bits`](Self::bits), which stay as
+/// they are from release to release.
+///
+/// Each repair is pixel-free: the output decodes, at every resolution and
+/// every layer the transcode keeps, to the samples a lenient decode of the
+/// input gives there, and conforms where nothing is carried, so that a
+/// strict decode reads it with no warning.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Repairs(u32);
+
+impl Repairs {
+    /// Nothing repaired or carried.
+    pub const NONE: Self = Self(0);
+    /// A colour transform that a decode of a tile skips
+    /// ([`Warning::ColourTransformSkipped`]), written as none: in the main
+    /// header's COD where every tile that takes it skips it, and otherwise
+    /// in a COD of the tile's own.
+    pub const COLOUR_TRANSFORM: Self = Self(1 << 4);
+    /// Carried: a colour transform of components of other bit depths
+    /// ([`Warning::ColourTransformDepth`]), which T.800 G.2 and G.3 do not
+    /// allow and a lenient decode applies all the same. No marker segment
+    /// says what that decode does but the one the input has, which the
+    /// output keeps: a lenient decode of the output applies it as one of
+    /// the input does, and a strict decode refuses it.
+    pub const COLOUR_TRANSFORM_DEPTH: Self = Self(1 << 5);
+
+    /// What is carried rather than repaired.
+    const CARRIED: u32 = Self::COLOUR_TRANSFORM_DEPTH.0;
+
+    /// The flags, each a bit.
+    #[must_use]
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    /// Whether nothing was repaired or carried.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Whether every flag of `other` is set.
+    #[must_use]
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    /// Whether a flaw was carried into the output, which a strict decode
+    /// then refuses.
+    #[must_use]
+    pub const fn carried(self) -> bool {
+        self.0 & Self::CARRIED != 0
+    }
+}
+
+impl std::ops::BitOr for Repairs {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl std::ops::BitOrAssign for Repairs {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
 }
 
 /// The boxes of the JPH file a transcode of the JP2 file `cs`, of header
@@ -226,6 +319,18 @@ fn colour_transform(siz: &Siz, p: &TileParams, tile: u32) -> Option<Warning> {
     (1..3)
         .any(|c| component(c).precision != component(0).precision)
         .then_some(Warning::ColourTransformDepth { tile })
+}
+
+/// Whether a lenient transcode takes a codestream whose parse warned of
+/// `w`, `truncated` saying whether the data is a prefix: what needs no
+/// repair, as the end of a prefix, a tile-part a prefix cuts short, and
+/// bytes after EOC, which the output does not hold.
+fn mended(w: &Warning, truncated: bool) -> bool {
+    match w {
+        Warning::Truncated | Warning::TrailingData { .. } => true,
+        Warning::LengthPastEnd { .. } => truncated,
+        _ => false,
+    }
 }
 
 /// Why a codestream with an RGN marker segment of SPrgn past T.814 A.5's 37
@@ -472,15 +577,18 @@ impl Transcoder {
             }
             Some(h) => (jp2::find_codestream_box(data)?.0, Some(jph_boxes(cs, h)?)),
         };
-        // A prefix is truncated, and a tile-part it cuts runs past it;
-        // anything else a parse worked around is refused.
-        let cut = |w: &Warning| {
-            matches!(w, Warning::Truncated)
-                || cs.truncated && matches!(w, Warning::LengthPastEnd { .. })
-        };
-        if let Some(w) = cs.warnings().iter().find(|w| !cut(w)) {
+        // A codestream parsed strictly is transcoded strictly: what a strict
+        // decode of it refuses, the transcode refuses. One parsed leniently
+        // is transcoded whatever a lenient decode works around, and what it
+        // warns of is kept for the report, in the order the decode gives
+        // it: the parse's warnings, then each tile's.
+        let mode = cs.mode();
+        let mut warned = Warnings::new(Mode::Lenient);
+        let mut repairs = Repairs::NONE;
+        if let Some(w) = cs.warnings().iter().find(|w| !mended(w, cs.truncated)) {
             return Err(Error::Strict(w.clone()));
         }
+        warned.extend_from(cs.warnings());
         let bound = match self.params.magnitude_bound {
             None => None,
             Some(b @ 8..=74) => Some(
@@ -523,9 +631,6 @@ impl Transcoder {
             u16::MAX
         };
         let layers = self.params.layers;
-        // A codestream parsed strictly is transcoded strictly: what a strict
-        // decode of it refuses, the transcode refuses.
-        let mode = cs.mode();
 
         // Each tile-part of the output: every one whose header the data
         // holds, in its order, each in the buffers of the last
@@ -608,9 +713,12 @@ impl Transcoder {
             // would keep the flaw, and no COD the output could have says
             // what the decode does.
             let own = markers::has_own_cod(&self.scan, &self.at);
-            match colour_transform(&cs.siz, p, t) {
-                Some(w) if mode == Mode::Strict => return Err(Error::Strict(w)),
-                Some(w @ Warning::ColourTransformDepth { .. }) => return Err(Error::Strict(w)),
+            let colour = colour_transform(&cs.siz, p, t);
+            match &colour {
+                Some(w) if mode == Mode::Strict => return Err(Error::Strict(w.clone())),
+                Some(w @ Warning::ColourTransformDepth { .. }) => {
+                    return Err(Error::Strict(w.clone()));
+                }
                 Some(Warning::ColourTransformSkipped { .. }) if own => {
                     for &i in &self.at {
                         self.parts[i].mct_off = true;
@@ -620,6 +728,20 @@ impl Transcoder {
                     main_skipped = main_skipped.or(Some(t));
                 }
                 _ => main_applied |= p.mct && !own,
+            }
+            if colour.is_some() {
+                repairs |= Repairs::COLOUR_TRANSFORM;
+            }
+            // A decode warns of a colour transform of fewer than three
+            // components as it begins the tile, and of one of three it
+            // cannot apply once it has read the tile's packets.
+            let (colour_first, colour_after) = if p.comps.len() < 3 {
+                (colour, None)
+            } else {
+                (None, colour)
+            };
+            if let Some(w) = colour_first {
+                warned.push(w)?;
             }
             irreversible |= p.comps.iter().any(|c| !c.style.reversible);
             let rect = cs.siz.tile_rect(t);
@@ -638,8 +760,14 @@ impl Transcoder {
             };
             // In the codestream's mode, so that a strict transcode holds the
             // packets to what a strict decode does: SOP's Lsop and Nsop
-            // (T.800 A.8.1).
-            let mut w = Warnings::new(mode);
+            // (T.800 A.8.1). A lenient one notes what the read warns of.
+            let mut strict = Warnings::new(Mode::Strict);
+            let w = if mode == Mode::Strict {
+                &mut strict
+            } else {
+                &mut warned
+            };
+            let before = w.len();
             self.record.clear();
             self.t2.record = Some(std::mem::take(&mut self.record));
             let read = tier2::read(
@@ -651,14 +779,17 @@ impl Transcoder {
                 &mut self.tile,
                 &keep,
                 &self.styles,
-                &mut w,
+                w,
                 &mut self.t2,
                 None,
             );
             self.record = self.t2.record.take().unwrap_or_default();
             read?;
-            if let Some(w) = w.into_vec().into_iter().next() {
-                return Err(Error::Strict(w));
+            if let Some(w) = w.since(before).first() {
+                return Err(Error::Strict(w.clone()));
+            }
+            if let Some(w) = colour_after {
+                warned.push(w)?;
             }
 
             // Each code-block, transcoded: the tile's subbands in the order
@@ -767,6 +898,8 @@ impl Transcoder {
         report.code_blocks_dropping = tally.code_blocks_dropping;
         report.extra_ht_sets = tally.extra_ht_sets;
         report.code_blocks_inexact = tally.code_blocks_inexact;
+        report.warnings = warned.into_vec();
+        report.repairs = repairs;
         let mut ccap15 = p as u16;
         if tally.multi {
             ccap15 |= 1 << 13;
