@@ -2251,6 +2251,9 @@ impl Block<'_> {
         if !small && let Some(avx512) = self.best.as_avx512() {
             return Some(self.list_at(avx512));
         }
+        // Elsewhere no instruction set beyond the pass's own makes lists.
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+        let _ = small;
         Some(self.list_by_table(simd))
     }
 
