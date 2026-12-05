@@ -5,7 +5,8 @@ It supports probing, parsing, decoding to a caller's buffer or component
 planes, warnings, reach and cancellation. The encoder writes codestreams
 and JP2 files with Part 1 defaults or the Second Life upload preset.
 `crates/pnj2k-capi/include/pnj2k.h` documents every declaration.
-This page explains how to use them together.
+This page explains how to use them together, and [Not in the C
+API](#not-in-the-c-api) lists what of the Rust API it leaves out.
 
 ## Building and linking
 
@@ -849,6 +850,36 @@ resize:
 | `PNJ2K_BUFFER_TOO_SMALL` | an output buffer or its stride is too small |
 | `PNJ2K_OUT_OF_MEMORY` | an allocator returned NULL: the program's, or the system's for memory handed to the program, for a decode's samples, working planes and tile layouts, or for an encode's or a resize's working memory |
 | `PNJ2K_INTERNAL` | a bug in pnj2k, caught; the decoder or encoder is reset |
+
+## Not in the C API
+
+The C API reaches every option of a decode request, every limit, the
+probe, parse, extend, reach, comments, components and planes, every
+codestream option of the encoder, the JP2 writer's options, resizing and
+pools. These parts of the Rust API it does not reach:
+
+- The transcoder (`pnj2k::transcode`), whole: Part 1 to HTJ2K, and JP2
+  to JPH files.
+- A JP2 or JPH file's header as read (`Codestream::jp2_header`): its
+  colour specifications and an ICC profile's bytes, palette, component
+  mapping, channel definitions and resolutions. `pnj2k_info.jp2` says
+  only that the data is a JP2 file, so a C program converts colour
+  through `PNJ2K_SRGB` or not at all, cannot tell opacity from colour by
+  the channel definitions, and reads no resolution.
+- The component registration offsets read (`Codestream::registration`);
+  an encode writes them (`PNJ2K_CS_REGISTRATION`).
+- `Codestream::parse_again`, which parses data again over a codestream's
+  kept main header, and `Codestream::layer_ends`, where each quality layer
+  ends.
+- An interleaved source's origin on the reference grid
+  (`ImageRef::offset`, `ImageRef16::offset`): `pnj2k_source` has none,
+  though planar components have `x0` and `y0`.
+- The encoder's `drop_opaque_alpha` (the preset's choice holds),
+  `comment_bytes` (a comment registered as text whose bytes are not
+  UTF-8: C's text comments are UTF-8), `weighting_strength` and
+  `alpha_weight`; and a name
+  for `Weighting::NEAR`, the preset's weighting, which a C program sets
+  as `PNJ2K_WEIGHTING_DISTANCE` with `pixels_per_degree` 17.453293.
 
 [cargo-c]: https://github.com/lu-zero/cargo-c
 [mimalloc]: https://github.com/microsoft/mimalloc
