@@ -1,7 +1,7 @@
-//! Threads a decode or an encode spreads over: the [`Executor`] trait, an
-//! implementation on scoped threads with no dependency, and, behind the
-//! `parallel` feature, those on rayon's thread pools: one pool, and
-//! several as a group each.
+//! Threads a decode, an encode or a transcode spreads over: the
+//! [`Executor`] trait, an implementation on scoped threads with no
+//! dependency, and, behind the `parallel` feature, those on rayon's thread
+//! pools: one pool, and several as a group each.
 
 #[cfg(feature = "parallel")]
 use std::borrow::Borrow;
@@ -11,8 +11,10 @@ use std::borrow::Borrow;
 /// [`Transcoder::on`](crate::transcode::Transcoder::on).
 ///
 /// A decode submits up to [`threads`](Self::threads) jobs per tile, fewer
-/// for tiles with little code-block work. One runs the inverse
-/// transform; the others decode code-blocks ahead of it. An image of many
+/// for tiles with little code-block work. One writes the output; the
+/// others decode code-blocks ahead of the inverse transform, and as many
+/// of them as there are components each run a component's transform
+/// ahead of the output. An image of many
 /// tiles is submitted as one set of jobs instead, each decoding whole
 /// tiles. Output does not depend on the executor, thread count or job
 /// order. An executor whose threads fall into groups that share a cache
@@ -77,10 +79,10 @@ use std::borrow::Borrow;
 /// # Ok::<(), pnj2k::Error>(())
 /// ```
 pub trait Executor: Sync {
-    /// How many jobs it runs at once: the threads a decode or an encode
-    /// spreads over.
+    /// How many jobs it runs at once: the threads a decode, an encode or a
+    /// transcode spreads over.
     ///
-    /// A decode or an encode with one thread runs on the caller's alone.
+    /// One with one thread runs on the caller's alone.
     fn threads(&self) -> usize;
 
     /// How many groups its threads fall into, the threads of a group
@@ -212,8 +214,8 @@ impl ScopedThreads {
         }
     }
 
-    /// How many threads a decode or an encode spreads over, the caller's
-    /// among them.
+    /// How many threads a decode, an encode or a transcode spreads over,
+    /// the caller's among them.
     #[must_use]
     pub fn threads(&self) -> usize {
         self.threads

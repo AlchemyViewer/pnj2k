@@ -1056,8 +1056,9 @@ impl Working {
         self.keeps_all = targets == [Target::All];
         self.keeps_last = params.ht_sets == HtSets::Single && targets.contains(&Target::All);
         self.roi_shifts(src, params, plan, executor)?;
-        // The last layer's budget bounds what any layer can take; a last
-        // layer of every pass takes everything. Below 64 KB the budget is
+        // The largest layer's size bounds what any layer can take, where
+        // every layer is a size (skip_budget); a layer of every pass, a
+        // PSNR or a slope takes the bound away. Below 64 KB the budget is
         // left alone: skipping saves little there, and the fill after each
         // layer's search may want points far below its threshold. The
         // quality cap ends each block's hull but skips nothing: a plane's
@@ -2787,7 +2788,8 @@ const RCT_MARGIN: f64 = 0.05;
 /// Buckets of the histogram of hull bytes by slope.
 const FORECAST_BUCKETS: usize = 1 << 12;
 
-/// The smallest last layer whose budget bounds which passes are coded.
+/// The smallest budget, the largest layer's size ([`skip_budget`]), that
+/// bounds which passes are coded.
 const MIN_SKIP_BUDGET: u64 = 1 << 16;
 
 /// A lower bound on the last layer's threshold, from the bytes of the hull

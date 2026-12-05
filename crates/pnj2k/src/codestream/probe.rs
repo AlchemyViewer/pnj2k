@@ -91,10 +91,15 @@ pub struct Info {
 /// are walked as [`Codestream::parse`](crate::Codestream::parse) walks
 /// them, a wrong length found as a parse finds it
 /// ([`Warning::BadSegmentLength`](crate::Warning::BadSegmentLength)), so
-/// the two read the same segments. Only in a damaged main header that
-/// holds a second COD do they differ: a probe reports the first, and a
-/// parse uses the later one and warns of it
-/// ([`Warning::DuplicateSegment`](crate::Warning::DuplicateSegment)).
+/// the two read the same segments. They differ only in a main header
+/// that breaks a rule of where its segments lie. Of one that holds a
+/// second COD, a probe reports the first, and a parse uses the later one
+/// and warns of it
+/// ([`Warning::DuplicateSegment`](crate::Warning::DuplicateSegment)). Of
+/// a PRF or CPF marker segment after COD, where T.800 A.5.3 and T.814 A.6
+/// place it before, a parse reads the number all the same and warns of
+/// it ([`Warning::MisplacedMarker`](crate::Warning::MisplacedMarker)),
+/// and a probe, which stops at COD, reports none.
 ///
 /// # Errors
 ///

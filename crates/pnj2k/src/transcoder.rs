@@ -350,16 +350,19 @@ impl Transcoder {
     ///   than the decoder holds, a PLM marker segment the transcoded
     ///   packets' lengths outgrow, and a JP2 file of more than one opacity
     ///   channel or of one of a single colour, which a JPH file cannot
-    ///   hold (T.814 D.6.1).
+    ///   hold (T.814 D.6.1); and for an output its marker segments cannot
+    ///   say: a tile of more than 4 GiB of code-block bytes, a tile-part
+    ///   longer than Psot can say, a packet header longer than a marker
+    ///   segment holds, and packet headers, packet lengths or tile-part
+    ///   lengths past the 256 segments their index numbers.
     /// - [`Error::Strict`] for anything a lenient decode would work around:
     ///   a transcode copies only what it can read whole.
-    /// - [`Error::InvalidRequest`] for a prefix that holds no layer whole.
+    /// - [`Error::InvalidRequest`] for a prefix that holds no layer whole,
+    ///   and on an executor that does not run every job it is given.
     /// - [`Error::InvalidParameter`] for a magnitude bound outside 8 to 74,
     ///   and for a JP2 file whose header the JP2 file writer does not
     ///   write, as [`EncodeParamsBuilder::jp2`] says, the message saying
     ///   why.
-    ///
-    /// [`EncodeParamsBuilder::jp2`]: crate::encode::EncodeParamsBuilder::jp2
     /// - [`Error::LimitExceeded`] as a decode gives it, and where what the
     ///   transcode writes passes the codestream's
     ///   [`max_decoded_bytes`](crate::Limits::max_decoded_bytes): the HT
@@ -370,6 +373,8 @@ impl Transcoder {
     ///   its bytes, which this bounds.
     /// - [`Error::OutOfMemory`] as a decode gives it, and where the system
     ///   refuses the memory of what the transcode writes.
+    ///
+    /// [`EncodeParamsBuilder::jp2`]: crate::encode::EncodeParamsBuilder::jp2
     pub fn transcode_into(
         &mut self,
         cs: &Codestream,

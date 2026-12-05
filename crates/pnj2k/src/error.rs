@@ -68,7 +68,9 @@ pub enum Error {
     /// It is a decode's for this codestream, or an encode's or a resize's for
     /// the image handed in, as [`Encoder::encode`](crate::Encoder::encode)
     /// lists, or a transcode's of a prefix that holds no quality layer
-    /// whole.
+    /// whole; or a decode, an encode or a transcode on an
+    /// [`Executor`](crate::decode::Executor) that did not run every job it
+    /// was given.
     #[error("invalid request: {0}")]
     InvalidRequest(&'static str),
     /// An encode's parameters are out of range, or do not fit the image.

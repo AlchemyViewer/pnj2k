@@ -254,7 +254,8 @@ impl Crew {
     /// What the threads past the first reserve counts against `limit`
     /// ([`Limits::max_decoded_bytes`](crate::Limits::max_decoded_bytes)):
     /// a code-block decoder's buffers and the magnitudes of the largest
-    /// block, `wide` where those may take 64 bits.
+    /// block, in 64 bits where the sweep's blocks may take them
+    /// ([`work`](Sweep::work)).
     ///
     /// # Errors
     ///

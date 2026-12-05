@@ -100,7 +100,8 @@ const LIST: usize = 1 << 14;
 /// past it.
 const ROOM: usize = LIST + 64;
 
-/// The contexts a pass codes in: the 19 of Table D.9, with room to take a
+/// The contexts a pass codes in: the 19 of Annex D, whose initial states
+/// Table D.7 gives, with room to take a
 /// decision's context from its byte on a list with no bounds check.
 const CONTEXTS: usize = 32;
 
@@ -178,7 +179,7 @@ const fn at(k: usize) -> usize {
     k & (MAP - 1)
 }
 
-/// Byte `n` of a list, which a compress may store 16 bytes from.
+/// Byte `n` of a list, which a compress may store 64 bytes from.
 #[inline(always)]
 const fn on(n: usize) -> usize {
     n & (LIST - 1)

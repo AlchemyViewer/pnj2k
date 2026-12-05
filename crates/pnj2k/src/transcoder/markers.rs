@@ -82,7 +82,7 @@ fn segments(
             return Err(invalid("marker", pos));
         }
         // SOC and the reserved markers 0xFF30 to 0xFF3F have no length
-        // (T.800 A.1.4).
+        // (T.800 A.4.1, A.1.3).
         let len = if is_lengthless(m) || m == SOC {
             0
         } else {
@@ -463,9 +463,11 @@ pub(super) fn prepare(
                 let at = out.len();
                 out.extend_from_slice(bytes);
                 let rsiz = u16::from_be_bytes([out[at + 4], out[at + 5]]);
-                // Part 15 in Rsiz, a Part 2 flag kept; the Part 1
-                // profile, where one is named, goes to CPF (T.814 A.6),
-                // as in T.803's HTJ2K codestreams.
+                // Part 15 in Rsiz, a Part 2 flag kept, and Rsiz's Part 1
+                // profile dropped; where the output is its T.814 8.8
+                // transcoding (`Kept` or `Exact`) and the profile's number
+                // fits, CPF names it (T.814 A.6), as in T.803's HTJ2K
+                // codestreams (`Header::cpf`).
                 out[at + 4..at + 6].copy_from_slice(&((rsiz & 0x8000) | 0x4000).to_be_bytes());
                 put_segment(out, CAP, &cap_body(h.ccap15));
                 if let Some(num) = h.cpf {
@@ -491,9 +493,10 @@ pub(super) fn prepare(
             }
             // Written once, above, from what the output holds. PRF names a
             // profile of Part 1 alone, where Rsiz says 4095 (Table A.10),
-            // and Rsiz no longer does, so A.5.3 forbids it: its number goes
-            // to CPF. A CPF the input carried would be a second (T.814 A.6
-            // allows one) and need not name the output.
+            // and Rsiz no longer does, so A.5.3 forbids it: it goes, and
+            // its number to CPF where CPF is written. A CPF the input
+            // carried would be a second (T.814 A.6 allows one) and need not
+            // name the output.
             TLM | PLM | PPM | PRF | CPF => {}
             _ => out.extend_from_slice(bytes),
         }
