@@ -27,7 +27,8 @@ Fixes go into the latest 0.1 release.
 In scope, on any input, however malformed or hostile:
 
 - the `pnj2k` crate: probing, parsing, decoding, extending a codestream
-  and asking its reach, and encoding and resizing images;
+  and asking its reach, transcoding a codestream or JP2 file to HTJ2K,
+  and encoding and resizing images;
 - the C API in `pnj2k-capi`, called as its header documents;
 - the `pnj2k` command-line tool in `pnj2k-cli`.
 
@@ -37,8 +38,8 @@ Each of these is a security bug there:
 - a read or write outside a buffer;
 - a hang, or work out of proportion to the input's size, but for the
   coding passes T.800 requires decoded (below);
-- memory use past what the `Limits` given to a parse or decode allow
-  (below).
+- memory use past what the `Limits` given to a parse or decode allow,
+  a transcode's included (below).
 
 Out of scope: `pnj2k-oracle`, `xtask` and the fuzz targets, which are
 development tools that never ship, and misuse of the C API that its header
@@ -60,6 +61,10 @@ or decode may allocate, each checked before what it bounds is allocated:
   caller, at the stride asked for, and planes it copies into the caller's
   allocator's memory count as that output before the allocator is asked
   for them.
+
+A transcode holds what it writes to the bytes of samples
+(`max_decoded_bytes`), and apart from that the working memory of each of
+its threads past the first, as a decode holds its code-block decoders.
 
 Whatever else a parse holds grows with the length of the data rather than
 with what its headers claim. Memory for a decode's samples and working

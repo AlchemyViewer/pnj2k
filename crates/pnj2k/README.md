@@ -441,7 +441,7 @@ and encodes files with more options.
 
 The crate forbids `unsafe` code (`#![forbid(unsafe_code)]`). No input
 should cause a panic. Fuzz targets check parsing, decoding, extension,
-colour conversion and encoding against that requirement.
+colour conversion, encoding and transcoding against that requirement.
 [SECURITY.md](../../SECURITY.md) defines security bugs and how to report them.
 
 ## Minimum supported Rust version
