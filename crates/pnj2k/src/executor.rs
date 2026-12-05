@@ -148,10 +148,12 @@ pub trait Executor: Sync {
     /// An executor of several [`groups`](Self::groups) runs job `i` on a
     /// thread of group `i % groups`.
     ///
-    /// A decode whose executor returns with a job not run, or not run to
-    /// its end, fails with [`Error::InvalidRequest`](crate::Error::InvalidRequest).
-    /// So does an encode whose executor returns with work left that no job
-    /// was run to do.
+    /// A decode or an encode whose executor returns with work left that no
+    /// job was run to do fails with [`Error::InvalidRequest`](crate::Error::InvalidRequest):
+    /// a decode where a job that writes output was not run, or not run to
+    /// its end. A job not run that would have decoded ahead of the output,
+    /// or taken tiles the other jobs take, leaves none, and the decode
+    /// gives what it gives on one thread.
     fn run(&self, count: usize, job: &(dyn Fn(usize) + Sync));
 
     /// Runs `job(0)` to `job(count - 1)` as [`run`](Self::run) does, every
