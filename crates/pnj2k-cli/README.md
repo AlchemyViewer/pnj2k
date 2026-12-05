@@ -86,7 +86,11 @@ each pass), `vcausal` (vertically causal context), `pterm` (predictable
 termination), `segmark` (segmentation symbols) and `ht` (HTJ2K). The
 code-block style, the precincts, the quantisation and each component's
 levels are the main header's; tile-part headers may change them, and the
-`levels` line gives the fewest levels any tile-component has.
+`levels` line gives the fewest levels any tile-component has. They are
+read by a walk of their own that follows each segment's length and stops
+where a length leads to no marker, where the parse searches on: where that
+is before the main header's COD or QCD, what the segment holds is printed
+as unknown (in JSON, `null`).
 
 ### `pnj2k decode <input> -o <output>`
 
@@ -414,12 +418,12 @@ these members, in this order:
 | `min_levels` | number | The fewest levels any tile-component has: the most a decode can discard. |
 | `layers` | number | Quality layers. |
 | `progression` | string | `"LRCP"`, `"RLCP"`, `"RPCL"`, `"PCRL"` or `"CPRL"`. |
-| `code_block` | object | Nominal `width` and `height`, and `style`, an array of the flag names above. |
-| `precincts` | array or null | Per resolution, lowest first, the precinct `[width, height]`; `null` where precincts are maximal. |
+| `code_block` | object | Nominal `width` and `height`, and `style`, an array of the flag names above, or `null` where the main header's coding style could not be read. |
+| `precincts` | array or null | Per resolution, lowest first, the precinct `[width, height]`; `null` where precincts are maximal, or where the coding style could not be read, which `code_block`'s `style` of `null` tells. |
 | `reversible` | boolean | Whether the wavelet is the reversible 5/3. |
 | `colour_transform` | boolean | Whether the first three components go through a colour transform. |
-| `quantisation` | object or null | `style` (`"none"`, `"derived"` or `"expounded"`) and `guard_bits`. |
-| `sop`, `eph` | boolean | Whether packets carry SOP markers before them and EPH markers after their headers. |
+| `quantisation` | object or null | `style` (`"none"`, `"derived"` or `"expounded"`) and `guard_bits`; `null` where the main header's QCD could not be read. |
+| `sop`, `eph` | boolean or null | Whether packets carry SOP markers before them and EPH markers after their headers; `null` where the main header's coding style could not be read. |
 | `markers` | array | Per marker the headers hold, in the order each first appears: `name` (such as `"SIZ"`, or `"0xFF59"` for one without a name here) and `count`. |
 | `comments` | array | Per comment: `registration` (0 binary, 1 text), `length` in bytes, and `text`, or `null` where it is not text. |
 | `jp2` | object or null | JP2 header metadata, described below. `null` for raw codestreams. |

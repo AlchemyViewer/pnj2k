@@ -188,7 +188,8 @@ fn reach_layers(reach: &Reach) -> Vec<u16> {
     (0..=32).map_while(|r| reach.layers(r)).collect()
 }
 
-/// The main header's levels for component `c`, where the walk found them.
+/// The main header's coding style for component `c`, where the walk found
+/// it.
 fn component_style(scan: &Scan, c: usize) -> Option<&Style> {
     scan.component_styles.get(c).and_then(Option::as_ref)
 }
@@ -270,9 +271,10 @@ fn text(path: &Path, f: &Facts) -> String {
     }
     line(o, 2, "components", i.components);
     for (c, comp) in f.components.iter().enumerate() {
-        let levels = component_style(&f.scan, c)
-            .map(|s| format!(", {}", count(s.levels, "level")))
-            .unwrap_or_default();
+        let levels = component_style(&f.scan, c).map_or_else(
+            || ", levels unknown".to_owned(),
+            |s| format!(", {}", count(s.levels, "level")),
+        );
         line(
             o,
             4,
@@ -309,29 +311,28 @@ fn text(path: &Path, f: &Facts) -> String {
     );
     line(o, 2, "layers", i.layers);
     line(o, 2, "progression", i.progression);
-    let style = f
+    // Where the walk stopped before the main header's COD, which the
+    // library may have read past damage the walk does not search past,
+    // what COD holds is unknown here, not absent.
+    let style = match f
         .scan
         .cod
         .as_ref()
         .map(|s| block_style_names(s.block_style))
-        .unwrap_or_default();
+    {
+        None => "style unknown".to_owned(),
+        Some(names) if names.is_empty() => "no style flags".to_owned(),
+        Some(names) => names.join(", "),
+    };
     line(
         o,
         2,
         "code-blocks",
-        format_args!(
-            "{}x{}, {}",
-            i.code_block_width,
-            i.code_block_height,
-            if style.is_empty() {
-                "no style flags".to_owned()
-            } else {
-                style.join(", ")
-            }
-        ),
+        format_args!("{}x{}, {style}", i.code_block_width, i.code_block_height),
     );
     let precincts = match f.scan.cod.as_ref().map(|s| s.precincts.as_slice()) {
-        None | Some([]) => "maximal".to_owned(),
+        None => "unknown".to_owned(),
+        Some([]) => "maximal".to_owned(),
         Some(p) => p
             .iter()
             .map(|&(w, h)| format!("{}x{}", 1u32 << w, 1u32 << h))
@@ -350,24 +351,27 @@ fn text(path: &Path, f: &Facts) -> String {
         },
     );
     line(o, 2, "colour transform", yes_no(i.colour_transform));
-    if let Some(q) = f.scan.quantisation {
-        let style = match q.style {
-            0 => "none".to_owned(),
-            s => format!("scalar {}", quantisation_name(s)),
-        };
+    let quantisation = f.scan.quantisation.map_or_else(
+        || "unknown".to_owned(),
+        |q| {
+            let style = match q.style {
+                0 => "none".to_owned(),
+                s => format!("scalar {}", quantisation_name(s)),
+            };
+            format!("{style}, {}", count(q.guard_bits, "guard bit"))
+        },
+    );
+    line(o, 2, "quantisation", quantisation);
+    if f.scan.cod.is_some() {
         line(
             o,
             2,
-            "quantisation",
-            format_args!("{style}, {}", count(q.guard_bits, "guard bit")),
+            "packet markers",
+            format_args!("SOP {}, EPH {}", yes_no(f.scan.sop), yes_no(f.scan.eph)),
         );
+    } else {
+        line(o, 2, "packet markers", "unknown");
     }
-    line(
-        o,
-        2,
-        "packet markers",
-        format_args!("SOP {}, EPH {}", yes_no(f.scan.sop), yes_no(f.scan.eph)),
-    );
     let markers: Vec<String> = f
         .markers
         .iter()
@@ -596,6 +600,8 @@ fn json(path: &Path, facts: &Result<Facts, String>) -> Value {
             ])
         })
         .collect();
+    // Where the walk did not reach COD, its members are `null`, which
+    // `code_block.style` tells from maximal precincts' `null`.
     let cod = f.scan.cod.as_ref();
     let precincts = match cod.map(|s| s.precincts.as_slice()) {
         None | Some([]) => Value::Null,
@@ -687,7 +693,7 @@ fn json(path: &Path, facts: &Result<Facts, String>) -> Value {
                 ("height", i.code_block_height.into()),
                 (
                     "style",
-                    block_style_names(cod.map_or(0, |s| s.block_style)).into(),
+                    cod.map(|s| block_style_names(s.block_style)).into(),
                 ),
             ]),
         ),
@@ -695,8 +701,8 @@ fn json(path: &Path, facts: &Result<Facts, String>) -> Value {
         ("reversible", i.reversible.into()),
         ("colour_transform", i.colour_transform.into()),
         ("quantisation", quantisation),
-        ("sop", f.scan.sop.into()),
-        ("eph", f.scan.eph.into()),
+        ("sop", cod.map(|_| f.scan.sop).into()),
+        ("eph", cod.map(|_| f.scan.eph).into()),
         ("markers", Value::Array(markers)),
         ("comments", Value::Array(comments)),
         ("jp2", f.jp2.as_ref().map_or(Value::Null, json_jp2)),
@@ -893,6 +899,70 @@ mod tests {
         let j = json(Path::new("t.j2c"), &Ok(f)).to_pretty();
         assert!(j.contains("\"parts\": 4"), "{j}");
         assert!(!j.contains("markers_stopped"), "{j}");
+    }
+
+    /// Where the walk stops before the main header's COD, at a segment
+    /// whose length leads to no marker and which the parse searches past,
+    /// the code-block style, precincts, quantisation, packet markers and
+    /// each component's levels are unknown, not the walk's defaults for
+    /// "not found": the text says "unknown" and the JSON gives `null`. The
+    /// undamaged file's are named.
+    #[test]
+    fn a_coding_style_past_where_the_walk_stops_is_unknown() {
+        let pixels: Vec<u8> = (0..32 * 32).map(|i| (i * 7 % 251) as u8).collect();
+        let image = pnj2k::ImageRef::new(&pixels, 32, 32, 32, 1);
+        let params = pnj2k::EncodeParams::builder()
+            .block_style(
+                pnj2k::encode::BlockStyle::BYPASS | pnj2k::encode::BlockStyle::SEGMENTATION,
+            )
+            .build()
+            .unwrap();
+        let whole = pnj2k::Encoder::new(params).encode(&image).unwrap();
+        let cod = 4 + usize::from(u16::from_be_bytes([whole[4], whole[5]]));
+        assert_eq!(whole[cod..cod + 2], [0xFF, 0x52]);
+        // A comment whose length, 6, leaves two of its eight bytes out.
+        let mut data = whole.clone();
+        let comment = [0xFF, 0x64, 0, 6, 0, 1, b'a', b'b', b'c', b'd'];
+        data.splice(cod..cod, comment);
+        let f = facts(&data, Mode::Lenient, false).unwrap();
+        assert!(
+            f.warnings.iter().any(|w| w.contains("wrong length")),
+            "{:?}",
+            f.warnings
+        );
+        let t = text(Path::new("d.j2c"), &f);
+        for want in [
+            "  code-blocks       64x64, style unknown\n",
+            "  precincts         unknown\n",
+            "  quantisation      unknown\n",
+            "  packet markers    unknown\n",
+            "sub-sampling, levels unknown\n",
+        ] {
+            assert!(t.contains(want), "{want:?} in\n{t}");
+        }
+        let j = json(Path::new("d.j2c"), &Ok(f)).to_pretty();
+        for want in [
+            "\"style\": null",
+            "\"precincts\": null",
+            "\"quantisation\": null",
+            "\"sop\": null",
+            "\"eph\": null",
+            "\"levels\": null",
+        ] {
+            assert!(j.contains(want), "{want:?} in\n{j}");
+        }
+        let f = facts(&whole, Mode::Lenient, false).unwrap();
+        let t = text(Path::new("w.j2c"), &f);
+        for want in [
+            "  code-blocks       64x64, bypass, segmark\n",
+            "  precincts         maximal\n",
+            "  packet markers    SOP no, EPH no\n",
+        ] {
+            assert!(t.contains(want), "{want:?} in\n{t}");
+        }
+        let j = json(Path::new("w.j2c"), &Ok(f)).to_pretty();
+        assert!(j.contains("\"style\": [\"bypass\", \"segmark\"]"), "{j}");
+        assert!(j.contains("\"sop\": false"), "{j}");
     }
 
     #[test]

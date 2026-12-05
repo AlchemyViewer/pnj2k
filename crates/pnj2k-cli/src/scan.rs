@@ -7,13 +7,14 @@
 //! It runs only on data the library has parsed, reads every byte through a
 //! bounds check, steps over the codes 0xFF30 to 0xFF3F, which carry no
 //! segment (T.800 A.1.3), and follows the lengths the headers give. It
-//! stops where they lead to no marker, where the library searches on: the
-//! main header's coding style and quantisation come before any such
-//! damage, and only packet markers a later tile-part's coding style turns
-//! on go unseen past it. A tile-part header segment that runs past its
-//! tile-part ends the header there, as the library ends it; one that
-//! cannot be read ends the walk's reading of the header; either way the
-//! walk goes on at the next tile-part, as the library does.
+//! stops where they lead to no marker, where the library searches on: a
+//! main header's COD or QCD past such damage goes unread, and `info` calls
+//! what it holds unknown rather than give the defaults of a [`Scan`] that
+//! found none; past damage in a tile-part, only packet markers a later
+//! tile-part's coding style turns on go unseen. A tile-part header segment
+//! that runs past its tile-part ends the header there, as the library ends
+//! it; one that cannot be read ends the walk's reading of the header;
+//! either way the walk goes on at the next tile-part, as the library does.
 
 use std::ops::Range;
 
