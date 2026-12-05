@@ -236,17 +236,29 @@ impl<'a> Raw<'a> {
 
     /// Whether the segment, its passes read, ends as T.800 D.6 has a raw
     /// segment end under predictable termination: the bits after the last
-    /// read fill its last byte with 0, 1, 0 and so on, and where the last
-    /// bits read end a byte of 0xFF, a byte follows that holds the bit
-    /// stuffed after it and that padding, 0x2A.
+    /// read fill its last byte with 0s and 1s in turn, and where that byte
+    /// is 0xFF, which a last byte must not be, a byte follows that holds
+    /// the bit stuffed after it and seven such bits, 0x2A or 0x55.
+    ///
+    /// D.6 says the padding "should start with a 0": a recommendation,
+    /// which pnj2k's encoder follows, so padding that starts with a 1 ends
+    /// a segment as well. Its last byte is 0xFF where the passes' bits
+    /// before the one bit of padding are all 1s, and the stuffed byte
+    /// follows it.
     pub(crate) fn ends_predictably(&self) -> bool {
         // The segment's own bytes, before the 0xFF 0xFF that end it.
         let len = self.data.len() - 2;
-        if self.ct == 0 && self.c == 0xFF {
-            return self.pos + 1 == len && self.data[self.pos] == 0x2A;
+        let stuffed = |b: u8| b == 0x2A || b == 0x55;
+        // The byte in hand is 0xFF, all of it read or the last bit a 1 of
+        // padding. (After a marker, which the reader never passes, it is
+        // 0xFF as well, but the byte at `pos` is then the marker's.)
+        if self.c == 0xFF && self.ct <= 1 {
+            return self.pos + 1 == len && stuffed(self.data[self.pos]);
         }
-        let padding = 0x55 >> (8 - self.ct);
-        self.pos == len && self.c & ((1 << self.ct) - 1) == padding
+        let mask = (1 << self.ct) - 1;
+        let from_zero = 0x55 >> (8 - self.ct);
+        let padding = self.c & mask;
+        self.pos == len && (padding == from_zero || padding == from_zero ^ mask)
     }
 
     #[inline]
@@ -661,6 +673,58 @@ mod tests {
         assert_eq!(raw.pos, 8);
         assert!((0..40).all(|_| raw.bit() == 1));
         assert_eq!(raw.pos, 8);
+    }
+
+    /// D.6 under predictable termination: the bits of a raw segment's
+    /// last byte past those read alternate, from 0 as D.6 says they should
+    /// or from 1, and a last byte of 0xFF, of bits read or made so by one
+    /// bit of padding, is followed by the byte its stuffing begins: the
+    /// stuffed 0 and seven bits alternating. Anything else ends otherwise,
+    /// as does a byte more.
+    #[test]
+    fn raw_padding_alternates_from_either_bit() {
+        let ends = |bytes: &[u8], read: usize| {
+            let data = with_sentinel(bytes.to_vec());
+            let mut raw = Raw::new(&data);
+            for _ in 0..read {
+                raw.bit();
+            }
+            raw.ends_predictably()
+        };
+        // One bit read and seven of padding: from 0, from 1, neither.
+        assert!(ends(&[0xAA], 1));
+        assert!(ends(&[0xD5], 1));
+        assert!(!ends(&[0xD4], 1));
+        assert!(!ends(&[0xAB], 1));
+        // Six read and two of padding.
+        assert!(ends(&[0x01], 6));
+        assert!(ends(&[0x02], 6));
+        assert!(!ends(&[0x00], 6));
+        assert!(!ends(&[0x03], 6));
+        // Seven read and one of padding, either bit; but a byte of 0xFF
+        // must not be the last.
+        assert!(ends(&[0xFE], 7));
+        assert!(!ends(&[0xFF], 7));
+        assert!(ends(&[0xFF, 0x2A], 7));
+        assert!(ends(&[0xFF, 0x55], 7));
+        assert!(!ends(&[0xFF, 0x2B], 7));
+        // A byte of 0xFF read whole.
+        assert!(ends(&[0xFF, 0x2A], 8));
+        assert!(ends(&[0xFF, 0x55], 8));
+        assert!(!ends(&[0xFF, 0x54], 8));
+        assert!(!ends(&[0xFF, 0x2A, 0x00], 8));
+        assert!(!ends(&[0xFF], 8));
+        // A byte after 0xFF holds seven bits: three read, four of padding.
+        assert!(ends(&[0xFF, 0x65], 11));
+        assert!(ends(&[0xFF, 0x6A], 11));
+        assert!(!ends(&[0xFF, 0x66], 11));
+        // A byte read whole, and nothing after it.
+        assert!(ends(&[0x12], 8));
+        assert!(!ends(&[0x12, 0x34], 8));
+        // The 1 bits fed at a marker are not padding.
+        assert!(!ends(&[0xFF, 0x90], 9));
+        assert!(!ends(&[0xFF, 0x90], 15));
+        assert!(!ends(&[0xFF, 0x90], 16));
     }
 
     #[test]

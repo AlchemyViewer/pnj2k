@@ -653,14 +653,17 @@ arithmetic segment and D.6's padding of alternating bits a raw one
 arithmetic segment and then the one or two 0xFF bytes it supplies past
 its end that put the procedure's last byte, or the 0xFF it leaves off,
 at the top of the code register, which holds no bit from there up; and
-a raw segment's bits after the last read are 0, 1, 0 and so on to the
-end of its last byte, which is its last, or after a last 0xFF one byte
-more, 0x2A. A segment that a decode's layers cut short, or a
-code-block's last of fewer passes than its bit-planes allow, is not
-held to it: an encoder may have stopped coding there, or cut it short.
-Lenient mode does not look. The specialised decoder keeps its coders'
-state in registers, so a strict decode sends a code-block under the
-flag to the generic one, which looks at each segment's end.
+a raw segment's bits after the last read alternate 0 and 1 to the end
+of its last byte, which is its last, or, where that byte is 0xFF, which
+D.6 says a last byte shall not be, one byte more of the stuffed 0 and
+seven such bits, 0x2A or 0x55. D.6 says the alternation "should start
+with a 0": a recommendation, which pnj2k's encoder follows, so strict
+mode takes either start. A segment that a decode's layers cut short,
+or a code-block's last of fewer passes than its bit-planes allow, is
+not held to it: an encoder may have stopped coding there, or cut it
+short. Lenient mode does not look. The specialised decoder keeps its
+coders' state in registers, so a strict decode sends a code-block under
+the flag to the generic one, which looks at each segment's end.
 `a_segment_ending_otherwise_than_predictable_termination_is_a_fault`,
 in `crates/pnj2k/src/tier1/tests.rs`, codes blocks under every style
 with the flag by the reference encoder, and again flushed (C.2.9) and
@@ -669,7 +672,11 @@ segment held differs from its predictable termination; J.10's worked
 example decodes strictly under the flag with none; and
 `a_segment_not_terminated_predictably_fails_strict_mode`, in
 `crates/pnj2k/src/decoder/tests.rs`, decodes flushed segments under it
-in both modes.
+in both modes. `a_raw_segment_padded_from_1_passes_a_strict_decode`, in
+`crates/pnj2k/src/tier1/tests.rs`, and
+`raw_padding_from_either_bit_passes_strict_mode`, in
+`crates/pnj2k/src/decoder/tests.rs`, decode raw segments padded from 1
+strictly with no fault.
 
 ## Position orders in strict mode
 

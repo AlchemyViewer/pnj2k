@@ -6291,6 +6291,62 @@ fn selective_bypass_joins_the_other_styles() {
     }
 }
 
+/// Under predictable termination the bits of a raw segment's last byte
+/// past its passes' alternate 0 and 1 (T.800 D.6), a sequence that D.6
+/// says "should start with a 0": a recommendation, so that a strict decode
+/// takes padding that starts with a 1 as it takes padding that starts with
+/// a 0, and refuses padding that does not alternate, which a lenient
+/// decode, which does not look, decodes as any. Here [`bypassed`]'s raw
+/// segments, whose passes leave six and four bits of their one byte.
+#[test]
+fn raw_padding_from_either_bit_passes_strict_mode() {
+    let style = 0x11;
+    let codestream = |segments: &[(u32, Vec<u8>)]| {
+        Single {
+            width: 1,
+            height: 3,
+            ssiz: 7,
+            layers: 1,
+            levels: 0,
+            style,
+            qcd: &[1 << 5, 8 << 3],
+            rgn: None,
+            ht: None,
+        }
+        .codestream(&first_packet(2, segments))
+    };
+    let decode = |data: &[u8], mode| {
+        let cs = Codestream::parse(data, mode)?;
+        let planes = Decoder::new().decode_planes(&cs, data, &DecodeRequest::new())?;
+        Ok::<_, Error>((
+            integers(planes.planes()[0].samples()),
+            planes.warnings().to_vec(),
+        ))
+    };
+    let mut segments = code_passes(&bypassed_column(false), style);
+    // The passes' bits 01 and 1101, padded from 0.
+    assert_eq!((&segments[1].1, &segments[3].1), (&vec![0x55], &vec![0xD5]));
+    assert_eq!(decoded_integers(&codestream(&segments)), [94, 127, 131]);
+    // From 1.
+    segments[1].1 = vec![0x6A];
+    segments[3].1 = vec![0xDA];
+    let data = codestream(&segments);
+    assert_eq!(decoded_integers(&data), [94, 127, 131]);
+    assert_eq!(
+        decode(&data, Mode::Lenient),
+        Ok((vec![94, 127, 131], vec![]))
+    );
+    // Neither: 1011.
+    segments[3].1 = vec![0xDB];
+    let data = codestream(&segments);
+    let wrong = Warning::BadTermination { tile: 0 };
+    assert_eq!(decode(&data, Mode::Strict), Err(Error::Strict(wrong)));
+    assert_eq!(
+        decode(&data, Mode::Lenient),
+        Ok((vec![94, 127, 131], vec![]))
+    );
+}
+
 /// The last byte of a raw segment is not 0xFF (T.800 D.6): either of
 /// [`bypassed`]'s raw segments, each its significance propagation and
 /// refinement passes' bits, with 0xFF after it decodes to the same samples,

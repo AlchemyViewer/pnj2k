@@ -591,7 +591,9 @@ In lenient mode:
   than D.4.2's procedure ends an arithmetic one, or D.6's alternating
   padding a raw one, is decoded as any; a strict decode alone looks for
   it, with the generic decoder, and fails on it
-  (`Warning::BadTermination`).
+  (`Warning::BadTermination`). The padding may start with either bit:
+  D.6 says it should start with a 0, which pnj2k's encoder does, but
+  does not require it.
 - **HT code-blocks.** A decoder takes one HT set of a code-block (T.814
   7.1.1), the last that has a cleanup pass within the layers decoded.
   Where that set's cleanup segment is not as clause 7 has it, the last

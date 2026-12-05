@@ -192,22 +192,30 @@ impl RawEncoder {
 
     /// Pads the last byte to its boundary and gives the segment, whose last
     /// byte is not 0xFF. Under predictable termination the padding
-    /// alternates from 0, and a last 0xFF is followed by the byte the
-    /// stuffing would begin, padded so; otherwise the padding is 0s, and a
-    /// last 0xFF is left off, as the 1 bits a decoder feeds past a
-    /// segment's end (D.4.1) stand in for it.
-    fn finish(mut self, predictable: bool) -> Vec<u8> {
+    /// alternates from `first`, which D.6 says should be 0, and a last
+    /// 0xFF is followed by the byte the stuffing would begin, the padding
+    /// going on in it; otherwise the padding is 0s, and a last 0xFF is
+    /// left off, as the 1 bits a decoder feeds past a segment's end (D.4.1)
+    /// stand in for it.
+    fn finish(mut self, predictable: bool, first: u32) -> Vec<u8> {
+        let mut pad = first;
         if self.n > 0 {
-            let mut pad = 0;
             while self.n < self.room {
                 self.byte = self.byte << 1 | if predictable { pad } else { 0 };
                 pad ^= 1;
                 self.n += 1;
             }
             self.out.push(self.byte as u8);
-        } else if self.out.last() == Some(&0xFF) {
+        }
+        // Padded from 1, a byte of 1s but the last can end as 0xFF.
+        if self.out.last() == Some(&0xFF) {
             if predictable {
-                self.out.push(0b0010_1010);
+                let byte = (0..7).fold(0, |b, _| {
+                    let b = b << 1 | pad;
+                    pad ^= 1;
+                    b
+                });
+                self.out.push(byte as u8);
             } else {
                 self.out.pop();
             }
@@ -223,11 +231,11 @@ enum Engine {
 }
 
 impl Engine {
-    fn finish(self, predictable: bool) -> Vec<u8> {
+    fn finish(self, predictable: bool, pad: u32) -> Vec<u8> {
         match self {
             Engine::Mq(mq) if predictable => mq.finish_predictable(),
             Engine::Mq(mq) => mq.finish(),
-            Engine::Raw(raw) => raw.finish(predictable),
+            Engine::Raw(raw) => raw.finish(predictable, pad),
         }
     }
 }
@@ -484,6 +492,12 @@ impl Coder<'_> {
 /// Codes the first `passes` passes (at most 3 planes - 2) of `c` under the
 /// code-block `style`.
 pub(crate) fn encode(c: &Coefficients, style: u8, passes: u32) -> Coded {
+    encode_padded(c, style, passes, 0)
+}
+
+/// [`encode`], the padding of raw segments under predictable termination
+/// alternating from `pad`, where D.6 says it should alternate from 0.
+pub(crate) fn encode_padded(c: &Coefficients, style: u8, passes: u32, pad: u32) -> Coded {
     assert!(
         (1..=64).contains(&c.planes) && passes <= 3 * c.planes - 2,
         "{passes} passes of {} planes",
@@ -546,7 +560,7 @@ pub(crate) fn encode(c: &Coefficients, style: u8, passes: u32) -> Coded {
         if ends && let Some((engine, first)) = open.take() {
             segments.push(Segment {
                 raw: matches!(engine, Engine::Raw(_)),
-                bytes: engine.finish(predictable),
+                bytes: engine.finish(predictable, pad),
                 first,
                 passes: k + 1 - first,
             });

@@ -1030,25 +1030,143 @@ fn a_raw_segment_ending_with_ff_is_a_fault() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// The raw segment `s` of a block coded with its padding from 0 and from
+/// 1 (`coded`, in that order), as it ends in the coding `first`: whether
+/// its last byte is one the stuffing begins after a last 0xFF, all seven
+/// of its bits padding; and the bits of padding in that byte, those in
+/// which the two codings differ. Where padding from 1 made the byte of the
+/// passes' last bits 0xFF, the codings differ in length: the longer ends
+/// with the stuffed byte, the shorter with that byte padded from 0, one
+/// bit of padding.
+fn raw_padding(coded: &[reference::Coded; 2], s: usize, first: usize) -> (bool, u32) {
+    let (bytes, other) = (
+        &coded[first].segments[s].bytes,
+        &coded[first ^ 1].segments[s].bytes,
+    );
+    if bytes.len() != other.len() {
+        let longer = bytes.len() > other.len();
+        return (longer, if longer { 7 } else { 1 });
+    }
+    let Some((&last, &other_last)) = bytes.last().zip(other.last()) else {
+        return (false, 0);
+    };
+    let after_ff = bytes.len() >= 2 && bytes[bytes.len() - 2] == 0xFF;
+    let mask = last ^ other_last;
+    (after_ff && mask == 0x7F, mask.count_ones())
+}
+
+/// Under predictable termination a raw segment's last byte is padded with
+/// bits alternating 0 and 1, and where it is 0xFF, which a last byte must
+/// not be, a byte follows that holds the stuffed 0 and seven such bits
+/// (T.800 D.6). D.6 says the alternation "should start with a 0", which
+/// is not a "shall": blocks the reference coded with bypass and
+/// predictable termination, with and without termination on every pass,
+/// their raw segments' padding alternating from 1, decode in either
+/// decoder to the reference's coefficients with no fault, strict or
+/// lenient: among them segments padded within a byte, a byte of 0x55
+/// after a last 0xFF of the passes' bits, and a last byte made 0xFF by its
+/// one bit of padding and followed by a stuffed one.
+#[test]
+fn a_raw_segment_padded_from_1_passes_a_strict_decode() {
+    let mut rng = Rng(0xD6D6_5555_0000_0001);
+    let mut decoder = Decoder::default();
+    let mut failures = Vec::new();
+    // The segments padded within their last byte, padded after a last
+    // 0xFF of the passes' bits, and made to end with 0xFF by the padding.
+    let (mut padded, mut stuffed, mut made_ff) = (0, 0, 0);
+    for block in 0..20_000 {
+        if padded >= 40 && stuffed >= 3 && made_ff >= 3 {
+            break;
+        }
+        let style = block_style::BYPASS
+            | block_style::ERTERM
+            | if block % 2 == 0 {
+                0
+            } else {
+                block_style::TERMALL
+            };
+        let (w, h) = (1 + rng.below(16) as usize, 1 + rng.below(16) as usize);
+        // Raw passes begin at the eleventh, in the fourth plane.
+        let planes = 5 + rng.below(8) as u32;
+        let orient = rng.pick(&ORIENTS);
+        let c = Coefficients::random(&mut rng, w, h, orient, planes);
+        let total = 3 * planes - 2;
+        let coded = [0, 1].map(|first| reference::encode_padded(&c, style, total, first));
+        let want = coded[1].after(total, planes, w * h);
+        let raw = (0..coded[1].segments.len()).filter(|&s| coded[1].segments[s].raw);
+        let (mut this_padded, mut this_stuffed, mut this_made_ff) = (0, 0, 0);
+        for s in raw {
+            let bytes = &coded[1].segments[s].bytes;
+            assert_ne!(bytes.last(), Some(&0xFF), "{bytes:02X?}");
+            match raw_padding(&coded, s, 1) {
+                (true, _) if bytes.len() > coded[0].segments[s].bytes.len() => this_made_ff += 1,
+                (true, _) => this_stuffed += 1,
+                (false, 0) => {}
+                (false, _) => this_padded += 1,
+            }
+        }
+        if this_padded + this_stuffed + this_made_ff == 0 {
+            continue;
+        }
+        let (data, contributions) = reference::contributions(&coded[1], total, None);
+        let at = format!("block {block}: {w}x{h} {orient:?}, style {style:#04x}, {planes} planes");
+        for strict in [None, Some(Strict { magb: u32::MAX })] {
+            let blk = Block {
+                width: w as u32,
+                height: h as u32,
+                orient,
+                style,
+                planes,
+                top: planes,
+                contributions: &contributions,
+                strict,
+            };
+            for generic in [false, true] {
+                let faults = if generic {
+                    decoder.decode_generic(&data, &blk)
+                } else {
+                    decoder.decode(&data, &blk)
+                };
+                let wanted = Faults::default();
+                if let Some(e) = reference::differs(&decoder, (faults, wanted), &c, &want) {
+                    let strict = strict.is_some();
+                    failures.push(format!("{at}, strict {strict}, generic {generic}: {e}"));
+                }
+            }
+        }
+        padded += this_padded;
+        stuffed += this_stuffed;
+        made_ff += this_made_ff;
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    assert!(
+        padded >= 40 && stuffed >= 3 && made_ff >= 3,
+        "{padded} padded, {stuffed} stuffed, {made_ff} made 0xFF"
+    );
+}
+
 /// Under predictable termination a raw segment ends as D.6 has it end:
-/// the bits of its last byte past those its passes read alternate from 0,
-/// and where those bits end a byte of 0xFF, a byte of 0x2A follows, the
-/// stuffed 0 and that padding. Blocks the reference coded with bypass and
-/// predictable termination, whose arithmetic segments end predictably, with
-/// one raw segment's last bit of padding flipped, or with the 0x2A after a
-/// raw segment's last 0xFF made 0x2B, decode in either decoder to the
-/// reference's coefficients: with [`Faults::termination`] where the decode
-/// is strict, and with no fault where it is lenient.
+/// the bits of its last byte past those its passes read alternate, from 0
+/// or from 1, and where that byte is 0xFF, a byte follows that holds the
+/// stuffed 0 and seven bits alternating. Blocks the reference coded with
+/// bypass and predictable termination, whose arithmetic segments end
+/// predictably, their padding alternating from 0 or from 1, with the last
+/// bit of one raw segment flipped where two bits or more of its last byte
+/// are padding, so that they no longer alternate, the byte after a last
+/// 0xFF among them, decode in either decoder to the reference's
+/// coefficients: with [`Faults::termination`] where the decode is strict,
+/// and with no fault where it is lenient.
 #[test]
 fn a_raw_segment_padded_otherwise_than_d6_is_a_fault_of_a_strict_decode() {
     let style = block_style::BYPASS | block_style::ERTERM;
     let mut rng = Rng(0xD6D6_2A2A_0000_0001);
     let mut decoder = Decoder::default();
     let mut failures = Vec::new();
-    // The blocks changed each way.
-    let (mut padded, mut stuffed) = (0, 0);
+    // The segments changed within their last byte of the passes' bits,
+    // and in the byte after a last 0xFF, of each coding.
+    let (mut padded, mut stuffed) = ([0; 2], [0; 2]);
     for _ in 0..20_000 {
-        if padded >= 40 && stuffed >= 3 {
+        if padded.iter().all(|&n| n >= 20) && stuffed.iter().all(|&n| n >= 3) {
             break;
         }
         let (w, h) = (1 + rng.below(16) as usize, 1 + rng.below(16) as usize);
@@ -1057,77 +1175,65 @@ fn a_raw_segment_padded_otherwise_than_d6_is_a_fault_of_a_strict_decode() {
         let orient = rng.pick(&ORIENTS);
         let c = Coefficients::random(&mut rng, w, h, orient, planes);
         let total = 3 * planes - 2;
-        let coded = reference::encode(&c, style, total);
-        let want = coded.after(total, planes, w * h);
-        for s in (0..coded.segments.len()).filter(|&s| coded.segments[s].raw) {
-            let bytes = &coded.segments[s].bytes;
-            let Some(&last) = bytes.last() else {
-                continue;
-            };
-            let after_ff = bytes.len() >= 2 && bytes[bytes.len() - 2] == 0xFF;
-            let stuffing = last == 0x2A && after_ff;
-            let to = if stuffing {
-                0x2B
-            } else if padded < 40 && last != 0xFE {
+        let coded = [0, 1].map(|first| reference::encode_padded(&c, style, total, first));
+        let want = coded[0].after(total, planes, w * h);
+        for first in [0, 1] {
+            for s in (0..coded[first].segments.len()).filter(|&s| coded[first].segments[s].raw) {
+                let (stuffing, bits) = raw_padding(&coded, s, first);
+                let last = coded[first].segments[s].bytes.last().copied();
                 // Flipped to 0xFF, it would end with 0xFF, a fault of its own.
-                last ^ 1
-            } else {
-                continue;
-            };
-            let mut changed = coded.clone();
-            *changed.segments[s].bytes.last_mut().unwrap() = to;
-            let (data, contributions) = reference::contributions(&changed, total, None);
-            let at = format!(
-                "{w}x{h} {orient:?}, {planes} planes, segment {s} ending {last:#04x}, now {to:#04x}"
-            );
-            let mut outcomes = Vec::new();
-            for strict in [None, Some(Strict { magb: u32::MAX })] {
-                let blk = Block {
-                    width: w as u32,
-                    height: h as u32,
-                    orient,
-                    style,
-                    planes,
-                    top: planes,
-                    contributions: &contributions,
-                    strict,
-                };
-                for generic in [false, true] {
-                    let faults = if generic {
-                        decoder.decode_generic(&data, &blk)
-                    } else {
-                        decoder.decode(&data, &blk)
-                    };
-                    let wanted = Faults {
-                        termination: strict.is_some(),
-                        ..Faults::default()
-                    };
-                    let e = reference::differs(&decoder, (faults, wanted), &c, &want);
-                    outcomes.push((strict.is_some(), generic, e));
+                if bits < 2 || last == Some(0xFE) || !stuffing && padded[first] >= 20 {
+                    continue;
                 }
-            }
-            // A bit flipped that the passes read is not padding: the block
-            // decodes otherwise, and is not one of these.
-            let lenient_alike = outcomes.iter().all(|(strict, _, e)| *strict || e.is_none());
-            if !stuffing && !lenient_alike {
-                continue;
-            }
-            for (strict, generic, e) in outcomes {
-                if let Some(e) = e {
-                    failures.push(format!("{at}, strict {strict}, generic {generic}: {e}"));
+                let mut changed = coded[first].clone();
+                let last = changed.segments[s].bytes.last_mut().unwrap();
+                let from = *last;
+                *last ^= 1;
+                let to = *last;
+                let (data, contributions) = reference::contributions(&changed, total, None);
+                let at = format!(
+                    "{w}x{h} {orient:?}, {planes} planes, padded from {first}, \
+                     segment {s} ending {from:#04x}, now {to:#04x}"
+                );
+                for strict in [None, Some(Strict { magb: u32::MAX })] {
+                    let blk = Block {
+                        width: w as u32,
+                        height: h as u32,
+                        orient,
+                        style,
+                        planes,
+                        top: planes,
+                        contributions: &contributions,
+                        strict,
+                    };
+                    for generic in [false, true] {
+                        let faults = if generic {
+                            decoder.decode_generic(&data, &blk)
+                        } else {
+                            decoder.decode(&data, &blk)
+                        };
+                        let wanted = Faults {
+                            termination: strict.is_some(),
+                            ..Faults::default()
+                        };
+                        if let Some(e) = reference::differs(&decoder, (faults, wanted), &c, &want) {
+                            let strict = strict.is_some();
+                            failures.push(format!("{at}, strict {strict}, generic {generic}: {e}"));
+                        }
+                    }
                 }
-            }
-            if stuffing {
-                stuffed += 1;
-            } else {
-                padded += 1;
+                if stuffing {
+                    stuffed[first] += 1;
+                } else {
+                    padded[first] += 1;
+                }
             }
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     assert!(
-        padded >= 40 && stuffed >= 3,
-        "{padded} padded, {stuffed} stuffed"
+        padded.iter().all(|&n| n >= 20) && stuffed.iter().all(|&n| n >= 3),
+        "{padded:?} padded, {stuffed:?} stuffed"
     );
 }
 
