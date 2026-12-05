@@ -6025,9 +6025,11 @@ fn selective_bypass_joins_the_other_styles() {
 /// The last byte of a raw segment is not 0xFF (T.800 D.6): either of
 /// [`bypassed`]'s raw segments, each its significance propagation and
 /// refinement passes' bits, with 0xFF after it decodes to the same samples,
-/// the 0xFF unread, and is warned of, which a strict decode refuses.
+/// the 0xFF unread, and is warned of, which a strict decode refuses, and
+/// so does a transcode, which copies only what it can read whole.
 #[test]
 fn a_raw_segment_ending_with_ff_fails_strict_mode() {
+    use crate::transcoder::{TranscodeParams, Transcoder};
     let wrong = Warning::BadTermination { tile: 0 };
     for segment in [1, 3] {
         let mut segments = code_passes(&bypassed_column(false), 0x01);
@@ -6058,7 +6060,31 @@ fn a_raw_segment_ending_with_ff_fails_strict_mode() {
             Some(Error::Strict(wrong.clone())),
             "segment {segment}"
         );
+        let transcoded = Transcoder::new(TranscodeParams::new()).transcode(&cs, &data);
+        assert_eq!(
+            transcoded.err(),
+            Some(Error::Strict(wrong.clone())),
+            "segment {segment}"
+        );
     }
+    // Without the 0xFF it transcodes.
+    let segments = code_passes(&bypassed_column(false), 0x01);
+    let data = Single {
+        width: 1,
+        height: 3,
+        ssiz: 7,
+        layers: 1,
+        levels: 0,
+        style: 0x01,
+        qcd: &[1 << 5, 8 << 3],
+        rgn: None,
+        ht: None,
+    }
+    .codestream(&first_packet(2, &segments));
+    let cs = Codestream::parse(&data, Mode::Strict).unwrap();
+    Transcoder::new(TranscodeParams::new())
+        .transcode(&cs, &data)
+        .unwrap();
 }
 
 /// A coefficient under a region-of-interest shift s belongs to the region
