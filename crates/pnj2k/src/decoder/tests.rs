@@ -3135,6 +3135,109 @@ fn threaded_decodes_in_two_bands_warn_and_fail_as_one_thread() {
     }
 }
 
+/// The bodies of a codestream's packets, each of which an SOP marker
+/// segment starts and an EPH marker ends the header of: from past the
+/// EPH to the next packet's SOP, or the codestream's end.
+fn packet_bodies(bytes: &[u8]) -> Vec<std::ops::Range<usize>> {
+    let at = |marker: u8, from: usize| {
+        bytes[from..]
+            .windows(2)
+            .position(|p| p == [0xFF, marker])
+            .map(|i| from + i)
+    };
+    let end = bytes.len() - 2;
+    let mut bodies = Vec::new();
+    let mut sop = at(0x91, 0);
+    while let Some(start) = sop {
+        let body = at(0x92, start).unwrap() + 2;
+        sop = at(0x91, body);
+        bodies.push(body..sop.unwrap_or(end));
+    }
+    bodies
+}
+
+/// A tile decoded in two bands whose code-blocks warn of more than one
+/// thing warns of them in the order a decode on one thread does, and in
+/// strict mode fails at the same one, on every executor: a marker in the
+/// last row of the lowest resolution's code-blocks, below the bands'
+/// edge, and bad segmentation symbols in the first row of the finest
+/// level's. On one thread the small levels are held whole and their
+/// code-blocks all decoded at the first line, the marker's among them,
+/// where each band holds the rows of its own half; the first band met
+/// the bad symbols, and a decode in two bands once warned of them first,
+/// or failed at them.
+#[test]
+fn threaded_decodes_in_two_bands_warn_in_the_order_of_one_thread() {
+    use crate::encode::{BlockStyle, Markers};
+    use crate::{EncodeParams, Encoder, ImageRef};
+
+    let (width, height) = (256u32, 256u32);
+    let px = busy_image(width, height, 1, 13);
+    let params = EncodeParams::builder()
+        .levels(2)
+        .code_blocks(16, 16)
+        .block_style(BlockStyle::SEGMENTATION)
+        .markers(Markers::SOP | Markers::EPH)
+        .build()
+        .unwrap();
+    let mut bytes = Encoder::new(params)
+        .encode(&ImageRef::new(&px, width, height, width as usize, 1))
+        .unwrap();
+    // One layer of one component: a packet to each resolution, the lowest
+    // first, its code-blocks in rows from the first.
+    let bodies = packet_bodies(&bytes);
+    assert_eq!(bodies.len(), 3, "{bodies:?}");
+    let lowest = bodies[0].end - 4;
+    bytes[lowest] = 0xFF;
+    bytes[lowest + 1] = 0x95;
+    let finest = &bodies[2];
+    for at in (finest.start + 3..finest.start + finest.len() / 48).step_by(11) {
+        // No marker made or unmade by it.
+        if bytes[at - 1] != 0xFF && bytes[at] != 0xFF && bytes[at] != 0xEF {
+            bytes[at] ^= 0x10;
+        }
+    }
+    let small = SmallBands::new();
+    let mut all = grouped();
+    all.extend(executors());
+    let mut decoder = Decoder::new();
+    for mode in [Mode::Lenient, Mode::Strict] {
+        let cs = Codestream::parse(&bytes, mode).unwrap();
+        for flip in [false, true] {
+            let req = DecodeRequest::new().flip_rows(flip);
+            let want = decoder.decode(&cs, &bytes, &req);
+            match (&want, mode) {
+                (Ok(image), Mode::Lenient) => assert_eq!(
+                    image.warnings(),
+                    [
+                        Warning::MarkerInCodeBlock { tile: 0 },
+                        Warning::BadSegmentationSymbol { tile: 0 }
+                    ],
+                    "one thread"
+                ),
+                (Err(e), Mode::Strict) => assert_eq!(
+                    *e,
+                    Error::Strict(Warning::MarkerInCodeBlock { tile: 0 }),
+                    "one thread"
+                ),
+                _ => panic!("{mode:?}, one thread: {:?}", want.as_ref().err()),
+            }
+            for ex in &all {
+                let got = decoder.decode(&cs, &bytes, &req.clone().executor(ex.as_ref()));
+                assert!(
+                    got == want,
+                    "{mode:?}, flip {flip}, on {} threads in {} groups: {:?} against {:?}",
+                    ex.threads(),
+                    ex.groups(),
+                    got.as_ref().map(|i| i.warnings().to_vec()),
+                    want.as_ref().map(|i| i.warnings().to_vec())
+                );
+            }
+        }
+    }
+    assert!(small.split() > 0, "no tile split into two bands");
+}
+
 /// A decode in two bands that is cancelled as its second band starts lets
 /// every job go, on each executor, and the decoder decodes again once the
 /// flag is lowered. Each band has more lines than its pipes hold, so that

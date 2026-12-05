@@ -2971,16 +2971,22 @@ impl Decoder {
     /// job that has written its band's rows goes on decoding code-blocks
     /// for the other.
     ///
-    /// Warnings and errors are those of a decode on one thread, which
-    /// comes to the first band's lines before the second's: the first
-    /// band's warnings, then the second's, and the first band's error, or
-    /// with none the second's. A code-block the second band's first line
-    /// reaches that the first band has reached too warns of nothing the
-    /// first band has not warned of already.
+    /// Warnings and errors are those of a decode on one thread. The bands
+    /// warn of what that decode warns of: the first band's warnings, then
+    /// the second's, a code-block the second band's first line reaches
+    /// that the first band has reached too warning of nothing the first
+    /// band has not warned of already. They need not meet code-blocks in
+    /// the order one thread does, which holds a small level whole and
+    /// decodes all its code-blocks at the level's first line, where each
+    /// band holds the rows of its own half. So where the bands warn of
+    /// more than one thing, or a strict decode fails at a code-block, the
+    /// tile is decoded again in one band, which meets them as one thread
+    /// does: a damaged tile's cost, which a whole one never pays.
     ///
     /// Gives whether the tile was decoded: not where a subband's rows at
     /// the bands' edge cannot be kept for both, which is found before
-    /// anything is decoded, and the tile is then decoded in one band.
+    /// anything is decoded, nor where it is to be decoded again; the tile
+    /// is then decoded in one band.
     #[expect(
         clippy::too_many_arguments,
         reason = "a decode's inputs and running state, grouped by no other call"
@@ -3002,6 +3008,8 @@ impl Decoder {
         let Some(executor) = req.executor else {
             return Ok(false);
         };
+        // The warnings before the tile's code-blocks.
+        let before = w.len();
         let n = p.comps.len();
         let lined = |c: usize| self.needed[c] && self.paths[c] != Path::Deep;
         self.first.ready(n)?;
@@ -3268,12 +3276,23 @@ impl Decoder {
             .into_inner()
             .unwrap_or_else(PoisonError::into_inner)
             .unwrap_or_else(unrun);
-        // As one thread meets them: the first band's lines, then the
-        // second's.
         #[cfg(test)]
         TILES_IN_BANDS.set(TILES_IN_BANDS.get() + 1);
+        // A strict decode's first fault, which one thread may meet another
+        // before, is the one band's.
+        let faulted = |r: &Result<(), Error>| matches!(r, Err(Error::Strict(_)));
+        if faulted(&first) || first.is_ok() && faulted(&second) {
+            return Ok(false);
+        }
         first?;
+        // The first band's warnings, then the second's: in the order one
+        // thread meets them where they are of one thing at the most, and
+        // else the one band's.
         ctx.w.extend_from(w1.since(0));
+        if ctx.w.len() > before + 1 {
+            ctx.w.truncate(before);
+            return Ok(false);
+        }
         second?;
         Ok(true)
     }
