@@ -481,6 +481,11 @@ impl CodingStyle {
 /// The COD marker segment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Cod {
+    /// Whether COD gives each resolution's precinct size (Scod bit 0, T.800
+    /// Table A.13), where every precinct is otherwise 2^15 by 2^15. The
+    /// style's precincts hold the same bytes for sizes of (15, 15) given
+    /// and for none, which only `Info` tells apart.
+    pub(crate) explicit_precincts: bool,
     pub(crate) sop: bool,
     pub(crate) eph: bool,
     pub(crate) progression: Progression,
@@ -591,6 +596,7 @@ pub(crate) fn parse_cod(body: &[u8], offset: usize) -> Result<(Cod, bool, bool),
     };
     let (style, x_bits) = parse_spcod(&mut r, scod & 1 != 0, offset)?;
     let cod = Cod {
+        explicit_precincts: scod & 1 != 0,
         sop: scod & 2 != 0,
         eph: scod & 4 != 0,
         progression,

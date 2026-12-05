@@ -600,6 +600,13 @@ impl Codestream {
     }
 
     /// A summary of the main header.
+    ///
+    /// Its coding style is that of the main header's COD marker segment,
+    /// as the parse read it, past any damage it worked around; of a main
+    /// header holding two, the later one, which the parse uses. A
+    /// [`probe`](crate::probe) of the same data gives the same summary
+    /// unless the main header breaks a rule of where its segments lie, as
+    /// the probe's documentation says.
     #[must_use]
     pub fn info(&self) -> Info {
         let s = &self.siz;
@@ -624,6 +631,10 @@ impl Codestream {
             colour_transform: cod.mct,
             code_block_width: 1 << cod.style.xcb,
             code_block_height: 1 << cod.style.ycb,
+            code_block_style: cod.style.block_style,
+            precincts: probe::Precincts::of(&cod),
+            sop: cod.sop,
+            eph: cod.eph,
             profile: s.rsiz,
             profile_number: self.prf,
             corresponding_profile: self.cpf,

@@ -73,6 +73,14 @@ as written.
   it parsed, and decoded so.
 - `probe_with_limits`, a probe under the `Limits` a parse is given
   (`pnj2k_probe_with_limits` in C).
+- `Info` gives the main header's whole coding style (COD, T.800 A.6.1):
+  beside the levels, layers, progression, wavelet, colour transform and
+  code-block size, `code_block_style`, the flags of T.800 Table A.19 and
+  T.814 Tables A.3 and A.4, HT code-blocks among them; `precincts()`,
+  each resolution's precinct exponents where COD gives them; and `sop`
+  and `eph`. A probe and a parse read them alike; a COC marker segment,
+  or a tile-part header's COD or COC, changes none of them. Not in the C
+  API's `pnj2k_info`.
 - `DecodeRequest::region`: a rectangle of the image decoded alone, its
   samples those of a whole decode, reading only the tiles it touches and
   decoding only the code-blocks and transform samples it needs.
