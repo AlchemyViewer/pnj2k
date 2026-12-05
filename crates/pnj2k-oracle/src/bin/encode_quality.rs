@@ -17,14 +17,15 @@
 //! exactly for a lossless (reversible) encode.
 //!
 //! ```text
-//! encode_quality <corpus dir> [--encoders pnj2k,openjpeg-w,...] [--threads 24]
+//! encode_quality <corpus dir> [--encoders pnj2k,openjpeg-w,...] [--threads 16]
 //!                [--every 1] [--limit 0] [--discards 0,1,2,3] [--raw out.tsv]
 //!                [--no-ssimulacra2] [--check] [--time] [--sizes out.tsv]
 //! ```
 //!
 //! Encoders: `pnj2k` (the defaults), `pnj2k-off`, `pnj2k-chroma`,
 //! `pnj2k-d<pixels per degree>`, `pnj2k-plt` (packet lengths), `pnj2k-nocap`
-//! (no quality cap), `pnj2k-cw<w1>/<w2>/...` (chroma weights by level, the
+//! (no quality cap, which the preset has not had since 3af681e, so the
+//! preset itself), `pnj2k-cw<w1>/<w2>/...` (chroma weights by level, the
 //! last repeated), and any of those joined with `+plt`, `+nocap`,
 //! `+noskip` (every pass coded), `+bypass` (selective arithmetic coding
 //! bypass), `+ht` (HT code-blocks, one HT set each), `+htsets` (with it,

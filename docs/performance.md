@@ -90,9 +90,18 @@ level:
   named.
 
 pnj2k is timed as an application decoding texture after texture uses it:
-one `Decoder` and one output buffer kept between decodes, each decode
-parsing the codestream afresh and writing interleaved 8-bit pixels into
-the buffer with `decode_into`.
+one `Decoder`, one `Codestream` and one output buffer kept between
+decodes, each file parsed with `Codestream::parse_again` in place of the
+last, which reuses the tile storage and, where the main header is the
+same, the header, and each decode writing interleaved 8-bit pixels into
+the buffer with `decode_into`. `pnj2k-fresh` parses each file afresh
+instead. The tables below, all measured before commit 8bee487
+(2026-12-02), parsed afresh in `pnj2k` too.
+
+OpenJPEG's figures below include the harness's own conversion of its
+decoded planes to interleaved 8-bit pixels, into a new buffer and on one
+thread whatever `--threads` says, which takes a larger share of the time
+the more threads decode; they are to be timed again without it.
 
 ```
 PNJ2K_OPENJPEG_DIR=<an installed OpenJPEG 2.5> \
@@ -436,9 +445,16 @@ set the process's affinity to one core (Windows) or run it under
 ```
 PNJ2K_OPENJPEG_DIR=<an installed OpenJPEG 2.5> \
   cargo run -p pnj2k-oracle --features openjpeg,quality --release --bin encode_quality -- \
-  target/test-data/corpus --encoders pnj2k,pnj2k-nocap,pnj2k+noskip,openjpeg-w \
+  target/test-data/corpus --encoders pnj2k,pnj2k+noskip,openjpeg-w \
   --every 5 --time --discards 0 --no-ssimulacra2
 ```
+
+Every encode figure below was measured before commit 3af681e
+(2026-11-30), when the Second Life preset stopped adding passes at an
+estimated quality (its quality cap). The preset has none now, so
+`pnj2k-nocap`, the preset without the cap and a row of the first table
+below, is the preset itself; and where the text explains a result by the
+cap, it explains the preset of its commit.
 
 Measured at commit 26743ae on 2026-11-12 with rustc 1.99.1, on the
 machine and core of the decoding numbers, with other work running on its
@@ -463,8 +479,8 @@ second.
 Tier-1 coding took 77 to 91% of an encode of those five textures, the
 most of the smallest; the passes no layer can take, about three fifths of
 what coding every pass would write, are not coded. Only the last layer's
-budget, from 64 KB up, rules passes out; the quality cap ends what layers
-take but skips nothing.
+budget, from 64 KB up, rules passes out; the quality cap the preset then
+had ended what layers took but skipped nothing.
 
 ## Encoded quality
 
@@ -477,10 +493,16 @@ OpenJPEG-based Second Life viewer, including its component weights
 
 The tool cuts each codestream at the quality-layer byte targets: 600,
 2000, then four times larger up to an eighth of the raw image, including
-that eighth. A shorter codestream is kept whole. Each prefix is decoded
-with pnj2k at full size and with resolution levels discarded. The decoded
-image is compared with the source, reduced exactly when levels are
-discarded. PSNR covers every channel. SSIMULACRA 2 covers colour channels.
+that eighth. A shorter codestream is kept whole. A cut is what a fetch of
+that many bytes gets: pnj2k ends each layer at or under its target, but
+OpenJPEG's rate allocation lands either side of it, and where its layer
+ends past the target the cut drops that layer's last packets. The tool
+now also scores each codestream, in PSNR, to where its own layer ends
+whole (`PSNRend`, `bytesend`, `dPSNRend`) and prints both readings; the
+tables below, measured before it did, are of the cuts alone. Each prefix
+is decoded with pnj2k at full size and with resolution levels discarded.
+The decoded image is compared with the source, reduced exactly when
+levels are discarded. PSNR covers every channel. SSIMULACRA 2 covers colour channels.
 
 A texture counts toward a target only if its layers reach that target,
 so fewer textures count toward larger targets. The last lossy layer is
@@ -527,9 +549,9 @@ With two levels discarded (a quarter of each side):
 
 At 600 and 2000 bytes, the layers a viewer fetches first, pnj2k's
 encodes scored 0.8 dB higher PSNR at full size on average. At larger
-targets its layers came out 3 to 5% smaller, since the quality cap stops
-adding passes before the target, and at full size they scored 0.2 to 1.6
-dB lower PSNR, with SSIMULACRA 2 as high or higher; with two levels
+targets its layers came out 3 to 5% smaller, since the quality cap the
+preset then had stopped adding passes before the target, and at full
+size they scored 0.2 to 1.6 dB lower PSNR, with SSIMULACRA 2 as high or higher; with two levels
 discarded they scored higher at every target. One texture reaches a
 2,048,000-byte layer; it is left out of the tables.
 
@@ -543,7 +565,7 @@ of these figures is.
 ### Three textures, coded alone
 
 Three of the sample's larger textures, the 3rd, 20th and 38th by file
-size (`a214f2a1`, `66c2ddb8` and `361940c6`), two of 2048 by 2048 and
+size, two of 2048 by 2048 and
 one of 1024 by 2048, 10.5 megapixels of RGB, each decoded and coded
 again as Part 1's code-blocks
 and as HT ones, lossless and in one layer of an eighth of the raw
@@ -606,7 +628,8 @@ is one layer's, and the last 2.3 to 5 dB below.
 
 `encode_quality --time` over every fifth texture of the sample, as
 [Encoding speed](#encoding-speed) has it, with `+ht` for HT code-blocks:
-the Second Life preset's layers and quality cap, unpinned, with a
+the Second Life preset's layers and the quality cap it then had,
+unpinned, with a
 browser playing on the machine, at commit 75f8594 on 2026-11-15.
 
 | Encoder | MP/s |
@@ -622,15 +645,15 @@ second, and lossless five times.
 
 These textures were JPEG 2000 codestreams, and an eighth of the raw
 image is near what most of them were. For 43 of the 77 the estimate says
-the size takes every pass the quality cap leaves, and each block is
-coded once, as the set the cap ends at; three of them are coded again,
+the size takes every pass the quality cap left, and each block is
+coded once, as the set the cap ended at; three of them are coded again,
 the size not having taken them. Of the other 34, 21 are coded twice,
 their estimates having put the threshold more than an octave below where
 the allocation came to it. Against the sets near the threshold, as coded
 before, the last layers came 0.6 dB nearer their textures in the mean:
 the 21 coded twice 2.2 dB nearer, one of them 15; the 13 coded once on
 trust 1.0 dB further, seven of them by 0.8 to 3.8 dB, each a texture
-above 42 dB; and the 40 coded once as the set the cap ends at 0.3 dB
+above 42 dB; and the 40 coded once as the set the cap ended at 0.3 dB
 nearer, from 2.1 dB further to 6.0 nearer.
 
 The preset's last lossy layer is an eighth of the raw image, and its
