@@ -1533,8 +1533,9 @@ const REV32_PRECISION: u8 = 26;
 /// The steps wrap, and one past 32 bits came back from the other end of
 /// the range: coefficients of 30 bit-planes, which the limit was, can take
 /// a step to 2.5 times 2^30. Saturating each step instead, as the 16-bit
-/// 5/3 does, made a lossless decode up to a fifth slower, the 32-bit 5/3
-/// having no vector form. Under this limit a component of up to 16 bits
+/// 5/3 does, made a lossless decode up to a fifth slower: a whole Part 1
+/// file up to 2%, a whole HTJ2K file up to 12% and a codestream's first
+/// bytes up to a fifth, the 32-bit 5/3 then having no vector form. Under this limit a component of up to 16 bits
 /// with up to six guard bits and no region of interest keeps the path at
 /// any number of levels (its HH band has `16 + guard + 1` bit-planes); one
 /// with more planes, of a deeper image or of a codestream made to pass

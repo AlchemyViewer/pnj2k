@@ -1,8 +1,9 @@
 # Architecture
 
-How `pnj2k` decodes and encodes, stage by stage, and where each stage lives
-in `crates/pnj2k/src`. Clause numbers are ITU-T T.800's (ISO/IEC 15444-1),
-and T.814's (ISO/IEC 15444-15, HTJ2K) where they say so.
+How `pnj2k` decodes, encodes and transcodes to HTJ2K, stage by stage, and
+where each stage lives in `crates/pnj2k/src`. Clause numbers are ITU-T
+T.800's (ISO/IEC 15444-1), and T.814's (ISO/IEC 15444-15, HTJ2K) where
+they say so.
 For what a decode does with truncated, damaged or hostile input, see
 [behaviour.md](behaviour.md); for speed and quality,
 [performance.md](performance.md).
@@ -44,16 +45,24 @@ COM text remains stored as bytes. `Comment::text` and the encoder use
 `Codestream::extend` reparses headers and resumes each tile at its first
 incomplete packet. If coding parameters, tile-parts or packed-header
 placement change, it rereads that tile from the start. It caches the packets
-in the codestream. Decodes and reach queries using exactly that data reuse
-the cache.
+in the codestream, and with them the working memory of their reading for
+the next extension, which a clone does not take. Decodes and reach queries
+using exactly that data reuse the cache.
 
 `Codestream::parse_again` parses other data in place of a parse, reusing
 the storage of its tiles. It keeps a raw codestream's main header and the
 four bytes after it, up to 4 KiB, where the parse warned of nothing before
-the header's end. Such a header was read from its own bytes, so data that
-begins with them has the same header: a later parse compares them and walks
-only the tile-parts, keeping the parsed main header and its tile
-parameters.
+the header's end and the header holds no PPM marker segment. Such a header
+was read from its own bytes, so data that begins with them has the same
+header: a later parse compares them and walks only the tile-parts, keeping
+the parsed main header and its tile parameters.
+
+`Codestream::markers`, which comes with the `markers` feature, lists the
+markers a codestream holds outside its packet data by parsing it again,
+noting each. The parser is generic over what it notes of the markers it
+meets (`MarkerLog`): `()` for every other parse, which compiles to no
+code, and a list for this one alone, so that without the feature no parse
+or decode compiles any of it.
 
 ## Layout
 
@@ -189,9 +198,12 @@ bit-planes and is the specialised decoder's test reference.
 
 The specialised decoder in `tier1/fast.rs` supports blocks up to 64x64
 samples and 29 bit-planes. Its only supported flags are predictable
-termination and selective arithmetic coding bypass. Without bypass, the
-block must have one codeword segment. This covers every block in the
-Second Life corpus.
+termination and selective arithmetic coding bypass, but in a strict
+decode bypass alone: it does not check the ends predictable termination
+promises (D.4.2, D.6), so a strict decode, which does, sends a block
+under that flag to the generic decoder (`goes_fast`). Without bypass,
+the block must have one codeword segment. This covers every block in
+the Second Life corpus.
 
 Its passes find the samples to code from maps of a bit a sample, a word
 holding 16 columns of a stripe. A block of at most eight columns and more
@@ -275,9 +287,13 @@ first two for every column at once, a byte a column, from vectors of
 the rows' bits); the signs of a group of four columns where it found
 more than one sample are read in one take and put in place a column at
 a time from a table. The decoder gives what `ht.rs` gives or
-nothing: damage, a magnitude wider than the rows hold, or a sample of
-more than 25 bits in the MagSgn bit-stream sends the block to `ht.rs`,
-which reads the segments again.
+nothing: damage, a cleanup magnitude wider than the rows hold, than its
+sub-band's bit-planes allow (`Block::top`) or, in a strict decode, than
+the MAGBP set its CAP marker segment declares (`tier1::Strict`), or a
+sample of more than 25 bits in the MagSgn bit-stream sends the block to
+`ht.rs`, which reads the segments again. A strict decode's check of each
+quad's exponent bound U_q (T.814 7.3.2, 7.3.7) is made in the second
+sweep itself, and a breach is a fault of the block, as in `ht.rs`.
 
 The CxtVLC code's tables (Annex C) are in `tier1/ht/tables.rs`, as Annex C
 lists them, with the decoding and encoding lookups made of them at
@@ -287,7 +303,11 @@ Both decoders report a marker inside a codeword segment they began. The
 generic one searches each segment whole. The specialised one's arithmetic
 decoder has looked at every byte it read with the byte before it, and
 reads none past a marker, so its segment is searched from the last byte
-it read: a few bytes, where the passes took the segment to its end.
+it read: a few bytes, where the passes took the segment to its end. In a
+strict decode the pipeline also looks at the last byte of the bytes a
+packet gives each code-block, which B.10.7 says is not 0xFF
+(`ends_with_ff`), and reports one that is as `Faults::termination`, the
+fault of a segment that ends as T.800 forbids.
 
 Each stripe column has a context word containing its 3x6 significance
 neighbourhood and signs. Zero coding uses a lookup indexed by nine
@@ -433,6 +453,21 @@ so that half the bytes move between cores. A chain of no level's strip,
 whose rows are handed out where they lie, and levels decoded straight
 into their halves keep samples dequantised as Tier-1 gives them.
 
+A row none of whose code-blocks the decode needs was decoded, as none of
+a short prefix's finer subbands is, is held as zeros (`Strip::zero`):
+its samples are never written, its lines are copied out as zeros, and a
+row decoded ahead none of whose code-blocks has a pass to decode is
+taken the same way. Where every level of a chain is held whole and
+synthesised by lines, and no code-block is decoded ahead, there is no
+strip between Tier-1 and a level: code-blocks are decoded straight into
+the level's halves (`Level::direct`, `fill_direct`), in the order the
+strips would decode them, so that warnings and failures come as they
+would. The odd lines of such a level whose two subbands hold no decoded
+code-block are zeros after the horizontal steps, which keep zeros as
+they are, so they are written as zeros and the even lines alone
+synthesised (`Level::odd_zeros`). For a short prefix these are most of
+what the upper levels do.
+
 A `Level` synthesises one resolution from the level below and three
 subbands. Horizontal lifting operates on separate low-pass and high-pass
 halves. Each step reads the other half at two offsets. Symmetric extension
@@ -492,7 +527,8 @@ of lines one sample wide, which is not synthesised by lines, has its lines
 loaded so. On a texture a sample or two wide, whose levels are such
 columns, a call for each strip of each line had cost several times what
 the line's samples did. Where code-blocks are decoded ahead on other
-threads, only a level of at most 128 by 128 is held whole: synthesised
+threads, only a level of at most 128 by 128 samples' area
+(`WHOLE_AHEAD`) is held whole: synthesised
 whole, a level takes every row of code-blocks of its subbands at once,
 where a ring takes them in about the order the threads decode them, and
 on eight threads levels of 256 by 256 held whole made decodes of 1024 by
@@ -846,8 +882,9 @@ to eight levels, 23 at 17 or more, bounded step by step (`rev_reach`). Its
 steps wrap, and at the 30 bit-planes it once took a codestream's
 coefficients could take one past 32 bits and send a sample to the other
 end of the range. Saturating the steps, as the 16-bit 5/3 does, made a
-lossless decode 1 to 2% slower and a codestream's first bytes up to a
-fifth, the 32-bit 5/3 then having no vector form and SSE2 no saturating
+lossless decode of a whole Part 1 file up to 2% slower, of a whole HTJ2K
+file up to 12% and of a codestream's first bytes up to a fifth (commit
+a670008), the 32-bit 5/3 then having no vector form and SSE2 no saturating
 32-bit sum; a component of up to 16 bits has 18 or 19 bit-planes with one or two
 guard bits and keeps the path, and one past the bound goes to the 64-bit
 path. An HT block's cleanup pass can code magnitudes past the sub-band's
@@ -984,7 +1021,9 @@ depth take whole planes first.
 For sRGB output,
 palette lookup and channel definitions first form the channels. `colour.rs`
 then converts sYCC or a restricted ICC profile to sRGB using `f64`.
-`colour/icc.rs` parses the profiles.
+`colour/icc.rs` parses the profiles, and `colour/cicp.rs` converts a JPH
+file's parameterised colour space (T.814 D.4.3), the code points of
+ITU-T H.273.
 
 ## Kernels and instruction sets
 
@@ -1047,9 +1086,11 @@ Before allocating samples, `max_decoded_bytes` accounts for:
   level small enough to be held whole every line and each line's halves.
   Capacities
   follow the largest tile that needs that component and sample type, using
-  each tile's own dimensions and levels. Header-only path selection matches
-  actual decoding, with colour-transform components using the widest of
-  their three paths.
+  each tile's own dimensions and levels. The budget selects paths from the
+  headers as decoding does, colour-transform components using the widest
+  of their three paths; a component the headers give 16-bit fixed point,
+  which its packets may send to `f32` (`float_where_fine`), is counted in
+  both sample types (`Path::counted_lanes`).
 - Each Tier-1 buffer at the largest size any permitted code-block needs.
   Generic and specialised decoders retain separate buffers.
 - State retained for every component of a tile, including components not
@@ -1099,7 +1140,7 @@ to an eighth of the raw image (and one more with no limit when lossless).
 | Stage | Module | Does |
 |---|---|---|
 | Plan | `plan.rs` | the codestream in the decoder's own types (SIZ, each component's coding style and quantisation, the progression and its changes), checked against Part 1's limits and a declared profile's |
-| Prepare | `prepare.rs`, `source.rs`, `samples.rs` | packs interleaved rows top to bottom, drops an alpha that is opaque everywhere, fills under transparent pixels where asked (neither for an alpha a JP2 palette looks up), resizes (by nearest pixels where a JP2 palette looks up a component); takes planar components of any depth |
+| Prepare | `prepare.rs`, `source.rs`, `samples.rs` | reads the caller's interleaved rows where they lie, top to bottom however they are stored, and copies them only for a fill or a resize; drops an alpha that is opaque everywhere, by reading only the channels before it, fills under transparent pixels where asked (neither for an alpha a JP2 palette looks up), resizes (by nearest pixels where a JP2 palette looks up a component); takes planar components of any depth |
 | Colour and wavelet | `mod.rs`, `forward.rs`, `kernels.rs`, `vector.rs` | level shifts, the forward colour transform and the forward wavelet (F.4) over each tile-component from wherever it starts on the grid, in `f32` for the 9/7 of up to 16 bits and `f64` past them, and integers for the 5/3 |
 | Regions of interest | `roi.rs` | which coefficients a region's samples need, traced back through each level, and the shift that puts them above the rest (Annex H) |
 | Tier-1 | `block.rs`, `mq.rs` | quantises each code-block and codes its passes in every style, with each pass's length and distortion, on 32- or 64-bit magnitudes |
@@ -1135,19 +1176,22 @@ blocks counts the magnitudes of the largest code-block of any tile, 4
 bytes a sample, and 12 where a component is past 16 bits or under a
 region of interest and is quantised in 64 bits as well. A thread that
 transforms counts the transform's working memory, the most a component
-takes of it in each sample type: the component's samples again and its
-longest row's. The threads are the jobs the executor's threads give the
-tiles, the most any tile is given, since a thread keeps what it reserved
-from tile to tile; the caller's thread counts nothing, as on one thread
-before, so that no encode one thread took is refused on one thread. An
+takes of it in each sample type: about a quarter as many samples again
+as the component has, two rings of its rows and its longest row's halves
+(`forward::working_samples`). The threads are the jobs the executor's
+threads give the tiles, the most any tile is given, since a thread keeps
+what it reserved from tile to tile; the caller's thread counts nothing,
+as on one thread before, so that no encode one thread took is refused on
+one thread. An
 encode whose layouts come near the allowance is refused on many threads
 where few are taken, before it reads a sample. Under the preset sixteen
-threads add 8.2 MiB to the 0.07 MiB of layouts of a megapixel texture of
-three components, of 112 MiB allowed, and 196 MiB to the 1.7 MiB of a
-photograph of 25.6 megapixels, of 1.2 GiB: fifteen threads' magnitudes
-are a quarter of a megabyte of each, the rest two threads' working
-memory. What a thread holds beyond the two is not counted: a block's
-context words and its codeword, which grow as one thread's do.
+threads add about 2.3 MiB to the 0.07 MiB of layouts of a megapixel
+texture of three components, of 112 MiB allowed, and about 50 MiB to the
+1.7 MiB of a photograph of 6400 by 4000, of 1.2 GiB, by the count:
+fifteen threads' magnitudes are a quarter of a megabyte of each, the
+rest two threads' working memory. What a thread holds beyond the two is
+not counted: a block's context words and its codeword, which grow as one
+thread's do.
 
 Preparation resizes colour in linear light using sRGB lookup tables that
 match the formula exactly. It renormalises normal vectors and averages
@@ -1159,7 +1203,9 @@ parent colour for lossless output. Components a JP2 palette looks up are
 copied instead, from the pixel with alpha each level of the pyramid picks.
 
 The forward wavelet transforms each component in place, columns then rows
-of the current LL band, with low-pass and high-pass halves as in decoding.
+of the current LL band, with low-pass and high-pass halves as in decoding:
+a level in one pass down its rows, through a ring of eight, a row taken
+along as soon as it is done down its column (`forward.rs`).
 The 9/7 uses `f32` for components up to 16 bits and `f64` above that.
 Coarse-band steps can be only a few hundredths of a code value, too fine
 for 16-bit fixed point. K and 1/K are folded into band quantisation.
@@ -1228,16 +1274,19 @@ fewer threads, or the caller's with no job made.
   thread for each 2^19 samples of the tile. A row is read by the kernels
   that read it on one thread, whole.
 - Each component is transformed by a thread of its own, where it has 2^17
-  samples, with working memory of its own: as many samples again as the
-  component has, for each thread, where one thread has one component's.
-  More threads than components gain nothing more here, and components
-  past what a cache holds gain nothing at all: the transform passes over
-  a whole plane at every level and is bound by memory there. The three
-  components of a photograph of 9 megapixels took 23 ms on the one
-  thread that had read their rows in, and 31 ms a thread each once
-  sixteen had. They are given a thread each all the same, since on the
-  caller's thread alone, once other threads have read their rows in,
-  they took 35 ms.
+  samples, with working memory of its own: about a quarter as many
+  samples again as the component has, two rings of its rows and its
+  longest row's halves, for each thread, where one thread has one
+  component's. More threads than components gain nothing more here. A
+  level is one pass down its rows through a ring of eight, each lifting
+  step taking a row as soon as the rows either side have had the step
+  before, and a high-pass row waits only until its place below is read
+  (`forward.rs`), so that the steps find their rows in the cache: the
+  three components of a photograph of 3500 by 2630 took 9.3 ms on three
+  threads (commit 9704440). When each step passed over the whole level,
+  as the transform did before commit cfbf1a7, it was bound by memory, and
+  components past what a cache holds gained nothing from threads of
+  their own.
 - The code-blocks are quantised and coded on a thread for each 2^14
   samples (`blocks.rs`).
 
@@ -1408,8 +1457,9 @@ whose Ccap15 says which of T.814 clause 8's sets it is in and bounds its
 magnitudes, and under a profile a CPF marker segment that names it as the
 profile of the Part 1 codestream this one corresponds to.
 
-Selective arithmetic coding bypass is available for measurement through
-`unstable-measure` and is off in the upload preset. In D.6's default
+Selective arithmetic coding bypass is a code-block style like the others
+(`BlockStyle::BYPASS`, through `block_style`), off in the upload preset;
+`unstable-measure` adds only a toggle for it, `bypass`. In D.6's default
 termination pattern, the first ten passes share an MQ segment. Later
 significance-propagation and refinement pairs share raw segments, and each
 cleanup pass has an MQ segment. Each segment is terminated, and each
@@ -1460,8 +1510,10 @@ blocks takes otherwise, and a trial sizing within those takes the bytes
 kept and sizes nothing of that precinct. Of the blocks a trial sizing
 goes through, a fifth to a third are in precincts sized again. A fill's
 trial sizes its block's precinct again, and puts back what was kept
-where the point is not kept. A precinct of HT code-blocks, whose sets
-are chosen by their error as well as their slope, is sized every time.
+where the point is not kept. An HT code-block's sets are chosen by their
+error as well as their slope, so its choice holds over the thresholds
+both leave (`choose_over`), which bound what a precinct of HT code-blocks
+keeps.
 A sizing that reuses packets is counted against the allocation's steps
 as one that sizes every packet, so the bytes and every refusal are as
 they would be without the reuse.
@@ -1518,6 +1570,21 @@ the headers and packets that say so.
 | Packets | `transcoder/packets.rs` | each packet the input had, its header written again, in the tile-part that held it |
 | Markers | `transcoder/markers.rs` | the input's headers with Rsiz, CAP, CPF, the code-block style, the layer count and every length written again |
 | File | `transcoder.rs`, `encoder/jp2.rs` | for a JP2 file, a JPH file: the JP2 file writer's boxes for the input's header, then the codestream box |
+
+`Transcoder::on` spreads the recoding over an executor's threads
+(`transcoder/blocks.rs`) and gives the bytes one thread gives. Each
+code-block of a tile is decoded and coded again alone, from the data and
+the tile's layout, into the lists of the job that took it, a job taking
+up to eight blocks at a time from those left; what each block became is
+then gathered in the blocks' order, so the packets written from the
+lists are the same on any number of threads. A tile has a job for each
+2^14 samples of code-blocks (`SAMPLES_PER_JOB`), and one of fewer than
+twice that stays on the caller's thread, as do reading the packet
+headers and writing the packets and marker segments. The transcoder
+keeps a code-block decoder, an HT block coder and their buffers for each
+thread it has run on; what the threads past the first reserve counts
+against `max_decoded_bytes`, as a decode's code-block decoders do, and
+so does what a transcode writes, reserved before it is written.
 
 Part 1's pass `i` of a code-block, counted from the first after its zero
 bit-planes, is a cleanup pass where `i % 3 == 0`, a significance
@@ -1600,13 +1667,18 @@ goes, as T.800 A.5.3 allows PRF only under an Rsiz of 4095. A CPF the
 input carried goes too. QCD, QCC, RGN, CRG, COM and the rest are copied.
 
 Ccap15's magnitude bound (T.814 A.3.7) is the least B that holds every
-cleanup pass written, a pass held, as T.803's transcodings count it, by
-the bit-planes from its subband's Mb down to it, S_blk + 1: B of them for
-the reversible wavelet, and B and the subband's decomposition level, 31
-at most, for the irreversible (8.7.3 as printed reads one fewer). Where a
-bound is asked for, a block drops its passes past the last cleanup pass
-within it, and the SigProp and MagRef passes after that cleanup pass
-stay (T.814 8.8).
+cleanup pass written to two rules at once. A pass is held, as T.803's
+transcodings count it, by the bit-planes from its subband's Mb down to
+it, S_blk + 1: B of them for the reversible wavelet, and B and the
+subband's decomposition level, 31 at most, for the irreversible
+(`block::bound_planes`). Its magnitudes are held to 8.7.3 as printed,
+which gives the irreversible wavelet one bit fewer (`block::bound_bits`),
+as a strict decode reads the bound. The two differ only where a
+magnitude of an irreversible subband reaches the subband's top
+bit-plane; there the transcode declares the next B. Where a bound is
+asked for, a block drops its passes past the last cleanup pass within
+both, and the SigProp and MagRef passes after that cleanup pass stay
+(T.814 8.8).
 
 A prefix gives the layers `Codestream::reach` finds whole at full size:
 the read keeps them, the packets of later layers go, and COD says as
