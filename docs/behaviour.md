@@ -283,10 +283,10 @@ decoder that uses every whole packet:
 ## Compliance classes
 
 ISO/IEC 15444-4 (ITU-T T.803) Annex A bounds what a decoder of each
-compliance class must decode, and lets a decoder stop parsing at its
-resource limits and decode what came before (A.1.3 to A.1.5). Where a
-codestream asks for more than the decoder holds, it decodes what those
-bounds allow:
+compliance class must decode, and lets a decoder stop parsing once a
+codestream passes its class's code-blocks, components or body bytes and
+decode what came before (A.1.3 to A.1.5). pnj2k's limits are its own,
+and where a codestream asks for more than they hold it does this:
 
 - **Image size** (A.1.2). A decoder decodes an image larger than its
   class, at the largest resolution the class holds: 16,384 samples a side
@@ -295,6 +295,16 @@ bounds allow:
   (`Error::LimitExceeded`). With the limits raised, a decode that discards
   levels (`DecodeRequest::reduce`) gives the image at the resolution a
   class asks for, and its memory follows that resolution (above).
+- **Code-blocks and body bytes** (A.1.3, A.1.5). A tile is laid out
+  whole, every component and resolution, whatever a decode discards, and
+  its packets' contributions count towards the same layout. A tile whose
+  layout passes `max_layout_bytes`, 256 MiB by default, about four
+  million code-blocks at one precinct to a resolution, is refused
+  (`Error::LimitExceeded`), not decoded up to the code-block or byte the
+  limit falls at as A.1.3 and A.1.5 would have it. Within Cclass 1's
+  sizes only precincts of a few samples come near it: 2048 by 2048
+  samples of four components in precincts of 4 by 4 samples pass it.
+  `max_code_blocks`' default of 2^24 is never the first limit met.
 - **Deep code-blocks** (A.1.6). A code-block of more than 62 bit-planes,
   which only a large region-of-interest shift can give (Mb is at most 37,
   and the shift at most 255), decodes its 62 most significant planes, in
@@ -308,12 +318,17 @@ bounds allow:
   in the highest class. A coefficient of the region keeps every bit it
   has, since its bits lie in the code-block's top Mb planes.
 - **Progression volumes** (A.1.11). The classes above 0 put no explicit
-  limit on the progression order changes a codestream holds, so a tile's
-  walk takes as many volumes from its POC segments as
+  limit on the progression order changes a codestream holds, and let a
+  decoder skip packets only for its other limits, such as Ncb and Lbody.
+  pnj2k's walk of a tile takes as many volumes from its POC segments as
   `Limits::max_progression_volumes` allows, 9,361 by default (the most
   one POC segment holds, so that a tile one segment orders is walked
-  whole), and warns
-  where they give more (`Warning::TooManyVolumes`). Raising the limit walks
+  whole), and warns where they give more (`Warning::TooManyVolumes`),
+  leaving unread the packets only later volumes give; strict mode fails.
+  That default is pnj2k's own limit, past what A.1.11 lets a decoder of
+  those classes skip: a tile whose tile-part headers each hold a POC
+  segment can have up to 255 times as many volumes, and such a tile,
+  which T.800 allows, loses packets by default. Raising the limit walks
   them all.
 
 ## Damage

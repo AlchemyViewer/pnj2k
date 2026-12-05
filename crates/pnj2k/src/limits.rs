@@ -90,6 +90,13 @@ pub struct Limits {
     /// tile's together for a codestream that
     /// [`extend`](crate::Codestream::extend) has read, and for the tiles a
     /// decode over threads lays out at once.
+    ///
+    /// A tile is laid out whole, every component and resolution, whatever
+    /// a decode discards, and one whose layout passes the limit is refused,
+    /// not decoded in part. The default, 256 MiB, holds about four million
+    /// code-blocks at one precinct to a resolution, fewer than
+    /// [`max_code_blocks`](Self::max_code_blocks)' default, so it is the
+    /// limit a tile of many code-blocks meets first.
     pub max_layout_bytes: u64,
     /// The most progression volumes a tile's packet walk takes from its POC
     /// marker segments.
@@ -104,8 +111,15 @@ pub struct Limits {
     /// its packets that only later volumes give are not read, and the
     /// decode warns of it with
     /// [`Warning::TooManyVolumes`](crate::Warning::TooManyVolumes), which
-    /// strict mode fails on. T.803 A.1.3 to A.1.5 likewise let a decoder
-    /// stop parsing at its resource limits and decode what came before.
+    /// strict mode fails on.
+    ///
+    /// The default is a limit of pnj2k's own, past what T.803 allows a
+    /// decoder of its classes above 0 to skip: A.1.11 sets no limit on the
+    /// progression order changes a codestream holds, and lets such a
+    /// decoder skip packets only for its other limits, such as Ncb and
+    /// Lbody. A tile whose tile-part headers each hold a POC segment can
+    /// have up to 255 times the default's volumes; raise the limit to walk
+    /// one whole.
     pub max_progression_volumes: u32,
 }
 
@@ -120,7 +134,9 @@ impl Default for Limits {
             max_tiles: 65535,
             max_code_blocks: 1 << 24,
             // 1 GiB: one 16384 x 16384 component, the largest of T.803's
-            // highest compliance class, as a plane of 32-bit samples.
+            // highest compliance class, as a plane of 32-bit samples; a
+            // decode of it into such a plane needs a little more, for its
+            // working lines.
             max_decoded_bytes: 1 << 30,
             max_layout_bytes: 1 << 28,
             max_progression_volumes: 9361,

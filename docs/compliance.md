@@ -1,9 +1,13 @@
 # Compliance
 
-This implementation compliance statement follows ITU-T T.803 (06/2021) |
-ISO/IEC 15444-4:2021 Annex E. It lists the tests supporting each claim.
-Clause and table numbers refer to T.803 unless T.800 is named explicitly.
-Claims apply only to the tested configurations and inputs described here.
+This implementation compliance statement follows Annex E of ITU-T T.803 |
+ISO/IEC 15444-4. It lists the tests supporting each claim. Clause and
+table numbers refer to T.803 (02/2024) | ISO/IEC 15444-4:2024 unless
+T.800 is named explicitly. The claims were first made under T.803
+(06/2021), whose class 1 limits the tests still hold `p0_05` and `p1_03`
+to, stricter than 02/2024's ([below](#j2k-profile-0-and-profile-1-cclass-0-and-cclass-1));
+every other limit they hold is 02/2024's. Claims apply only to the tested
+configurations and inputs described here.
 
 ## Settings
 
@@ -85,8 +89,26 @@ from OpenJPEG's test data repository. `cargo xtask testdata` fetches them.
 on Linux.
 
 The default `Limits` and decoder support cover Annex A's parameters for
-these classes: W, H, C, Ncb, Ncomp, Lbody, M, P, B, TL, L, progressions,
-tile-parts and precincts. The Cclass 2 table below gives the bounds.
+these classes, W, H, C, Ncb, Ncomp, Lbody, M, P, B, TL, L, progressions,
+tile-parts and precincts, but at two edges
+([behaviour.md](behaviour.md#compliance-classes)):
+
+- A tile is laid out whole, every component and resolution whatever a
+  decode discards, within `max_layout_bytes`: 256 MiB by default, about
+  four million code-blocks at one precinct to a resolution. A tile past
+  that is refused (`Error::LimitExceeded`), where A.1.2, A.1.3 and A.1.5
+  have a decoder decode a codestream past its class's sizes at a lower
+  resolution, or up to its class's Ncb or Lbody. Inside Cclass 1's sizes
+  only precincts of a few samples come near it: 2048 × 2048 samples of
+  four components in precincts of 4 × 4 samples pass it.
+- A tile's walk takes up to 9,361 progression volumes from its POC
+  segments by default (`max_progression_volumes`), the most one segment
+  holds, and does not read the packets only later volumes give, where
+  A.1.11 lets a decoder above Cclass 0 skip packets only for Ncb or
+  Lbody. Only a tile with POC segments in more than one of its tile-part
+  headers has more.
+
+The Cclass 2 table below gives the bounds.
 The tests establish coverage only for combinations present in the suite.
 Its streams hold code-block styles 0x00, 0x04, 0x05, 0x0A, 0x10, 0x19,
 0x20, 0x28 and 0x34, and not selective arithmetic coding bypass alone or
@@ -223,7 +245,7 @@ comparison, it supports this:
 |---|---|---|---|
 | W × H | 2048 × 2048 | 16384 × 16384 | 65535 × 65535 by default (`max_width`, `max_height`, `max_area`). Decoded into a plane, one 16384 × 16384 component takes 1 GiB of 32-bit samples, the whole of the default `max_decoded_bytes`, which a caller decoding such images raises |
 | C | 4 | 256 | 16384 by default (`max_components`) |
-| Ncb | 66 048 | 268 468 224 | 2^24 code-blocks in each tile by default (`max_code_blocks`), so a tile of more needs the limit raised; the layout of one tile within 256 MiB by default (`max_layout_bytes`) |
+| Ncb | 66 048 | 268 468 224 | The layout of one tile within 256 MiB by default (`max_layout_bytes`), about four million code-blocks at one precinct to a resolution, and 2^24 code-blocks in each tile (`max_code_blocks`), which the first meets before; a tile past either is refused, not decoded up to its Ncb-th code-block, so a tile of more needs both raised |
 | Ncomp | 256 | 16 384 | 16384, as C |
 | Lbody | 2^23 bytes | 2^30 bytes | No limit of its own: the data is read as handed, and what its packets add to a tile's layout counts towards `max_layout_bytes` |
 | M | 15 | 30 | 62 bit-planes; a code-block of more decodes its 62 most significant and drops the passes of the rest, as A.1.6 allows |
@@ -231,7 +253,7 @@ comparison, it supports this:
 | B | 12 | 16 | The 5/3 and the reversible colour transform in integers, for components of 1 to 38 bits |
 | TL | 7 | 12 | 32 decomposition levels, any of them discarded |
 | L | 255 | 65 535 | 65535 layers |
-| Progressions, tile-parts, precincts | All, up to Ncb and Lbody | All, up to Ncb and Lbody | Every progression order and progression order change, every tile-part, every precinct |
+| Progressions, tile-parts, precincts | All, up to Ncb and Lbody | All, up to Ncb and Lbody | Every progression order and progression order change, every tile-part, every precinct; a tile's walk takes up to 9,361 progression volumes from its POC segments by default (`max_progression_volumes`), past which its packets are not read, a limit of pnj2k's own that a tile with POC segments in several headers can pass |
 
 The tests above exercise these only as far as the Cclass 0 and 1 suites
 do. Beyond them, OpenJPEG's nonregression files
@@ -301,7 +323,7 @@ transcoded from, in lenient and in strict mode:
   which their error over the whole component, 0.11, is within.
 
 T.803 gives DS1-HM no codestreams of its own: a decoder that claims it
-is tested on DS1-HT's and DS0-HM's (E.1).
+is tested on DS1-HT's and DS0-HM's (E.2).
 
 The 25 codestreams whose transcoding dropped no pass decode to the
 samples the Part 1 streams decode to, the mixed ones among them, in
