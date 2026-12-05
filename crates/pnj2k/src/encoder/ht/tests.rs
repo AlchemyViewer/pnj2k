@@ -679,7 +679,8 @@ fn a_stuffed_bit_set_in_the_magsgn_bit_stream_is_reported() {
     assert_eq!(decode(&stuffed), (irregular, plain));
 }
 
-/// Every instruction set level the host can run, best first.
+/// Every instruction set level the host can run, best first, down to the
+/// scalar fallback, which a target without SIMD runs.
 fn levels() -> Vec<Level> {
     let best = Level::new();
     let mut all = vec![best];
@@ -691,6 +692,7 @@ fn levels() -> Vec<Level> {
         all.extend(best.as_sse2().map(Level::Sse2));
     };
     all.push(Level::baseline());
+    all.push(Level::fallback());
     all
 }
 
@@ -2199,11 +2201,13 @@ fn a_low_sets_gain_is_not_lost_against_a_high_one() {
     }
 }
 
-/// HT blocks coded at every instruction set level the host has fit in half
-/// the stack of a Windows program's main thread
-/// ([`crate::HALF_MAIN_STACK`]), measured and not. With the cleanup pass's
-/// helpers inlined in an unoptimised build, its kernel took 0.6 MB at SSE2
-/// and SSE4.2, and the coder more than this allows.
+/// HT blocks coded at every instruction set level the host has, and at the
+/// scalar fallback a target without SIMD runs, fit in half the stack of a
+/// Windows program's main thread ([`crate::HALF_MAIN_STACK`]), measured and
+/// not. With the cleanup pass's helpers inlined in an unoptimised build, its
+/// kernel took 0.6 MB at SSE2 and SSE4.2, and the coder more than this
+/// allows; with its MagSgn bits inlined it took 0.44 MB at the fallback,
+/// whose vectors are arrays, and this test overflowed there.
 #[test]
 fn blocks_coded_at_every_level_fit_a_main_threads_stack() {
     std::thread::Builder::new()

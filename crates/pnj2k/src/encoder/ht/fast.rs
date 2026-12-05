@@ -679,6 +679,128 @@ fn ready<S: Simd>(simd: S, sample: u32x16<S>, shift: u32) -> (mask32x16<S>, u32x
     (on, exponent, twice - one - one + (sample >> 31))
 }
 
+/// Puts the MagSgn bits of the sixteen samples of a row of quads from
+/// column `$at` of a block `$w` wide into `$magsgn`: of the quads'
+/// `$bounds`, the top bits their codewords tell (`$tolds`) and the
+/// `$values` the samples are coded as, those of the significant samples,
+/// `$upper` and `$under` of the quads' upper and lower rows; `$fields`,
+/// `$quads` and `$counts` are the row's room to lay them out in, and
+/// `$skip` ends the sixteen early.
+///
+/// [`cleanup_at`] writes it out in place where debug assertions are off,
+/// as in release builds, which so code it as they did, and calls the
+/// function `magsgn_sixteen`, which holds it alone, where they are on: an
+/// unoptimised build gives every vector operation inlined into a function
+/// stack of its own, and at the scalar fallback, whose vectors are arrays,
+/// this took 0.17 MB of [`cleanup_at`]'s frame, which with
+/// [`Squares::add`]'s below it then passed half a Windows main thread's
+/// stack.
+macro_rules! magsgn_sixteen {
+    (
+        $simd:expr, $at:expr, $w:expr, $upper:expr, $under:expr, $zero:expr, $one:expr,
+        $bounds:expr, $tolds:expr, $values:expr, $fields:expr, $quads:expr, $counts:expr,
+        $magsgn:expr, $skip:tt
+    ) => {
+        let first = $at / 2;
+        let bound = u32x8::from_slice($simd, &$bounds[first..first + 8]);
+        let (left, right) = bound.interleave(bound);
+        let bound = left.combine(right);
+        let told = u32x8::from_slice($simd, &$tolds[first..first + 8]);
+        let bit = u32x8::splat($simd, 1);
+        let (left, right) = (told & bit).interleave(told >> 2 & bit);
+        let above = bound - left.combine(right);
+        let (left, right) = (told >> 1 & bit).interleave(told >> 3);
+        let below = bound - left.combine(right);
+        let above = mask32x16::from_bitmask($simd, $upper).select(above, $zero);
+        let below = mask32x16::from_bitmask($simd, $under).select(below, $zero);
+        let [uppers, unders] = $values;
+        let value = u32x16::from_slice($simd, &uppers[$at..$at + 16]) & (($one << above) - $one);
+        let other = u32x16::from_slice($simd, &unders[$at..$at + 16]) & (($one << below) - $one);
+        // Each quad's four together, where they come to 56 bits at
+        // most, as a quad's samples of a block well above its last
+        // plane do: a column's two, and then the quad's two columns.
+        let (left, right) = (above + below).split();
+        let (firsts, seconds) = left.deinterleave(right);
+        let lengths = firsts + seconds;
+        if lengths.simd_le(u32x8::splat($simd, 56)).all_true() {
+            let (value, other, above) = (value.widen(), other.widen(), above.widen());
+            let columns = (value.0 | other.0 << above.0, value.1 | other.1 << above.1);
+            let (first, second) = columns.0.deinterleave(columns.1);
+            let (low, high) = firsts.widen();
+            let quad = first | second << low.combine(high);
+            let n = ($w - $at).min(16).div_ceil(2);
+            // Two quads together where those come to 56 bits as well.
+            let (left, right) = lengths.split();
+            let (firsts, seconds) = left.deinterleave(right);
+            let both = firsts + seconds;
+            if both.simd_le(u32x4::splat($simd, 56)).all_true() {
+                let (left, right) = quad.split();
+                let (first, second) = left.deinterleave(right);
+                let (low, high) = firsts.widen();
+                (first | second << low.combine(high)).store_slice(&mut $quads[..4]);
+                both.store_slice(&mut $counts[..4]);
+                for q in 0..n.div_ceil(2) {
+                    $magsgn.put_wide($quads[q], $counts[q]);
+                }
+            } else {
+                quad.store_slice(&mut $quads);
+                lengths.store_slice(&mut $counts);
+                for q in 0..n {
+                    $magsgn.put_wide($quads[q], $counts[q]);
+                }
+            }
+            $skip;
+        }
+        value.store_slice(&mut $fields[0]);
+        above.store_slice(&mut $fields[1]);
+        other.store_slice(&mut $fields[2]);
+        below.store_slice(&mut $fields[3]);
+        for x in (0..($w - $at).min(16)).step_by(2) {
+            let samples = [
+                ($fields[0][x], $fields[1][x]),
+                ($fields[2][x], $fields[3][x]),
+                ($fields[0][x + 1], $fields[1][x + 1]),
+                ($fields[2][x + 1], $fields[3][x + 1]),
+            ];
+            let all = samples[0].1 + samples[1].1 + samples[2].1 + samples[3].1;
+            if all <= 56 {
+                let (mut bits, mut len) = (0, 0);
+                for (value, more) in samples {
+                    bits |= u64::from(value) << len;
+                    len += more;
+                }
+                $magsgn.put_wide(bits, len);
+            } else {
+                for (value, bits) in samples {
+                    $magsgn.put(value, bits);
+                }
+            }
+        }
+    };
+}
+
+/// `magsgn_sixteen!` alone, for an unoptimised build ([`cleanup_at`]).
+#[cfg(debug_assertions)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a sixteen of a row of quads, what it is coded from, and where"
+)]
+fn magsgn_sixteen<S: Simd>(
+    simd: S,
+    at: usize,
+    w: usize,
+    (upper, under): (u64, u64),
+    (zero, one): (u32x16<S>, u32x16<S>),
+    (bounds, tolds, values): (&[u32; SIDE / 2], &[u32; SIDE / 2], &[[u32; SIDE]; 2]),
+    (fields, quads, counts): (&mut [[u32; 16]; 4], &mut [u64; 8], &mut [u32; 8]),
+    magsgn: &mut Put<'_>,
+) {
+    magsgn_sixteen!(
+        simd, at, w, upper, under, zero, one, bounds, tolds, values, *fields, *quads, *counts,
+        magsgn, return
+    );
+}
+
 /// The cleanup pass at bit-plane `plane`: its bits into the coder's raw
 /// MagSgn and VLC bit-streams, of which it gives how many each has, and
 /// its symbols into the MEL coder; and, where `MEASURED`, the sum of the
@@ -688,10 +810,12 @@ fn ready<S: Simd>(simd: S, sample: u32x16<S>, shift: u32) -> (mask32x16<S>, u32x
 ///
 /// Its vector helpers ([`Squares::add`], [`sixteen`], [`ready`],
 /// [`nibbles`], [`residual_pairs`], [`uvlc_parts`]) are inlined only where
-/// debug assertions are off, as in release builds: an unoptimised build
-/// gives each inlined copy stack of its own, and with them inlined this
-/// kernel's frame was 0.6 MB at SSE2 and SSE4.2, over half the 1 MB a
-/// Windows main thread has.
+/// debug assertions are off, as in release builds, and its MagSgn bits
+/// (`magsgn_sixteen!`) written out in place only there: an unoptimised
+/// build gives each inlined copy stack of its own, and with them inlined
+/// this kernel's frame was 0.6 MB at SSE2 and SSE4.2, over half the 1 MB a
+/// Windows main thread has, and with the MagSgn bits in place 0.44 MB at
+/// the scalar fallback, whose vectors are arrays.
 #[inline(always)]
 fn cleanup_at<S: Simd, const MEASURED: bool>(
     simd: S,
@@ -964,81 +1088,22 @@ fn cleanup_at<S: Simd, const MEASURED: bool>(
             if upper | under == 0 {
                 continue;
             }
-            let first = at / 2;
-            let bound = u32x8::from_slice(simd, &bounds[first..first + 8]);
-            let (left, right) = bound.interleave(bound);
-            let bound = left.combine(right);
-            let told = u32x8::from_slice(simd, &tolds[first..first + 8]);
-            let bit = u32x8::splat(simd, 1);
-            let (left, right) = (told & bit).interleave(told >> 2 & bit);
-            let above = bound - left.combine(right);
-            let (left, right) = (told >> 1 & bit).interleave(told >> 3);
-            let below = bound - left.combine(right);
-            let above = mask32x16::from_bitmask(simd, upper).select(above, zero);
-            let below = mask32x16::from_bitmask(simd, under).select(below, zero);
-            let [uppers, unders] = &values;
-            let value = u32x16::from_slice(simd, &uppers[at..at + 16]) & ((one << above) - one);
-            let other = u32x16::from_slice(simd, &unders[at..at + 16]) & ((one << below) - one);
-            // Each quad's four together, where they come to 56 bits at
-            // most, as a quad's samples of a block well above its last
-            // plane do: a column's two, and then the quad's two columns.
-            let (left, right) = (above + below).split();
-            let (firsts, seconds) = left.deinterleave(right);
-            let lengths = firsts + seconds;
-            if lengths.simd_le(u32x8::splat(simd, 56)).all_true() {
-                let (value, other, above) = (value.widen(), other.widen(), above.widen());
-                let columns = (value.0 | other.0 << above.0, value.1 | other.1 << above.1);
-                let (first, second) = columns.0.deinterleave(columns.1);
-                let (low, high) = firsts.widen();
-                let quad = first | second << low.combine(high);
-                let n = (w - at).min(16).div_ceil(2);
-                // Two quads together where those come to 56 bits as well.
-                let (left, right) = lengths.split();
-                let (firsts, seconds) = left.deinterleave(right);
-                let both = firsts + seconds;
-                if both.simd_le(u32x4::splat(simd, 56)).all_true() {
-                    let (left, right) = quad.split();
-                    let (first, second) = left.deinterleave(right);
-                    let (low, high) = firsts.widen();
-                    (first | second << low.combine(high)).store_slice(&mut quads[..4]);
-                    both.store_slice(&mut counts[..4]);
-                    for q in 0..n.div_ceil(2) {
-                        magsgn.put_wide(quads[q], counts[q]);
-                    }
-                } else {
-                    quad.store_slice(&mut quads);
-                    lengths.store_slice(&mut counts);
-                    for q in 0..n {
-                        magsgn.put_wide(quads[q], counts[q]);
-                    }
-                }
-                continue;
-            }
-            value.store_slice(&mut fields[0]);
-            above.store_slice(&mut fields[1]);
-            other.store_slice(&mut fields[2]);
-            below.store_slice(&mut fields[3]);
-            for x in (0..(w - at).min(16)).step_by(2) {
-                let samples = [
-                    (fields[0][x], fields[1][x]),
-                    (fields[2][x], fields[3][x]),
-                    (fields[0][x + 1], fields[1][x + 1]),
-                    (fields[2][x + 1], fields[3][x + 1]),
-                ];
-                let all = samples[0].1 + samples[1].1 + samples[2].1 + samples[3].1;
-                if all <= 56 {
-                    let (mut bits, mut len) = (0, 0);
-                    for (value, more) in samples {
-                        bits |= u64::from(value) << len;
-                        len += more;
-                    }
-                    magsgn.put_wide(bits, len);
-                } else {
-                    for (value, bits) in samples {
-                        magsgn.put(value, bits);
-                    }
-                }
-            }
+            #[cfg(not(debug_assertions))]
+            magsgn_sixteen!(
+                simd, at, w, upper, under, zero, one, bounds, tolds, &values, fields, quads,
+                counts, magsgn, continue
+            );
+            #[cfg(debug_assertions)]
+            magsgn_sixteen(
+                simd,
+                at,
+                w,
+                (upper, under),
+                (zero, one),
+                (&bounds, &tolds, &values),
+                (&mut fields, &mut quads, &mut counts),
+                &mut magsgn,
+            );
         }
     }
     // A row's sixteens past its last sample are zeros, each of which is
