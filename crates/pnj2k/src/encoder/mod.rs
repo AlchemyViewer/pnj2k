@@ -495,16 +495,7 @@ impl Encoder {
         let result = check(image).and_then(|()| {
             prepared.run(working.level, image, params).and_then(|()| {
                 // The far corner of the image as coded, after any resize.
-                let far = |x0: u32, side: u32| x0.checked_add(side).filter(|&x| x < u32::MAX);
-                let (Some(x1), Some(y1)) = (
-                    far(image.x0, prepared.width),
-                    far(image.y0, prepared.height),
-                ) else {
-                    return Err(Error::InvalidParameter(format!(
-                        "an image of {}x{} from ({}, {}): past the reference grid's 2^32 - 1 points",
-                        prepared.width, prepared.height, image.x0, image.y0
-                    )));
-                };
+                let (x1, y1) = source::far(image.x0, image.y0, prepared.width, prepared.height)?;
                 let shape = Shape {
                     x0: image.x0,
                     y0: image.y0,

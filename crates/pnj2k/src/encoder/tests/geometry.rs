@@ -426,6 +426,50 @@ fn an_interleaved_image_off_the_origin_round_trips_and_resizes() {
     assert!(matches!(err, Error::InvalidParameter(_)), "{err}");
 }
 
+/// An image whose far corner is below 2^32 - 1 on each axis encodes, as
+/// it was given, a point short of the most SIZ holds (T.800 Table A.9). One
+/// at 2^32 - 1 on either axis, or past it, is refused, interleaved, of
+/// 16 bits or planar alike, by a message that says where it reaches rather
+/// than that it passes the grid's end.
+#[test]
+fn a_far_corner_at_or_past_2_32_less_1_is_refused_by_where_it_reaches() {
+    let (w, h) = (37u32, 29u32);
+    let px = texture(w, h, 3, 9);
+    let wide: Vec<u16> = px.iter().map(|&v| u16::from(v) << 8).collect();
+    let comps = [ComponentRef::new(&*px, w, h, w as usize)];
+    let encode = |x0: u32, y0: u32| {
+        let params = || EncodeParams::builder().reversible(true).build().unwrap();
+        let stride = (w * 3) as usize;
+        [
+            Encoder::new(params()).encode(&ImageRef::new(&px, w, h, stride, 3).offset(x0, y0)),
+            Encoder::new(params())
+                .encode16(&ImageRef16::new(&wide, w, h, stride, 3).offset(x0, y0)),
+            Encoder::new(params()).encode_components(&Components::new(w, h, &comps).offset(x0, y0)),
+        ]
+    };
+    let end = u32::MAX;
+    for got in encode(end - 1 - w, end - 1 - h) {
+        let bytes = got.unwrap();
+        let siz = &Codestream::parse(&bytes, Mode::Strict).unwrap().siz;
+        assert_eq!((siz.x1, siz.y1), (end - 1, end - 1));
+    }
+    for (x0, y0) in [(end - w, 0), (0, end - h), (end - 10, end)] {
+        let reach = |o: u32, side: u32| u64::from(o) + u64::from(side);
+        let want = format!(
+            "an image of {w}x{h} from ({x0}, {y0}), reaching {}x{} on the reference grid: below \
+             2^32 - 1 each",
+            reach(x0, w),
+            reach(y0, h)
+        );
+        for got in encode(x0, y0) {
+            match got.unwrap_err() {
+                Error::InvalidParameter(m) => assert_eq!(m, want),
+                e => panic!("({x0}, {y0}): {e}"),
+            }
+        }
+    }
+}
+
 #[test]
 fn planar_images_that_do_not_fit_are_refused() {
     let px = [0u8; 64];

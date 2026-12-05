@@ -262,6 +262,26 @@ impl<'a> ImageRef16<'a> {
     }
 }
 
+/// The far corner (Xsiz, Ysiz) of an image `width` by `height` from
+/// `(x0, y0)`, refusing one either coordinate of which is at or past
+/// 2^32 - 1, and naming where the image reaches.
+///
+/// T.800 Table A.9 lets Xsiz and Ysiz be 2^32 - 1; the encoder stops a
+/// point short of that, as the rustdoc of each encode says.
+pub(crate) fn far(x0: u32, y0: u32, width: u32, height: u32) -> Result<(u32, u32), Error> {
+    let (x1, y1) = (
+        u64::from(x0) + u64::from(width),
+        u64::from(y0) + u64::from(height),
+    );
+    match (u32::try_from(x1), u32::try_from(y1)) {
+        (Ok(x1), Ok(y1)) if x1 < u32::MAX && y1 < u32::MAX => Ok((x1, y1)),
+        _ => Err(Error::InvalidParameter(format!(
+            "an image of {width}x{height} from ({x0}, {y0}), reaching {x1}x{y1} on the reference \
+             grid: below 2^32 - 1 each"
+        ))),
+    }
+}
+
 /// A planar image to encode: an area of the reference grid and its components.
 ///
 /// The area is `width` by `height` points from `(x0, y0)`. Each component's
@@ -298,17 +318,9 @@ impl<'a> Components<'a> {
         self
     }
 
-    /// The area's far corner, refusing one past the reference grid.
+    /// The area's far corner, refusing one at or past 2^32 - 1 ([`far`]).
     pub(crate) fn far(&self) -> Result<(u32, u32), Error> {
-        let x1 = self.x0.checked_add(self.width);
-        let y1 = self.y0.checked_add(self.height);
-        match (x1, y1) {
-            (Some(x1), Some(y1)) if x1 < u32::MAX && y1 < u32::MAX => Ok((x1, y1)),
-            _ => Err(Error::InvalidParameter(format!(
-                "an image of {}x{} from ({}, {}): past the reference grid's 2^32 - 1 points",
-                self.width, self.height, self.x0, self.y0
-            ))),
-        }
+        far(self.x0, self.y0, self.width, self.height)
     }
 
     /// Refuses components that do not fit the image or their buffers.
