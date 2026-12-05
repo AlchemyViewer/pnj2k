@@ -212,7 +212,16 @@ pub enum pnj2k_warning_kind {
     /// The length does not end on a marker, counts bytes past the segment's
     /// last field, or is below the least the segment can have.
     PNJ2K_WARNING_BAD_SEGMENT_LENGTH = 7,
-    /// The marker `code` at `offset` is not allowed there, and is ignored.
+    /// The marker `code` at `offset` is not allowed there.
+    ///
+    /// It is skipped, with any segment it begins, and an SOT or EOC marker
+    /// in a tile-part header ends the header, the tile-part having no
+    /// packet data. But a CAP, PRF or CPF marker segment out of its place
+    /// in the main header, and a tile's first POC marker segment in a
+    /// tile-part header other than its first tile-part's, are read all the
+    /// same. Strict mode alone also reports a PPT or POC marker segment in
+    /// a tile-part header later than the packets it gives headers or a
+    /// progression to, which lenient mode reads with no warning.
     PNJ2K_WARNING_MISPLACED_MARKER = 8,
     /// The tile-part at `offset` names a tile the image does not have.
     PNJ2K_WARNING_BAD_TILE_INDEX = 9,
