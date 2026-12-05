@@ -27,6 +27,12 @@ pub(crate) mod hook {
         assert!(!ARMED.replace(false), "the test hook's panic");
     }
 
+    /// Disarms the switch, saying whether it was still armed: whether no
+    /// entry point ran a guard since `arm`.
+    pub(crate) fn disarm() -> bool {
+        ARMED.replace(false)
+    }
+
     /// Makes the next decode on this thread that spreads over a pool's
     /// threads panic where the library hands the pool its first jobs, its
     /// work begun.
@@ -944,17 +950,58 @@ fn bad_requests_are_refused() {
     assert_eq!(s, PNJ2K_INVALID_ARGUMENT);
 }
 
+/// Every entry point that takes a pointer, given NULL: refused where the
+/// pointer must be valid, ignored by a free, and taken where the header
+/// gives NULL a meaning. (`every_function_the_header_declares_is_tested`
+/// holds the list to the header.)
 #[test]
 fn null_pointers_are_refused() {
     let data = sample(1);
+    let (p, n) = (data.as_ptr(), data.len());
     let dec = Dec::new();
+    let parsed = Cs::parse(&dec, &data);
     let mut buf = [0u8; 64];
     let mut img = image(&mut buf);
     let mut cs = null_mut();
     let mut planes = null_mut();
     let mut r = reach();
+    let px = gradient(8, 8, false);
+    let src = source(&px, 8, 8, 3);
+    let enc = Enc::new();
+    let mut out = buffer();
     // SAFETY: every call passes NULL where it is checked.
     unsafe {
+        assert_eq!(pnj2k_probe(null(), n, &mut info()), PNJ2K_INVALID_ARGUMENT);
+        assert_eq!(pnj2k_probe(p, n, null_mut()), PNJ2K_INVALID_ARGUMENT);
+        assert_eq!(
+            pnj2k_probe_with_limits(p, n, null(), null_mut()),
+            PNJ2K_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            pnj2k_codestream_parse_main_header(null_mut(), p, n, null(), &raw mut cs),
+            PNJ2K_INVALID_ARGUMENT
+        );
+        assert!(cs.is_null());
+        assert_eq!(
+            pnj2k_codestream_parse_main_header(dec.0, p, n, null(), null_mut()),
+            PNJ2K_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            pnj2k_codestream_component(null(), 0, &mut component()),
+            PNJ2K_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            pnj2k_codestream_component(parsed.0, 0, null_mut()),
+            PNJ2K_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            pnj2k_codestream_comment(null(), 0, &mut comment()),
+            PNJ2K_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            pnj2k_codestream_comment(parsed.0, 0, null_mut()),
+            PNJ2K_INVALID_ARGUMENT
+        );
         assert_eq!(
             pnj2k_decode(null_mut(), data.as_ptr(), data.len(), null(), &raw mut img),
             PNJ2K_INVALID_ARGUMENT
@@ -1035,14 +1082,115 @@ fn null_pointers_are_refused() {
             PNJ2K_INVALID_ARGUMENT
         );
         assert!(!pnj2k_decoder_last_error(null()).is_null());
+        assert_eq!(
+            pnj2k_encode(null_mut(), &raw const src, null(), &raw mut out),
+            PNJ2K_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            pnj2k_encode_components(enc.0, null(), null(), &raw mut out),
+            PNJ2K_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            pnj2k_resize(enc.0, null(), 4, 4, 0, &raw mut img),
+            PNJ2K_INVALID_ARGUMENT
+        );
+        assert!(out.data.is_null());
+        assert!(!pnj2k_encoder_last_error(null()).is_null());
+        assert_eq!(pnj2k_pool_threads(null()), 0);
         pnj2k_image_free(null_mut());
         pnj2k_planes_free(null_mut());
         pnj2k_codestream_free(null_mut());
         pnj2k_cancel_free(null_mut());
+        pnj2k_decoder_free(null_mut());
+        pnj2k_buffer_free(null_mut());
+        pnj2k_encoder_free(null_mut());
+        pnj2k_pool_free(null_mut());
         pnj2k_cancel_raise(null());
         pnj2k_cancel_reset(null());
         assert!(!pnj2k_cancel_is_raised(null()));
+        // NULL for an allocator is the system's.
+        let d = pnj2k_decoder_new(null());
+        assert!(!d.is_null());
+        pnj2k_decoder_free(d);
+        let e = pnj2k_encoder_new(null());
+        assert!(!e.is_null());
+        pnj2k_encoder_free(e);
+    };
+}
+
+/// The functions `pnj2k.h` declares, each with whether it takes a pointer.
+///
+/// A declaration opens a line with its return type and names the function
+/// just before its parameters' parenthesis, as cbindgen writes it.
+fn header_functions() -> Vec<(&'static str, bool)> {
+    let header = include_str!("../include/pnj2k.h");
+    let mut functions = Vec::new();
+    let mut start = 0;
+    for line in header.split_inclusive('\n') {
+        let at = start;
+        start += line.len();
+        if !line.starts_with(|c: char| c.is_ascii_alphabetic()) || line.starts_with("typedef") {
+            continue;
+        }
+        let Some(open) = line.find('(') else {
+            continue;
+        };
+        let name = line[..open]
+            .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .next()
+            .unwrap_or_default();
+        if name.starts_with("pnj2k_") {
+            let params = &header[at + open + 1..];
+            let params = &params[..params.find(')').expect("parameters end")];
+            functions.push((name, params.contains('*')));
+        }
     }
+    functions
+}
+
+/// The identifiers in the code of this file's function `name`, its
+/// comments left out.
+fn called_in(name: &str) -> std::collections::BTreeSet<&'static str> {
+    let source = include_str!("tests.rs");
+    let body = source
+        .split_once(&format!("\nfn {name}() {{\n"))
+        .and_then(|(_, rest)| rest.split_once("\n}\n"))
+        .unwrap_or_else(|| panic!("tests.rs has fn {name}"))
+        .0;
+    body.lines()
+        .map(|line| line.split_once("//").map_or(line, |(code, _)| code))
+        .flat_map(|code| code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')))
+        .collect()
+}
+
+/// Every function the header declares has a panic raised inside it, or is
+/// shown to run no guard, by `panics_are_caught_at_the_boundary` or
+/// `encoder_panics_are_caught_at_the_boundary`; and every one that takes a
+/// pointer is given NULL by `null_pointers_are_refused`. A function added
+/// to the header fails this until those tests call it.
+#[test]
+fn every_function_the_header_declares_is_tested() {
+    let declared = header_functions();
+    assert!(
+        declared.len() > 30,
+        "{} functions in pnj2k.h",
+        declared.len()
+    );
+    let mut panics = called_in("panics_are_caught_at_the_boundary");
+    panics.extend(called_in("encoder_panics_are_caught_at_the_boundary"));
+    let nulls = called_in("null_pointers_are_refused");
+    let unpanicked: Vec<&str> = declared
+        .iter()
+        .filter(|&&(name, _)| !panics.contains(name))
+        .map(|&(name, _)| name)
+        .collect();
+    assert!(unpanicked.is_empty(), "no panic raised in {unpanicked:?}");
+    let never_null: Vec<&str> = declared
+        .iter()
+        .filter(|&&(name, pointer)| pointer && !nulls.contains(name))
+        .map(|&(name, _)| name)
+        .collect();
+    assert!(never_null.is_empty(), "never given NULL: {never_null:?}");
 }
 
 /// A call that hands back an object sets `*out` to NULL on every failure,
@@ -2487,9 +2635,13 @@ macro_rules! panics {
     }};
 }
 
-/// Each entry point that can fail, with a panic raised inside its guard:
-/// it returns `PNJ2K_INTERNAL`, keeps the message where it takes a decoder,
-/// and the decoder works afterwards.
+/// Each entry point of the decoder's side, with a panic raised inside its
+/// guard: it returns `PNJ2K_INTERNAL`, keeps the message where it takes a
+/// decoder, and the decoder works afterwards. A constructor returns NULL,
+/// a free frees nothing, and an entry point that only reads or sets a
+/// field runs no guard. (`encoder_panics_are_caught_at_the_boundary` has
+/// the encoder's side; `every_function_the_header_declares_is_tested`
+/// holds the two lists to the header.)
 #[test]
 fn panics_are_caught_at_the_boundary() {
     let data = sample(3);
@@ -2504,6 +2656,10 @@ fn panics_are_caught_at_the_boundary() {
     let mut com = comment();
     panics!("probe", pnj2k_probe(p, n, &mut info()));
     panics!(
+        "probe_with_limits",
+        pnj2k_probe_with_limits(p, n, null(), &mut info())
+    );
+    panics!(
         "decode",
         pnj2k_decode(d, p, n, null(), &mut image(&mut buf))
     );
@@ -2514,6 +2670,10 @@ fn panics_are_caught_at_the_boundary() {
     panics!(
         "parse",
         pnj2k_codestream_parse(d, p, n, null(), &raw mut out_cs)
+    );
+    panics!(
+        "parse_main_header",
+        pnj2k_codestream_parse_main_header(d, p, n, null(), &raw mut out_cs)
     );
     panics!("extend", pnj2k_codestream_extend(d, c, p, n));
     panics!("info", pnj2k_codestream_info(c, &mut info()));
@@ -2558,6 +2718,70 @@ fn panics_are_caught_at_the_boundary() {
     hook::arm();
     // SAFETY: NULL is ignored; the hook panics first anyway.
     unsafe { pnj2k_image_free(&mut owned_image()) };
+
+    // A free that panics frees nothing: what it was given still works, and
+    // the next free frees it.
+    // SAFETY: each object is made here and freed once, by the second free:
+    // the hook stops the first before it frees.
+    unsafe {
+        let mut parsed = null_mut();
+        let s = pnj2k_codestream_parse(d, p, n, null(), &raw mut parsed);
+        assert_eq!(s, PNJ2K_OK);
+        hook::arm();
+        pnj2k_codestream_free(parsed);
+        assert_eq!(pnj2k_codestream_info(parsed, &mut info()), PNJ2K_OK);
+        pnj2k_codestream_free(parsed);
+
+        let s = pnj2k_decode_planes(d, p, n, null(), &raw mut planes);
+        assert_eq!(s, PNJ2K_OK);
+        hook::arm();
+        pnj2k_planes_free(planes);
+        assert_eq!(pnj2k_planes_count(planes), 3);
+        pnj2k_planes_free(planes);
+
+        let token = pnj2k_cancel_new();
+        hook::arm();
+        pnj2k_cancel_free(token);
+        pnj2k_cancel_raise(token);
+        assert!(pnj2k_cancel_is_raised(token));
+        pnj2k_cancel_free(token);
+
+        let pool = pnj2k_pool_new(1);
+        hook::arm();
+        pnj2k_pool_free(pool);
+        assert_eq!(pnj2k_pool_threads(pool), 1);
+        pnj2k_pool_free(pool);
+
+        let other = pnj2k_decoder_new(null());
+        hook::arm();
+        pnj2k_decoder_free(other);
+        let s = pnj2k_decode(other, p, n, null(), &mut image(&mut buf));
+        assert_eq!(s, PNJ2K_OK);
+        pnj2k_decoder_free(other);
+    };
+
+    // Entry points that only read or set a field run no guard, and so
+    // nothing in them the hook could stop: it is still armed after them.
+    hook::arm();
+    // SAFETY: the decoder and codestream above, or NULL where it is taken.
+    unsafe {
+        let _ = pnj2k_abi_version();
+        let _ = pnj2k_version();
+        let _ = pnj2k_status_message(PNJ2K_OK);
+        let _ = pnj2k_codestream_comment_count(c);
+        let _ = pnj2k_decoder_warning_count(d);
+        let _ = pnj2k_decoder_last_error(d);
+        let _ = pnj2k_encoder_last_error(null());
+        let _ = pnj2k_planes_count(null());
+        let _ = pnj2k_pool_threads(null());
+        pnj2k_cancel_raise(null());
+        pnj2k_cancel_reset(null());
+        let _ = pnj2k_cancel_is_raised(null());
+    }
+    assert!(
+        hook::disarm(),
+        "an entry point that reads a field ran a guard"
+    );
 }
 
 /// A panic in the middle of a decode's work, once the library has begun
@@ -3753,11 +3977,48 @@ fn encodes_take_memory_from_the_allocator_and_give_it_back() {
     assert!(unsafe { pnj2k_encoder_new(&raw const half) }.is_null());
 }
 
+/// Each entry point of the encoder's side, with a panic raised inside its
+/// guard: it returns `PNJ2K_INTERNAL` and keeps the message, and the
+/// encoder works afterwards. A constructor returns NULL, and a free frees
+/// nothing.
 #[test]
 fn encoder_panics_are_caught_at_the_boundary() {
     let px = gradient(8, 8, false);
     let enc = Enc::new();
     let mut buf = buffer();
+    let plane = [0u8; 64];
+    let one = pnj2k_component_source {
+        struct_size: size_of::<pnj2k_component_source>(),
+        samples: plane.as_ptr().cast(),
+        size: plane.len(),
+        stride: 0,
+        sample_type: pnj2k_source_samples::PNJ2K_SOURCE_U8 as u32,
+        width: 8,
+        height: 8,
+        precision: 8,
+        is_signed: 0,
+        dx: 0,
+        dy: 0,
+        reserved: 0,
+    };
+    let planar = pnj2k_components {
+        struct_size: size_of::<pnj2k_components>(),
+        width: 8,
+        height: 8,
+        x0: 0,
+        y0: 0,
+        components: &raw const one,
+        count: 1,
+    };
+    let mut out = [0u8; 4 * 4 * 3];
+    panics!(
+        "encode_components",
+        pnj2k_encode_components(enc.0, &raw const planar, null(), &raw mut buf)
+    );
+    panics!(
+        "resize",
+        pnj2k_resize(enc.0, &source(&px, 8, 8, 3), 4, 4, 0, &mut image(&mut out))
+    );
     hook::arm();
     // SAFETY: valid arguments; the hook panics inside the guard.
     let s = unsafe { pnj2k_encode(enc.0, &source(&px, 8, 8, 3), null(), &raw mut buf) };
@@ -3777,6 +4038,17 @@ fn encoder_panics_are_caught_at_the_boundary() {
     hook::arm();
     // SAFETY: the hook panics inside the guard; no encoder is made.
     assert!(unsafe { pnj2k_encoder_new(null()) }.is_null());
+    // SAFETY: an encoder made here and freed once, by the second free: the
+    // hook stops the first before it frees.
+    unsafe {
+        let other = pnj2k_encoder_new(null());
+        hook::arm();
+        pnj2k_encoder_free(other);
+        let s = pnj2k_encode(other, &source(&px, 8, 8, 3), null(), &raw mut buf);
+        assert_eq!(s, PNJ2K_OK);
+        pnj2k_buffer_free(&raw mut buf);
+        pnj2k_encoder_free(other);
+    };
 }
 
 #[test]
