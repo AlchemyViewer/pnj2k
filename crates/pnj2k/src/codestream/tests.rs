@@ -3135,6 +3135,63 @@ fn tile_parts_out_of_order_are_read_in_the_order_of_their_index() {
     }
 }
 
+/// A tile whose tile-parts are read in the order of their indices reads
+/// its packets on through them in that order, so that a prefix that cuts
+/// one short ends them there, whatever tile-parts after it in that order
+/// the data holds whole: a longer prefix brings more of that one first. So
+/// every prefix of a codestream whose tiles' tile-parts were each
+/// reversed, extended to or parsed again in turn, warns, reaches and
+/// decodes as a fresh parse of it does, with its packet headers in the
+/// packets, in PPT marker segments or in a PPM one.
+#[test]
+fn prefixes_of_shuffled_tile_parts_read_as_fresh_parses() {
+    use crate::encode::{Markers, TileParts, Tiles};
+    let (width, height) = (48u32, 40u32);
+    let px: Vec<u8> = (0..width * height).map(|i| (i * 37 % 251) as u8).collect();
+    let image = crate::ImageRef::new(&px, width, height, width as usize, 1);
+    let req = crate::DecodeRequest::new();
+    let decoded = |cs: &Codestream, data: &[u8]| crate::Decoder::new().decode(cs, data, &req);
+    for markers in [Markers::NONE, Markers::PPT, Markers::PPM] {
+        let params = crate::EncodeParams::builder()
+            .tiles(Tiles::new(32, 32))
+            .tile_parts(TileParts::Resolutions)
+            .levels(2)
+            .reversible(true)
+            .markers(markers)
+            .build()
+            .unwrap();
+        let b = crate::Encoder::new(params).encode(&image).unwrap();
+        let (main, parts, tail) = tile_parts_of(&b);
+        let mut order: Vec<usize> = (0..parts.len()).collect();
+        order.sort_by_key(|&i| (parts[i].0, std::cmp::Reverse(i)));
+        let mut reversed = ppm_in_order(main, &order);
+        let start = reversed.len();
+        for &i in &order {
+            reversed.extend_from_slice(parts[i].1);
+        }
+        reversed.extend_from_slice(tail);
+        let mut grown: Option<Codestream> = None;
+        let mut again: Option<Codestream> = None;
+        for cut in start + 2..=reversed.len() {
+            let data = &reversed[..cut];
+            let fresh = lenient(data);
+            if let (Some(g), Some(a)) = (&mut grown, &mut again) {
+                g.extend(data).unwrap();
+                a.parse_again(data).unwrap();
+            } else {
+                (grown, again) = (Some(fresh.clone()), Some(fresh.clone()));
+            }
+            for (how, cs) in [("extended", &grown), ("parsed again", &again)] {
+                let cs = cs.as_ref().unwrap();
+                let at = format!("{markers:?}, {how} to {cut}");
+                assert_eq!(cs.warnings(), fresh.warnings(), "{at}");
+                assert_eq!(cs.reach(data), fresh.reach(data), "{at}");
+                assert_eq!(decoded(cs, data), decoded(&fresh, data), "{at}");
+            }
+        }
+    }
+}
+
 /// TPsot is 0 to 254 (T.800 Table A.5), so that a tile has at most 255
 /// tile-parts: a 256th, of index 255, is reported though it comes in
 /// order.

@@ -352,7 +352,9 @@ as written.
   (`Warning::TilePartOrder`), which strict mode fails on. A tile whose
   tile-parts were shuffled whole decodes as it was encoded, where it was
   read in the order the codestream holds it and garbled; a tile with an
-  index missing or repeated still is.
+  index missing or repeated still is. In a prefix, a tile-part the data
+  cuts short ends the tile's packets in that order, so that a codestream
+  extended to a longer prefix reads them as one parsed afresh does.
 - In a tile-part header that holds no SOD, a segment of a code Part 1
   does not assign whose length lands on an SOT or EOC marker ends the
   header there, as a comment's does (`Warning::MisplacedMarker`), and

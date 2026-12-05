@@ -382,7 +382,10 @@ In lenient mode:
   indices, as Table A.5 has them appear, so that tile-parts shuffled whole
   decode as they were encoded: their packet headers too, in the packets,
   in PPT marker segments, or in PPM ones, whose series of headers follow
-  the tile-parts in the order the codestream holds them (A.7.4).
+  the tile-parts in the order the codestream holds them (A.7.4). The
+  packets run on through them in that order, so that in a prefix one the
+  data cuts short ends them: those after it are read once a longer prefix
+  holds it whole.
   Otherwise, where an index is missing or repeated, or a prefix holds only
   some, they are read where the codestream holds them. A tile-part whose
   count of its tile's tile-parts (TNsot) is neither 0 nor, in a codestream

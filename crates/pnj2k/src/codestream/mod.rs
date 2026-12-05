@@ -2167,6 +2167,16 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
             ppt.sort_by_key(|(z, r)| (header(r.start), *z));
             if by_index {
                 parts.sort_unstable_by_key(|&i| tile_parts[i as usize].index);
+                // The packets run on through the tile-parts in that order,
+                // so that one the data cuts short ends them: a longer
+                // prefix brings more of it, and the tile-parts after it
+                // are read once it is whole.
+                let cut = parts
+                    .iter()
+                    .position(|&i| tile_parts[i as usize].claimed_end > end);
+                if let Some(cut) = cut {
+                    parts.truncate(cut + 1);
+                }
             }
             if let Some(r) = resolver.as_ref().filter(|_| t.params.any()) {
                 t.own = Some(r.tile_params(&t.params));
