@@ -1,16 +1,24 @@
 //! Fuzzes the C API with input-selected struct sizes, buffer sizes,
 //! strides, flags and parameter arrays. Pointers cover exactly the bytes
 //! they claim so AddressSanitizer can detect out-of-bounds access in either
-//! the library or caller. The caller's allocator supplies returned memory
+//! the library or caller: a component's samples, of whichever type, end
+//! where its last row does. The caller's allocator supplies returned memory
 //! and may refuse allocations or raise cancellation. All memory must be
-//! returned by the end of the run.
+//! returned by the end of the run. One run in four makes a pool, of a
+//! thread count the input draws, that its decodes and encodes each name in
+//! their parameters or not.
 //!
 //! Calls must return a defined status and never `PNJ2K_INTERNAL`, which
 //! reports a caught panic. Decoder and encoder error messages must be set
 //! exactly when calls fail. A `struct_size` that is not a whole number of
 //! words must be refused. Successful struct outputs zero bytes beyond
 //! known fields. Failed calls preserve image and buffer structs and leave
-//! object output pointers NULL.
+//! object output pointers NULL. Now and then a pointer is NULL where its
+//! count, size or `fields` bit says it holds something, which a call that
+//! reads it must refuse as `PNJ2K_INVALID_ARGUMENT`: every argument is
+//! checked before the request is weighed. An image is read after the
+//! parameters, so a NULL in it may instead meet `PNJ2K_INVALID_REQUEST`
+//! where they are refused.
 //!
 //! Twice the input's first byte gives the number of following bytes used
 //! to choose calls. With no choice bytes, defaults decode the remaining
@@ -24,7 +32,7 @@ mod held;
 use std::alloc::{Layout, alloc, alloc_zeroed, dealloc};
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_void};
-use std::mem::{size_of, zeroed};
+use std::mem::{offset_of, size_of, size_of_val, zeroed};
 use std::ops::RangeInclusive;
 use std::ptr::{self, null, null_mut};
 use std::sync::Mutex;
@@ -43,11 +51,18 @@ fuzz_target!(|input: &[u8]| {
     let (choices, data) = rest.split_at((usize::from(*n) * 2).min(rest.len()));
     let mut p = Pick(Unstructured::new(choices));
     LEFT.store(p.rarely(0..=64) - 1, Ordering::Relaxed);
+    let pool = shared_pool(&mut p);
     match p.int(0u8..=3) {
         0 => decode(&mut p, data),
         1 => encode(&mut p, data),
         2 => encode_components(&mut p, data),
         _ => probe(&mut p, data),
+    }
+    if !pool.is_null() {
+        POOL.store(null_mut(), Ordering::Relaxed);
+        // SAFETY: the pool made for this run, which no call uses now, freed
+        // once.
+        unsafe { pnj2k_pool_free(pool) };
     }
     let live = LIVE.lock().unwrap();
     assert!(
@@ -248,6 +263,31 @@ fn encoded(enc: *const pnj2k_encoder, s: pnj2k_status) -> pnj2k_status {
     s
 }
 
+/// Where a call reads `data`: its bytes, or now and then NULL for a length
+/// that holds some, which every call taking data checks before anything
+/// but its other arguments; and whether it is NULL.
+fn data_at(p: &mut Pick, data: &[u8]) -> (*const u8, bool) {
+    if !data.is_empty() && p.int(0u8..=31) == 31 {
+        (null(), true)
+    } else {
+        (data.as_ptr(), false)
+    }
+}
+
+/// `s`, of a call handed a NULL pointer whose count says it holds
+/// something, and which it reads, where `hole` is set: refused as an
+/// invalid argument, or, where `request` allows it, as an invalid request
+/// found before the pointer was read.
+fn holed(s: pnj2k_status, hole: bool, request: bool) -> pnj2k_status {
+    if hole {
+        assert!(
+            s == PNJ2K_INVALID_ARGUMENT || (request && s == PNJ2K_INVALID_REQUEST),
+            "status {s} for a NULL pointer with a count"
+        );
+    }
+    s
+}
+
 /// `s`, of a call given each of `structs` alone, not in an array: a
 /// failure where one claims a size that is not whole words.
 fn refused(s: pnj2k_status, structs: &[&Block]) -> pnj2k_status {
@@ -331,6 +371,9 @@ static RAISE_IN: AtomicIsize = AtomicIsize::new(-1);
 /// once the allocator raises it.
 static TOKEN: AtomicPtr<pnj2k_cancel> = AtomicPtr::new(null_mut());
 
+/// The run's pool, NULL where it has none.
+static POOL: AtomicPtr<pnj2k_pool> = AtomicPtr::new(null_mut());
+
 unsafe extern "C" fn allocate(_: *mut c_void, size: usize, align: usize) -> *mut c_void {
     if RAISE_IN.fetch_sub(1, Ordering::Relaxed) == 0 {
         let token = TOKEN.swap(null_mut(), Ordering::Relaxed);
@@ -404,6 +447,37 @@ fn made_with(made: bool, alloc: &Option<Block>) {
     }
 }
 
+/// The run's pool, made once for one run in four and kept in `POOL` for
+/// its decodes and encodes: of 1 to 4 threads, or now and then of 0, as
+/// many as the machine runs at once. NULL for the other runs.
+fn shared_pool(p: &mut Pick) -> *mut pnj2k_pool {
+    // SAFETY: NULL, which is no pool's.
+    assert_eq!(unsafe { pnj2k_pool_threads(null()) }, 0);
+    if p.int(0u8..=3) != 3 {
+        return null_mut();
+    }
+    let asked: u32 = if p.int(0u8..=7) == 7 { 0 } else { p.int(1..=4) };
+    let pool = pnj2k_pool_new(asked);
+    assert!(!pool.is_null(), "no pool of {asked} threads");
+    let most = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
+    let threads = if asked == 0 { most } else { asked.min(most) };
+    // SAFETY: the pool made above.
+    assert_eq!(unsafe { pnj2k_pool_threads(pool) }, threads);
+    POOL.store(pool, Ordering::Relaxed);
+    pool
+}
+
+/// The pool a decode or an encode names: the run's, where it has one and
+/// the input says, or NULL for the decoder's or encoder's own threads.
+fn pool_of(p: &mut Pick) -> *const pnj2k_pool {
+    let pool = POOL.load(Ordering::Relaxed);
+    if !pool.is_null() && p.bool() {
+        pool
+    } else {
+        null()
+    }
+}
+
 /// Parse limits that hold a decode to the fuzzer's time and memory, smaller
 /// still where the input says.
 fn parse_params(p: &mut Pick) -> pnj2k_parse_params {
@@ -445,6 +519,7 @@ fn decode_params(
     }
     params.threads = p.rarely(1..=3);
     params.reserved = u32::from(p.int(0u8..=31) == 31);
+    params.pool = pool_of(p);
     params
 }
 
@@ -525,18 +600,26 @@ fn decode(p: &mut Pick, data: &[u8]) {
         0..=2 => data.len(),
         _ => data.len() * usize::from(p.int(0u8..=254)) / 255,
     };
+    // Now and then the main header alone, as the first bytes of a stream.
+    let parse_fn = if p.int(0u8..=7) == 7 {
+        pnj2k_codestream_parse_main_header
+    } else {
+        pnj2k_codestream_parse
+    };
+    let (at, missing) = data_at(p, &data[..cut]);
     // Not NULL, so that a failed parse is seen to clear it.
     let mut cs = ptr::NonNull::dangling().as_ptr();
     // SAFETY: valid decoder, data, params and out pointer.
-    let parsed = unsafe { pnj2k_codestream_parse(dec, data.as_ptr(), cut, parse.at(), &mut cs) };
-    if refused(said(dec, parsed), &[&parse]) == PNJ2K_OK {
+    let parsed = unsafe { parse_fn(dec, at, cut, parse.at(), &mut cs) };
+    if refused(holed(said(dec, parsed), missing, false), &[&parse]) == PNJ2K_OK {
         describe(p, dec, cs, &data[..cut]);
         let mut held = cut;
         if p.bool() {
+            let (at, missing) = data_at(p, data);
             // SAFETY: valid decoder and codestream; `data` opens with the
             // bytes it was parsed from.
-            let s = unsafe { pnj2k_codestream_extend(dec, cs, data.as_ptr(), data.len()) };
-            if said(dec, s) == PNJ2K_OK {
+            let s = unsafe { pnj2k_codestream_extend(dec, cs, at, data.len()) };
+            if holed(said(dec, s), missing, false) == PNJ2K_OK {
                 held = data.len();
             }
         }
@@ -549,9 +632,11 @@ fn decode(p: &mut Pick, data: &[u8]) {
         let params = versioned(p, &params_value);
         let (img, _pixels) = image(p, None);
         let before = img.bytes().to_vec();
+        let (at, missing) = data_at(p, &data[..cut]);
         // SAFETY: valid decoder, data, params and image.
-        let s = unsafe { pnj2k_decode(dec, data.as_ptr(), cut, params.at(), img.at()) };
-        let s = filled::<pnj2k_image>(refused(said(dec, s), &[&params, &img]), &img, &before);
+        let s = unsafe { pnj2k_decode(dec, at, cut, params.at(), img.at()) };
+        let s = holed(said(dec, s), missing, false);
+        let s = filled::<pnj2k_image>(refused(s, &[&params, &img]), &img, &before);
         if s == PNJ2K_OK {
             free_image(&img);
         }
@@ -606,9 +691,10 @@ fn describe(p: &mut Pick, dec: *mut pnj2k_decoder, cs: *mut pnj2k_codestream, da
         }
     }
     let reach = out::<pnj2k_reach>(p);
+    let (at, missing) = data_at(p, data);
     // SAFETY: valid decoder, codestream, data and out struct.
-    let s = unsafe { pnj2k_codestream_reach(dec, cs, data.as_ptr(), data.len(), reach.at()) };
-    wrote::<pnj2k_reach>(said(dec, s), &reach);
+    let s = unsafe { pnj2k_codestream_reach(dec, cs, at, data.len(), reach.at()) };
+    wrote::<pnj2k_reach>(holed(said(dec, s), missing, false), &reach);
 }
 
 fn decode_parsed(
@@ -632,22 +718,16 @@ fn decode_parsed(
         0 | 1 => {
             let (img, _pixels) = image(p, info.as_ref());
             let before = img.bytes().to_vec();
+            let (at, missing) = data_at(p, data);
             // SAFETY: valid decoder, codestream, data, params and image.
             let s = unsafe {
                 if p.int(0u8..=1) == 0 {
-                    pnj2k_codestream_decode(
-                        dec,
-                        cs,
-                        data.as_ptr(),
-                        data.len(),
-                        params.at(),
-                        img.at(),
-                    )
+                    pnj2k_codestream_decode(dec, cs, at, data.len(), params.at(), img.at())
                 } else {
-                    pnj2k_decode(dec, data.as_ptr(), data.len(), params.at(), img.at())
+                    pnj2k_decode(dec, at, data.len(), params.at(), img.at())
                 }
             };
-            let s = refused(said(dec, s), &[&params, &img]);
+            let s = refused(holed(said(dec, s), missing, false), &[&params, &img]);
             if filled::<pnj2k_image>(s, &img, &before) == PNJ2K_OK {
                 free_image(&img);
             }
@@ -655,22 +735,23 @@ fn decode_parsed(
         _ => {
             // Not NULL, so that a failed decode is seen to clear it.
             let mut planes = ptr::NonNull::dangling().as_ptr();
+            let (at, missing) = data_at(p, data);
             // SAFETY: valid decoder, codestream, data, params and out pointer.
             let s = unsafe {
                 if p.bool() {
                     pnj2k_codestream_decode_planes(
                         dec,
                         cs,
-                        data.as_ptr(),
+                        at,
                         data.len(),
                         params.at(),
                         &mut planes,
                     )
                 } else {
-                    pnj2k_decode_planes(dec, data.as_ptr(), data.len(), params.at(), &mut planes)
+                    pnj2k_decode_planes(dec, at, data.len(), params.at(), &mut planes)
                 }
             };
-            if refused(said(dec, s), &[&params]) == PNJ2K_OK {
+            if refused(holed(said(dec, s), missing, false), &[&params]) == PNJ2K_OK {
                 // SAFETY: the planes the decode made, freed once.
                 unsafe {
                     let count = pnj2k_planes_count(planes);
@@ -704,11 +785,10 @@ fn warnings(p: &mut Pick, dec: *mut pnj2k_decoder) {
 
 fn probe(p: &mut Pick, data: &[u8]) {
     let info = out::<pnj2k_info>(p);
+    let (at, missing) = data_at(p, data);
     // SAFETY: valid data and out struct.
-    wrote::<pnj2k_info>(
-        unsafe { pnj2k_probe(data.as_ptr(), data.len(), info.at()) },
-        &info,
-    );
+    let s = unsafe { pnj2k_probe(at, data.len(), info.at()) };
+    wrote::<pnj2k_info>(holed(s, missing, false), &info);
     text(pnj2k_version());
     text(pnj2k_status_message(p.int(0..=u32::MAX)));
     assert_eq!(pnj2k_abi_version(), PNJ2K_ABI_VERSION);
@@ -716,39 +796,93 @@ fn probe(p: &mut Pick, data: &[u8]) {
     let parse_value = parse_params(p);
     let parse = versioned(p, &parse_value);
     let info = out::<pnj2k_info>(p);
+    let (at, missing) = data_at(p, data);
     // SAFETY: valid data, params and out struct.
-    let s = unsafe { pnj2k_probe_with_limits(data.as_ptr(), data.len(), parse.at(), info.at()) };
-    if refused(named(s), &[&parse, &info]) == PNJ2K_OK {
+    let s = unsafe { pnj2k_probe_with_limits(at, data.len(), parse.at(), info.at()) };
+    if refused(holed(named(s), missing, false), &[&parse, &info]) == PNJ2K_OK {
         zero_past::<pnj2k_info>(&info);
     }
 }
 
-/// The blocks a set of parameters points into, held until the call.
-type Held = Vec<Block>;
+/// The blocks a set of parameters points into, held until the call, and
+/// whether a NULL pointer whose count says it holds something, and which
+/// the call reads, lies among them.
+#[derive(Default)]
+struct Held {
+    blocks: Vec<Block>,
+    /// One in the codestream's parameters.
+    codestream_hole: bool,
+    /// One in the JP2 header's.
+    jp2_hole: bool,
+}
 
-/// An array of `n` elements, NULL where `n` is 0.
-fn array_of<T>(held: &mut Held, p: &mut Pick, values: &[T]) -> *const T {
-    if values.is_empty() {
+impl Held {
+    /// Whether the input leaves an array that holds something NULL, `read`
+    /// saying whether and where the call reads it.
+    fn hole(&mut self, p: &mut Pick, read: Read) -> bool {
+        if p.int(0u8..=31) != 31 {
+            return false;
+        }
+        match read {
+            Read::Never => {}
+            Read::Codestream => self.codestream_hole = true,
+            Read::Jp2 => self.jp2_hole = true,
+        }
+        true
+    }
+
+    fn keep<T>(&mut self, block: Block) -> *const T {
+        let at = block.at();
+        self.blocks.push(block);
+        at
+    }
+}
+
+/// Whether and where a call reads an array of its parameters.
+#[derive(Clone, Copy)]
+enum Read {
+    /// Not at all: the codestream's parameters do not name it.
+    Never,
+    /// In the codestream's parameters, which name it.
+    Codestream,
+    /// In the JP2 header's, which read each array they have.
+    Jp2,
+}
+
+impl Read {
+    /// An array of the codestream's parameters, read where `named`.
+    fn codestream(named: bool) -> Self {
+        if named { Read::Codestream } else { Read::Never }
+    }
+}
+
+/// An array of `values`, NULL where there are none, and now and then NULL
+/// where there are, which `read` says the call reads or not.
+fn array_of<T>(held: &mut Held, p: &mut Pick, values: &[T], read: Read) -> *const T {
+    if values.is_empty() || held.hole(p, read) {
         return null();
     }
     let block = versioned_array(p, values);
-    let at = block.at();
-    held.push(block);
-    at
+    held.keep(block)
 }
 
-/// Plain values, as many as `n`, from the input.
-fn plain<T: Copy>(held: &mut Held, values: &[T]) -> *const T {
-    if values.is_empty() {
+/// One struct, at a size the caller claims.
+fn one<T>(held: &mut Held, p: &mut Pick, value: &T) -> *const T {
+    let block = versioned(p, value);
+    held.keep(block)
+}
+
+/// Plain values from the input, NULL where there are none, and now and
+/// then where there are, as `array_of` has them.
+fn plain<T: Copy>(held: &mut Held, p: &mut Pick, values: &[T], read: Read) -> *const T {
+    if values.is_empty() || held.hole(p, read) {
         return null();
     }
-    let len = size_of::<T>() * values.len();
+    let len = size_of_val(values);
     let block = Block::new(len);
     // SAFETY: the block holds `len` bytes, aligned for `T`.
     unsafe { ptr::copy_nonoverlapping(values.as_ptr().cast::<u8>(), block.ptr, len) };
-    let at = block.at();
-    held.push(block);
-    at
+    held.keep(block)
 }
 
 fn encode_params(p: &mut Pick, data: &[u8], held: &mut Held) -> pnj2k_encode_params {
@@ -758,9 +892,7 @@ fn encode_params(p: &mut Pick, data: &[u8], held: &mut Held) -> pnj2k_encode_par
         let mut text = data[..data.len().min(p.int(0..=40))].to_vec();
         text.retain(|&b| b != 0);
         text.push(0);
-        let block = Block::of(&text);
-        e.comment = block.at();
-        held.push(block);
+        e.comment = held.keep(Block::of(&text));
     }
     e.flags = p.rarely(0..=31) << 16 | p.rarely(0..=31);
     e.content = p.rarely(1..=4);
@@ -772,13 +904,14 @@ fn encode_params(p: &mut Pick, data: &[u8], held: &mut Held) -> pnj2k_encode_par
     e.quality_cap = if p.bool() { p.f64() as f32 } else { 0.0 };
     e.preset = p.rarely(1..=2);
     e.threads = p.rarely(1..=3);
+    e.pool = pool_of(p);
     if p.bool() {
         let cs = codestream_params(p, held);
-        e.codestream = array_of(held, p, &[cs]);
+        e.codestream = one(held, p, &cs);
     }
     if p.int(0u8..=3) == 3 {
         let j = jp2_params(p, data, held);
-        e.jp2 = array_of(held, p, &[j]);
+        e.jp2 = one(held, p, &j);
     }
     e
 }
@@ -791,6 +924,8 @@ fn codestream_params(p: &mut Pick, held: &mut Held) -> pnj2k_codestream_params {
     } else {
         p.int(0..=(1 << 21) - 1)
     };
+    let fields = c.fields;
+    let named = |bit: u64| Read::codestream(fields & bit != 0);
     c.tile_width = p.rarely(1..=64);
     c.tile_height = p.rarely(1..=64);
     c.tile_parts = p.rarely(1..=4);
@@ -810,7 +945,7 @@ fn codestream_params(p: &mut Pick, held: &mut Held) -> pnj2k_codestream_params {
     let precincts: Vec<u8> = (0..2 * p.rarely(1usize..=4))
         .map(|_| p.int(0..=16))
         .collect();
-    c.precincts = plain(held, &precincts);
+    c.precincts = plain(held, p, &precincts, named(PNJ2K_CS_PRECINCTS));
     c.precinct_count = precincts.len() / 2;
     let changes: Vec<pnj2k_progression_change> = (0..p.rarely(1..=3))
         .map(|_| {
@@ -825,7 +960,7 @@ fn codestream_params(p: &mut Pick, held: &mut Held) -> pnj2k_codestream_params {
             ch
         })
         .collect();
-    c.progression_changes = array_of(held, p, &changes);
+    c.progression_changes = array_of(held, p, &changes, named(PNJ2K_CS_PROGRESSION_CHANGES));
     c.progression_change_count = changes.len();
     let layers: Vec<pnj2k_layer> = (0..p.rarely(1..=5))
         .map(|_| {
@@ -837,7 +972,7 @@ fn codestream_params(p: &mut Pick, held: &mut Held) -> pnj2k_codestream_params {
             l
         })
         .collect();
-    c.layers = array_of(held, p, &layers);
+    c.layers = array_of(held, p, &layers, named(PNJ2K_CS_LAYERS));
     c.layer_count = layers.len();
     let components: Vec<pnj2k_component_params> = (0..p.rarely(1..=3))
         .map(|_| {
@@ -854,29 +989,40 @@ fn codestream_params(p: &mut Pick, held: &mut Held) -> pnj2k_codestream_params {
             k.guard_bits = p.int(0..=8);
             k.step = p.f64();
             let own: Vec<u8> = (0..2 * p.int(0usize..=2)).map(|_| p.int(0..=16)).collect();
-            k.precincts = plain(held, &own);
+            // Read where the codestream's parameters name their components
+            // and the component its precincts.
+            let read = match named(PNJ2K_CS_COMPONENTS) {
+                Read::Codestream if k.fields & PNJ2K_COMP_PRECINCTS == 0 => Read::Never,
+                read => read,
+            };
+            k.precincts = plain(held, p, &own, read);
             k.precinct_count = own.len() / 2;
             k
         })
         .collect();
-    c.components = array_of(held, p, &components);
+    c.components = array_of(held, p, &components, named(PNJ2K_CS_COMPONENTS));
     c.component_count = components.len();
     if p.int(0u8..=3) == 3 {
+        let read = named(PNJ2K_CS_ROI);
         // SAFETY: as in `out`.
         let mut roi: pnj2k_roi = unsafe { zeroed() };
         let rects: Vec<u32> = (0..4 * p.int(0usize..=2)).map(|_| p.int(0..=80)).collect();
-        roi.rects = plain(held, &rects);
+        roi.rects = plain(held, p, &rects, read);
         roi.rect_count = rects.len() / 4;
         if p.bool() {
             roi.mask_width = p.int(1..=48);
             roi.mask_height = p.int(1..=48);
             let mask = p.bytes((roi.mask_width * roi.mask_height) as usize);
-            roi.mask = plain(held, &mask);
+            roi.mask = plain(held, p, &mask, read);
         }
         let comps: Vec<u16> = (0..p.int(0..=3)).map(|_| p.int(0..=5)).collect();
-        roi.components = plain(held, &comps);
+        roi.components = plain(held, p, &comps, read);
         roi.component_count = comps.len();
-        c.roi = array_of(held, p, &[roi]);
+        c.roi = one(held, p, &roi);
+    }
+    // `roi`, which has no count, is refused NULL where its bit names it.
+    if c.roi.is_null() && fields & PNJ2K_CS_ROI != 0 {
+        held.codestream_hole = true;
     }
     let comments: Vec<pnj2k_comment> = (0..p.rarely(1..=2))
         .map(|_| {
@@ -884,18 +1030,18 @@ fn codestream_params(p: &mut Pick, held: &mut Held) -> pnj2k_codestream_params {
             let mut m: pnj2k_comment = unsafe { zeroed() };
             let n = p.int(0..=16);
             let bytes = p.bytes(n);
-            m.data = plain(held, &bytes);
+            m.data = plain(held, p, &bytes, named(PNJ2K_CS_COMMENTS));
             m.len = bytes.len();
             m.registration = p.int(0..=2);
             m
         })
         .collect();
-    c.comments = array_of(held, p, &comments);
+    c.comments = array_of(held, p, &comments, named(PNJ2K_CS_COMMENTS));
     c.comment_count = comments.len();
     let registration: Vec<u16> = (0..2 * p.rarely(1usize..=5))
         .map(|_| p.int(0..=u16::MAX))
         .collect();
-    c.registration = plain(held, &registration);
+    c.registration = plain(held, p, &registration, named(PNJ2K_CS_REGISTRATION));
     c.registration_count = registration.len() / 2;
     c.ht_sets = p.rarely(1..=2);
     c.reserved = u32::from(p.int(0u8..=31) == 31);
@@ -909,7 +1055,7 @@ fn jp2_params(p: &mut Pick, data: &[u8], held: &mut Held) -> pnj2k_jp2_params {
     j.enumerated = p.rarely(1..=20);
     if p.int(0u8..=3) == 3 {
         let icc = &data[..data.len().min(p.int(0..=512))];
-        j.icc = plain(held, icc);
+        j.icc = plain(held, p, icc, Read::Jp2);
         j.icc_len = icc.len();
     }
     if p.int(0u8..=3) == 3 {
@@ -917,9 +1063,9 @@ fn jp2_params(p: &mut Pick, data: &[u8], held: &mut Held) -> pnj2k_jp2_params {
         let values: Vec<i64> = (0..columns.len() * p.int(0..=8))
             .map(|_| p.int(-300..=300))
             .collect();
-        j.palette_columns = plain(held, &columns);
+        j.palette_columns = plain(held, p, &columns, Read::Jp2);
         j.palette_column_count = columns.len();
-        j.palette_values = plain(held, &values);
+        j.palette_values = plain(held, p, &values, Read::Jp2);
         j.palette_value_count = values.len();
     }
     let mapping: Vec<pnj2k_channel_mapping> = (0..p.rarely(1..=4))
@@ -931,7 +1077,7 @@ fn jp2_params(p: &mut Pick, data: &[u8], held: &mut Held) -> pnj2k_jp2_params {
             m
         })
         .collect();
-    j.mapping = array_of(held, p, &mapping);
+    j.mapping = array_of(held, p, &mapping, Read::Jp2);
     j.mapping_count = mapping.len();
     let channels: Vec<pnj2k_channel_definition> = (0..p.rarely(1..=5))
         .map(|_| {
@@ -943,7 +1089,7 @@ fn jp2_params(p: &mut Pick, data: &[u8], held: &mut Held) -> pnj2k_jp2_params {
             d
         })
         .collect();
-    j.channels = array_of(held, p, &channels);
+    j.channels = array_of(held, p, &channels, Read::Jp2);
     j.channel_count = channels.len();
     for resolution in [&mut j.capture_resolution, &mut j.display_resolution] {
         if p.int(0u8..=3) == 3 {
@@ -955,18 +1101,27 @@ fn jp2_params(p: &mut Pick, data: &[u8], held: &mut Held) -> pnj2k_jp2_params {
             r.horizontal_numerator = p.int(0..=u32::MAX);
             r.horizontal_denominator = p.int(0..=u32::MAX);
             r.horizontal_exponent = p.int(-130..=130);
-            *resolution = array_of(held, p, &[r]);
+            *resolution = one(held, p, &r);
         }
     }
     j
 }
 
+/// Whether `params`, the encode's parameters if any, reach `end` bytes in,
+/// where a pointer they hold ends: an older header's shorter struct leaves
+/// the codestream's and the JP2 header's NULL.
+fn reaches(params: &Option<Block>, end: usize) -> bool {
+    params.as_ref().is_some_and(|b| b.len >= end)
+}
+
 /// Encodes into a buffer and, where that works, decodes the buffer back
-/// and gives it back. `source` is the struct `call` passes as the image.
+/// and gives it back. `source` is the struct `call` passes as the image,
+/// which holds a NULL pointer with a count where `image_hole` is set.
 fn encode_into(
     p: &mut Pick,
     call: impl FnOnce(*mut pnj2k_encoder, *const pnj2k_encode_params, *mut pnj2k_buffer) -> pnj2k_status,
     source: &Block,
+    image_hole: bool,
     data: &[u8],
 ) {
     let alloc = allocator(p);
@@ -976,7 +1131,7 @@ fn encode_into(
     if enc.is_null() {
         return;
     }
-    let mut held = Held::new();
+    let mut held = Held::default();
     let params = p
         .bool()
         .then(|| encode_params(p, data, &mut held))
@@ -986,6 +1141,13 @@ fn encode_into(
     let s = encoded(enc, call(enc, ptr_of(&params), buf.at()));
     let mut structs = vec![source, &buf];
     structs.extend(&params);
+    // The parameters are read whole before the request is weighed, and so
+    // before the image.
+    let end = |field: usize| field + size_of::<*const c_void>();
+    let params_hole = (held.codestream_hole
+        && reaches(&params, end(offset_of!(pnj2k_encode_params, codestream))))
+        || (held.jp2_hole && reaches(&params, end(offset_of!(pnj2k_encode_params, jp2))));
+    let s = holed(holed(s, params_hole, false), image_hole, params.is_some());
     if filled::<pnj2k_buffer>(refused(s, &structs), &buf, &before) == PNJ2K_OK {
         let bytes = read_back::<pnj2k_buffer>(&buf);
         // SAFETY: a decoder with the library's allocator, the buffer's
@@ -1043,9 +1205,11 @@ fn encode(p: &mut Pick, data: &[u8]) {
         _ => need.saturating_sub(1),
     };
     let pixels = Block::cycled(data, len);
+    // Now and then no pixels for a size that holds some.
+    let hole = len > 0 && p.int(0u8..=31) == 31;
     // SAFETY: as in `out`.
     let mut src: pnj2k_source = unsafe { zeroed() };
-    src.pixels = pixels.at();
+    src.pixels = if hole { null() } else { pixels.at() };
     src.size = len;
     src.stride = stride;
     src.width = width;
@@ -1066,7 +1230,9 @@ fn encode(p: &mut Pick, data: &[u8]) {
                 let h = p.int(0..=64);
                 let before = img.bytes().to_vec();
                 let s = pnj2k_resize(enc, src.at(), w, h, p.int(0..=4), img.at());
-                let s = refused(encoded(enc, s), &[&src, &img]);
+                // A resize weighs the samples' bits before it reads them.
+                let s = holed(encoded(enc, s), hole, !matches!(bits, 0 | 8));
+                let s = refused(s, &[&src, &img]);
                 if filled::<pnj2k_image>(s, &img, &before) == PNJ2K_OK {
                     free_image(&img);
                 }
@@ -1080,6 +1246,7 @@ fn encode(p: &mut Pick, data: &[u8]) {
         p,
         |enc, params, buf| unsafe { pnj2k_encode(enc, src.at(), params, buf) },
         &src,
+        hole,
         data,
     );
 }
@@ -1087,7 +1254,8 @@ fn encode(p: &mut Pick, data: &[u8]) {
 fn encode_components(p: &mut Pick, data: &[u8]) {
     let width: u32 = p.int(1..=40);
     let height: u32 = p.int(1..=40);
-    let mut samples = Held::new();
+    let mut samples = Vec::new();
+    let mut hole = false;
     let components: Vec<pnj2k_component_source> = (0..p.int(1..=4) + p.rarely(1..=2))
         .map(|_| {
             // SAFETY: as in `out`.
@@ -1100,7 +1268,15 @@ fn encode_components(p: &mut Pick, data: &[u8]) {
             c.height = height.div_ceil(dy) - p.rarely(1..=1).min(height.div_ceil(dy));
             c.precision = p.int(1..=16) + p.rarely(1..=24);
             c.is_signed = u32::from(p.bool());
-            let size = if c.sample_type % 2 == 0 { 4 } else { 8 };
+            // A sample's bytes, so that the buffer ends where the last
+            // row's last sample does: `uint8_t`, `uint16_t`, `int32_t` or
+            // `int64_t`, and 8 for a type that is none of them.
+            let size = match c.sample_type {
+                0 => 1,
+                1 => 2,
+                2 => 4,
+                _ => 8,
+            };
             let row = c.width as usize * size;
             c.stride = match p.int(0u8..=5) {
                 0..=3 => 0,
@@ -1119,18 +1295,24 @@ fn encode_components(p: &mut Pick, data: &[u8]) {
                 need
             };
             let block = Block::cycled(data, len);
-            c.samples = block.at();
+            // Now and then no samples for a size that holds one.
+            let none = len >= size && p.int(0u8..=31) == 31;
+            hole |= none;
+            c.samples = if none { null() } else { block.at() };
             c.size = len;
             samples.push(block);
             c
         })
         .collect();
     let array = versioned_array(p, &components);
+    // Now and then no components for a count of them.
+    let none = p.int(0u8..=31) == 31;
+    hole |= none;
     // SAFETY: as in `out`.
     let mut image: pnj2k_components = unsafe { zeroed() };
     image.width = width;
     image.height = height;
-    image.components = array.at();
+    image.components = if none { null() } else { array.at() };
     image.count = components.len();
     let image = versioned(p, &image);
     // SAFETY: a valid encoder, image, params or NULL, and buffer.
@@ -1138,6 +1320,7 @@ fn encode_components(p: &mut Pick, data: &[u8]) {
         p,
         |enc, params, buf| unsafe { pnj2k_encode_components(enc, image.at(), params, buf) },
         &image,
+        hole,
         data,
     );
     drop(samples);
