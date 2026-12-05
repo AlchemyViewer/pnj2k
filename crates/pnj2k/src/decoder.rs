@@ -1150,7 +1150,10 @@ enum Path {
     Rev32,
     /// The 9/7 in `f32`.
     Irr32,
-    /// The whole tile-component at once, in `i32`, `i64`, `f32` or `f64`.
+    /// The whole tile-component at once, in `i32`, `i64`, `f32` or `f64`:
+    /// one too deep for the line-based paths, or one the colour transform
+    /// joins to such a component. In [`Decoder::paths`] it also marks a
+    /// component a decode does not need, which takes no line-based path.
     Deep,
 }
 

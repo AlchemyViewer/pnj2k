@@ -603,11 +603,11 @@ impl Transcoder {
                 t,
                 written,
                 limit,
-                held: AtomicU64::new(0),
+                ht_bytes: AtomicU64::new(0),
             };
             self.crew
                 .run(&sweep, &mut self.outs, &mut tally, executor, limit)?;
-            let held = sweep.held.into_inner();
+            let ht_bytes = sweep.ht_bytes.into_inner();
 
             // The tile's packets, into the tile-parts that held them; their
             // headers packed where the input's were read packed, in PPM or
@@ -631,7 +631,7 @@ impl Transcoder {
                 packed,
             )?;
             // The packets, beside the HT bytes they were made of.
-            limits::check(blocks::WRITTEN, written.saturating_add(held), limit)?;
+            limits::check(blocks::WRITTEN, written.saturating_add(ht_bytes), limit)?;
         }
 
         // CAP's Ccap15 (T.814 Table A.2): every code-block HT (bits 15

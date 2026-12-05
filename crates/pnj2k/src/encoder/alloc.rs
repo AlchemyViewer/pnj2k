@@ -351,7 +351,7 @@ impl Allocator {
     pub(crate) fn main_bytes(&self) -> usize {
         let plm = self.plm_bytes;
         let ppm = 4 * self.ppm_parts.len() + self.ppm.len();
-        plm + segments(plm) + ppm + segments(ppm)
+        plm + segment_overhead(plm) + ppm + segment_overhead(ppm)
     }
 
     /// The least bytes tile `t` takes through each layer, as its
@@ -381,11 +381,11 @@ impl Allocator {
         }
         if m.contains(Markers::PLM) {
             let plm = parts + packets * write::plt_bytes(body as u32);
-            fixed += plm + segments(plm);
+            fixed += plm + segment_overhead(plm);
         }
         if m.contains(Markers::PPM) {
             let ppm = 4 * parts + packets * head;
-            fixed += ppm + segments(ppm);
+            fixed += ppm + segment_overhead(ppm);
         }
         let layer = tile.layout.precincts.len() * body;
         (fixed as u64, layer as u64)
@@ -531,7 +531,7 @@ impl Allocator {
         } else {
             0
         };
-        total + plm + segments(plm) + ppm + ppm_heads + segments(ppm + ppm_heads)
+        total + plm + segment_overhead(plm) + ppm + ppm_heads + segment_overhead(ppm + ppm_heads)
     }
 
     /// The bytes of the packet headers of the tile-parts `order`.
@@ -1488,7 +1488,7 @@ impl Allocator {
 /// The bytes the main header segments that hold `n` bytes of PLM or of PPM
 /// add: each its marker, length and index, as many as the bytes need, and
 /// one more for where a packet's do not split.
-fn segments(n: usize) -> usize {
+fn segment_overhead(n: usize) -> usize {
     if n == 0 { 0 } else { (n / 60_000 + 2) * 5 }
 }
 

@@ -54,7 +54,8 @@ pub(crate) fn valid_in_tile_part_header(code: u16) -> bool {
     is_tile_part_segment(code) || is_lengthless(code) || code == SOD
 }
 
-/// Markers Part 1 defines anywhere in a codestream.
+/// Markers Part 1 defines anywhere in a codestream, with CPF, which a
+/// main header may hold beside them though T.814 A.6 defines it.
 pub(crate) fn is_part1(code: u16) -> bool {
     is_main_header_segment(code)
         || is_tile_part_segment(code)

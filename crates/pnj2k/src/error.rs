@@ -224,12 +224,12 @@ pub enum Warning {
         /// Where the marker starts.
         offset: usize,
     },
-    /// A tile-part header's marker segment holds a value the standard does
-    /// not allow.
+    /// A marker segment holds a value the standard does not allow.
     ///
-    /// The header, and with it the tile-part, ends there: the tile-part has
-    /// no packet data. Or a POC marker segment, in a main or tile-part
-    /// header, holds a progression whose bounds T.800 Table A.32 does not
+    /// A tile-part header ends at such a segment, and with it the
+    /// tile-part: the tile-part has no packet data. Or a POC marker
+    /// segment, in a main or tile-part header, holds a progression whose
+    /// bounds T.800 Table A.32 does not
     /// allow: a start resolution past 32, an end resolution past 33 or not
     /// past its start, an end component not past its start, or no layer. It
     /// gives the packets its bounds cover, if any. Or SIZ's Rsiz sets bit
@@ -279,6 +279,10 @@ pub enum Warning {
     /// segment it should come before: CAP straight after SIZ (T.800 A.5.2),
     /// then PRF (A.5.3), then CPF (T.814 A.6), before any other segment
     /// Part 1 defines. It is read all the same.
+    ///
+    /// And a second POC marker segment in one header, which T.800 A.6.6
+    /// allows one: it is skipped. Other repeats are
+    /// [`DuplicateSegment`](Self::DuplicateSegment).
     MisplacedMarker {
         /// The marker code.
         code: u16,

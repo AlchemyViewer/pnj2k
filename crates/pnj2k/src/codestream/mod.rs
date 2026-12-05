@@ -824,7 +824,7 @@ impl Codestream {
             qcd,
             end: self.main_end,
         };
-        parser.spare(main.siz, main.end);
+        parser.set_spared(main.siz, main.end);
         let rest = parser.rest(&main, Some(&self.main_params));
         again.spare = std::mem::take(&mut parser.spare);
         let rest = rest?;
@@ -1791,7 +1791,7 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
             qcd: &qcd,
             end: main_end,
         };
-        self.spare(&siz, main_end);
+        self.set_spared(&siz, main_end);
         let rest = self.rest(&main, None)?;
         let Some(main_params) = rest.main_params else {
             unreachable!("a walk that keeps no parameters works the main header's out")
@@ -2683,7 +2683,7 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
     /// does so before it walks them ([`rest`](Self::rest)).
     ///
     /// [`spared_end`]: Self::spared_end
-    fn spare(&mut self, siz: &Siz, from: usize) {
+    fn set_spared(&mut self, siz: &Siz, from: usize) {
         if self.w.mode() == Mode::Lenient && siz.tiles() > 1 {
             self.spared = self.spared_end(from, siz.tiles());
         }

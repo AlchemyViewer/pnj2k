@@ -74,11 +74,10 @@ pub(crate) struct Prepared {
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) channels: u8,
-    /// The channels of the image as handed in, and its size as coded,
-    /// which the layers' sizes are a share of.
-    pub(crate) raw_channels: u8,
-    pub(crate) raw_width: u32,
-    pub(crate) raw_height: u32,
+    /// The channels of the image as handed in, an opaque alpha that
+    /// `channels` leaves out among them: with the size as coded, what the
+    /// layers' sizes are a share of.
+    pub(crate) given_channels: u8,
     /// Whether `samples` holds the image to code, and else whether the
     /// caller's rows are read bottom to top.
     copied: bool,
@@ -99,7 +98,7 @@ impl Prepared {
         self.width = image.width;
         self.height = image.height;
         self.channels = image.channels;
-        self.raw_channels = image.channels;
+        self.given_channels = image.channels;
         self.copied = false;
         self.flip = params.flip_rows;
         // Whether a JP2 file's palette looks component `c` up: its samples
@@ -138,7 +137,7 @@ impl Prepared {
             if (tw, th) != (self.width, self.height) {
                 if !self.copied {
                     self.copy(&rows)?;
-                    if self.channels < self.raw_channels {
+                    if self.channels < self.given_channels {
                         self.drop_last()?;
                     }
                 }
@@ -150,8 +149,6 @@ impl Prepared {
                 self.resize(tw, th, params.content, indexed)?;
             }
         }
-        self.raw_width = self.width;
-        self.raw_height = self.height;
         Ok(())
     }
 

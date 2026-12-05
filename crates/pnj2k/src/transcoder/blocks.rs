@@ -78,7 +78,7 @@ pub(super) struct Sweep<'a> {
     pub(super) written: u64,
     pub(super) limit: u64,
     /// What the tile's code-blocks' lists hold, as they are transcoded.
-    pub(super) held: AtomicU64,
+    pub(super) ht_bytes: AtomicU64,
 }
 
 /// What the transcode's limit counts of what it writes: the bytes of the
@@ -326,7 +326,7 @@ impl Crew {
                 w.clear();
                 w.lists = Lists::default();
             }
-            sweep.held.store(0, Ordering::Relaxed);
+            sweep.ht_bytes.store(0, Ordering::Relaxed);
             return sweep.one(&mut workers[0], outs, tally);
         }
         let failed = shared
@@ -399,8 +399,8 @@ impl Sweep<'_> {
     /// Counts `grown` more bytes in the tile's lists: what the transcode
     /// has then written, where that passes its limit.
     fn count(&self, grown: u64) -> Option<u64> {
-        let held = self.held.fetch_add(grown, Ordering::Relaxed) + grown;
-        let total = self.written.saturating_add(held);
+        let ht_bytes = self.ht_bytes.fetch_add(grown, Ordering::Relaxed) + grown;
+        let total = self.written.saturating_add(ht_bytes);
         (total > self.limit).then_some(total)
     }
 
@@ -599,7 +599,7 @@ mod tests {
             t: 0,
             written: 0,
             limit: u64::MAX,
-            held: AtomicU64::new(0),
+            ht_bytes: AtomicU64::new(0),
         };
         let all: Vec<(usize, usize)> = sweep.places(0, 12).map(|(p, _, bi)| (p, bi)).collect();
         let want = [100, 101, 102, 200, 201, 202, 203, 204, 205, 206, 300, 301];
@@ -629,7 +629,7 @@ mod tests {
             t: 0,
             written: 0,
             limit: u64::MAX,
-            held: AtomicU64::new(0),
+            ht_bytes: AtomicU64::new(0),
         };
         let shared = Shared {
             sweep: &sweep,

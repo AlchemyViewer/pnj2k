@@ -520,10 +520,10 @@ impl Encoder {
                         usize::from(prepared.channels)
                     ],
                 };
-                let raw = u64::from(prepared.raw_width)
-                    * u64::from(prepared.raw_height)
-                    * u64::from(prepared.raw_channels);
-                let dropped = prepared.channels < prepared.raw_channels;
+                let raw = u64::from(prepared.width)
+                    * u64::from(prepared.height)
+                    * u64::from(prepared.given_channels);
+                let dropped = prepared.channels < prepared.given_channels;
                 let src = Source::Interleaved(prepared.pixels(image));
                 working.encode_source(src, &shape, raw, dropped, params, executor, out)
             })
