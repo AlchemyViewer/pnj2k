@@ -1694,8 +1694,10 @@ many.
   encoder written from T.800 Annexes C and D alone (`tier1/reference.rs`),
   which shares none of their tables or schedule, over every code-block
   style, cut after every pass; both HT decoders against a decoder written
-  from T.814 clause 7 alone (`tier1/ht/reference.rs`), on the encoder's
-  sets and on random and changed segments; the progression walk against
+  from T.814 clause 7 alone (`tier1/ht/reference.rs`), with its own copy
+  of Annex C's tables as the Recommendation prints them, which a test
+  holds to `tables.rs` entry by entry, on the encoder's sets and on
+  random and changed segments; the progression walk against
   B.12's loops; the line-based transform against the whole-plane one over
   random
   geometries, and the 16-bit fixed point against images of noise and

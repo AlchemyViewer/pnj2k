@@ -8,6 +8,7 @@
 //! each, some ten thousand segments; the ignored tests take over a
 //! million, in about a minute and a half of a release build.
 
+use super::super::tables::{CXT_VLC_0, CXT_VLC_1};
 use super::super::tests::{NEGATIVE, Rng, code, contributions, decode_both, planes_of, samples};
 use super::*;
 use crate::codestream::block_style;
@@ -22,8 +23,8 @@ use crate::tile::Orient;
 /// a quad whose residual is 0 (7.3.2).
 #[test]
 fn annex_c_codes_are_complete_prefix_codes() {
-    for table in [&CXT_VLC_0[..], &CXT_VLC_1[..]] {
-        let all = entries(table);
+    for table in [&CXT_VLC_TABLE_0[..], &CXT_VLC_TABLE_1[..]] {
+        let all = annex_entries(table);
         for c in 0..8 {
             let code: Vec<&Entry> = all.iter().filter(|e| e.context == c).collect();
             // Kraft's sum is 1: every seven bits begin with a codeword.
@@ -41,6 +42,25 @@ fn annex_c_codes_are_complete_prefix_codes() {
                 assert_eq!(q.e_k & !q.rho, 0, "{a:?}");
                 assert!(q.u_off == 1 || q.e_k == 0, "{a:?}");
             }
+        }
+    }
+}
+
+/// The tables the decoders and the encoder take, as
+/// [`tables`](super::super::tables) packs them, hold Annex C's entries
+/// in its order, field for field, as the reference's own copy has them
+/// from the Recommendation's text.
+#[test]
+fn the_tables_the_decoders_take_are_annex_cs() {
+    let fields = |e: &Entry| (e.context, e.quad, e.cwd, e.len);
+    for (packed, annex) in [
+        (&CXT_VLC_0[..], &CXT_VLC_TABLE_0[..]),
+        (&CXT_VLC_1[..], &CXT_VLC_TABLE_1[..]),
+    ] {
+        let (packed, annex) = (entries(packed), annex_entries(annex));
+        assert_eq!(packed.len(), annex.len());
+        for (i, (p, a)) in packed.iter().zip(&annex).enumerate() {
+            assert_eq!(fields(p), fields(a), "entry {i}");
         }
     }
 }

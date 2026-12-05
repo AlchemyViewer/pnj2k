@@ -9,9 +9,11 @@
 //! sample by sample in the orders the clause gives. A codeword is found
 //! as decodeCxtVLC finds it, a bit more at a time until Annex C has an
 //! entry of that context, bits and length. Nothing is shared with the
-//! decoders but Annex C's tables as [`tables`](super::tables) transcribes
-//! them, which a test holds to be complete prefix codes, and magnitudes
-//! are held in 128 bits, past any T.814 allows.
+//! decoders: its Annex C tables are its own, written as the Recommendation
+//! prints them ([`annex_c`]), which tests hold to be complete prefix codes
+//! and to be the entries the decoders and the encoder take from
+//! [`tables`](super::tables); and magnitudes are held in 128 bits, past
+//! any T.814 allows.
 //!
 //! Where a procedure calls error() or reaches data the clause gives no
 //! value, [`decode`] gives an [`Error`]. Where it calls error() on a
@@ -20,7 +22,9 @@
 
 use std::sync::LazyLock;
 
-use super::tables::{CXT_VLC_0, CXT_VLC_1};
+use annex_c::{CXT_VLC_TABLE_0, CXT_VLC_TABLE_1};
+
+mod annex_c;
 
 /// What T.814 gives no value: where a procedure of clause 7 calls error()
 /// for want of bits, or data breaks a "shall" that leaves a sample without
@@ -386,12 +390,31 @@ pub(super) fn entries(table: &[u32]) -> Vec<Entry> {
         .collect()
 }
 
+/// The entries of an Annex C table as the Recommendation prints them
+/// ([`annex_c`]).
+pub(super) fn annex_entries(table: &[[u8; 7]]) -> Vec<Entry> {
+    table
+        .iter()
+        .map(|&[context, rho, u_off, e_k, e_1, cwd, len]| Entry {
+            context: context.into(),
+            cwd: cwd.into(),
+            len: len.into(),
+            quad: Quad {
+                rho: rho.into(),
+                u_off: u_off.into(),
+                e_k: e_k.into(),
+                e_1: e_1.into(),
+            },
+        })
+        .collect()
+}
+
 /// CxtVLC_table_0 and CxtVLC_table_1, each entry found by its context,
 /// length and bits, as test_match and get_match find it.
 static TABLES: LazyLock<[Vec<Option<Quad>>; 2]> = LazyLock::new(|| {
-    [&CXT_VLC_0[..], &CXT_VLC_1[..]].map(|table| {
+    [&CXT_VLC_TABLE_0[..], &CXT_VLC_TABLE_1[..]].map(|table| {
         let mut found = vec![None; 8 * 16 * 256];
-        for e in entries(table) {
+        for e in annex_entries(table) {
             found[match_at(e.context, e.cwd, e.len)] = Some(e.quad);
         }
         found
