@@ -5,20 +5,21 @@
 //! where its last row does. The caller's allocator supplies returned memory
 //! and may refuse allocations or raise cancellation. All memory must be
 //! returned by the end of the run. One run in four makes a pool, of a
-//! thread count the input draws, that its decodes and encodes each name in
-//! their parameters or not.
+//! thread count the input draws, that its decodes, encodes and transcodes
+//! each name in their parameters or not.
 //!
 //! Calls must return a defined status and never `PNJ2K_INTERNAL`, which
-//! reports a caught panic. Decoder and encoder error messages must be set
-//! exactly when calls fail. A `struct_size` that is not a whole number of
+//! reports a caught panic. Decoder, encoder and transcoder error messages
+//! must be set exactly when calls fail, and a transcoder keeps no warning
+//! of a call that failed. A `struct_size` that is not a whole number of
 //! words must be refused. Successful struct outputs zero bytes beyond
-//! known fields. Failed calls preserve image and buffer structs and leave
-//! object output pointers NULL. Now and then a pointer is NULL where its
-//! count, size or `fields` bit says it holds something, which a call that
-//! reads it must refuse as `PNJ2K_INVALID_ARGUMENT`: every argument is
-//! checked before the request is weighed. An image is read after the
-//! parameters, so a NULL in it may instead meet `PNJ2K_INVALID_REQUEST`
-//! where they are refused.
+//! known fields. Failed calls preserve image, buffer and report structs
+//! and leave object output pointers NULL. Now and then a pointer is NULL
+//! where its count, size or `fields` bit says it holds something, which a
+//! call that reads it must refuse as `PNJ2K_INVALID_ARGUMENT`: every
+//! argument is checked before the request is weighed. An image is read
+//! after the parameters, so a NULL in it may instead meet
+//! `PNJ2K_INVALID_REQUEST` where they are refused.
 //!
 //! Twice the input's first byte gives the number of following bytes used
 //! to choose calls. With no choice bytes, defaults decode the remaining
@@ -52,11 +53,12 @@ fuzz_target!(|input: &[u8]| {
     let mut p = Pick(Unstructured::new(choices));
     LEFT.store(p.rarely(0..=64) - 1, Ordering::Relaxed);
     let pool = shared_pool(&mut p);
-    match p.int(0u8..=3) {
+    match p.int(0u8..=4) {
         0 => decode(&mut p, data),
         1 => encode(&mut p, data),
         2 => encode_components(&mut p, data),
-        _ => probe(&mut p, data),
+        3 => probe(&mut p, data),
+        _ => transcode(&mut p, data),
     }
     if !pool.is_null() {
         POOL.store(null_mut(), Ordering::Relaxed);
@@ -801,6 +803,138 @@ fn probe(p: &mut Pick, data: &[u8]) {
     let s = unsafe { pnj2k_probe_with_limits(at, data.len(), parse.at(), info.at()) };
     if refused(holed(named(s), missing, false), &[&parse, &info]) == PNJ2K_OK {
         zero_past::<pnj2k_info>(&info);
+    }
+}
+
+/// `s`, of a transcode on `tr`, whose message must be the failure's, or
+/// empty after a success; and whose warnings, after a failure, are none.
+fn transcoded(tr: *const pnj2k_transcoder, s: pnj2k_status) -> pnj2k_status {
+    // SAFETY: as in `said`.
+    let message = unsafe { CStr::from_ptr(pnj2k_transcoder_last_error(tr)) };
+    assert_eq!(
+        message.is_empty(),
+        named(s) == PNJ2K_OK,
+        "{message:?} after status {s}"
+    );
+    if s != PNJ2K_OK {
+        // SAFETY: a live transcoder.
+        assert_eq!(unsafe { pnj2k_transcoder_warning_count(tr) }, 0);
+    }
+    s
+}
+
+fn transcode_params(p: &mut Pick) -> pnj2k_transcode_params {
+    // SAFETY: as in `out`.
+    let mut t: pnj2k_transcode_params = unsafe { zeroed() };
+    t.layers = p.rarely(1..=3);
+    t.magnitude_bound = match p.int(0u8..=7) {
+        0..=3 => 0,
+        4 | 5 => p.int(8..=74),
+        6 => p.int(1..=300),
+        _ => p.int(0..=u32::MAX),
+    };
+    t.threads = p.rarely(1..=3);
+    t.reserved = u32::from(p.int(0u8..=31) == 31);
+    t.pool = pool_of(p);
+    t
+}
+
+/// Parses the data, or a prefix of it, now and then strictly, and
+/// transcodes it: by a transcoder with the caller's allocator or none,
+/// with parameters or none, into a buffer, with a report or none. Where it
+/// succeeds the output is decoded back and given back, and the warnings,
+/// and one past them, are read.
+fn transcode(p: &mut Pick, data: &[u8]) {
+    // SAFETY: NULL asks for the system allocator.
+    let dec = unsafe { pnj2k_decoder_new(null()) };
+    assert!(!dec.is_null());
+    let parse_value = parse_params(p);
+    let parse = versioned(p, &parse_value);
+    let cut = match p.int(0u8..=3) {
+        0..=2 => data.len(),
+        _ => data.len() * usize::from(p.int(0u8..=254)) / 255,
+    };
+    let data = &data[..cut];
+    let mut cs = null_mut();
+    // SAFETY: valid decoder, data, params and out pointer.
+    let s = unsafe { pnj2k_codestream_parse(dec, data.as_ptr(), cut, parse.at(), &mut cs) };
+    if refused(said(dec, s), &[&parse]) == PNJ2K_OK {
+        transcode_parsed(p, cs, data);
+        // SAFETY: the codestream the parse made, freed once.
+        unsafe { pnj2k_codestream_free(cs) };
+    }
+    // SAFETY: the decoder made above, freed once.
+    unsafe { pnj2k_decoder_free(dec) };
+}
+
+fn transcode_parsed(p: &mut Pick, cs: *const pnj2k_codestream, data: &[u8]) {
+    let alloc = allocator(p);
+    // SAFETY: NULL or an allocator struct of the size it claims.
+    let tr = unsafe { pnj2k_transcoder_new(ptr_of(&alloc)) };
+    made_with(!tr.is_null(), &alloc);
+    if tr.is_null() {
+        return;
+    }
+    let params = p
+        .bool()
+        .then(|| transcode_params(p))
+        .map(|t| versioned(p, &t));
+    let buf = cleared::<pnj2k_buffer>(p);
+    let before = buf.bytes().to_vec();
+    let report = p.bool().then(|| out::<pnj2k_transcode_report>(p));
+    let report_before = report.as_ref().map(|r| r.bytes().to_vec());
+    let (at, missing) = data_at(p, data);
+    // SAFETY: a valid transcoder, codestream, data, params or NULL, buffer
+    // and report or NULL.
+    let s = unsafe {
+        pnj2k_transcode(
+            tr,
+            cs,
+            at,
+            data.len(),
+            ptr_of(&params),
+            buf.at(),
+            ptr_of::<pnj2k_transcode_report>(&report).cast_mut(),
+        )
+    };
+    let s = holed(transcoded(tr, s), missing, false);
+    let mut structs = vec![&buf];
+    structs.extend(&params);
+    structs.extend(&report);
+    let s = refused(s, &structs);
+    if let (Some(r), Some(before)) = (&report, &report_before) {
+        filled::<pnj2k_transcode_report>(s, r, before);
+    }
+    if filled::<pnj2k_buffer>(s, &buf, &before) == PNJ2K_OK {
+        let bytes = read_back::<pnj2k_buffer>(&buf);
+        // SAFETY: a decoder with the library's allocator, the buffer's
+        // bytes, and an image for the library to allocate.
+        unsafe {
+            let dec = pnj2k_decoder_new(null());
+            let parse_value = parse_params(p);
+            let parse = versioned(p, &parse_value);
+            let params_value = decode_params(p, parse.at(), null());
+            let params = versioned(p, &params_value);
+            let (img, _pixels) = image(p, None);
+            let before = img.bytes().to_vec();
+            let s = pnj2k_decode(dec, bytes.data, bytes.len, params.at(), img.at());
+            let s = refused(said(dec, s), &[&params, &img]);
+            if filled::<pnj2k_image>(s, &img, &before) == PNJ2K_OK {
+                free_image(&img);
+            }
+            pnj2k_decoder_free(dec);
+            pnj2k_buffer_free(buf.at());
+        }
+    }
+    // SAFETY: a live transcoder and out structs.
+    unsafe {
+        let count = pnj2k_transcoder_warning_count(tr);
+        for i in 0..=count.min(64) {
+            let w = out::<pnj2k_warning>(p);
+            wrote::<pnj2k_warning>(pnj2k_transcoder_warning(tr, i, w.at()), &w);
+        }
+        text(pnj2k_transcoder_last_error(tr));
+        pnj2k_transcoder_free(tr);
     }
 }
 
