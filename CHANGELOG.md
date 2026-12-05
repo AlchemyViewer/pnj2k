@@ -353,6 +353,14 @@ as written.
   tile-parts were shuffled whole decodes as it was encoded, where it was
   read in the order the codestream holds it and garbled; a tile with an
   index missing or repeated still is.
+- In a tile-part header that holds no SOD, a segment of a code Part 1
+  does not assign whose length lands on an SOT or EOC marker ends the
+  header there, as a comment's does (`Warning::MisplacedMarker`), and
+  the search past one whose length lands on no marker stops at such a
+  marker. Both were searched past it, through the segment's body and
+  into the next tile-part: a whole codestream could parse as truncated,
+  packet data could start inside the segment's body, and the next tile's
+  header and packet data were read as this tile's.
 - Lenient mode discards a Part 2 marker segment (T.801 Table A.19) by its
   length, as T.800 A.1 has a decoder discard a segment it does not
   specify, where SIZ flags no Part 2 capability, and warns of it

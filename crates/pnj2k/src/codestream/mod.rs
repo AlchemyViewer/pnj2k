@@ -23,7 +23,8 @@
 //!   its length where that lands exactly on a marker valid at that point,
 //!   or on the end of the data or of its tile-part, and otherwise by
 //!   searching forward from it for the next valid marker. An SOT or EOC
-//!   marker in a tile-part header ends that header instead.
+//!   marker in a tile-part header, which a length lands on and a search
+//!   stops at as at a valid marker, ends that header instead.
 //! - A main header segment whose length ends neither on a marker nor at the
 //!   end of the data runs to the next marker valid there, found by
 //!   searching forward ([`Warning::BadSegmentLength`]). One whose length
@@ -1170,6 +1171,14 @@ fn step(h: u64, w: u64) -> u64 {
 /// misplaced in turn.
 fn met_in_main_header(code: u16) -> bool {
     valid_in_main_header(code) || is_tile_part_segment(code)
+}
+
+/// Markers a tile-part header's walk stops at after a marker segment it
+/// may not hold: those that may follow one, and an SOT or EOC marker,
+/// which ends a header that holds no SOD, as the main header's walk stops
+/// at one: the walk does not pass it into the next tile-part.
+fn met_in_tile_part_header(code: u16) -> bool {
+    valid_in_tile_part_header(code) || code == SOT || code == EOC
 }
 
 /// How many codes that carry no segment `MainHeader::lands` looks past to
@@ -2713,7 +2722,7 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
                 })?;
             }
             let prefix = limit == end && !self.whole;
-            pos = skip_unexpected(data, pos, limit, code, valid_in_tile_part_header, prefix);
+            pos = skip_unexpected(data, pos, limit, code, met_in_tile_part_header, prefix);
         }
         self.repeated_components()?;
 

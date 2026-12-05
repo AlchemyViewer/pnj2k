@@ -396,8 +396,11 @@ In lenient mode:
   that point or on the end of the data or its tile-part, or, where the
   data may be a prefix, on an 0xFF byte that ends it; otherwise the
   decoder searches forward from it for the next valid marker
-  (`Warning::UnknownMarker`). One whose length runs past data that may be
-  a prefix is truncation, its bytes unsearched (Truncation, above). The
+  (`Warning::UnknownMarker`). In a tile-part header, as in a main header,
+  an SOT or EOC marker is one such a length lands on and such a search
+  stops at, and it ends the header (Misplaced markers, below): neither
+  passes into the next tile-part. One whose length runs past data that
+  may be a prefix is truncation, its bytes unsearched (Truncation, above). The
   warning names the part of ISO/IEC 15444
   that defines the code, where one does. Part 2's marker segments (T.801
   Table A.19) are among them: present only where Rsiz flags the Part 2

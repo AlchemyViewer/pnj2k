@@ -1586,6 +1586,110 @@ fn a_tile_part_header_length_landing_on_bytes_that_are_no_marker_is_bad() {
     assert_eq!(cs.tile_parts.len(), 1);
 }
 
+/// In a tile-part header that holds no SOD, a segment of a code Part 1 does
+/// not assign whose length lands on an SOT or EOC marker lands there, as a
+/// comment's does, and the marker ends the header: the walk does not search
+/// past it, through the segment's body, for a tile-part header's marker
+/// (T.800 A.1). So a whole codestream is not taken for a prefix, no packet
+/// data starts inside the segment's body, and the next tile's tile-part,
+/// which a length of 0 before it runs to, is read where it lies. A length
+/// that lands on no marker is searched past to that SOT marker, not through
+/// it. Strict mode fails on the segment.
+#[test]
+fn an_unknown_segment_landing_on_sot_or_eoc_ends_a_tile_part_header() {
+    const UNKNOWN: u16 = 0xFF8A;
+    // A header of one segment of `code` holding `body`, its length `less`
+    // short of it, with no SOD, in a tile-part of length 0.
+    let header = |code: u16, body: &[u8], less: u16| {
+        let mut h = Vec::new();
+        seg(&mut h, code, body);
+        let len = u16::from_be_bytes([h[2], h[3]]) - less;
+        h[2..4].copy_from_slice(&len.to_be_bytes());
+        let mut tp = tile_part(0, &h, &[], Some(0));
+        tp.truncate(12 + h.len());
+        tp
+    };
+    let plain: &[u8] = &[0, 1, b'p', b'l', b'a', b'i', b'n', b' ', b'b', b'y', b't'];
+    let sod_inside: &[u8] = &[0, 1, 0xFF, 0x93, 0, 0, 7, 7, 7, 7, 7];
+    let at = main_header(1).len();
+    let unknown = Warning::UnknownMarker {
+        code: UNKNOWN,
+        offset: at + 12,
+        defined_by: None,
+    };
+    let after = at + 12 + 4 + plain.len();
+    for (case, body) in [("plain", plain), ("an SOD code in its body", sod_inside)] {
+        // The last tile-part, its header's segment landing on EOC.
+        let b = eoc([main_header(1), header(UNKNOWN, body, 0)].concat());
+        let cs = lenient(&b);
+        let eoc_inside = Warning::MisplacedMarker {
+            code: EOC,
+            offset: after,
+        };
+        assert_eq!(
+            cs.warnings(),
+            [unknown.clone(), eoc_inside.clone()],
+            "{case}"
+        );
+        assert!(!cs.truncated, "{case}");
+        assert!(cs.tiles[0].as_ref().unwrap().parts.is_empty(), "{case}");
+        let comment = eoc([main_header(1), header(COM, body, 0)].concat());
+        assert_eq!(lenient(&comment).warnings(), [eoc_inside], "{case}");
+        assert!(
+            matches!(
+                Codestream::parse(&b, Mode::Strict),
+                Err(Error::Strict(Warning::UnknownMarker { .. }))
+            ),
+            "{case}"
+        );
+        // A tile-part before the last, its header's segment landing on the
+        // next tile's SOT marker, or, where its body holds no marker, short
+        // of it on bytes that are none; the next tile-part's header holds a
+        // comment.
+        let mut next_header = Vec::new();
+        seg(&mut next_header, COM, &[0, 1, b'x']);
+        let next = tile_part(1, &next_header, &[0, 0], None);
+        let shorts: &[u16] = if body == plain { &[0, 2] } else { &[0] };
+        for &less in shorts {
+            let first = header(UNKNOWN, body, less);
+            let sot = at + first.len();
+            let b = eoc([main_header(2), first, next.clone()].concat());
+            let cs = lenient(&b);
+            let at = format!("{case}, {less} short");
+            assert_eq!(
+                cs.warnings(),
+                [
+                    unknown.clone(),
+                    Warning::MisplacedMarker {
+                        code: SOT,
+                        offset: sot
+                    },
+                    Warning::LengthMismatch {
+                        offset: main_header(2).len()
+                    }
+                ],
+                "{at}"
+            );
+            assert!(cs.tiles[0].as_ref().unwrap().parts.is_empty(), "{at}");
+            let tile = cs.tiles[1].as_ref().unwrap();
+            assert_eq!(tile.parts.len(), 1, "{at}");
+            let part = &cs.tile_parts[tile.parts[0] as usize];
+            assert_eq!(
+                (part.data_start, part.claimed_end),
+                (b.len() - 4, b.len() - 2),
+                "{at}"
+            );
+            assert!(
+                matches!(
+                    Codestream::parse(&b, Mode::Strict),
+                    Err(Error::Strict(Warning::UnknownMarker { .. }))
+                ),
+                "{at}"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_tile_part_segment_length_below_two_ends_only_its_header() {
     for len in [0u8, 1] {
