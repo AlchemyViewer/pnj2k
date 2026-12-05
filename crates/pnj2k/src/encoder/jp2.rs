@@ -133,6 +133,82 @@ impl Jp2 {
         })
     }
 
+    /// How an encode may take the last of an interleaved image's
+    /// `components` channels, which it takes for alpha
+    /// ([`prepare::alpha_channel`](super::prepare::alpha_channel)), by what
+    /// the header makes of the channels taken from that component as it
+    /// is, its definitions completed as a written header's are (T.800
+    /// I.5.3.6, Table I.16).
+    ///
+    /// Opacity of the whole image, or a channel of no type, as completing
+    /// the definitions makes one past the colours, is dropped where it is
+    /// opaque and filled under where it is transparent, as the last
+    /// channel is with no header. Premultiplied opacity, or opacity of
+    /// some colours alone, is dropped where opaque, which changes no
+    /// colour, but nothing is filled under it: a premultiplied colour is 0
+    /// where its opacity is, and other colours stay seen. A colour, or an
+    /// application's (T.814 D.6.3), is neither: it is no opacity.
+    pub(super) fn alpha_use(&self, components: usize) -> AlphaUse {
+        let Some(alpha) = components.checked_sub(1) else {
+            return AlphaUse::NEITHER;
+        };
+        let (channels, taken): (usize, Vec<usize>) = match &self.palette {
+            Some((_, mapping)) => (
+                mapping.len(),
+                (0..mapping.len())
+                    .filter(|&i| {
+                        usize::from(mapping[i].component) == alpha
+                            && mapping[i].palette_column.is_none()
+                    })
+                    .collect(),
+            ),
+            None => (components, vec![alpha]),
+        };
+        let mut defs = self.channels.clone();
+        let opacity = defs.iter().filter(|c| matches!(c.kind, 1 | 2)).count();
+        let colours = match &self.colour {
+            None if channels.saturating_sub(opacity) >= 3 => 3,
+            None => 1,
+            Some(colour) => {
+                let h = Jp2Header {
+                    colour: vec![colour.clone()],
+                    channels: defs.clone(),
+                    palette: self.palette.as_ref().map(|(p, _)| p.clone()),
+                    mapping: self
+                        .palette
+                        .as_ref()
+                        .map_or_else(Vec::new, |(_, m)| m.clone()),
+                    ..Jp2Header::default()
+                };
+                crate::colour::colours(&h, components)
+            }
+        };
+        // A header the writer refuses is refused later; here the
+        // definitions are only completed.
+        let _ = complete_channels(&mut defs, channels, colours);
+        taken.iter().fold(AlphaUse::BOTH, |u, &i| {
+            let def = defs.iter().find(|d| usize::from(d.channel) == i);
+            let each = match def.map(|d| (d.kind, d.association)) {
+                // Undefined after completion: channel i is colour i + 1
+                // where the colour space has one.
+                None if i < colours => AlphaUse::NEITHER,
+                None | Some((ChannelDefinition::UNSPECIFIED, _)) => AlphaUse::BOTH,
+                Some((ChannelDefinition::OPACITY, ChannelDefinition::WHOLE_IMAGE)) => {
+                    AlphaUse::BOTH
+                }
+                Some((
+                    ChannelDefinition::OPACITY | ChannelDefinition::PREMULTIPLIED_OPACITY,
+                    _,
+                )) => AlphaUse::DROP,
+                Some(_) => AlphaUse::NEITHER,
+            };
+            AlphaUse {
+                drop: u.drop && each.drop,
+                fill: u.fill && each.fill,
+            }
+        })
+    }
+
     /// Sets channel definitions.
     ///
     /// If encoding drops an opaque alpha channel, its definition is omitted,
@@ -592,6 +668,30 @@ impl Jp2 {
         }
         Ok(h)
     }
+}
+
+/// How an encode may take an image's alpha ([`Jp2::alpha_use`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AlphaUse {
+    /// Whether it is left out where it is opaque everywhere.
+    pub(crate) drop: bool,
+    /// Whether the colour under it is filled where it is transparent.
+    pub(crate) fill: bool,
+}
+
+impl AlphaUse {
+    const BOTH: Self = Self {
+        drop: true,
+        fill: true,
+    };
+    const DROP: Self = Self {
+        drop: true,
+        fill: false,
+    };
+    const NEITHER: Self = Self {
+        drop: false,
+        fill: false,
+    };
 }
 
 /// Completes the channel definitions `defs` of an image of `channels`

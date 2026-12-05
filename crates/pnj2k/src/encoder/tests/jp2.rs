@@ -503,6 +503,85 @@ fn an_alpha_dropped_takes_the_channels_a_mapping_makes_of_it() {
     }
 }
 
+/// The last channel is taken for alpha as the JP2 header's channel
+/// definitions, completed as a written header's are, say it is (T.800
+/// I.5.3.6, Table I.16). Under premultiplied opacity, whose colours are 0
+/// where it is, and under opacity of red alone, beside which green and
+/// blue stay seen, nothing is filled: the file is the one an encode that
+/// fills nothing writes. A channel defined as a colour, or left a colour
+/// by completing the definitions, is neither dropped nor filled under,
+/// opaque or not, so that whether an encode succeeds does not hang on the
+/// pixels; opacity of the whole image, and premultiplied opacity opaque
+/// everywhere, are.
+#[test]
+fn an_alpha_is_taken_as_the_channel_definitions_say() {
+    let (w, h) = (16u32, 16u32);
+    let def = ChannelDefinition::new;
+    let (opacity, premultiplied) = (
+        ChannelDefinition::OPACITY,
+        ChannelDefinition::PREMULTIPLIED_OPACITY,
+    );
+    let encode = |px: &[u8], channels: u8, defs: &[ChannelDefinition], fill: bool, drop| {
+        let image = ImageRef::new(px, w, h, (w * u32::from(channels)) as usize, channels);
+        let params = EncodeParams::builder()
+            .reversible(true)
+            .fill_transparent(fill)
+            .drop_opaque_alpha(drop)
+            .jp2(Jp2::new().channels(defs))
+            .build()
+            .unwrap();
+        Encoder::new(params).encode(&image)
+    };
+    // RGBA whose left half is transparent and black, as premultiplied
+    // samples are there.
+    let mut rgba = texture(w, h, 4, 3);
+    for (i, p) in rgba.chunks_mut(4).enumerate() {
+        if i as u32 % w < w / 2 {
+            p.copy_from_slice(&[0, 0, 0, 0]);
+        } else {
+            p[3] = 200;
+        }
+    }
+    let colours = [def(0, 0, 1), def(1, 0, 2), def(2, 0, 3)];
+    let with = |last| [&colours[..], &[last]].concat();
+    for last in [def(3, premultiplied, 0), def(3, opacity, 1)] {
+        let filled = encode(&rgba, 4, &with(last), true, false).unwrap();
+        assert!(filled == encode(&rgba, 4, &with(last), false, false).unwrap());
+        let (out, ..) = decode_all(&filled, 0);
+        assert_eq!(out, rgba, "{last:?}");
+    }
+    let straight = encode(&rgba, 4, &with(def(3, opacity, 0)), true, false).unwrap();
+    assert!(straight != encode(&rgba, 4, &with(def(3, opacity, 0)), false, false).unwrap());
+    // Opaque, premultiplied opacity is dropped as opacity is.
+    let mut opaque = rgba.clone();
+    for a in opaque.iter_mut().skip(3).step_by(4) {
+        *a = 255;
+    }
+    let dropped = encode(&opaque, 4, &with(def(3, premultiplied, 0)), false, true).unwrap();
+    assert_eq!(header_of(&dropped).components, 3);
+    // Grey and opacity, the opacity first: the grey, white everywhere, is
+    // kept whether the definitions name it or completing them does; and
+    // black on the left, it is no alpha to fill under.
+    let white: Vec<u8> = (0..w * h)
+        .flat_map(|i| [(i * 7 % 256) as u8, 255])
+        .collect();
+    let mut black = white.clone();
+    for (i, p) in black.chunks_mut(2).enumerate() {
+        p[1] = if i as u32 % w < w / 2 { 0 } else { 90 };
+    }
+    for defs in [
+        &[def(0, opacity, 0), def(1, 0, 1)][..],
+        &[def(0, opacity, 0)],
+    ] {
+        for (px, fill, drop) in [(&white, false, true), (&black, true, false)] {
+            let bytes = encode(px, 2, defs, fill, drop).unwrap();
+            assert_eq!(header_of(&bytes).components, 2, "{defs:?}");
+            let (out, ..) = decode_all(&bytes, 0);
+            assert_eq!(out, *px, "{defs:?}");
+        }
+    }
+}
+
 /// The fill under transparent pixels takes the alpha for opacity where it
 /// is one. An alpha the component mapping looks up in the palette holds
 /// indices: a pixel of index 0 is no more transparent than one of any

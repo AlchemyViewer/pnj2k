@@ -1164,6 +1164,9 @@ impl EncodeParamsBuilder {
     /// of two channels or the fourth of four. Interleaved 8-bit images only.
     /// An alpha that a JP2 file's palette looks up ([`Jp2::palette`]) is
     /// kept: its samples are indices, which the file cannot give without it.
+    /// So is one the JP2 header's channel definitions ([`Jp2::channels`]),
+    /// as a written header completes them, make a colour, or an
+    /// application's own (T.800 I.5.3.6, T.814 D.6.3): it is no opacity.
     ///
     /// What the parameters say of the alpha alone then applies to nothing,
     /// and is passed over: its [component parameters](Self::component), its
@@ -1189,7 +1192,11 @@ impl EncodeParamsBuilder {
     ///
     /// The alpha is the second of two channels or the fourth of four. One
     /// that a JP2 file's palette looks up ([`Jp2::palette`]) holds indices,
-    /// not opacity, and nothing is filled. Under an alpha taken as it is,
+    /// not opacity, and nothing is filled. Nor is anything filled under one
+    /// the JP2 header's channel definitions ([`Jp2::channels`]) make a
+    /// colour; premultiplied opacity, whose colours T.800 Table I.16 has 0
+    /// where it is; or opacity of some colours alone, beside which the
+    /// others stay seen. Under an alpha taken as it is,
     /// the components such a palette looks up hold indices too, whose
     /// averages look up colours of none of the pixels around: a pixel filled
     /// copies them whole from a pixel with alpha near it.

@@ -1,8 +1,9 @@
 //! An image made ready to code: its rows read top to bottom, an alpha
 //! channel that is opaque everywhere dropped, the colour under fully
 //! transparent pixels filled where asked, but for an alpha a JP2 file's
-//! palette looks up, and the image resized where asked, by nearest
-//! pixels where a JP2 file's palette looks up any of its components.
+//! palette looks up or its channel definitions make no straight opacity,
+//! and the image resized where asked, by nearest pixels where a JP2
+//! file's palette looks up any of its components.
 //! The caller's rows are read as they are unless a fill or a resize
 //! changes them.
 
@@ -111,12 +112,19 @@ impl Prepared {
         // is coded as it is, neither dropped nor filled under, each being a
         // saving and no more.
         let alpha = alpha_channel(n).filter(|&alpha| !looked_up(alpha));
+        // Nor is a channel a JP2 header calls a colour taken for alpha, and
+        // nothing is filled under premultiplied opacity, whose colours are
+        // 0 where it is, or under opacity of some colours alone, beside
+        // which the others stay seen (Jp2::alpha_use).
+        let uses = params.jp2.as_ref().map(|jp2| jp2.alpha_use(n));
+        let (drop, fill) = uses.map_or((true, true), |u| (u.drop, u.fill));
         if let Some(alpha) = alpha {
-            if params.drop_opaque_alpha && rows.rows().all(|row| vector::opaque(level, row, n)) {
+            let opaque = || rows.rows().all(|row| vector::opaque(level, row, n));
+            if params.drop_opaque_alpha && drop && opaque() {
                 // The alpha is the last channel: it is left out where the
                 // pixels are read, with no copy made without it.
                 self.channels -= 1;
-            } else if params.fill_transparent {
+            } else if params.fill_transparent && fill {
                 // Smooth where it is coded lossily; flat costs a lossless
                 // encode less.
                 self.copy(&rows)?;
