@@ -787,7 +787,9 @@ mod tests {
         }
 
         /// A codeword flushed by predictable termination decodes every
-        /// symbol, whole, and never ends with 0xFF.
+        /// symbol, whole, never ends with 0xFF, and ends as the decoder's
+        /// strict check (`Mq::ends_predictably`, a decoder that watches)
+        /// holds that D.4.2 ends one.
         #[test]
         fn a_predictably_terminated_codeword_decodes(
             symbols in proptest::collection::vec((0usize..4, proptest::bool::weighted(0.3)), 0..2000),
@@ -801,11 +803,21 @@ mod tests {
             enc.flush_predictable(&mut out);
             prop_assert!(out.last() != Some(&0xFF));
             prop_assert!(decodes(&out, &symbols));
+            let mut data = out.clone();
+            data.extend_from_slice(&[0xFF, 0xFF]);
+            let mut dec = Mq::<true>::start(&data);
+            let mut cx = [0, 3, 46, 4].map(Context::new);
+            for &(k, _) in &symbols {
+                dec.decode(&mut cx[k]);
+            }
+            prop_assert!(dec.ends_predictably(), "{:02X?}", out);
         }
 
         /// Raw bits ended by predictable termination: the last byte filled
         /// with alternating bits from a 0, a byte after a final 0xFF its
-        /// stuffed bit and seven such, and every bit reading back.
+        /// stuffed bit and seven such, every bit reading back, and the
+        /// segment, its bits read, ending as the decoder's strict check
+        /// (`Raw::ends_predictably`) holds that D.6 ends one.
         #[test]
         fn raw_bits_end_predictably(
             bits in proptest::collection::vec(proptest::bool::weighted(0.9), 0..400),
@@ -832,6 +844,7 @@ mod tests {
             for (i, &b) in bits.iter().enumerate() {
                 prop_assert_eq!(raw.bit(), u32::from(b), "bit {}", i);
             }
+            prop_assert!(raw.ends_predictably(), "{:02X?}", out);
         }
 
         /// Runs of zeros coded together leave the bytes, the contexts and
