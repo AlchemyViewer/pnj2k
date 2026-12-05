@@ -740,15 +740,25 @@ code-blocks one row ahead of each strip leaves them: on thirty-two, the
 25.6 megapixel photograph at a bit a pixel decodes in 17.0 ms with one slot
 and 14.7 ms with two.
 
-A decode on one thread comes to the first band's lines before the
-second's. So the first band's warnings are recorded before the second's,
-and the first band's error is the decode's, which then ends the second;
-the second band's error is the decode's only where the first has none, so
-the first goes on to its end. A code-block the second band's first line
-reaches that the first band has reached too warns of nothing the first
-band has not warned of already. Workers wait for work while either band's
-output job runs and return between the two where an executor runs them in
-turn.
+The first band's warnings are recorded before the second's, and the first
+band's error is the decode's, which then ends the second; the second
+band's error is the decode's only where the first has none, so the first
+goes on to its end. A code-block the second band's first line reaches
+that the first band has reached too warns of nothing the first band has
+not warned of already. So the bands warn of what a decode on one thread
+warns of, but not always in its order: that decode holds a small level
+whole and decodes all its code-blocks at the level's first line, where
+each band holds the rows of its own half. Where the bands warn of more
+than one thing, or a strict decode fails at a code-block, the tile is
+decoded again in one band, which meets its code-blocks as one thread
+does.
+
+Workers wait for work while either band's output job runs, and return
+once neither does, between the two where an executor runs them in turn. A
+job that synthesises a component waits for room in its pipe only while
+its own band's output job runs: the other band's makes no room there, and
+where an executor runs a group's jobs in turn on one thread, its own may
+be waiting behind it.
 
 The 9/7 scaling factor K is folded into subband dequantisation and applied
 to lines entering from the level below. Each level has unit gain. The
