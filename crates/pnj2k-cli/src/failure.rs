@@ -93,6 +93,32 @@ pub(crate) fn write_file(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
     Ok(())
 }
 
+/// Fails, as a usage error, where `output` names a file one of `inputs`
+/// names, however spelt: each command reads its inputs whole before it
+/// writes, but its output would replace an input, and a write that then
+/// failed part way would leave neither ([`write_file`]).
+///
+/// An output that does not exist yet is no input. Two names of one file
+/// by a hard link are not told apart.
+pub(crate) fn not_an_input<'a>(
+    inputs: impl IntoIterator<Item = &'a Path>,
+    output: &Path,
+) -> Result<(), Failure> {
+    let Ok(written) = std::fs::canonicalize(output) else {
+        return Ok(());
+    };
+    for input in inputs {
+        if std::fs::canonicalize(input).is_ok_and(|read| read == written) {
+            return Err(Failure::usage(format!(
+                "{}: the output is the input {}; name another file",
+                output.display(),
+                input.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Writes `text` to standard output.
 pub(crate) fn print(text: impl Display) -> Result<(), Failure> {
     let mut out = std::io::stdout().lock();

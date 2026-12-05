@@ -1689,6 +1689,72 @@ fn a_png_of_another_colour_space_is_marked_unknown() {
     assert!(!unknown(&output));
 }
 
+/// An output that names an input file, however spelt, is a usage error
+/// before anything is written, and the input is left as it was: `encode`
+/// over its image, `transcode` over its codestream, `decode` over its file
+/// as the output or as one of the images numbered by component.
+#[test]
+fn an_output_that_is_an_input_is_refused() {
+    let dir = scratch("same");
+    let image = dir.join("same.pgm");
+    write_pnm(&image, 20, 16, 1, &gradient(20, 16, 1));
+    let kept = std::fs::read(&image).unwrap();
+    let respelt = dir.join(".").join("same.pgm");
+    for output in [&image, &respelt] {
+        let out = pnj2k(["encode", path_str(&image), "-o", path_str(output)]);
+        assert_exit(&out, 2);
+        assert!(
+            stderr(&out).contains("the output is the input"),
+            "{}",
+            stderr(&out)
+        );
+        assert_eq!(std::fs::read(&image).unwrap(), kept);
+    }
+    let codestream = dir.join("same.jhc");
+    assert_exit(
+        &pnj2k([
+            "encode",
+            path_str(&image),
+            "-o",
+            path_str(&dir.join("a.j2c")),
+        ]),
+        0,
+    );
+    std::fs::copy(dir.join("a.j2c"), &codestream).unwrap();
+    let kept = std::fs::read(&codestream).unwrap();
+    let out = pnj2k([
+        "transcode",
+        path_str(&codestream),
+        "-o",
+        path_str(&codestream),
+    ]);
+    assert_exit(&out, 2);
+    assert_eq!(std::fs::read(&codestream).unwrap(), kept);
+    let named_png = dir.join("x.png");
+    std::fs::copy(dir.join("a.j2c"), &named_png).unwrap();
+    let out = pnj2k(["decode", path_str(&named_png), "-o", path_str(&named_png)]);
+    assert_exit(&out, 2);
+    assert_eq!(std::fs::read(&named_png).unwrap(), kept);
+    // Five components go one image each, the second of them the input.
+    let pam = dir.join("five.pam");
+    write_pam(&pam, 8, 8, 5, &gradient(8, 8, 5));
+    let second = dir.join("o-1.png");
+    assert_exit(
+        &pnj2k(["encode", path_str(&pam), "-o", path_str(&second)]),
+        0,
+    );
+    let kept = std::fs::read(&second).unwrap();
+    let out = pnj2k([
+        "decode",
+        path_str(&second),
+        "-o",
+        path_str(&dir.join("o.png")),
+    ]);
+    assert_exit(&out, 2);
+    assert_eq!(std::fs::read(&second).unwrap(), kept);
+    assert!(!dir.join("o-0.png").exists());
+}
+
 /// Writes a big-endian PGX file of one component.
 fn write_pgx(path: &Path, w: u32, h: u32, depth: u32, signed: bool, samples: &[i32]) {
     let sign = if signed { '-' } else { '+' };

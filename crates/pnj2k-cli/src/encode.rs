@@ -15,7 +15,7 @@ use pnj2k::{
     jp2::{ChannelDefinition, Colour, Jp2},
 };
 
-use crate::failure::{Failure, print, read_file, warn, write_file};
+use crate::failure::{Failure, not_an_input, print, read_file, warn, write_file};
 use crate::layers::layer_ends;
 use crate::pgx::{self, Pgx};
 use crate::raster::{self, Input, InputSamples};
@@ -886,6 +886,8 @@ fn separation(lo: u32, span: u32, n: u32) -> Option<u8> {
 
 /// Runs `pnj2k encode`.
 pub(crate) fn run(args: &EncodeArgs) -> Result<(), Failure> {
+    let inputs = args.input.iter().chain(&args.component).chain(&args.icc);
+    not_an_input(inputs.map(PathBuf::as_path), &args.output)?;
     let jp2 = writes_jp2(args)?;
     let source = read_source(args)?;
     let (x0, y0) = args.origin.unwrap_or((0, 0));

@@ -404,7 +404,7 @@ does not take them.
 |------|---------|
 | 0    | Success. |
 | 1    | A file could not be read, parsed, decoded, encoded or written. `info` exits 1 if any file failed, after describing the rest. |
-| 2    | A usage error: arguments that are missing or malformed, an output extension the tool does not write, or a request the image cannot meet, such as components it does not have, more levels discarded than it has, or an output format that cannot hold its channels. |
+| 2    | A usage error: arguments that are missing or malformed, an output extension the tool does not write, an output that names an input file (which the tool never writes over), or a request the image cannot meet, such as components it does not have, more levels discarded than it has, or an output format that cannot hold its channels. |
 
 Errors go to standard error as `error: <file>: <what failed>: <why>`, and
 warnings as `warning: <file>: <warning>`.

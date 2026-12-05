@@ -9,7 +9,7 @@ use pnj2k::decode::{Planes, Samples};
 use pnj2k::transcode::{Layers, ScopedThreads, TranscodeParams, Transcoder};
 use pnj2k::{Codestream, DecodeRequest, Decoder, Mode};
 
-use crate::failure::{Failure, print_warnings, println, read_file, write_file};
+use crate::failure::{Failure, not_an_input, print_warnings, println, read_file, write_file};
 
 /// Which quality layers the output has.
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
@@ -57,6 +57,7 @@ pub(crate) struct TranscodeArgs {
 
 /// Runs `pnj2k transcode`.
 pub(crate) fn run(args: &TranscodeArgs) -> Result<(), Failure> {
+    not_an_input([args.input.as_path()], &args.output)?;
     let data = read_file(&args.input)?;
     let cs = Codestream::parse(&data, Mode::Lenient)
         .map_err(|e| Failure::codec(&args.input, "cannot parse", &e))?;

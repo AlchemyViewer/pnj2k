@@ -11,7 +11,7 @@ use pnj2k::{
     jp2::ChannelDefinition,
 };
 
-use crate::failure::{Failure, print_warnings, println, read_file, warn};
+use crate::failure::{Failure, not_an_input, print_warnings, println, read_file, warn};
 use crate::raster::{self, OutputFormat, Raster};
 
 /// Arguments of `pnj2k decode`.
@@ -108,6 +108,7 @@ fn parse_bits(s: &str) -> Result<u32, String> {
 /// Runs `pnj2k decode`.
 pub(crate) fn run(args: &DecodeArgs) -> Result<(), Failure> {
     let format = OutputFormat::from_path(&args.output)?;
+    not_an_input([args.input.as_path()], &args.output)?;
     let data = read_file(&args.input)?;
     let mode = if args.strict {
         Mode::Strict
@@ -275,6 +276,10 @@ fn decode_planes(
         .map_err(|e| Failure::codec(&args.input, "cannot decode", &e))?;
     print_warnings(&args.input, planes.warnings());
     let first = args.components.as_ref().map_or(0, |r| r.start);
+    // No image is written where any would replace the input.
+    for index in (u32::from(first)..).take(planes.planes().len()) {
+        not_an_input([args.input.as_path()], &numbered(&args.output, index))?;
+    }
     // Every image is written before any is reported: a reader of standard
     // output that has gone ends the reports, not the images.
     let mut reports = Vec::new();
