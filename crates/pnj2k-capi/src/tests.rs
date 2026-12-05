@@ -1700,15 +1700,20 @@ fn segment_and_tile_part_warnings_keep_their_fields() {
     }
 }
 
-/// The variants of `pnj2k::Warning`, by name, as `error.rs` declares them:
-/// the lines between `pub enum Warning {` and its closing brace that a
-/// variant's name begins, four spaces in.
+/// The variants of `pnj2k::Warning`, by name, as `error.rs` declares them.
 fn warning_variants() -> Vec<String> {
+    variants("Warning")
+}
+
+/// The variants of the enum `name` of `error.rs`, `Warning` or `Error`, by
+/// name: the lines between `pub enum <name> {` and its closing brace that
+/// a variant's name begins, four spaces in.
+fn variants(name: &str) -> Vec<String> {
     let source = include_str!("../../pnj2k/src/error.rs");
     let body = source
-        .split_once("pub enum Warning {")
+        .split_once(&format!("pub enum {name} {{"))
         .and_then(|(_, rest)| rest.split_once("\n}\n"))
-        .expect("error.rs declares pub enum Warning")
+        .unwrap_or_else(|| panic!("error.rs declares pub enum {name}"))
         .0;
     body.lines()
         .filter_map(|line| line.strip_prefix("    "))
@@ -2004,6 +2009,64 @@ fn every_warning_has_a_kind_of_its_own() {
         assert_eq!(fields, (*kind, *code, *offset, *tile), "{w:?}");
         assert_ne!(*kind, PNJ2K_WARNING_OTHER, "{w:?}");
         assert!(kinds.insert(*kind), "{w:?} shares {kind:?}");
+    }
+}
+
+/// Every error the library has reaches C as a status that names its kind,
+/// never as `PNJ2K_INTERNAL`, which the header keeps for a panic caught at
+/// the boundary. `pnj2k::Error` is non-exhaustive, so `Fail::status`
+/// compiles with a variant it does not name: a variant added to it fails
+/// this until it is given a status there and here.
+#[test]
+fn every_error_has_a_status_of_its_own() {
+    use pnj2k::Error as E;
+    let all = [
+        (E::NotJpeg2000, PNJ2K_NOT_JPEG2000),
+        (E::Truncated, PNJ2K_TRUNCATED),
+        (
+            E::Invalid {
+                what: "a field",
+                offset: 1,
+            },
+            PNJ2K_INVALID_DATA,
+        ),
+        (E::Unsupported("a capability"), PNJ2K_UNSUPPORTED),
+        (
+            E::LimitExceeded {
+                what: "a size",
+                value: 2,
+                limit: 1,
+            },
+            PNJ2K_LIMIT_EXCEEDED,
+        ),
+        (E::InvalidRequest("a request"), PNJ2K_INVALID_REQUEST),
+        // The header gives both as an invalid request (c-api.md, Statuses).
+        (
+            E::InvalidParameter("a parameter".to_owned()),
+            PNJ2K_INVALID_REQUEST,
+        ),
+        (E::OutOfMemory, PNJ2K_OUT_OF_MEMORY),
+        (E::DataMismatch, PNJ2K_DATA_MISMATCH),
+        (E::Strict(pnj2k::Warning::Truncated), PNJ2K_STRICT),
+        (E::Cancelled, PNJ2K_CANCELLED),
+    ];
+    let mut named: Vec<String> = all
+        .iter()
+        .map(|(e, _)| {
+            format!("{e:?}")
+                .chars()
+                .take_while(char::is_ascii_alphanumeric)
+                .collect()
+        })
+        .collect();
+    named.sort();
+    let mut declared = variants("Error");
+    declared.sort();
+    assert_eq!(named, declared, "an Error variant without a C status here");
+    for (e, status) in all {
+        let got = crate::ffi::Fail::Codec(e).status();
+        assert_eq!(got, status, "{status}");
+        assert_ne!(got, PNJ2K_INTERNAL);
     }
 }
 
