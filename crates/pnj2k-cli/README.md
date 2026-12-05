@@ -385,7 +385,10 @@ Options:
 An HTJ2K input or JPH file, damaged data, a region-of-interest shift
 past 37 bit-planes, which HTJ2K does not allow, and a JP2 file of more
 than one opacity channel, or of one of a single colour, which a JPH file
-cannot hold, are refused.
+cannot hold, are refused. So, with or without `--strict`, are a colour
+transform over components of different bit depths, and a code-block that
+gives the background bits past Mb under a region-of-interest shift: a
+decode works around both, and the output would keep them.
 
 ## Image formats
 
