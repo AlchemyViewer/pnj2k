@@ -256,12 +256,22 @@ fn sets() -> Vec<(&'static str, u8, EncodeParams)> {
 /// without the sweep that estimates them, in every style, over tiles and
 /// under a region of interest; on each executor however its jobs run; and
 /// with every block staged before the bound it is due is known.
+///
+/// Each image goes to the executors in turn, a set to each, staged one way
+/// the first time round them and the other way the second: so every
+/// executor encodes both images staged both ways, under sets that differ.
+/// Nine encodes on threads of every set and image took more than five
+/// minutes in a debug build on a runner of two cores.
 #[test]
 fn threaded_encodes_match_one_thread() {
     let executors = executors();
-    let mut compared = 0;
-    for (name, channels, params) in sets() {
-        for (w, h, dense) in [(200u32, 137u32, false), (160, 192, true)] {
+    let sets = sets();
+    assert!(sets.len() >= 2 * executors.len(), "too few sets");
+    // The encodes each executor has made of each image staged each way.
+    let mut made = vec![[0u32; 4]; executors.len()];
+    for (turn, (name, channels, params)) in sets.into_iter().enumerate() {
+        let images = [(200u32, 137u32, false), (160, 192, true)];
+        for (i, (w, h, dense)) in images.into_iter().enumerate() {
             let px = if dense {
                 noise(w, h, channels, 77)
             } else {
@@ -269,27 +279,26 @@ fn threaded_encodes_match_one_thread() {
             };
             let image = ImageRef::new(&px, w, h, (w * u32::from(channels)) as usize, channels);
             let want = Encoder::new(params.clone()).encode(&image);
-            for stale in [false, true] {
-                let mut encoder = spreading(&params, stale);
-                // Every executor on one of the images, three on the other.
-                let some = if dense == stale { executors.len() } else { 3 };
-                for (executor, ex) in executors.iter().skip(1).take(some) {
-                    let got = encoder.on(ex.as_ref()).encode(&image);
-                    assert!(
-                        got == want,
-                        "{name}, {w}x{h}, {executor}, stale {stale}: {} bytes against {}",
-                        got.as_ref().map_or(0, Vec::len),
-                        want.as_ref().map_or(0, Vec::len)
-                    );
-                    compared += 1;
-                }
-                // And on its own thread again, with the workers it keeps.
-                assert!(encoder.encode(&image) == want, "{name}, {w}x{h}, after");
-            }
+            let at = (turn + i) % executors.len();
+            let stale = (turn / executors.len() + i) % 2 == 1;
+            let (executor, ex) = &executors[at];
+            let mut encoder = spreading(&params, stale);
+            let got = encoder.on(ex.as_ref()).encode(&image);
+            assert!(
+                got == want,
+                "{name}, {w}x{h}, {executor}, stale {stale}: {} bytes against {}",
+                got.as_ref().map_or(0, Vec::len),
+                want.as_ref().map_or(0, Vec::len)
+            );
+            made[at][2 * i + usize::from(stale)] += 1;
+            // And on its own thread again, with the workers it keeps.
+            assert!(encoder.encode(&image) == want, "{name}, {w}x{h}, after");
             want.unwrap_or_else(|e| panic!("{name}, {w}x{h}: {e}"));
         }
     }
-    assert!(compared > 300, "{compared} encodes compared");
+    for ((executor, _), made) in executors.iter().zip(&made) {
+        assert!(made.iter().all(|&n| n > 0), "{executor}: {made:?}");
+    }
 }
 
 /// Deep planar components, whose magnitudes are coded wide, and 16-bit

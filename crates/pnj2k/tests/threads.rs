@@ -336,72 +336,85 @@ fn threaded_decodes_with_a_job_not_run_fail_or_match_one_thread() {
 /// the encode or kept in a pool, as on the caller's alone: images large
 /// enough that every step of it is spread, under the preset, lossless and
 /// as HT code-blocks coded to sizes.
+///
+/// Each set encodes one of the images, on two numbers of threads and on a
+/// pool, from outside it or from one of its threads: an encode of this
+/// size takes seconds in a debug build on a runner of two cores, where
+/// every set on both images on four numbers of threads took more than six
+/// minutes.
 #[test]
 fn threaded_encodes_match_one_thread() {
+    // More than a million samples each, past which the rows are read in
+    // on more threads than one.
+    let (rgb, rgba) = ((768u32, 512u32, 3u8), (640, 512, 4));
+    let preset = EncodeParams::second_life();
+    let lossless = EncodeParams::second_life()
+        .into_builder()
+        .reversible(true)
+        .build()
+        .unwrap();
+    let ht = EncodeParams::builder()
+        .block_style(BlockStyle::HT)
+        .layers(&[Layer::Bytes(20_000), Layer::Bytes(150_000)])
+        .build()
+        .unwrap();
+    // Each set's image, the numbers of threads it is spread over, and
+    // whether its encode on a pool is made from one of the pool's threads.
     let sets = [
-        ("the preset", EncodeParams::second_life()),
-        (
-            "the preset, lossless",
-            EncodeParams::second_life()
-                .into_builder()
-                .reversible(true)
-                .build()
-                .unwrap(),
-        ),
-        (
-            "HT blocks to sizes",
-            EncodeParams::builder()
-                .block_style(BlockStyle::HT)
-                .layers(&[Layer::Bytes(20_000), Layer::Bytes(150_000)])
-                .build()
-                .unwrap(),
-        ),
+        ("the preset", preset, rgba, [2, 16], false),
+        ("the preset, lossless", lossless, rgb, [3, 8], true),
+        ("HT blocks to sizes", ht, rgb, [8, 16], false),
     ];
     #[cfg(feature = "parallel")]
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(5)
         .build()
         .unwrap();
-    // More than a million samples each, past which the rows are read in
-    // on more threads than one.
-    for (w, h, channels) in [(768u32, 512u32, 3u8), (640, 512, 4)] {
-        // Gradients under noise, with edges, each channel its own.
-        let mut s = 0x9E37_79B9u32;
-        let pixels: Vec<u8> = (0..w * h * u32::from(channels))
-            .map(|i| {
-                s = s.wrapping_mul(1_103_515_245).wrapping_add(12_345);
-                let (x, y, c) = (
-                    i / u32::from(channels) % w,
-                    i / u32::from(channels) / w,
-                    i % 4,
-                );
-                let edge = if (x / 37 + y / 23 + c) % 3 == 0 {
-                    60
-                } else {
-                    0
-                };
-                ((x * (2 + c) + y * 3) % 150 + edge + (s >> 27)) as u8
-            })
-            .collect();
+    #[cfg_attr(
+        not(feature = "parallel"),
+        expect(unused_variables, reason = "only the `parallel` feature adds a pool")
+    )]
+    for (name, params, (w, h, channels), counts, inside) in sets {
+        let pixels = gradients(w, h, channels);
         let stride = w as usize * usize::from(channels);
         let image = ImageRef::new(&pixels, w, h, stride, channels);
-        for (name, params) in &sets {
-            let mut encoder = Encoder::new(params.clone());
-            let want = encoder.encode(&image).unwrap();
-            for threads in [2, 3, 8, 16] {
-                let executor = ScopedThreads::new(threads);
-                let got = encoder.on(&executor).encode(&image).unwrap();
-                assert!(got == want, "{name}, {w}x{h}, {threads} threads");
-            }
-            #[cfg(feature = "parallel")]
-            on_a_pool(&pool, &mut encoder, &image, &want, name);
-            assert!(encoder.encode(&image).unwrap() == want, "{name}, after");
+        let mut encoder = Encoder::new(params);
+        let want = encoder.encode(&image).unwrap();
+        for threads in counts {
+            let executor = ScopedThreads::new(threads);
+            let got = encoder.on(&executor).encode(&image).unwrap();
+            assert!(got == want, "{name}, {w}x{h}, {threads} threads");
         }
+        #[cfg(feature = "parallel")]
+        on_a_pool(&pool, &mut encoder, &image, &want, name, inside);
+        assert!(encoder.encode(&image).unwrap() == want, "{name}, after");
     }
 }
 
-/// An encode on a rayon pool's threads, made from outside the pool and
-/// from one of its own threads, gives `want`.
+/// Gradients under noise, with edges, `w` by `h` pixels of `channels`
+/// channels, each its own.
+fn gradients(w: u32, h: u32, channels: u8) -> Vec<u8> {
+    let mut s = 0x9E37_79B9u32;
+    (0..w * h * u32::from(channels))
+        .map(|i| {
+            s = s.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            let (x, y, c) = (
+                i / u32::from(channels) % w,
+                i / u32::from(channels) / w,
+                i % 4,
+            );
+            let edge = if (x / 37 + y / 23 + c) % 3 == 0 {
+                60
+            } else {
+                0
+            };
+            ((x * (2 + c) + y * 3) % 150 + edge + (s >> 27)) as u8
+        })
+        .collect()
+}
+
+/// An encode on a rayon pool's threads, made from one of its own threads
+/// where `inside`, else from outside the pool, gives `want`.
 #[cfg(feature = "parallel")]
 fn on_a_pool(
     pool: &rayon::ThreadPool,
@@ -409,9 +422,13 @@ fn on_a_pool(
     image: &ImageRef<'_>,
     want: &[u8],
     name: &str,
+    inside: bool,
 ) {
-    let got = encoder.on(pool).encode(image).unwrap();
-    assert!(got == want, "{name}, a pool");
-    let got = pool.install(|| encoder.on(pool).encode(image).unwrap());
-    assert!(got == want, "{name}, from inside the pool");
+    if inside {
+        let got = pool.install(|| encoder.on(pool).encode(image).unwrap());
+        assert!(got == want, "{name}, from inside the pool");
+    } else {
+        let got = encoder.on(pool).encode(image).unwrap();
+        assert!(got == want, "{name}, a pool");
+    }
 }
