@@ -49,6 +49,12 @@ pub(crate) struct TranscodeArgs {
     /// components and samples.
     #[arg(long)]
     check: bool,
+    /// Fail at the first departure from the standard, rather than working
+    /// around it, or writing it again conforming, and reporting a warning:
+    /// the input is parsed in strict mode, and the transcode refuses what a
+    /// strict decode refuses.
+    #[arg(long)]
+    strict: bool,
     /// Transcode on N threads. By default, as many as the machine runs at
     /// once; the output is the same on any number.
     #[arg(long, value_name = "N")]
@@ -59,11 +65,18 @@ pub(crate) struct TranscodeArgs {
 pub(crate) fn run(args: &TranscodeArgs) -> Result<(), Failure> {
     not_an_input([args.input.as_path()], &args.output)?;
     let data = read_file(&args.input)?;
-    let cs = Codestream::parse(&data, Mode::Lenient)
+    // A codestream parsed strictly is transcoded strictly, as a decode of
+    // it is.
+    let mode = if args.strict {
+        Mode::Strict
+    } else {
+        Mode::Lenient
+    };
+    let cs = Codestream::parse(&data, mode)
         .map_err(|e| Failure::codec(&args.input, "cannot parse", &e))?;
     // What the parse worked around, as a decode prints it: a prefix's end
     // among it, of which the transcoder keeps the layers held whole, and
-    // anything else, which it refuses.
+    // anything else, which it refuses. A strict parse works around nothing.
     print_warnings(&args.input, cs.warnings());
     check_extension(&args.output, cs.jp2_header().is_some())?;
     let layers = match args.layers {

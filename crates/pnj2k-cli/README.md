@@ -368,7 +368,16 @@ Options:
   close to the input, and says how many passes went.
 - `--check` decodes the input and the output and fails if they differ in
   their count of components or in any sample, unless passes were
-  dropped.
+  dropped. The output is parsed and decoded in strict mode.
+- `--strict` parses the input in strict mode, and so transcodes it
+  strictly: what a strict decode refuses fails the transcode, before
+  anything is written. Without it, the input is parsed in lenient mode,
+  and the transcode refuses what a lenient decode works around but for
+  what the output writes again conforming: codeword segments that end
+  otherwise than the predictable termination their style declares, a
+  code-block's bytes in a packet that end with 0xFF, SOP marker segments
+  numbered wrongly, and a colour transform a decode skips, which the
+  output names as none.
 - `--threads N` transcodes on N threads. By default a transcode takes as
   many as the machine runs at once, and no more than the code-blocks have
   work for; the output is the same on any number.

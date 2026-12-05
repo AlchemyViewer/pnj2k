@@ -815,7 +815,8 @@ as written.
   HTJ2K codestream, or from a JP2 file to a JPH file, an output named
   for the other kind refused, with `--layers one|kept|exact`, `--magnitude-bound`,
   `--check`, which decodes both and compares their components and
-  samples, and `--threads`, every core by default. It prints the
+  samples, `--strict`, which parses the input in strict mode and so
+  transcodes it strictly, and `--threads`, every core by default. It prints the
   warnings of the input's parse, as `decode` does, the passes the bound
   drops, and the code-blocks of which a layer of `exact` decodes
   otherwise than the input's.

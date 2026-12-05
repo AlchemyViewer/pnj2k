@@ -712,6 +712,79 @@ fn a_colour_transform_a_decode_skips_transcodes_to_none() {
     }
 }
 
+/// `--strict` parses the input in strict mode, and so transcodes it
+/// strictly, as `decode --strict` decodes it: a file with nothing to work
+/// around transcodes to the bytes it does without it, and `--check` finds
+/// the input's samples; a colour transform named for one component, which
+/// a lenient transcode writes as none, and a prefix, which a lenient one
+/// transcodes to the layers it holds whole, fail with exit code 1 and
+/// write nothing.
+#[test]
+fn transcode_strict_refuses_what_a_strict_decode_refuses() {
+    let dir = scratch("transcode-strict");
+    let (input, j2c) = (dir.join("in.pgm"), dir.join("a.j2c"));
+    let pixels: Vec<u8> = (0..128 * 128usize)
+        .map(|i| (i * 31 % 251 + i / 128 % 5) as u8)
+        .collect();
+    write_pnm(&input, 128, 128, 1, &pixels);
+    assert_exit(
+        &pnj2k([
+            "encode",
+            path_str(&input),
+            "-o",
+            path_str(&j2c),
+            "--layers",
+            "1000,all",
+        ]),
+        0,
+    );
+    let transcode = |from: &Path, name: &str, strict: bool| {
+        let output = dir.join(name);
+        let mut args = vec!["transcode", path_str(from), "-o", path_str(&output)];
+        args.extend(["--layers", "kept", "--check"]);
+        if strict {
+            args.push("--strict");
+        }
+        (pnj2k(args), output)
+    };
+    let (out, lenient) = transcode(&j2c, "lenient.jhc", false);
+    assert_exit(&out, 0);
+    let (out, strict) = transcode(&j2c, "strict.jhc", true);
+    assert_exit(&out, 0);
+    assert_eq!(stderr(&out), "");
+    assert!(
+        stdout(&out).contains("check: the output decodes"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(std::fs::read(&strict).unwrap() == std::fs::read(&lenient).unwrap());
+
+    // COD's colour transform, over one component.
+    let bytes = std::fs::read(&j2c).unwrap();
+    assert!(bytes.len() > 4000, "{}", bytes.len());
+    let mut mct = bytes.clone();
+    let cod = mct.windows(2).position(|w| w == [0xFF, 0x52]).unwrap();
+    assert_eq!(mct[cod + 8], 0, "COD's colour transform");
+    mct[cod + 8] = 1;
+    let mct_path = dir.join("mct.j2c");
+    std::fs::write(&mct_path, &mct).unwrap();
+    // The first layer whole, the second cut.
+    let cut_path = dir.join("cut.j2c");
+    std::fs::write(&cut_path, &bytes[..bytes.len() * 3 / 4]).unwrap();
+    for (from, what) in [(&mct_path, "mct"), (&cut_path, "cut")] {
+        let (out, _) = transcode(from, &format!("{what}-lenient.jhc"), false);
+        assert_exit(&out, 0);
+        let (out, output) = transcode(from, &format!("{what}-strict.jhc"), true);
+        assert_exit(&out, 1);
+        assert!(
+            stderr(&out).contains("strict mode"),
+            "{what}: {}",
+            stderr(&out)
+        );
+        assert!(!output.exists(), "{what}: {}", output.display());
+    }
+}
+
 #[test]
 fn a_truncated_file_decodes_with_a_warning() {
     let dir = scratch("truncated");
