@@ -115,6 +115,7 @@ pub(crate) fn decode(data: &[u8]) -> Result<Input, String> {
         channels: depth as u8,
         samples,
         format,
+        colour_doubt: None,
     })
 }
 

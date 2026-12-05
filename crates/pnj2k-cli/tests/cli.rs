@@ -1535,6 +1535,160 @@ fn encode_writes_jp2_files() {
     );
 }
 
+/// The kind and association of each channel definition of the JP2 or JPH
+/// file at `path`, as `info --json` gives them.
+fn channel_definitions(path: &Path) -> Vec<(f64, f64)> {
+    let out = pnj2k(["info", "--json", path_str(path)]);
+    assert_exit(&out, 0);
+    let json = json::parse(&stdout(&out));
+    json.array()[0]
+        .get("jp2")
+        .get("channels")
+        .array()
+        .iter()
+        .map(|d| (d.get("kind").num(), d.get("association").num()))
+        .collect()
+}
+
+/// The alpha of a PNG or PAM image, the second channel of two or the
+/// fourth of four, goes into a JP2 or JPH file defined as opacity of the
+/// whole image (T.800 Table I.16), which the encoder takes it for; `--alpha`
+/// says premultiplied or unspecified instead, and is a usage error for an
+/// image of three channels or a codestream. `info` and `decode` say what
+/// such a channel is: `decode` warns where it writes premultiplied
+/// opacity as an alpha that is not.
+#[test]
+fn an_alpha_is_written_as_opacity_unless_alpha_says_otherwise() {
+    let dir = scratch("alpha");
+    let (rgba, grey) = (dir.join("rgba.png"), dir.join("ga.pam"));
+    write_png(&rgba, 24, 16, 4, &gradient(24, 16, 4));
+    let mut ga = gradient(24, 16, 4);
+    ga = ga.chunks(4).flat_map(|p| [p[0], p[3]]).collect();
+    write_pam(&grey, 24, 16, 2, &ga);
+    for (input, last) in [(&rgba, 3.0), (&grey, 1.0)] {
+        for name in ["a.jp2", "a.jph"] {
+            let output = dir.join(name);
+            let out = pnj2k(["encode", path_str(input), "-o", path_str(&output)]);
+            assert_exit(&out, 0);
+            let defs = channel_definitions(&output);
+            assert_eq!(defs.last(), Some(&(1.0, 0.0)), "{name}: {defs:?}");
+            assert_eq!(defs.len(), last as usize + 1);
+        }
+    }
+    let output = dir.join("p.jp2");
+    let out = pnj2k([
+        "encode",
+        path_str(&rgba),
+        "-o",
+        path_str(&output),
+        "--alpha",
+        "premultiplied",
+    ]);
+    assert_exit(&out, 0);
+    assert_eq!(channel_definitions(&output)[3], (2.0, 0.0));
+    let out = pnj2k(["info", path_str(&output)]);
+    assert!(
+        stdout(&out).contains("    channel 3       premultiplied opacity of the whole image\n"),
+        "{}",
+        stdout(&out)
+    );
+    let png = dir.join("p.png");
+    let out = pnj2k(["decode", path_str(&output), "-o", path_str(&png)]);
+    assert_exit(&out, 0);
+    assert!(
+        stderr(&out).contains("channel 3 is premultiplied opacity"),
+        "{}",
+        stderr(&out)
+    );
+    let straight = dir.join("s.jp2");
+    assert_exit(
+        &pnj2k(["encode", path_str(&rgba), "-o", path_str(&straight)]),
+        0,
+    );
+    let out = pnj2k(["decode", path_str(&straight), "-o", path_str(&png)]);
+    assert_exit(&out, 0);
+    assert!(!stderr(&out).contains("premultiplied"), "{}", stderr(&out));
+    let output = dir.join("u.jp2");
+    let out = pnj2k([
+        "encode",
+        path_str(&rgba),
+        "-o",
+        path_str(&output),
+        "--alpha",
+        "unspecified",
+    ]);
+    assert_exit(&out, 0);
+    assert_eq!(channel_definitions(&output)[3], (65535.0, 65535.0));
+    let rgb = dir.join("rgb.png");
+    write_png(&rgb, 24, 16, 3, &gradient(24, 16, 3));
+    for (input, name) in [(&rgb, "b.jp2"), (&rgba, "b.j2c")] {
+        let output = dir.join(name);
+        let out = pnj2k([
+            "encode",
+            path_str(input),
+            "-o",
+            path_str(&output),
+            "--alpha",
+            "opacity",
+        ]);
+        assert_exit(&out, 2);
+        assert!(!output.exists(), "{name}");
+    }
+}
+
+/// A PNG whose colour may not be sRGB's, here of a gamma of 1, is written
+/// to a JP2 file that names sRGB, the default, and says its colour space
+/// is unknown (UnkC), with a warning; `--colour` naming a space, or a PNG
+/// of sRGB's own gamma, leaves it known.
+#[test]
+fn a_png_of_another_colour_space_is_marked_unknown() {
+    let dir = scratch("unkc");
+    let pixels = gradient(16, 16, 3);
+    let write = |path: &Path, gamma: f32| {
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, 16, 16);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_source_gamma(png::ScaledFloat::new(gamma));
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&pixels).unwrap();
+        writer.finish().unwrap();
+        std::fs::write(path, bytes).unwrap();
+    };
+    let (linear, srgb) = (dir.join("linear.png"), dir.join("srgb.png"));
+    write(&linear, 1.0);
+    write(&srgb, 1.0 / 2.2);
+    let unknown = |path: &Path| {
+        let out = pnj2k(["info", "--json", path_str(path)]);
+        assert_exit(&out, 0);
+        let json = json::parse(&stdout(&out));
+        json.array()[0].get("jp2").get("colourspace_unknown") == &json::Value::Bool(true)
+    };
+    let output = dir.join("a.jp2");
+    let out = pnj2k(["encode", path_str(&linear), "-o", path_str(&output)]);
+    assert_exit(&out, 0);
+    assert!(
+        stderr(&out).contains("its gamma is not sRGB's"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(unknown(&output));
+    let out = pnj2k([
+        "encode",
+        path_str(&linear),
+        "-o",
+        path_str(&output),
+        "--colour",
+        "srgb",
+    ]);
+    assert_exit(&out, 0);
+    assert!(stderr(&out).is_empty(), "{}", stderr(&out));
+    assert!(!unknown(&output));
+    let out = pnj2k(["encode", path_str(&srgb), "-o", path_str(&output)]);
+    assert_exit(&out, 0);
+    assert!(!unknown(&output));
+}
+
 /// Writes a big-endian PGX file of one component.
 fn write_pgx(path: &Path, w: u32, h: u32, depth: u32, signed: bool, samples: &[i32]) {
     let sign = if signed { '-' } else { '+' };

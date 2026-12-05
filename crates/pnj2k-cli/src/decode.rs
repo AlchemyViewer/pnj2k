@@ -8,9 +8,10 @@ use std::path::{Path, PathBuf};
 use pnj2k::{
     Codestream, DecodeRequest, Decoder, Mode,
     decode::{PixelFormat, Pixels, Plane, Reach, Samples, ScopedThreads},
+    jp2::ChannelDefinition,
 };
 
-use crate::failure::{Failure, print_warnings, println, read_file};
+use crate::failure::{Failure, print_warnings, println, read_file, warn};
 use crate::raster::{self, OutputFormat, Raster};
 
 /// Arguments of `pnj2k decode`.
@@ -205,6 +206,15 @@ fn decode_pixels(
         .decode(cs, data, &req)
         .map_err(|e| Failure::codec(&args.input, "cannot decode", &e))?;
     print_warnings(&args.input, image.warnings());
+    if let Some(channel) = premultiplied(cs, args.components.is_some(), channels) {
+        warn(
+            &args.input,
+            format_args!(
+                "channel {channel} is premultiplied opacity (cdef), written as the file holds \
+                 it to an alpha that is not premultiplied"
+            ),
+        );
+    }
     let samples = match image.pixels() {
         Pixels::U8(v) => raster::Samples::U8(v),
         Pixels::U16(v) => raster::Samples::U16(v),
@@ -232,6 +242,22 @@ fn decode_pixels(
         out.bits(),
         partial(cs, image.reach(), args.reduce)
     ))
+}
+
+/// The JP2 channel whose premultiplied opacity a decode to pixels of
+/// `channels` writes as an image's alpha, which PNG and PAM hold straight:
+/// where the file defines one (T.800 Table I.16) and the pixels have an
+/// alpha, and the decode is of the file's channels, not of `components`
+/// named, which turns its channel definitions off.
+fn premultiplied(cs: &Codestream, components: bool, channels: usize) -> Option<u16> {
+    if components || !matches!(channels, 2 | 4) {
+        return None;
+    }
+    cs.jp2_header()?
+        .channels
+        .iter()
+        .find(|d| d.kind == ChannelDefinition::PREMULTIPLIED_OPACITY)
+        .map(|d| d.channel)
 }
 
 /// Decodes into one grey image per component, `out-0.png` and on, numbered

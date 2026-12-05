@@ -156,7 +156,9 @@ size decoded.
 For a JP2 file with a palette or channel definitions, and no
 `--components`, the image is the file's channels: palette indices looked
 up, colour channels in the order the channel definitions give, opacity
-after them.
+after them. Premultiplied opacity is written as the file holds it, the
+colours still multiplied by it, with a warning: a PNG's or PAM's alpha is
+not premultiplied.
 
 Where the components decoded are more than four, or differ in size (as
 sub-sampled chroma does) and neither `--srgb` nor `--upsample` is given,
@@ -292,7 +294,19 @@ How it is coded:
   srgb|grey|sycc` or `--icc FILE` sets its colour space, by default sRGB
   for three components or more and greyscale for fewer. The enumerated
   spaces take unsigned colour channels alone (T.800 Table I.10), so
-  signed colour components need `--icc`.
+  signed colour components need `--icc`. A PNG's own colour chunks are not
+  carried: where it has an ICC profile, a cICP chunk naming another space
+  than sRGB, or, with no sRGB chunk, a gamma or (for colour) chromaticities
+  other than sRGB's, the JP2 file still names the default space but says
+  its colour space is unknown (UnkC, T.800 I.5.3.1), with a warning, unless
+  `--colour` or `--icc` names one; `--icc` takes a profile saved from the
+  PNG as a file of its own.
+- `--alpha opacity|premultiplied|unspecified` says what a JP2 file's last
+  channel of an image of two or four is (T.800 Table I.16). By default a
+  PNG's, PGM's, PPM's or PAM's alpha is opacity, as those formats' alpha
+  is, of the whole image; PGX components' last is of unspecified type.
+  `unspecified` leaves the channel undefined, as T.800 I.5.3.6 then
+  writes it.
 - `--component FILE`, repeated, reads PGX components in place of an image,
   one a component in order; one smaller than the largest is subsampled to
   fit it.
@@ -443,7 +457,7 @@ The `jp2` object has these members:
 | `colour` | Colour specifications in file order. The first is used. Entries are `{"kind": "enumerated", "space": N}` with 16 for sRGB, 17 for greyscale or 18 for sYCC; `{"kind": "icc", "length": N}`; `{"kind": "parameterised", "primaries": N, "transfer": N, "matrix": N, "full_range": B}`, a JPH file's colour specification by ITU-T H.273's code points (T.814 Table D.3); or `{"kind": "unknown"}` for a kind a later library reads that this tool does not describe. |
 | `palette` | `null`, or an object with `entries` and `columns`. Each column gives `precision` and `signed`. |
 | `mapping` | Per channel, `component` and `palette_column`. The latter is `null` for a direct mapping. |
-| `channels` | Per definition, `channel`, `kind` and `association`. Kinds are 0 for colour, 1 for opacity, 2 for premultiplied opacity and 65535 for unspecified. |
+| `channels` | Per definition, `channel`, `kind` and `association`. Kinds are 0 for colour, 1 for opacity, 2 for premultiplied opacity, 3 for a JPH file's application-defined colour (T.814 D.6.3), whose `association` is a number the application gives it, and 65535 for unspecified. |
 | `capture_resolution`, `display_resolution` | `null`, or `vertical` and `horizontal` in grid points per metre. A zero denominator gives `null` for that value. |
 
 Later versions may add members. Existing member names and meanings remain

@@ -52,6 +52,12 @@ pub(crate) struct Input {
     pub(crate) samples: InputSamples,
     /// The file format it was read from.
     pub(crate) format: &'static str,
+    /// Why its colour may not be sRGB's, or for one or two channels
+    /// greyscale with sRGB's tone curve, the colour spaces a JP2 file is
+    /// labelled with by default: a PNG's ICC profile, which is not carried,
+    /// or gamma or chromaticities that are not sRGB's. `None` where the
+    /// file says nothing of its colour, or says sRGB.
+    pub(crate) colour_doubt: Option<&'static str>,
 }
 
 /// An image's samples as read.

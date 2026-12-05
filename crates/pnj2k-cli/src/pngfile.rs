@@ -78,9 +78,82 @@ fn reader(data: &[u8]) -> Result<png::Reader<Cursor<&[u8]>>, String> {
     decoder.read_info().map_err(|e| e.to_string())
 }
 
+/// Whether the PNG in `data` holds an iCCP chunk before its image data,
+/// which [`reader`] steps over unread.
+fn has_icc_profile(data: &[u8]) -> bool {
+    let mut pos = SIGNATURE.len();
+    while let Some(head) = data.get(pos..pos.saturating_add(8)) {
+        match &head[4..] {
+            b"iCCP" => return true,
+            b"IDAT" | b"IEND" => return false,
+            _ => {}
+        }
+        let len = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
+        // The length, the type, the data and the CRC.
+        pos = pos.saturating_add(len).saturating_add(12);
+    }
+    false
+}
+
+/// sRGB's gamma, 1/2.2, and chromaticities (IEC 61966-2-1), in the
+/// 100,000ths a gAMA and a cHRM chunk give them in: white, red, green,
+/// blue, each x then y.
+const SRGB_GAMMA: u32 = 45455;
+const SRGB_CHROMATICITIES: [u32; 8] = [31270, 32900, 64000, 33000, 30000, 60000, 15000, 6000];
+
+/// How far a gamma or a chromaticity may lie from sRGB's and be taken for
+/// it: a writer's rounding, about 1%.
+const SRGB_TOLERANCE: u32 = 500;
+
+/// Why the colour of a PNG of `channels`, whose headers are `info`, may not
+/// be sRGB's, or for grey that of sRGB's tone curve: the colour spaces a
+/// JP2 file written from it says by default. Taken as PNG's third edition
+/// ranks the chunks, cICP over iCCP over sRGB over gAMA and cHRM, where
+/// `icc` says an iCCP chunk is there. `None` where it says sRGB or nothing.
+fn colour_doubt(info: &png::Info<'_>, icc: bool, channels: usize) -> Option<&'static str> {
+    let near = |v: u32, srgb: u32| v.abs_diff(srgb) <= SRGB_TOLERANCE;
+    if let Some(c) = &info.coding_independent_code_points {
+        // BT.709's primaries, sRGB's transfer, RGB, full range.
+        let srgb = c.color_primaries == 1
+            && c.transfer_function == 13
+            && c.matrix_coefficients == 0
+            && c.is_video_full_range_image;
+        return (!srgb).then_some("its cICP chunk names a colour space other than sRGB");
+    }
+    if icc {
+        return Some("its ICC profile is not carried");
+    }
+    if info.srgb.is_some() {
+        return None;
+    }
+    if info
+        .gama_chunk
+        .is_some_and(|g| !near(g.into_scaled(), SRGB_GAMMA))
+    {
+        return Some("its gamma is not sRGB's");
+    }
+    // Chromaticities say nothing of grey.
+    if channels >= 3
+        && let Some(c) = &info.chrm_chunk
+    {
+        let given = [c.white, c.red, c.green, c.blue]
+            .into_iter()
+            .flat_map(|(x, y)| [x.into_scaled(), y.into_scaled()]);
+        if !given
+            .zip(SRGB_CHROMATICITIES)
+            .all(|(v, srgb)| near(v, srgb))
+        {
+            return Some("its chromaticities are not sRGB's");
+        }
+    }
+    None
+}
+
 /// Decodes a PNG: palettes are looked up, transparency chunks become
 /// alpha and grey of fewer than 8 bits is scaled to 8. 16-bit samples are
-/// kept as they are. An animated PNG gives its first frame.
+/// kept as they are. An animated PNG gives its first frame. Its colour
+/// chunks are read only to say where its colour may not be sRGB's
+/// ([`Input::colour_doubt`]).
 pub(crate) fn decode(data: &[u8]) -> Result<Input, String> {
     let mut reader = reader(data)?;
     let info = reader.info();
@@ -140,6 +213,7 @@ pub(crate) fn decode(data: &[u8]) -> Result<Input, String> {
         channels: channels as u8,
         samples,
         format: "PNG",
+        colour_doubt: colour_doubt(reader.info(), has_icc_profile(data), channels),
     })
 }
 
@@ -299,6 +373,76 @@ mod tests {
         assert!(file.len() < 2048, "{}", file.len());
         assert!(reader(&file).unwrap().info().icc_profile.is_none());
         assert_eq!(decode(&file).unwrap().as_u8().unwrap(), [1, 2, 3, 4]);
+    }
+
+    /// A PNG of `channels` with `setup`'s colour chunks.
+    fn tagged(channels: usize, setup: impl FnOnce(&mut png::Encoder<'_, &mut Vec<u8>>)) -> Vec<u8> {
+        let mut file = Vec::new();
+        let mut encoder = png::Encoder::new(&mut file, 2, 2);
+        encoder.set_color(if channels == 1 {
+            ColorType::Grayscale
+        } else {
+            ColorType::Rgb
+        });
+        encoder.set_depth(BitDepth::Eight);
+        setup(&mut encoder);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&vec![9; 4 * channels]).unwrap();
+        writer.finish().unwrap();
+        file
+    }
+
+    /// What a PNG says of its colour is read to tell where it may not be
+    /// sRGB's, the space a JP2 file is labelled with by default: an ICC
+    /// profile, which is stepped over and not carried; a gamma, or for
+    /// colour chromaticities, other than sRGB's; not where an sRGB chunk
+    /// says sRGB, nor sRGB's own gamma and chromaticities, nor nothing.
+    #[test]
+    fn colour_other_than_srgbs_is_doubted() {
+        use png::{ScaledFloat, SourceChromaticities, SrgbRenderingIntent};
+        let doubt = |file: &[u8]| decode(file).unwrap().colour_doubt;
+        assert_eq!(doubt(&tagged(3, |_| {})), None);
+        let linear = |e: &mut png::Encoder<'_, &mut Vec<u8>>| {
+            e.set_source_gamma(ScaledFloat::new(1.0));
+        };
+        assert_eq!(doubt(&tagged(3, linear)), Some("its gamma is not sRGB's"));
+        assert_eq!(doubt(&tagged(1, linear)), Some("its gamma is not sRGB's"));
+        let srgb_gamma = |e: &mut png::Encoder<'_, &mut Vec<u8>>| {
+            e.set_source_gamma(ScaledFloat::from_scaled(SRGB_GAMMA));
+        };
+        assert_eq!(doubt(&tagged(3, srgb_gamma)), None);
+        assert_eq!(
+            doubt(&tagged(3, |e| {
+                e.set_source_srgb(SrgbRenderingIntent::Perceptual);
+            })),
+            None
+        );
+        let wide = SourceChromaticities::new(
+            (0.3127, 0.3290),
+            (0.708, 0.292),
+            (0.170, 0.797),
+            (0.131, 0.046),
+        );
+        let srgb =
+            SourceChromaticities::new((0.3127, 0.3290), (0.64, 0.33), (0.30, 0.60), (0.15, 0.06));
+        assert_eq!(
+            doubt(&tagged(3, |e| e.set_source_chromaticities(wide))),
+            Some("its chromaticities are not sRGB's")
+        );
+        assert_eq!(
+            doubt(&tagged(3, |e| e.set_source_chromaticities(srgb))),
+            None
+        );
+        // Chromaticities say nothing of grey.
+        assert_eq!(
+            doubt(&tagged(1, |e| e.set_source_chromaticities(wide))),
+            None
+        );
+        let mut file = tagged(3, |_| {});
+        let mut profile = b"name\0\0".to_vec();
+        profile.extend(deflated_zeros(1024));
+        file.splice(33..33, chunk(b"iCCP", &profile));
+        assert_eq!(doubt(&file), Some("its ICC profile is not carried"));
     }
 
     #[test]

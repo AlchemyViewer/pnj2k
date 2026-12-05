@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use pnj2k::{
     Codestream, Comment, Component, Info, MarkerCount, Mode,
     decode::Reach,
-    jp2::{Colour, Jp2Header, Resolution},
+    jp2::{ChannelDefinition, Colour, Jp2Header, Resolution},
 };
 
 use crate::failure::{Failure, print, println};
@@ -516,24 +516,35 @@ fn text_jp2(o: &mut String, h: &Jp2Header) {
         line(o, 4, "mapping", mapping.join(" "));
     }
     for d in &h.channels {
-        let kind = match d.kind {
-            0 => "colour".to_owned(),
-            1 => "opacity".to_owned(),
-            2 => "premultiplied opacity".to_owned(),
-            65535 => "unspecified".to_owned(),
-            k => format!("kind {k}"),
-        };
-        let of = match d.association {
-            0 => " of the whole image".to_owned(),
-            65535 => String::new(),
-            a => format!(" of colour {a}"),
-        };
-        line(
-            o,
-            4,
-            &format!("channel {}", d.channel),
-            format_args!("{kind}{of}"),
-        );
+        line(o, 4, &format!("channel {}", d.channel), channel_kind(d));
+    }
+}
+
+/// What a channel definition says a channel is.
+fn channel_kind(d: &ChannelDefinition) -> String {
+    let kind = match d.kind {
+        ChannelDefinition::COLOUR => "colour",
+        ChannelDefinition::OPACITY => "opacity",
+        ChannelDefinition::PREMULTIPLIED_OPACITY => "premultiplied opacity",
+        // A JPH file's colour of the application's own, its association
+        // a number the application gives it, 0 and 65535 among them
+        // (T.814 D.6.3).
+        ChannelDefinition::APPLICATION => {
+            return format!("application-defined colour 0x{:04X}", d.association);
+        }
+        ChannelDefinition::UNSPECIFIED => "unspecified",
+        k => return format!("kind {k}{}", association(d.association)),
+    };
+    format!("{kind}{}", association(d.association))
+}
+
+/// The colour a channel definition associates its channel with, as words
+/// to follow its kind.
+fn association(a: u16) -> String {
+    match a {
+        ChannelDefinition::WHOLE_IMAGE => " of the whole image".to_owned(),
+        ChannelDefinition::NO_ASSOCIATION => String::new(),
+        a => format!(" of colour {a}"),
     }
 }
 
@@ -1035,6 +1046,26 @@ mod tests {
                     readme_members("The `jp2` object has these members:")
                 );
             }
+        }
+    }
+
+    /// A JPH file's channel of an application-defined colour (T.814 D.6.3)
+    /// is named so, its association, a number the application gives it,
+    /// in hexadecimal; the kinds of T.800 Table I.16 keep their words.
+    #[test]
+    fn channel_kinds_are_named() {
+        let def = ChannelDefinition::new;
+        let cases = [
+            (def(3, 3, 0x476C), "application-defined colour 0x476C"),
+            (def(3, 3, 0), "application-defined colour 0x0000"),
+            (def(3, 1, 0), "opacity of the whole image"),
+            (def(3, 2, 2), "premultiplied opacity of colour 2"),
+            (def(0, 0, 1), "colour of colour 1"),
+            (def(3, 65535, 65535), "unspecified"),
+            (def(3, 7, 65535), "kind 7"),
+        ];
+        for (d, want) in cases {
+            assert_eq!(channel_kind(&d), want);
         }
     }
 

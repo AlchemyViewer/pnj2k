@@ -12,10 +12,10 @@ use pnj2k::{
         Markers, Profile, ProgressionChange, Quantisation, QuantisationStyle, Roi, ScopedThreads,
         TileAllocation, TileParts, Tiles, Weighting,
     },
-    jp2::{Colour, Jp2},
+    jp2::{ChannelDefinition, Colour, Jp2},
 };
 
-use crate::failure::{Failure, print, read_file, write_file};
+use crate::failure::{Failure, print, read_file, warn, write_file};
 use crate::layers::layer_ends;
 use crate::pgx::{self, Pgx};
 use crate::raster::{self, Input, InputSamples};
@@ -201,9 +201,17 @@ pub(crate) struct EncodeArgs {
     #[arg(long, value_enum, conflicts_with = "icc")]
     colour: Option<ColourArg>,
     /// The JP2 file's colour space as a restricted ICC profile, read from
-    /// FILE.
+    /// FILE. A PNG's own profile is not carried: the file is then marked
+    /// as of unknown colour space unless this or --colour names one.
     #[arg(long, value_name = "FILE")]
     icc: Option<PathBuf>,
+    /// What the JP2 file says the last channel of an image of two or four
+    /// is: opacity (straight, as a PNG's or PAM's alpha is), premultiplied
+    /// (opacity the colours are already multiplied by) or unspecified. By
+    /// default opacity for a PNG, PGM, PPM or PAM image, and unspecified
+    /// for PGX components.
+    #[arg(long, value_enum)]
+    alpha: Option<AlphaArg>,
     /// Encode on N threads. By default, as many as the machine runs at
     /// once; the file is the same on any number.
     #[arg(long, value_name = "N")]
@@ -256,6 +264,85 @@ enum ColourArg {
     #[value(alias = "gray")]
     Grey,
     Sycc,
+}
+
+/// What a JP2 file's last channel of two or four is (T.800 Table I.16).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum AlphaArg {
+    /// Opacity, the colours not multiplied by it.
+    Opacity,
+    /// Premultiplied opacity.
+    Premultiplied,
+    /// A channel of unspecified type.
+    Unspecified,
+}
+
+/// What a JP2 or JPH file's header takes from the image read, beside what
+/// the arguments name.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct HeaderFacts {
+    /// The last channel's definition, where it is opacity.
+    alpha: Option<ChannelDefinition>,
+    /// Whether the header says its colour space is unknown (UnkC): the
+    /// image read may not be in the colour space the header names.
+    colour_unknown: bool,
+}
+
+/// The definition of the last channel of an image of `channels`, read as
+/// a raster image (PNG, PGM, PPM, PAM) where `raster` and as PGX
+/// components otherwise: opacity of the whole image, as `--alpha` says or
+/// by default for a raster image's alpha, or none.
+fn alpha_definition(
+    args: &EncodeArgs,
+    channels: usize,
+    raster: bool,
+) -> Result<Option<ChannelDefinition>, Failure> {
+    let last = match u16::try_from(channels) {
+        Ok(n @ (2 | 4)) => n - 1,
+        _ if args.alpha.is_some() => {
+            return Err(Failure::usage(format!(
+                "--alpha describes the last channel of an image of two or four; this one has \
+                 {channels}"
+            )));
+        }
+        _ => return Ok(None),
+    };
+    let default = if raster {
+        AlphaArg::Opacity
+    } else {
+        AlphaArg::Unspecified
+    };
+    let kind = match args.alpha.unwrap_or(default) {
+        AlphaArg::Opacity => ChannelDefinition::OPACITY,
+        AlphaArg::Premultiplied => ChannelDefinition::PREMULTIPLIED_OPACITY,
+        AlphaArg::Unspecified => return Ok(None),
+    };
+    Ok(Some(ChannelDefinition::new(
+        last,
+        kind,
+        ChannelDefinition::WHOLE_IMAGE,
+    )))
+}
+
+/// Whether a JP2 file written from `image`, read from `path`, says its
+/// colour space is unknown: where the image's colour may not be the space
+/// the header names by default ([`Input::colour_doubt`]) and neither
+/// `--colour` nor `--icc` names one. It says so on standard error.
+fn colour_unknown(args: &EncodeArgs, path: &Path, image: &Input) -> bool {
+    if args.colour.is_some() || args.icc.is_some() {
+        return false;
+    }
+    let Some(why) = image.colour_doubt else {
+        return false;
+    };
+    warn(
+        path,
+        format_args!(
+            "{why}: the JP2 file's colour space is marked unknown (UnkC); --icc or --colour \
+             names one"
+        ),
+    );
+    true
 }
 
 /// A layer target as given: bits per pixel wait for the image's size.
@@ -586,8 +673,14 @@ fn block_style(args: &EncodeArgs) -> Result<Option<BlockStyle>, Failure> {
 
 /// The encode's parameters: Part 1's defaults or Second Life's upload
 /// profile, with what the arguments change, for an image of `area`
-/// reference grid points, read from `path`.
-fn params(args: &EncodeArgs, path: &Path, area: u64, jp2: bool) -> Result<EncodeParams, Failure> {
+/// reference grid points, read from `path`; a JP2 or JPH file's header
+/// where `jp2` gives what it takes from the image.
+fn params(
+    args: &EncodeArgs,
+    path: &Path,
+    area: u64,
+    jp2: Option<HeaderFacts>,
+) -> Result<EncodeParams, Failure> {
     let mut p = if args.second_life {
         EncodeParams::second_life().into_builder()
     } else {
@@ -727,8 +820,8 @@ fn params(args: &EncodeArgs, path: &Path, area: u64, jp2: bool) -> Result<Encode
     if let Some(List(crg)) = &args.crg {
         p = p.registration(crg);
     }
-    if jp2 {
-        let mut header = Jp2::new();
+    if let Some(facts) = jp2 {
+        let mut header = Jp2::new().colourspace_unknown(facts.colour_unknown);
         if let Some(colour) = args.colour {
             header = header.colour(match colour {
                 ColourArg::Srgb => Colour::SRGB,
@@ -739,10 +832,16 @@ fn params(args: &EncodeArgs, path: &Path, area: u64, jp2: bool) -> Result<Encode
         if let Some(path) = &args.icc {
             header = header.colour(Colour::Icc(read_file(path)?));
         }
+        // The library defines the colours before it: a definition of the
+        // alpha alone defines every channel (T.800 I.5.3.6), and an alpha
+        // the encode drops takes its definition with it.
+        if let Some(alpha) = facts.alpha {
+            header = header.channels(&[alpha]);
+        }
         p = p.jp2(header);
-    } else if args.colour.is_some() || args.icc.is_some() {
+    } else if args.colour.is_some() || args.icc.is_some() || args.alpha.is_some() {
         return Err(Failure::usage(
-            "--colour and --icc describe a JP2 file: add --jp2 or name a .jp2 output",
+            "--colour, --icc and --alpha describe a JP2 file: add --jp2 or name a .jp2 output",
         ));
     }
     // A parameter out of its range fails as an encode's refusal does.
@@ -803,8 +902,16 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<(), Failure> {
             // Bit rates are of the image as coded, so after any resize.
             let (w, h) = args.resize.unwrap_or((image.width, image.height));
             let area = u64::from(w) * u64::from(h);
-            encoder.set_params(params(args, path, area, jp2)?);
             let n = usize::from(image.channels);
+            let header = if jp2 {
+                Some(HeaderFacts {
+                    alpha: alpha_definition(args, n, true)?,
+                    colour_unknown: colour_unknown(args, path, image),
+                })
+            } else {
+                None
+            };
+            encoder.set_params(params(args, path, area, header)?);
             let mut encoder = encoder.on(&executor);
             let encoded = match &image.samples {
                 InputSamples::U8(px) => encoder.encode(
@@ -851,11 +958,19 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<(), Failure> {
         Source::Pgx(comps) => {
             let w = comps.iter().map(|c| c.width).max().unwrap_or(0);
             let h = comps.iter().map(|c| c.height).max().unwrap_or(0);
+            let header = if jp2 {
+                Some(HeaderFacts {
+                    alpha: alpha_definition(args, comps.len(), false)?,
+                    colour_unknown: false,
+                })
+            } else {
+                None
+            };
             encoder.set_params(params(
                 args,
                 &args.component[0],
                 u64::from(w) * u64::from(h),
-                jp2,
+                header,
             )?);
             let mut refs = Vec::with_capacity(comps.len());
             for (k, c) in comps.iter().enumerate() {

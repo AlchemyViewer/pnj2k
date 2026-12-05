@@ -120,6 +120,11 @@ fn written(result: std::io::Result<()>) -> Result<(), Failure> {
 /// Prints what a parse or decode of the file at `path` worked around.
 pub(crate) fn print_warnings(path: &Path, warnings: &[pnj2k::Warning]) {
     for w in warnings {
-        eprintln!("warning: {}: {w}", path.display());
+        warn(path, w);
     }
+}
+
+/// Prints a warning about the file at `path` to standard error.
+pub(crate) fn warn(path: &Path, what: impl Display) {
+    eprintln!("warning: {}: {what}", path.display());
 }
