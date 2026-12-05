@@ -355,6 +355,14 @@ as written.
   index missing or repeated still is. In a prefix, a tile-part the data
   cuts short ends the tile's packets in that order, so that a codestream
   extended to a longer prefix reads them as one parsed afresh does.
+- Such a tile, read in the order of its tile-parts' indices, takes its
+  COD, COC, QCD, QCC and RGN marker segments from the header of index 0,
+  and the progressions of its POC marker segments in the order of the
+  indices, as it reads its packets. It took them from the tile-part the
+  codestream held first, and its progressions in the codestream's order,
+  so that its packets were read with another header's coding style, or
+  in another progression, and the segments where T.800 A.6 puts them were
+  warned of as misplaced.
 - In a tile-part header that holds no SOD, a segment of a code Part 1
   does not assign whose length lands on an SOT or EOC marker ends the
   header there, as a comment's does (`Warning::MisplacedMarker`), and

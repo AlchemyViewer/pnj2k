@@ -382,12 +382,20 @@ In lenient mode:
   indices, as Table A.5 has them appear, so that tile-parts shuffled whole
   decode as they were encoded: their packet headers too, in the packets,
   in PPT marker segments, or in PPM ones, whose series of headers follow
-  the tile-parts in the order the codestream holds them (A.7.4). The
-  packets run on through them in that order, so that in a prefix one the
-  data cuts short ends them: those after it are read once a longer prefix
-  holds it whole.
-  Otherwise, where an index is missing or repeated, or a prefix holds only
-  some, they are read where the codestream holds them. A tile-part whose
+  the tile-parts in the order the codestream holds them (A.7.4), and their
+  coding parameters. Such a tile takes its COD, COC, QCD, QCC and RGN
+  marker segments from the header of index 0, where A.6.1 to A.6.5 put
+  them, as a tile whose tile-parts come in order takes its first
+  tile-part's, and those of the tile-part the codestream holds first are
+  misplaced; and it takes the progressions its headers' POC marker
+  segments describe in the order of the indices, in which its first POC
+  must come in the header of index 0 (A.6.6). The packets run on through
+  the tile-parts in that order, so that in a prefix one the data cuts
+  short ends them: those after it are read once a longer prefix holds it
+  whole. Otherwise, where an index is missing or repeated, or a prefix
+  holds only some, they are read where the codestream holds them, and
+  the tile takes the coding segments of the tile-part it holds first. A
+  tile-part whose
   count of its tile's tile-parts (TNsot) is neither 0 nor, in a codestream
   whole, how many it holds is warned of the same way, and the count is not
   used. A codestream whose EOC follows its main header, with no tile-part
@@ -425,7 +433,9 @@ In lenient mode:
   where they change decoding.
 - **Misplaced markers.** A marker segment Part 1 assigns, where T.800 does
   not allow it, is skipped (`Warning::MisplacedMarker`): a COD, COC, QCD,
-  QCC or RGN in a tile-part other than its tile's first, a main header
+  QCC or RGN in a tile-part other than its tile's first (or, where its
+  tile-parts are read in the order of their indices, other than the one
+  of index 0: Tile-parts, above), a main header
   segment in a tile-part header, or a second POC in one header (A.6.6
   allows one). An SOT or EOC marker in a tile-part header ends that header,
   and the tile-part has no packet data. A CAP, PRF or CPF marker segment
@@ -483,8 +493,9 @@ In lenient mode:
   packets its bounds cover in the tile, if any, in a main or tile-part
   header alike (`Warning::InvalidSegment`).
 - **POC placement.** A tile's POC marker segments replace the main
-  header's for the whole tile, their progressions taken in the order of
-  the tile-parts that hold them. A.6.6 and B.12.3 put a tile's first in
+  header's for the whole tile, their progressions taken in the order the
+  tile-parts that hold them are read in. A.6.6 and B.12.3 put a tile's
+  first in
   its first tile-part's header: one that first comes in a later
   tile-part's header (TPsot above 0) is warned of
   (`Warning::MisplacedMarker`, naming POC) and taken all the same. They

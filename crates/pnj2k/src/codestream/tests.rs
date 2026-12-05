@@ -3135,6 +3135,187 @@ fn tile_parts_out_of_order_are_read_in_the_order_of_their_index() {
     }
 }
 
+/// Where lenient mode reads a tile whose tile-parts came out of order in
+/// the order of their indices (TPsot), it takes the tile's COD, COC, QCD,
+/// QCC and RGN marker segments from the header of index 0, where T.800
+/// A.6.1 to A.6.5 put them, and the progressions its headers' POC marker
+/// segments describe in the order of their indices, as it reads the
+/// packets; those of the tile-part the codestream holds first are then
+/// misplaced. So tile-parts shuffled whole decode as they were encoded:
+/// here an encode of one tile in two tile-parts, one for each layer, whose
+/// COD and QCD are moved from the main header, which is given others, to
+/// the first tile-part's header, and whose two progressions are described
+/// in the header of the tile-part that holds their packets, as T.800
+/// Figure B.15b has them. Where the indices are not 0 to one less than
+/// their number, each once, the tile keeps its first tile-part's, as
+/// before. Every prefix of the shuffled codestream, extended to or parsed
+/// again in turn, warns, reaches and decodes as a fresh parse does, and
+/// strict mode refuses the order.
+#[test]
+fn a_shuffled_tile_takes_its_coding_segments_from_index_0() {
+    use crate::encode::{Layer, ProgressionChange, TileParts};
+    let mut levels_0 = COD;
+    levels_0[5] = 0;
+    let mut cod = Vec::new();
+    seg(&mut cod, markers::COD, &levels_0);
+    let part = |index: u8, header: &[u8]| part_index(tile_part(0, header, &[0], None), index);
+    let at = main_header(1).len();
+    // The COD of no level in the header of index 0, read where it comes
+    // first or after the one of index 1; one in the header of index 1,
+    // where that comes first, is misplaced.
+    for (name, parts, levels, warned) in [
+        ("in order", vec![part(0, &cod), part(1, &[])], 0, None),
+        ("shuffled", vec![part(1, &[]), part(0, &cod)], 0, None),
+        (
+            "in the first",
+            vec![part(1, &cod), part(0, &[])],
+            1,
+            Some(at + 12),
+        ),
+    ] {
+        let second = at + parts[0].len();
+        let b = eoc([main_header(1), parts.concat()].concat());
+        let cs = lenient(&b);
+        assert_eq!(cs.min_levels(), levels, "{name}");
+        let mut want: Vec<Warning> = if name == "in order" {
+            vec![]
+        } else {
+            vec![
+                Warning::TilePartOrder { offset: at },
+                Warning::TilePartOrder { offset: second },
+            ]
+        };
+        if let Some(offset) = warned {
+            want.push(Warning::MisplacedMarker {
+                code: markers::COD,
+                offset,
+            });
+        }
+        assert_eq!(cs.warnings(), want, "{name}");
+    }
+    // Index 0 missing: the first tile-part's COD is taken, as it was.
+    let b = eoc([main_header(1), part(1, &cod), part(2, &[])].concat());
+    assert_eq!(lenient(&b).min_levels(), 0);
+    // POC marker segments in the headers of index 0 and 1, and of index 1
+    // and 2 alone.
+    let mut rlcp = Vec::new();
+    seg(&mut rlcp, POC, &[0, 0, 0, 1, 1, 1, 1]);
+    let mut rpcl = Vec::new();
+    seg(&mut rpcl, POC, &[1, 0, 0, 1, 2, 1, 2]);
+    let b = eoc([main_header(1), part(1, &rpcl), part(0, &rlcp)].concat());
+    let cs = lenient(&b);
+    assert_eq!(
+        orders(cs.tile_params(0)),
+        [Progression::Rlcp, Progression::Rpcl]
+    );
+    assert!(
+        cs.warnings()
+            .iter()
+            .all(|w| matches!(w, Warning::TilePartOrder { .. }))
+    );
+    let b = eoc([main_header(1), part(2, &rpcl), part(1, &rlcp), part(0, &[])].concat());
+    let cs = lenient(&b);
+    assert_eq!(
+        orders(cs.tile_params(0)),
+        [Progression::Rlcp, Progression::Rpcl]
+    );
+    let late = Warning::MisplacedMarker {
+        code: POC,
+        offset: at + 15 + rpcl.len() + 12,
+    };
+    assert_eq!(cs.warnings().last(), Some(&late));
+
+    // A whole encode.
+    let (w, h) = (32u32, 32u32);
+    let px: Vec<u8> = (0..w * h).map(|i| (i * 7 % 251 + i / 37) as u8).collect();
+    let image = crate::ImageRef::new(&px, w, h, w as usize, 1);
+    let params = crate::EncodeParams::builder()
+        .reversible(true)
+        .levels(2)
+        .layers(&[Layer::Bytes(300), Layer::All])
+        .tile_parts(TileParts::Layers)
+        .progression_changes(&[
+            ProgressionChange::new(Progression::Lrcp, 0..33, 0..1, 1),
+            ProgressionChange::new(Progression::Rlcp, 0..33, 0..1, 2),
+        ])
+        .build()
+        .unwrap();
+    let encoded = crate::Encoder::new(params).encode(&image).unwrap();
+    let lrcp: &[u8] = &[0, 0, 0, 1, 33, 1, 0];
+    let rlcp: &[u8] = &[0, 0, 0, 2, 33, 1, 1];
+    let b = pocs_moved(&encoded, &[Some(lrcp), Some(rlcp)]);
+    // The main header's COD and QCD moved to the first tile-part's
+    // header, and others in their place: code-blocks of 16 by 16 samples,
+    // and a guard bit more or less.
+    let (main, parts, tail) = tile_parts_of(&b);
+    assert_eq!(parts.len(), 2);
+    let (mut out, mut moved) = (main[..2].to_vec(), Vec::new());
+    let mut pos = 2;
+    while pos < main.len() {
+        let code = u16::from_be_bytes([main[pos], main[pos + 1]]);
+        let end = pos + 2 + usize::from(u16::from_be_bytes([main[pos + 2], main[pos + 3]]));
+        let mut segment = main[pos..end].to_vec();
+        if code == markers::COD || code == markers::QCD {
+            moved.extend_from_slice(&segment);
+            if code == markers::COD {
+                (segment[10], segment[11]) = (2, 2);
+            } else {
+                segment[4] ^= 0x20;
+            }
+        }
+        out.extend_from_slice(&segment);
+        pos = end;
+    }
+    let mut first = parts[0].1[..12].to_vec();
+    first.extend_from_slice(&moved);
+    first.extend_from_slice(&parts[0].1[12..]);
+    let len = first.len() as u32;
+    first[6..10].copy_from_slice(&len.to_be_bytes());
+    let main = out;
+    let second = parts[1].1;
+    let req = crate::DecodeRequest::new();
+    let decoded = |cs: &Codestream, data: &[u8]| crate::Decoder::new().decode(cs, data, &req);
+    let samples =
+        |cs: &Codestream, data: &[u8]| decoded(cs, data).unwrap().as_u8().unwrap().to_vec();
+    let ordered = [main.as_slice(), &first, second, tail].concat();
+    let cs = strict(&ordered);
+    assert_eq!(samples(&cs, &ordered), px);
+    let shuffled = [main.as_slice(), second, &first, tail].concat();
+    let read = lenient(&shuffled);
+    assert!(
+        read.warnings()
+            .iter()
+            .all(|w| matches!(w, Warning::TilePartOrder { .. })),
+        "{:?}",
+        read.warnings()
+    );
+    assert_eq!(read.tile_params(0), cs.tile_params(0));
+    assert_eq!(samples(&read, &shuffled), px);
+    assert!(matches!(
+        Codestream::parse(&shuffled, Mode::Strict),
+        Err(Error::Strict(Warning::TilePartOrder { .. }))
+    ));
+    let mut grown: Option<Codestream> = None;
+    let mut again: Option<Codestream> = None;
+    for cut in main.len() + 2..=shuffled.len() {
+        let data = &shuffled[..cut];
+        let fresh = lenient(data);
+        if let (Some(g), Some(a)) = (&mut grown, &mut again) {
+            g.extend(data).unwrap();
+            a.parse_again(data).unwrap();
+        } else {
+            (grown, again) = (Some(fresh.clone()), Some(fresh.clone()));
+        }
+        for (how, cs) in [("extended", &grown), ("parsed again", &again)] {
+            let cs = cs.as_ref().unwrap();
+            assert_eq!(cs.warnings(), fresh.warnings(), "{how} to {cut}");
+            assert_eq!(cs.tile_params(0), fresh.tile_params(0), "{how} to {cut}");
+            assert_eq!(cs.reach(data), fresh.reach(data), "{how} to {cut}");
+            assert_eq!(decoded(cs, data), decoded(&fresh, data), "{how} to {cut}");
+        }
+    }
+}
+
 /// A tile whose tile-parts are read in the order of their indices reads
 /// its packets on through them in that order, so that a prefix that cuts
 /// one short ends them there, whatever tile-parts after it in that order

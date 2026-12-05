@@ -132,6 +132,11 @@ pub(crate) struct TilePart {
 /// What a tile's tile-part headers say.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Tile {
+    /// The COD, COC, QCD, QCC and RGN marker segments of its first
+    /// tile-part's header, or, where its tile-parts are read in the order
+    /// of their indices, of the header of index 0 ([`Parser::settle`]), and
+    /// the POC marker segments of each of its headers, in the order its
+    /// tile-parts are read.
     pub(crate) params: CodingParams,
     /// Its tile-parts, as indices into [`Codestream::tile_parts`], in the
     /// order the codestream holds them; or, where they come out of order
@@ -159,20 +164,67 @@ pub(crate) struct Tile {
     count: Option<(u8, usize)>,
     /// Its coding parameters, where its tile-part headers change any.
     pub(crate) own: Option<TileParams>,
+    /// What its headers hold that the order its tile-parts are read in
+    /// decides, once they have come out of order ([`Shuffled`]).
+    shuffled: Option<Box<Shuffled>>,
+}
+
+/// What the headers of a tile whose tile-parts have come out of order hold
+/// that the order the tile's tile-parts are read in decides: that of the
+/// codestream, or that of their indices ([`Parser::settle`]). T.800 A.6.1
+/// to A.6.5 put a tile's COD, COC, QCD, QCC and RGN marker segments in its
+/// first tile-part, of index 0, and A.6.6 its first POC.
+#[derive(Clone, Debug, Default)]
+struct Shuffled {
+    /// Whether its first tile-part has an index above 0, so that its first
+    /// tile-part of index 0 comes later.
+    aside: bool,
+    /// Where the coding segments of its first tile-part's header lie, of an
+    /// index above 0, which it takes where it is read in the codestream's
+    /// order: each one's code and where it starts.
+    first_at: Vec<(u16, usize)>,
+    /// Where the SOT marker of its first tile-part of index 0 starts, after
+    /// a first of another index.
+    zero_sot: Option<usize>,
+    /// The coding segments of that tile-part's header, read aside, which it
+    /// takes where it is read in the order of its indices, and where each
+    /// starts.
+    zero: CodingParams,
+    zero_at: Vec<(u16, usize)>,
+    /// Whether its first POC marker segment came in the header of a
+    /// tile-part of an index above 0 out of order, where the order of the
+    /// indices may put another before it.
+    late_poc: bool,
 }
 
 impl Tile {
     /// Notes `index`, the index (TPsot) of the tile-part of the tile the
-    /// codestream holds next, which comes out of order or after one that
-    /// did: those before the first that did came in order, 0, 1, 2 and on.
+    /// codestream holds next, whose SOT marker is at `sot`, which comes out
+    /// of order or after one that did: those before the first that did
+    /// came in order, 0, 1, 2 and on. A first tile-part of an index above
+    /// 0 has its tile's first tile-part of index 0, where one comes, read
+    /// aside ([`Shuffled`]).
     #[cold]
-    fn note_index(&mut self, index: u8) {
+    fn note_index(&mut self, index: u8, sot: usize) {
         if self.order.is_empty() {
             let before = self.parts_met as usize;
             self.order.extend((0..=u8::MAX).take(before));
         }
         if self.order.len() < 256 {
             self.order.push(index);
+        }
+        if self.parts_met == 0 && index > 0 {
+            let aside = Shuffled {
+                aside: true,
+                ..Shuffled::default()
+            };
+            self.shuffled = Some(Box::new(aside));
+        } else if index == 0
+            && let Some(s) = self.shuffled.as_deref_mut()
+            && s.aside
+            && s.zero_sot.is_none()
+        {
+            s.zero_sot = Some(sot);
         }
     }
 
@@ -1689,6 +1741,10 @@ struct Parser<'a, L: MarkerLog = ()> {
     later_seen: bool,
     /// Whether the tile-parts have kept that order.
     parts_in_order: bool,
+    /// Whether some tile's tile-parts have come out of order, so that the
+    /// order they are read in settles which of its headers give its coding
+    /// parameters ([`settle`](Self::settle)).
+    reordered: bool,
     /// Each tile-part that counts its tile's tile-parts (TNsot not 0) after
     /// the first of its tile to ([`Tile`]'s `count`): the tile, the count,
     /// and where its SOT marker starts.
@@ -1771,6 +1827,7 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
             next_first: 0,
             later_seen: false,
             parts_in_order: true,
+            reordered: false,
             counts: Vec::new(),
             spared: 0,
             cap: None,
@@ -2124,6 +2181,15 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
                 })?;
             }
         }
+        // Which headers of a tile whose tile-parts came out of order give
+        // its coding parameters depends on the order they are read in.
+        if self.reordered {
+            for t in tiles.iter_mut().flatten() {
+                if let Some(s) = t.shuffled.take() {
+                    self.settle(t, *s)?;
+                }
+            }
+        }
         // A tile's parameters take memory for the components its headers
         // name, and for those the main header names where the tile's COD
         // or QCD leaves them part of what the main header gives. Data that
@@ -2148,14 +2214,17 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
             // (T.800 Table A.5). Where they come out of order, which strict
             // mode has refused, and their indices are 0 to one less than
             // their number, each once, the packets are read in the order
-            // of the indices; otherwise in the order the codestream holds
-            // them.
+            // of the indices, and the progressions their headers' POC
+            // marker segments describe are taken in that order; otherwise
+            // in the order the codestream holds them.
             let by_index = t.indexed_once();
             // Zppt orders the PPT segments of one header (T.800 A.7.5), and
             // headers follow one another, in the order their tile-parts are
             // read. A segment lies in the header of the first tile-part,
             // in the codestream, whose packet data starts after it.
-            let Tile { ppt, parts, .. } = &mut **t;
+            let Tile {
+                ppt, parts, params, ..
+            } = &mut **t;
             let header = |at: usize| {
                 let h = parts.partition_point(|&i| tile_parts[i as usize].data_start <= at);
                 match (by_index, parts.get(h)) {
@@ -2177,6 +2246,7 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
                 if let Some(cut) = cut {
                     parts.truncate(cut + 1);
                 }
+                params.poc.sort_by_key(|v| v.part);
             }
             if let Some(r) = resolver.as_ref().filter(|_| t.params.any()) {
                 t.own = Some(r.tile_params(&t.params));
@@ -2619,7 +2689,8 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
                 self.w.push(Warning::TilePartOrder { offset: sot })?;
             }
             if out_of_order || !tile.order.is_empty() {
-                tile.note_index(index);
+                tile.note_index(index, sot);
+                self.reordered = true;
             }
             tile.parts_met = tile.parts_met.saturating_add(1);
             let count = data[sot + 11];
@@ -2684,8 +2755,7 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
                         self.log.met(code);
                         if known {
                             let body = &data[pos + 4..next];
-                            let index = data[sot + 10];
-                            match self.tile_part_segment(code, body, pos, n, tile, first, index) {
+                            match self.tile_part_segment(code, body, pos, n, tile, first, sot) {
                                 Ok(()) => {}
                                 // A value the standard does not allow ends
                                 // this header alone, sparing the tiles
@@ -3093,6 +3163,91 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
         }
     }
 
+    /// Reads or warns of the COD, COC, QCD, QCC or RGN marker segment at
+    /// `pos` in the header of `tile`'s tile-part whose SOT marker is at
+    /// `sot`, the first of its tile-parts the codestream holds where
+    /// `first`, which is not a tile-part of index (TPsot) 0 that comes
+    /// first (T.800 A.6.1 to A.6.5 put them there). Such a segment is
+    /// misplaced, and skipped, but in a tile whose first tile-part has an
+    /// index above 0, which came out of order: there those of that first
+    /// tile-part are read, and those of the first tile-part of index 0
+    /// after it are read aside, and the order the tile's tile-parts are
+    /// read in settles which it takes ([`settle`](Self::settle)).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a segment, where it lies, and the tile-part it lies in"
+    )]
+    #[cold]
+    #[inline(never)]
+    fn coding_aside(
+        &mut self,
+        code: u16,
+        body: &[u8],
+        pos: usize,
+        n: usize,
+        tile: &mut Tile,
+        first: bool,
+        sot: usize,
+    ) -> Result<(), Error> {
+        let Tile {
+            params, shuffled, ..
+        } = tile;
+        match shuffled.as_deref_mut() {
+            Some(s) if first => {
+                self.coding_segment(code, body, pos, n, params)?;
+                s.first_at.push((code, pos));
+            }
+            Some(s) if s.zero_sot == Some(sot) => {
+                self.coding_segment(code, body, pos, n, &mut s.zero)?;
+                s.zero_at.push((code, pos));
+            }
+            _ => {
+                self.w
+                    .push(Warning::MisplacedMarker { code, offset: pos })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Settles which of its headers give the coding parameters of `t`, a
+    /// tile whose tile-parts came out of order, from what the walk read of
+    /// them, `s`, once they are all read. Where they are read in the order
+    /// of their indices (T.800 Table A.5), which puts the one of index 0
+    /// first, the tile takes that one's COD, COC, QCD, QCC and RGN marker
+    /// segments, as it takes its first tile-part's where they come in
+    /// order, and those of the tile-part the codestream holds first are
+    /// misplaced (`Warning::MisplacedMarker`); otherwise it keeps those,
+    /// and the others are misplaced. A first POC marker segment in the
+    /// header of a tile-part of an index above 0 (A.6.6) is found in the
+    /// order the tile-parts are read in.
+    #[cold]
+    #[inline(never)]
+    fn settle(&mut self, t: &mut Tile, s: Shuffled) -> Result<(), Error> {
+        let by_index = t.indexed_once();
+        let misplaced = if by_index && s.aside {
+            let (p, z) = (&mut t.params, s.zero);
+            (p.cod, p.coc, p.qcd, p.qcc, p.rgn) = (z.cod, z.coc, z.qcd, z.qcc, z.rgn);
+            s.first_at
+        } else {
+            s.zero_at
+        };
+        for (code, offset) in misplaced {
+            self.w.push(Warning::MisplacedMarker { code, offset })?;
+        }
+        if s.late_poc {
+            let first = if by_index {
+                t.pocs_at.iter().min_by_key(|&&(index, _)| index)
+            } else {
+                t.pocs_at.first()
+            };
+            if let Some(&(_, offset)) = first.filter(|&&(index, _)| index > 0) {
+                self.w
+                    .push(Warning::MisplacedMarker { code: POC, offset })?;
+            }
+        }
+        Ok(())
+    }
+
     /// Where the search for the end of a tile-part begins whose header is
     /// read no further from a damaged marker segment, which ends at
     /// `next`, before `limit`, and whether the data ends inside the header.
@@ -3300,8 +3455,8 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
     }
 
     /// Reads the marker segment at `pos` of the header of `tile`'s
-    /// tile-part of index (TPsot) `index`, the first of its tile-parts the
-    /// codestream holds where `first`.
+    /// tile-part whose SOT marker is at `sot`, the first of its tile-parts
+    /// the codestream holds where `first`.
     #[expect(
         clippy::too_many_arguments,
         reason = "a segment, where it lies, and the tile-part it lies in"
@@ -3314,22 +3469,28 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
         n: usize,
         tile: &mut Tile,
         first: bool,
-        index: u8,
+        sot: usize,
     ) -> Result<(), Error> {
         self.check_shortest(code, body, pos)?;
+        let index = self.data[sot + 10];
         match code {
-            COD | COC | QCD | QCC | RGN if !first => {
-                self.w
-                    .push(Warning::MisplacedMarker { code, offset: pos })?;
+            COD | COC | QCD | QCC | RGN if !first || index > 0 => {
+                self.coding_aside(code, body, pos, n, tile, first, sot)?;
             }
             POC => {
                 // A tile's progressions are first described in its first
                 // tile-part's header (T.800 A.6.6, B.12.3); a later one's
-                // are taken all the same, after any the tile has.
+                // are taken all the same, after any the tile has. Of a tile
+                // whose tile-parts have come out of order, which header is
+                // first is settled once they are all read.
                 let had = tile.params.poc.len();
                 if had == 0 && index > 0 {
-                    self.w
-                        .push(Warning::MisplacedMarker { code, offset: pos })?;
+                    if tile.order.is_empty() {
+                        self.w
+                            .push(Warning::MisplacedMarker { code, offset: pos })?;
+                    } else {
+                        tile.shuffled.get_or_insert_default().late_poc = true;
+                    }
                 }
                 self.coding_segment(code, body, pos, n, &mut tile.params)?;
                 if tile.params.poc.len() > had {

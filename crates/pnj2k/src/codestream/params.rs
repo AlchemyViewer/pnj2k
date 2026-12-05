@@ -14,10 +14,11 @@ use super::segments::{Cod, CodingStyle, Poc, Quant};
 use crate::tile::{CompParams, TileParams};
 
 /// Coding parameters as a main header, or a tile's first tile-part header,
-/// gives them. The per-component lists hold the components a COC, QCC or
-/// RGN names, sorted by component once [`finish`](Self::finish) has run,
-/// and are empty where no segment names one; a POC's progressions come from
-/// every tile-part header of a tile.
+/// gives them (or, where the tile's tile-parts are read in the order of
+/// their indices, its header of index 0). The per-component lists hold the
+/// components a COC, QCC or RGN names, sorted by component once
+/// [`finish`](Self::finish) has run, and are empty where no segment names
+/// one; a POC's progressions come from every tile-part header of a tile.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CodingParams {
     pub(crate) cod: Option<Cod>,
