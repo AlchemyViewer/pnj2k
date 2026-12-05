@@ -154,10 +154,15 @@ pub(crate) fn run(args: &[&str], root: &Path) -> Result<(), String> {
         fs::create_dir_all(&new).map_err(|e| format!("{}: {e}", new.display()))?;
         let log = out.join("logs").join(format!("{name}.txt"));
         let log_file = fs::File::create(&log).map_err(|e| format!("{}: {e}", log.display()))?;
+        // What libFuzzer writes of an input, a slow one's or one that
+        // failed, goes beside the log rather than into the directory the
+        // run starts in, the checkout.
+        let artifacts = out.join("logs").join(format!("{name}-"));
         let mut cmd = Command::new(&bin);
         cmd.arg(&new)
             .arg(corpus)
             .args(["-runs=0", "-timeout=60", "-rss_limit_mb=4096"])
+            .arg(format!("-artifact_prefix={}", artifacts.display()))
             .env("LLVM_PROFILE_FILE", raw.join(format!("{name}-%p.profraw")))
             .stdout(log_file.try_clone().map_err(|e| e.to_string())?)
             .stderr(log_file);
