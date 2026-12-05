@@ -360,6 +360,11 @@ pub const PNJ2K_FLIP_ROWS: u32 = 1;
 /// faster and within about a code value of floating point. These run in
 /// floating point either way:
 ///
+/// - a component whose packets the decode reads hold data fine enough for
+///   fixed point's own rounding to count, a quantisation error of under
+///   about two code values RMS: most finely quantised whole files, and a
+///   prefix or a decode of fewer layers where what it reads is that fine
+///   (docs/behaviour.md, "Fixed or floating point");
 /// - an image's alpha, the second component of two or the fourth of four,
 ///   so that its 0 and 255 stay 0 and 255;
 /// - a component the decode synthesises no level of, its lowest resolution
@@ -368,8 +373,10 @@ pub const PNJ2K_FLIP_ROWS: u32 = 1;
 ///   resolution decoded (a region of a larger image keeps fixed point);
 /// - planes of `PNJ2K_FLOAT_PLANES`.
 ///
-/// Floating point decodes the second and third no slower, and fixed point
-/// put up to three of their samples in a hundred a code value from it.
+/// Fixed point is so left to coarse data, a texture's first bytes among
+/// them. Floating point decodes the third and fourth no slower, and fixed
+/// point put up to three of their samples in a hundred a code value from
+/// it.
 pub const PNJ2K_FLOATING_POINT: u32 = 2;
 
 /// `pnj2k_decode_params.flags`: gives planes floating-point samples,

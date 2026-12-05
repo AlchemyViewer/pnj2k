@@ -1197,9 +1197,10 @@ pub(crate) unsafe fn decode_planes(
 /// those `PNJ2K_INTERPOLATE` makes between a component's own. The
 /// irreversible wavelet of components of up to 8 bits runs in 16-bit fixed
 /// point unless `PNJ2K_FLOATING_POINT` asks for floating point, but for
-/// those that flag's description names, an image's alpha, a component with
-/// no level synthesised and an image of 32 by 32 pixels or fewer among
-/// them, which run in floating point either way.
+/// those that flag's description names, a component whose packets read hold
+/// fine data, an image's alpha, a component with no level synthesised and
+/// an image of 32 by 32 pixels or fewer among them, which run in floating
+/// point either way.
 /// `*out` is set to the planes, or to NULL on every failure; free them with
 /// `pnj2k_planes_free`.
 ///

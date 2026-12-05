@@ -344,7 +344,7 @@ allocated.
 | `reduce` | resolution levels to discard: each side halved that many times, rounding up | full resolution |
 | `first_component`, `component_count` | the components to decode, in order | every one |
 | `format` | a `pnj2k_pixel_format` | the format the components suggest |
-| `flags` | `PNJ2K_FLIP_ROWS` (last row first), `PNJ2K_FLOATING_POINT` (the 9/7 of components of up to 8 bits in 32-bit floating point, not the default 16-bit fixed point; an image's alpha, a component with no level synthesised and an image of 32 by 32 pixels or fewer run in floating point either way), `PNJ2K_FLOAT_PLANES`, `PNJ2K_SRGB` (a JP2 file's colours to sRGB), `PNJ2K_UPSAMPLE` (subsampled components to the image's size), `PNJ2K_INTERPOLATE` (interpolate between a subsampled component's samples where one of those two upsamples it, rather than repeat them) | none |
+| `flags` | `PNJ2K_FLIP_ROWS` (last row first), `PNJ2K_FLOATING_POINT` (the 9/7 of components of up to 8 bits in 32-bit floating point, not the default 16-bit fixed point; a component whose packets read hold fine data, an image's alpha, a component with no level synthesised and an image of 32 by 32 pixels or fewer run in floating point either way, as [Planes](#planes) lists), `PNJ2K_FLOAT_PLANES`, `PNJ2K_SRGB` (a JP2 file's colours to sRGB), `PNJ2K_UPSAMPLE` (subsampled components to the image's size), `PNJ2K_INTERPOLATE` (interpolate between a subsampled component's samples where one of those two upsamples it, rather than repeat them) | none |
 | `layers` | the most quality layers | all of them |
 | `region_x`, `region_y`, `region_width`, `region_height` | a rectangle of the image as decoded, in the first component's samples (the image's pixels where the decode upsamples), clipped to the image; tiles it misses are not read | the whole image (width and height both 0) |
 | `threads` | the threads to spread the decode over, the caller's among them, giving what a decode on the caller's alone gives, and at most as many as the machine runs at once; the decoder starts them for each decode, or with the crate's `parallel` feature keeps a pool | the caller's thread alone (0 or 1) |
@@ -501,7 +501,12 @@ requested component's decoded samples at its own size, precision and
 signedness, including components deeper than 16 bits. Samples of the
 reversible wavelet are exact. The irreversible wavelet of components of up
 to 8 bits runs in 16-bit fixed point unless `PNJ2K_FLOATING_POINT` asks
-for floating point. Some run in floating point either way: an image's
+for floating point. Some run in floating point either way: a component
+whose packets the decode reads hold data fine enough for fixed point's own
+rounding to count, a quantisation error of under about two code values RMS,
+which most finely quantised whole files are and a prefix or a decode of
+fewer layers is where what it reads is that fine
+([behaviour.md](behaviour.md), "Fixed or floating point"); an image's
 alpha, the second component of two or the fourth of four; a component the
 decode synthesises no level of, its lowest resolution alone, where
 `reduce` discards all its levels; every component of an image of 32 by 32

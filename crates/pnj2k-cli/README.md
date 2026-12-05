@@ -114,9 +114,14 @@ Options:
 - `--floating-point` runs the irreversible (9/7) wavelet in 32-bit
   floating point for components of up to 8 bits, rather than the 16-bit
   fixed point a decode runs it in by default: slower, within about a code
-  value of it, and what the tightest limits of ITU-T T.803 ask. An image's
-  alpha, the second component of two or the fourth of four, runs in
-  floating point either way, as do a component no level of which is
+  value of it, and what the tightest limits of ITU-T T.803 ask. A
+  component whose packets the decode reads hold data fine enough for fixed
+  point's own rounding to count, a quantisation error of under about two
+  code values RMS, runs in floating point either way: most finely
+  quantised whole files do, and a prefix or a decode of fewer layers does
+  where what it reads is that fine (the repository's `docs/behaviour.md`,
+  "Fixed or floating point"). So do an image's alpha, the second component
+  of two or the fourth of four, a component no level of which is
   synthesised (its lowest resolution alone, where `--reduce` discards all
   its levels) and an image of 32 by 32 pixels or fewer as decoded.
 - `--threads N` decodes on N threads. By default a decode takes as many as

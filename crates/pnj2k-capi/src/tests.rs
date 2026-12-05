@@ -3066,6 +3066,53 @@ fn the_wavelet_is_in_fixed_point_unless_the_flag_asks_for_floating_point() {
     assert_ne!(fixed, floating, "the flag changed nothing");
 }
 
+/// A decode of fine data runs the 9/7 wavelet in floating point with or
+/// without `PNJ2K_FLOATING_POINT`, as the flag's description lists: Part
+/// 1's defaults code every pass of an RGB image of 96 by 80 pixels, no
+/// alpha, larger than 32 by 32, at the 9/7's finest steps, and the two
+/// decodes give the same pixels, those of the Rust decoder in floating
+/// point.
+#[test]
+#[cfg_attr(miri, ignore = "minutes under Miri")]
+fn fine_data_decodes_in_floating_point_without_the_flag() {
+    let (w, h) = (96u32, 80u32);
+    let px: Vec<u8> = (0..w * h * 3)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect();
+    let mut settings = encode_params();
+    settings.preset = pnj2k_preset::PNJ2K_PRESET_PART1 as u32;
+    let bytes = encoded(&source(&px, w, h, 3), &settings).unwrap();
+    let dec = Dec::new();
+    let decode = |flags: u32| {
+        let mut p = params();
+        p.flags = flags;
+        let mut out = vec![0u8; (w * h * 3) as usize];
+        let mut img = image(&mut out);
+        // SAFETY: valid decoder, data, params and image.
+        let s = unsafe {
+            pnj2k_decode(
+                dec.0,
+                bytes.as_ptr(),
+                bytes.len(),
+                &raw const p,
+                &raw mut img,
+            )
+        };
+        assert_eq!(s, PNJ2K_OK, "{}", dec.error());
+        out
+    };
+    let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Strict).unwrap();
+    let floating = pnj2k::Decoder::new()
+        .decode(&cs, &bytes, &pnj2k::DecodeRequest::new().fixed_point(false))
+        .unwrap();
+    assert_eq!(decode(PNJ2K_FLOATING_POINT), floating.as_u8().unwrap());
+    assert_eq!(
+        decode(0),
+        floating.as_u8().unwrap(),
+        "fine data in fixed point"
+    );
+}
+
 #[test]
 fn encodes_decode_back() {
     let (w, h) = (40u32, 24u32);

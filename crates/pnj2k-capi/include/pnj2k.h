@@ -106,6 +106,11 @@
  * faster and within about a code value of floating point. These run in
  * floating point either way:
  *
+ * - a component whose packets the decode reads hold data fine enough for
+ *   fixed point's own rounding to count, a quantisation error of under
+ *   about two code values RMS: most finely quantised whole files, and a
+ *   prefix or a decode of fewer layers where what it reads is that fine
+ *   (docs/behaviour.md, "Fixed or floating point");
  * - an image's alpha, the second component of two or the fourth of four,
  *   so that its 0 and 255 stay 0 and 255;
  * - a component the decode synthesises no level of, its lowest resolution
@@ -114,8 +119,10 @@
  *   resolution decoded (a region of a larger image keeps fixed point);
  * - planes of `PNJ2K_FLOAT_PLANES`.
  *
- * Floating point decodes the second and third no slower, and fixed point
- * put up to three of their samples in a hundred a code value from it.
+ * Fixed point is so left to coarse data, a texture's first bytes among
+ * them. Floating point decodes the third and fourth no slower, and fixed
+ * point put up to three of their samples in a hundred a code value from
+ * it.
  */
 #define PNJ2K_FLOATING_POINT 2
 
@@ -3118,9 +3125,10 @@ void pnj2k_image_free(struct pnj2k_image *image);
  * those `PNJ2K_INTERPOLATE` makes between a component's own. The
  * irreversible wavelet of components of up to 8 bits runs in 16-bit fixed
  * point unless `PNJ2K_FLOATING_POINT` asks for floating point, but for
- * those that flag's description names, an image's alpha, a component with
- * no level synthesised and an image of 32 by 32 pixels or fewer among
- * them, which run in floating point either way.
+ * those that flag's description names, a component whose packets read hold
+ * fine data, an image's alpha, a component with no level synthesised and
+ * an image of 32 by 32 pixels or fewer among them, which run in floating
+ * point either way.
  * `*out` is set to the planes, or to NULL on every failure; free them with
  * `pnj2k_planes_free`.
  *
