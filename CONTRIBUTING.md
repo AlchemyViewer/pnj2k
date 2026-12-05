@@ -42,7 +42,9 @@ CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs checks
 with `--locked`. Tests and clippy run on Windows, Linux x86-64 and AArch64,
 and macOS. Linux x86 also runs tests that require a 32-bit address space.
 Other jobs check the minimum supported Rust version, build the fuzz
-targets, and build `pnj2k` and `pnj2k-capi` docs as docs.rs does, using
+targets and run each for 45 seconds, those that read codestreams over
+seeds from the test data (`cargo xtask seed`) first, and build `pnj2k`
+and `pnj2k-capi` docs as docs.rs does, using
 nightly, `--cfg docsrs` and every feature. Linux runs Miri and
 AddressSanitizer checks for the C API, described under
 [Unsafe code](#unsafe-code).

@@ -244,6 +244,9 @@ jobs:
   fuzz:
     name: Fuzz targets
     runs-on: ubuntu-latest
+    env:
+      PNJ2K_CONFORMANCE: ${{ github.workspace }}/openjpeg-data
+      PNJ2K_HTJ2K_CONFORMANCE: ${{ github.workspace }}/htj2k-codestreams
     steps:
       - uses: actions/checkout@v5
       # The minimal profile it installs has no rustfmt, which the steps
@@ -272,3 +275,35 @@ jobs:
       - run: cargo fuzz build
         working-directory: fuzz
       - run: cargo fuzz build --fuzz-dir fuzz/capi
+      # The test data, as the Test data job caches it, seeds the corpora of
+      # the targets that read codestreams with every file of it up to 1 MiB.
+      - uses: actions/cache@v4
+        id: test-data
+        with:
+          path: |
+            openjpeg-data
+            htj2k-codestreams
+          key: test-data-${{ hashFiles('xtask/src/testdata.rs') }}
+      - if: steps.test-data.outputs.cache-hit != 'true'
+        run: cargo --locked xtask testdata --dir "$PNJ2K_CONFORMANCE" --htj2k-dir "$PNJ2K_HTJ2K_CONFORMANCE"
+      - run: cargo --locked xtask seed
+      # Each target runs its seeds first, every oracle on every file of the
+      # test data, and then mutates them for what is left of 45 seconds,
+      # from a fixed seed: about seven minutes in all. A failing input is
+      # kept as an artifact of the run.
+      - name: Run each target briefly
+        run: |
+          for target in parse decode extend region transcode encode icc; do
+            cargo fuzz run --fuzz-dir fuzz "$target" -- \
+              -max_total_time=45 -seed=1 -timeout=60 -rss_limit_mb=4096
+          done
+          cargo fuzz run --fuzz-dir fuzz/capi capi -- \
+            -max_total_time=45 -seed=1 -timeout=60 -rss_limit_mb=4096
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: fuzz-artifacts
+          path: |
+            fuzz/artifacts
+            fuzz/capi/artifacts
+          if-no-files-found: ignore
