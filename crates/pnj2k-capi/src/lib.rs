@@ -26,6 +26,12 @@
 #[cfg(not(target_pointer_width = "64"))]
 compile_error!("the C API's struct layouts are defined for 64-bit targets only");
 
+// The codec refuses big-endian targets, its kernels reading vectors in a
+// little-endian target's byte order; said here too so that the C API's
+// build names the reason rather than only failing in a dependency.
+#[cfg(target_endian = "big")]
+compile_error!("the C API, like the codec, builds for little-endian targets only");
+
 // The memory the library keeps for itself: a decoder's and an encoder's
 // buffers, parsed codestreams, messages. What it hands to the caller comes
 // from the caller's `pnj2k_allocator` whatever this is.

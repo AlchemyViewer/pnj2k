@@ -224,6 +224,10 @@ textures from one viewer's cache:
   Cinema, broadcast and IMF profiles describe frame sequences whose limits
   cannot be established from one image.
 - The C API uses 64-bit struct layouts and builds only for 64-bit targets.
+- The codec, the C API and the tool build only for little-endian targets:
+  the vector kernels read memory in a little-endian target's byte order,
+  and a big-endian build is refused at compile time rather than left to
+  give other bytes and samples.
 
 ## Safety
 

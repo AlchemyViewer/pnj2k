@@ -2,6 +2,13 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+// The kernels reinterpret vectors of bytes as vectors of wider lanes, and
+// back, in the order of a little-endian target's memory, and a big-endian
+// one encodes and decodes other bytes and samples. No big-endian target is
+// tested, so none is built for rather than one that gives wrong results.
+#[cfg(target_endian = "big")]
+compile_error!("pnj2k builds for little-endian targets only");
+
 // The encoder's unit tests take the cases its integration tests draw, which
 // name the crate as a program that depends on it does.
 #[cfg(test)]

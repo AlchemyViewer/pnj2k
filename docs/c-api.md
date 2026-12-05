@@ -128,9 +128,10 @@ bytes, and encodes on its caller's thread as it did; one that named the
 field writes `threads` where it wrote `reserved`.
 
 The layouts are those of 64-bit targets, and the library builds for no
-other. Each struct's size is a multiple of 8 with no padding: what would be
-padding is a field named `reserved`. Every size and field offset is fixed,
-and the library's tests and the C test program check them.
+other, nor for a big-endian target, which the codec refuses. Each struct's
+size is a multiple of 8 with no padding: what would be padding is a field
+named `reserved`. Every size and field offset is fixed, and the library's
+tests and the C test program check them.
 
 ## Conventions
 
