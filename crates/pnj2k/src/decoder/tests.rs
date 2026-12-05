@@ -6659,10 +6659,13 @@ mod into_whole_levels {
     /// interest and without, whole and cut short, with markers through the
     /// packet data, at every reduction, in fixed and floating point,
     /// leniently and strictly. Over the cases some levels are decoded
-    /// straight into, and none where the decode is through strips.
+    /// straight into, and none where the decode is through strips, and
+    /// some whole streams decode strictly with no error (a stream cut short
+    /// lacks EOC, which strict mode refuses).
     #[test]
     fn code_blocks_decoded_into_whole_levels_decode_as_through_strips() {
         let filled = std::cell::Cell::new(0u64);
+        let strict = std::cell::Cell::new(0u64);
         proptest!(ProptestConfig::with_cases(48), |(
             width in 1u32..140,
             height in 1u32..140,
@@ -6672,7 +6675,7 @@ mod into_whole_levels {
             blocks in 2u32..=6,
             roi in any::<bool>(),
             seed in any::<u32>(),
-            cut in 0.3f64..1.0,
+            cut in proptest::option::of(0.3f64..1.0),
             marked in any::<bool>(),
         )| {
             let px = busy_image(width, height, channels, seed);
@@ -6686,12 +6689,7 @@ mod into_whole_levels {
             if roi {
                 params = params.roi(Roi::new().rect(0, 0, width / 2 + 1, height / 2 + 1));
             }
-            let Ok(params) = params.build() else {
-                return Ok(());
-            };
-            let Ok(mut bytes) = Encoder::new(params).encode(&image) else {
-                return Ok(());
-            };
+            let mut bytes = Encoder::new(params.build().unwrap()).encode(&image).unwrap();
             if marked
                 && let Some(sod) = bytes.windows(2).position(|p| p == [0xFF, 0x93])
             {
@@ -6701,11 +6699,20 @@ mod into_whole_levels {
                     bytes[at + 1] = 0x95;
                 }
             }
-            bytes.truncate(((bytes.len() as f64 * cut) as usize).max(1));
+            let whole = cut.is_none();
+            if let Some(cut) = cut {
+                bytes.truncate(((bytes.len() as f64 * cut) as usize).max(1));
+            }
             let mut decoder = Decoder::new();
             for mode in [Mode::Lenient, Mode::Strict] {
-                let Ok(cs) = Codestream::parse(&bytes, mode) else {
-                    continue;
+                let cs = match Codestream::parse(&bytes, mode) {
+                    Ok(cs) => cs,
+                    // Strict mode refuses a stream without EOC, and either
+                    // mode one cut short in its main header.
+                    Err(e) => {
+                        prop_assert!(!whole, "{mode:?}: {e}");
+                        continue;
+                    }
                 };
                 for reduce in 0..=levels {
                     for fixed in [true, false] {
@@ -6723,11 +6730,15 @@ mod into_whole_levels {
                             direct.as_ref().map(|d| d.warnings().to_vec()),
                             strips.as_ref().map(|d| d.warnings().to_vec()),
                         );
+                        if mode == Mode::Strict && direct.is_ok() {
+                            strict.set(strict.get() + 1);
+                        }
                     }
                 }
             }
         });
         assert!(filled.get() > 0, "no level was decoded straight into");
+        assert!(strict.get() > 0, "no stream decoded strictly");
     }
 
     /// A flat texture's code-blocks, which code nothing and are left
@@ -6864,10 +6875,12 @@ mod lines_together {
     /// point, both wavelets, code-blocks of 4 to 64 a side, rows written
     /// last first and a region, whole and cut short, at every reduction,
     /// in fixed and floating point. Over the cases some tiles' lines are
-    /// written a row at a time, and none where each is written alone.
+    /// written a row at a time, and none where each is written alone;
+    /// some streams are whole, and every decode of one gives an image.
     #[test]
     fn lines_packed_together_decode_as_each_alone() {
         let runs = std::cell::Cell::new(0u64);
+        let whole_decodes = std::cell::Cell::new(0u64);
         proptest!(ProptestConfig::with_cases(48), |(
             width in 1u32..200,
             height in 1u32..200,
@@ -6876,29 +6889,29 @@ mod lines_together {
             levels in 0u8..=5,
             blocks in 2u32..=6,
             seed in any::<u32>(),
-            cut in 0.3f64..1.0,
+            cut in proptest::option::of(0.3f64..1.0),
             flip in any::<bool>(),
             region in any::<bool>(),
         )| {
             let px = busy_image(width, height, channels, seed);
             let stride = width as usize * usize::from(channels);
             let image = ImageRef::new(&px, width, height, stride, channels);
-            let Ok(params) = EncodeParams::second_life()
+            let params = EncodeParams::second_life()
                 .into_builder()
                 .reversible(reversible)
                 .levels(levels)
                 .code_blocks(1 << blocks, 1 << blocks)
                 .build()
-            else {
-                return Ok(());
-            };
-            let Ok(mut bytes) = Encoder::new(params).encode(&image) else {
-                return Ok(());
-            };
-            bytes.truncate(((bytes.len() as f64 * cut) as usize).max(1));
-            let Ok(cs) = Codestream::parse(&bytes, Mode::Lenient) else {
-                return Ok(());
-            };
+                .unwrap();
+            let mut bytes = Encoder::new(params).encode(&image).unwrap();
+            let whole = cut.is_none();
+            if let Some(cut) = cut {
+                bytes.truncate(((bytes.len() as f64 * cut) as usize).max(1));
+            }
+            // A stream cut short in its main header is refused.
+            let parsed = Codestream::parse(&bytes, Mode::Lenient);
+            prop_assume!(whole || parsed.is_ok(), "cut in the main header");
+            let cs = parsed.unwrap();
             let mut decoder = Decoder::new();
             for reduce in 0..=levels {
                 for fixed in [true, false] {
@@ -6906,8 +6919,13 @@ mod lines_together {
                         .reduce(reduce)
                         .fixed_point(fixed)
                         .flip_rows(flip);
+                    // A region inside the image at this reduction.
                     if region {
-                        req = req.region(width / 3, height / 4, width / 2 + 1, height / 2 + 1);
+                        let shape = cs.decoded_shape(&req).unwrap();
+                        let (x, y) = (shape.width / 3, shape.height / 4);
+                        let w = (shape.width - x).div_ceil(2);
+                        let h = (shape.height - y).div_ceil(2);
+                        req = req.region(x, y, w, h);
                     }
                     LINES_ALONE.with(|s| s.set(true));
                     let (alone, none) = counted(&RUNS_WRITTEN, || decoder.decode(&cs, &bytes, &req));
@@ -6921,6 +6939,10 @@ mod lines_together {
                         together.as_ref().map(|d| d.warnings().to_vec()),
                         alone.as_ref().map(|d| d.warnings().to_vec()),
                     );
+                    if whole {
+                        prop_assert!(together.is_ok(), "{:?}", together.err());
+                        whole_decodes.set(whole_decodes.get() + 1);
+                    }
                 }
             }
         });
@@ -6928,6 +6950,7 @@ mod lines_together {
             runs.get() > 0,
             "no tile's lines were written a row at a time"
         );
+        assert!(whole_decodes.get() > 0, "no stream was whole");
     }
 
     /// The lines of levels held whole, written into the pixels at once
@@ -6937,10 +6960,12 @@ mod lines_together {
     /// once, of one to four components and an alpha in floating point,
     /// both wavelets, rows written last first, whole and cut short, in
     /// fixed and floating point. Over the cases some tiles' lines are
-    /// written at once, and none where each is written alone.
+    /// written at once, and none where each is written alone; some
+    /// streams are whole, and every decode of one gives an image.
     #[test]
     fn lines_of_levels_held_whole_decode_as_each_alone() {
         let held = std::cell::Cell::new(0u64);
+        let whole_decodes = std::cell::Cell::new(0u64);
         proptest!(ProptestConfig::with_cases(48), |(
             sixteens in 1u32..=16,
             reduce in 0u8..=2,
@@ -6948,29 +6973,29 @@ mod lines_together {
             channels in 1u8..=4,
             reversible in any::<bool>(),
             seed in any::<u32>(),
-            cut in 0.3f64..1.0,
+            cut in proptest::option::of(0.3f64..1.0),
             flip in any::<bool>(),
         )| {
             let width = (16 * sixteens) << reduce;
             let px = busy_image(width, height, channels, seed);
             let stride = width as usize * usize::from(channels);
             let image = ImageRef::new(&px, width, height, stride, channels);
-            let Ok(params) = EncodeParams::second_life()
+            let params = EncodeParams::second_life()
                 .into_builder()
                 .reversible(reversible)
                 .levels(reduce + 2)
                 .code_blocks(16, 16)
                 .build()
-            else {
-                return Ok(());
-            };
-            let Ok(mut bytes) = Encoder::new(params).encode(&image) else {
-                return Ok(());
-            };
-            bytes.truncate(((bytes.len() as f64 * cut) as usize).max(1));
-            let Ok(cs) = Codestream::parse(&bytes, Mode::Lenient) else {
-                return Ok(());
-            };
+                .unwrap();
+            let mut bytes = Encoder::new(params).encode(&image).unwrap();
+            let whole = cut.is_none();
+            if let Some(cut) = cut {
+                bytes.truncate(((bytes.len() as f64 * cut) as usize).max(1));
+            }
+            // A stream cut short in its main header is refused.
+            let parsed = Codestream::parse(&bytes, Mode::Lenient);
+            prop_assume!(whole || parsed.is_ok(), "cut in the main header");
+            let cs = parsed.unwrap();
             let mut decoder = Decoder::new();
             for fixed in [true, false] {
                 let req = DecodeRequest::new()
@@ -6989,9 +7014,14 @@ mod lines_together {
                     together.as_ref().map(|d| d.warnings().to_vec()),
                     alone.as_ref().map(|d| d.warnings().to_vec()),
                 );
+                if whole {
+                    prop_assert!(together.is_ok(), "{:?}", together.err());
+                    whole_decodes.set(whole_decodes.get() + 1);
+                }
             }
         });
         assert!(held.get() > 0, "no tile's lines were written at once");
+        assert!(whole_decodes.get() > 0, "no stream was whole");
     }
 
     /// Images a few samples wide, whose levels hold their lines whole but
@@ -7660,13 +7690,13 @@ mod counted_chains {
             if roi {
                 params = params.roi(Roi::new().rect(x0, y0, width / 2 + 1, height / 2 + 1));
             }
-            let Ok(params) = params.build() else {
-                return Ok(());
-            };
+            // A component the image's area holds no sample of is invalid.
+            let empty = (0..n).any(|c| size(c).0 == 0 || size(c).1 == 0);
+            prop_assume!(!empty, "a component with no samples");
             let image = Components::new(width, height, &comps).offset(x0, y0);
-            let Ok(mut bytes) = Encoder::new(params).encode_components(&image) else {
-                return Ok(());
-            };
+            let mut bytes = Encoder::new(params.build().unwrap())
+                .encode_components(&image)
+                .unwrap();
             let segments: Vec<_> = splices.iter().map(|s| (s.tile, s.segment(channels))).collect();
             if let Some(with) = spliced_into(&bytes, &segments) {
                 bytes = with;
@@ -7674,9 +7704,10 @@ mod counted_chains {
             if let Some(cut) = cut {
                 bytes.truncate(((bytes.len() as f64 * cut) as usize).max(2));
             }
-            let Ok(cs) = Codestream::parse(&bytes, Mode::Lenient) else {
-                return Ok(());
-            };
+            // A stream cut short in its main header is refused.
+            let parsed = Codestream::parse(&bytes, Mode::Lenient);
+            prop_assume!(cut.is_none() || parsed.is_ok(), "cut in the main header");
+            let cs = parsed.unwrap();
             let executors = executors();
             for ask in &asks {
                 let mut req = DecodeRequest::new()
