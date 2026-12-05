@@ -967,6 +967,20 @@ fn packed_end(from: &[(usize, usize)], pos: usize) -> usize {
     }
 }
 
+/// Where in the data the run that holds the packed headers' byte before
+/// `pos` ends, of packed headers `len` bytes long. Under PPT each run is
+/// one segment's headers, so that is where the segment ends.
+fn run_end(from: &[(usize, usize)], len: usize, pos: usize) -> usize {
+    let i = from.partition_point(|&(at, _)| at < pos);
+    match i.checked_sub(1) {
+        Some(i) => {
+            let next = from.get(i + 1).map_or(len, |&(at, _)| at);
+            from[i].1 + (next - from[i].0)
+        }
+        None => 0,
+    }
+}
+
 impl Reader<'_, '_> {
     fn warn(&mut self, warning: Warning) -> ControlFlow<()> {
         match self.w.push(warning) {
@@ -1581,12 +1595,18 @@ impl Reader<'_, '_> {
             // header lies with them. Where its header lies apart, the later
             // of its header and its bodies; with no bodies, its header, and
             // under PPM its tile-part's header too: its headers are that
-            // tile-part's (T.800 A.7.4), and none is read before it.
+            // tile-part's (T.800 A.7.4), and none is read before it. Under
+            // PPT a header ends with the segment that holds it, which the
+            // parse takes only whole.
             if self.s.ends.is_some() {
                 let end = if self.headers == Headers::Inline {
                     self.pos
                 } else {
-                    let header = packed_end(&self.s.packed_from, self.packed_pos);
+                    let header = if self.headers == Headers::PerTile {
+                        run_end(&self.s.packed_from, self.s.packed.len(), self.packed_pos)
+                    } else {
+                        packed_end(&self.s.packed_from, self.packed_pos)
+                    };
                     if self.pos > bodies {
                         header.max(self.pos)
                     } else if self.headers == Headers::PerPart {
@@ -2857,27 +2877,53 @@ mod tests {
     /// Each layer's end (`Codestream::layer_ends`) is the shortest prefix
     /// whose reach holds the layer, where PPM or PPT holds the headers of
     /// packets of no bodies in tile-parts after a tile's first: under PPM
-    /// such a packet is read only once its tile-part's header is. Two tiles of
-    /// three layers, LRCP over tile-parts by resolution, so that each
-    /// layer's last packets lie in tile-parts of their own.
+    /// such a packet is read only once its tile-part's header is, and
+    /// under PPT once the segment that holds its header is whole. Two
+    /// tiles of three layers, LRCP over tile-parts by resolution, so that
+    /// each layer's last packets lie in tile-parts of their own; and one
+    /// tile of two layers, RLCP over tile-parts by resolution, so that each
+    /// tile-part's PPT segment holds its resolution's header of layer 0
+    /// and then that of layer 1, and a small first layer leaves the
+    /// highest resolution's packet of layer 0 empty: its header ends
+    /// inside its segment, with PLT and without.
     #[test]
     fn layer_ends_count_the_tile_parts_of_packets_packed_apart() {
         use crate::encode::{Layer, Markers, TileParts, Tiles};
-        use crate::{EncodeParams, Encoder, ImageRef, Mode};
-        let (w, h) = (64u32, 32u32);
-        let px: Vec<u8> = (0..w * h).map(|i| (i * 37 % 251) as u8).collect();
-        let layers = [Layer::Bytes(160), Layer::Bytes(600), Layer::All];
-        for markers in [Markers::PPM, Markers::PPT, Markers::PPM | Markers::SOP] {
-            let params = EncodeParams::builder()
-                .tiles(Tiles::new(32, 32))
+        use crate::{EncodeParams, Encoder, ImageRef, Mode, Progression};
+        let lrcp = [Layer::Bytes(160), Layer::Bytes(600), Layer::All];
+        let rlcp = [Layer::Bytes(150), Layer::All];
+        let cases = [
+            (Markers::PPM, &lrcp[..]),
+            (Markers::PPT, &lrcp),
+            (Markers::PPM | Markers::SOP, &lrcp),
+            (Markers::PPT, &rlcp),
+            (Markers::PPT | Markers::PLT, &rlcp),
+            (Markers::PPM, &rlcp),
+        ];
+        for (markers, layers) in cases {
+            let one = layers.len() == 2;
+            let (w, h) = if one { (64u32, 64u32) } else { (64, 32) };
+            let px: Vec<u8> = if one {
+                (0..w * h)
+                    .map(|i| ((i * 37 + i / 64 * 11) % 251) as u8)
+                    .collect()
+            } else {
+                (0..w * h).map(|i| (i * 37 % 251) as u8).collect()
+            };
+            let builder = EncodeParams::builder()
                 .levels(2)
-                .layers(&layers)
+                .layers(layers)
                 .tile_parts(TileParts::Resolutions)
-                .markers(markers)
-                .build()
-                .unwrap();
+                .markers(markers);
+            let params = if one {
+                builder.reversible(true).progression(Progression::Rlcp)
+            } else {
+                builder.tiles(Tiles::new(32, 32))
+            };
             let image = ImageRef::new(&px, w, h, w as usize, 1);
-            let bytes = Encoder::new(params).encode(&image).unwrap();
+            let bytes = Encoder::new(params.build().unwrap())
+                .encode(&image)
+                .unwrap();
             let held = |n: usize| {
                 let prefix = &bytes[..n];
                 Codestream::parse(prefix, Mode::Lenient)
@@ -2886,14 +2932,16 @@ mod tests {
                     .and_then(|r| r.layers(0))
                     .unwrap_or(0)
             };
+            let case = format!("{markers:?}, {} layers", layers.len());
             let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
             let ends = cs.layer_ends(&bytes).unwrap();
-            assert_eq!(ends.len(), layers.len(), "{markers:?}");
+            assert_eq!(ends.len(), layers.len(), "{case}");
             let mut from = 0;
             for (i, &end) in ends.iter().enumerate() {
                 let layer = i as u16 + 1;
+                assert!(held(end as usize) >= layer, "{case}: layer {layer}");
                 let shortest = (from..=bytes.len()).find(|&n| held(n) >= layer).unwrap();
-                assert_eq!(end as usize, shortest, "{markers:?} layer {layer}");
+                assert_eq!(end as usize, shortest, "{case}: layer {layer}");
                 from = shortest;
             }
         }

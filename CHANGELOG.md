@@ -185,7 +185,8 @@ as written.
   needs, and its reach counts for its own number of discards and more.
   `Codestream::layer_ends` reports each layer's last packet end, one
   whose header PPM holds ending no earlier than its tile-part's header,
-  without which it is not read.
+  without which it is not read, and one whose header PPT holds no
+  earlier than the PPT segment holding it, which is read only whole.
   `Codestream::markers` (the `markers` feature) lists the markers the
   parse met outside packet data, each with how many times, by parsing
   the data again with a log the parse otherwise compiles without
