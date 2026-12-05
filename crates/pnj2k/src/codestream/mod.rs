@@ -39,13 +39,21 @@
 //!   next SOT or EOC marker found by searching forward; packet data cannot
 //!   hold either, but for an SOP marker segment's packet number, which the
 //!   search passes over. So does one whose length lands on one but spans
-//!   another, and with it the tile-parts after it.
-//! - A tile-part header segment that runs past the end of its tile-part,
-//!   has a length below 2, or holds a value the standard does not allow
-//!   ends that header, and the tile-part has no packet data. After a value
-//!   not allowed, the segments that follow are passed by their lengths
-//!   where those land on markers, so that the search for the tile-part's
-//!   end begins after them, never in their bodies.
+//!   another, and with it the tile-parts after it. So does one whose length
+//!   lands inside its header, in or on a segment from which the header's
+//!   segments run on by their lengths to SOD, but on an EOC marker or an
+//!   SOT marker segment a tile-part may begin with: that length is wrong,
+//!   and the header is read on to SOD and the search begins after it, never
+//!   in the bodies the segments' lengths cover.
+//! - A tile-part header segment that runs past the end of its tile-part
+//!   where the header does not run on so, or past the end of the data, has
+//!   a length below 2, or holds a value the standard does not allow ends
+//!   that header, and the tile-part has no packet data. One that runs past
+//!   its tile-part gives way to the tile-part's length, and the search for
+//!   the tile-part's end begins where that length lands. After a value not
+//!   allowed, the segments that follow are passed by their lengths where
+//!   those land on markers, so that the search for the tile-part's end
+//!   begins after them, never in their bodies.
 //! - A POC progression whose bounds Table A.32 does not allow, in either
 //!   header, gives the packets its bounds cover in the tile
 //!   ([`Warning::InvalidSegment`]).
@@ -2574,7 +2582,11 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
         }
         let first = known && tiles[isot as usize].is_none();
         let n = siz.components.len();
-        let limit = claimed
+        // Where the header must end: where the tile-part's length lands, or
+        // the end of the data. A length that lands inside the header, where
+        // the header's own lengths run on past it, is not the header's end
+        // (`header_runs_on`), and the walk goes on to the end of the data.
+        let mut limit = claimed
             .filter(|&e| e >= sot + 14)
             .map_or(end, |e| e.min(end));
 
@@ -2616,6 +2628,10 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
         let mut cut = false;
         loop {
             if pos + 2 > limit {
+                if limit < end && self.header_runs_on(pos, limit) {
+                    limit = end;
+                    continue;
+                }
                 if limit == end {
                     self.cut_short()?;
                     cut = !self.whole;
@@ -2642,17 +2658,18 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
                 break;
             }
             if is_tile_part_segment(code) {
-                self.log.met(code);
                 let len = u16_at(data, pos + 2)
                     .filter(|_| pos + 4 <= limit)
                     .map(usize::from);
                 let next = len.map(|l| pos + 2 + l);
                 match (len, next) {
                     (Some(l), _) if l < 2 => {
+                        self.log.met(code);
                         self.w.push(Warning::SegmentOverrun { code, offset: pos })?;
                         break;
                     }
                     (Some(_), Some(next)) if next <= limit => {
+                        self.log.met(code);
                         if known {
                             let body = &data[pos + 4..next];
                             let index = data[sot + 10];
@@ -2679,16 +2696,40 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
                         pos = next;
                         continue;
                     }
+                    // The tile-part's length lands inside the segment, and
+                    // the segment's length is taken over it.
+                    _ if limit < end && self.header_runs_on(pos, limit) => {
+                        limit = end;
+                        continue;
+                    }
                     _ => {
+                        self.log.met(code);
                         if next.is_none_or(|e| e > end) && limit == end {
                             self.cut_short()?;
                             cut = !self.whole;
                         } else {
                             self.w.push(Warning::SegmentOverrun { code, offset: pos })?;
+                            // The tile-part's length is taken over the
+                            // segment's, which runs past it: the search for
+                            // the tile-part's end begins where it lands, not
+                            // in the segment.
+                            pos = limit;
                         }
                         break;
                     }
                 }
+            }
+            // The tile-part's length lands inside a segment of another code,
+            // or its length, whose length is taken over it.
+            if code >= 0xFF00
+                && limit < end
+                && u16_at(data, pos + 2)
+                    .filter(|_| pos + 4 <= limit)
+                    .is_none_or(|len| pos + 2 + usize::from(len) > limit)
+                && self.header_runs_on(pos, limit)
+            {
+                limit = end;
+                continue;
             }
             // A prefix that ends inside a segment of another code, or its
             // length, holds too little to tell where it ends: its body is
@@ -2745,7 +2786,15 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
             && known
             && siz.tiles() == 1
             && claimed.is_some_and(|e| self.follows_on(e, isot, tile));
-        let (data_end, claimed_end, next) = self.tile_part_end(sot, from, claimed, follows)?;
+        // A header that runs on past where the tile-part's length lands in
+        // the data (`header_runs_on`) and is cut short is a prefix's, of
+        // which a longer one tells whether that length is wrong.
+        let ran_on = |e: usize| (sot + 14..end).contains(&e);
+        let (data_end, claimed_end, next) = if cut && claimed.is_some_and(ran_on) {
+            (end, end, end)
+        } else {
+            self.tile_part_end(sot, from, claimed, follows)?
+        };
         if known {
             if let Some(start) = sod {
                 tile.parts.push(tile_parts.len() as u32);
@@ -3043,19 +3092,29 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
     /// as each lands on a marker, and the search begins where packet data
     /// begins, after SOD, or at an SOT or EOC marker that ends the header.
     /// Where a length is wrong, landing on bytes that are no marker,
-    /// running past `limit` or below 2, nothing says where its segment's
-    /// body ends, and the search begins where the segment does; where the
-    /// header reaches `limit`, it begins there. The data ends inside the
-    /// header where it does inside a segment, its length, or before the
-    /// next marker, as in the header walk.
+    /// running past the end of the data or below 2, nothing says where its
+    /// segment's body ends, and the search begins where the segment does;
+    /// where the header reaches `limit`, it begins there. A `limit` the
+    /// tile-part's length sets, before the end of the data, is not the
+    /// header's end where the header's lengths run on past it, as in the
+    /// header walk ([`header_runs_on`]); where they do not, a length that
+    /// runs past it gives way to it, and the search begins there. The data
+    /// ends inside the header where it does inside a segment, its length,
+    /// or before the next marker, as in the header walk.
+    ///
+    /// [`header_runs_on`]: Self::header_runs_on
     // Out of line, so that the header walk of a tile-part that holds no
     // damage is laid out as it was without it.
     #[cold]
     #[inline(never)]
-    fn past_damage(&mut self, mut seg: usize, mut next: usize, limit: usize) -> (usize, bool) {
+    fn past_damage(&mut self, mut seg: usize, mut next: usize, mut limit: usize) -> (usize, bool) {
         let (data, end) = (self.data, self.end);
         loop {
             if next + 2 > limit {
+                if limit < end && self.header_runs_on(next, limit) {
+                    limit = end;
+                    continue;
+                }
                 return (next, limit == end);
             }
             let code = u16_at(data, next).unwrap_or(0);
@@ -3074,13 +3133,94 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
                 next += 2;
                 continue;
             }
-            let len = u16_at(data, seg + 2)
-                .filter(|_| seg + 4 <= limit)
-                .map(usize::from);
-            match len {
+            let length = |limit: usize| {
+                u16_at(data, seg + 2)
+                    .filter(|_| seg + 4 <= limit)
+                    .map(usize::from)
+            };
+            if limit < end
+                && length(limit).is_none_or(|l| seg + 2 + l > limit)
+                && self.header_runs_on(seg, limit)
+            {
+                limit = end;
+            }
+            match length(limit) {
                 Some(l) if l < 2 => return (seg, false),
                 Some(l) if seg + 2 + l <= limit => next = seg + 2 + l,
-                _ => return (seg, limit == end),
+                _ if limit < end => return (limit, false),
+                _ => return (seg, true),
+            }
+        }
+    }
+
+    /// Whether a tile-part header goes on past `limit`, where its
+    /// tile-part's length lands inside it, before the end of the data: the
+    /// length lands where no tile-part plausibly begins and the codestream
+    /// does not end, and the header's marker segments from the marker at
+    /// `at` on, which holds that place or begins there, passed by their
+    /// lengths as [`past_damage`] passes them, run on to SOD within the
+    /// data, or past its end where the codestream may go on past it.
+    ///
+    /// A tile-part's length that lands inside one of its header's segments
+    /// disagrees with that segment's length, and nothing in T.800 says
+    /// which to believe (A.4.2, A.4.3). Where the header's lengths run on
+    /// to SOD, it is the tile-part's length that is wrong, as a length
+    /// that lands inside packet data is: the header is read on to its SOD
+    /// and the tile-part keeps its packet data, and the bytes the
+    /// segments' lengths cover, which may hold an embedded codestream's
+    /// markers, are no tile-part's. Where they do not, as where a length
+    /// lands on bytes that are no marker or on an SOT or EOC marker, the
+    /// segment's length may be the wrong one, and the tile-part's is
+    /// taken. So it is where it lands on an EOC marker, or on an SOT
+    /// marker segment whose own length is 0, runs past the data or lands
+    /// on an SOT or EOC marker in turn, as a tile-part's that follows does,
+    /// and an embedded codestream's that a damaged length happens upon
+    /// rarely does; where the data ends inside that SOT marker segment,
+    /// either may be, and the header decides. Data that ends inside the
+    /// header is a prefix that a longer one holds more of, unless it ends
+    /// with the codestream: in a codestream box that is whole, or with an
+    /// EOC marker.
+    ///
+    /// [`past_damage`]: Self::past_damage
+    // Out of line, as `past_damage` is: only damage reaches it.
+    #[cold]
+    #[inline(never)]
+    fn header_runs_on(&self, mut at: usize, limit: usize) -> bool {
+        let (data, end) = (self.data, self.end);
+        let begins = match self.code(limit) {
+            Some(EOC) => true,
+            Some(SOT) if limit + 12 <= end && u16_at(data, limit + 2) == Some(10) => {
+                let psot = u32_at(data, limit + 6).map_or(0, |p| p as usize);
+                let next = limit.saturating_add(psot);
+                psot == 0
+                    || psot >= 14
+                        && (next.saturating_add(2) > end
+                            || matches!(self.code(next), Some(SOT | EOC)))
+            }
+            _ => false,
+        };
+        if begins {
+            return false;
+        }
+        let open = || !self.whole && end.checked_sub(2).and_then(|e| self.code(e)) != Some(EOC);
+        loop {
+            let Some(code) = self.code(at) else {
+                return open();
+            };
+            if code == SOD {
+                return true;
+            }
+            if code < 0xFF00 || code == SOT || code == EOC {
+                return false;
+            }
+            if is_lengthless(code) {
+                at += 2;
+                continue;
+            }
+            match u16_at(data, at + 2).filter(|_| at + 4 <= end) {
+                Some(len) if len < 2 => return false,
+                Some(len) => at += 2 + usize::from(len),
+                None => return open(),
             }
         }
     }

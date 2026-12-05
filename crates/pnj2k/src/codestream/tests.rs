@@ -575,6 +575,214 @@ fn a_segment_overrunning_its_tile_part_ends_the_header() {
     assert_ne!(cs.warnings(), []);
 }
 
+/// A tile-part's length (Psot) that lands inside a segment of its header,
+/// in its marker, its length or the body its length gives, or on the
+/// marker of one, before the end of the data, where the header's lengths
+/// run on to SOD, is wrong, as one that lands inside packet data is: the
+/// header is read on to SOD by its lengths, the tile-part keeps its packet
+/// data and its comments, and its end is searched for from its packet
+/// data (`Warning::LengthMismatch`), so that the tile-part a comment
+/// holds, on whose SOT marker the length may land, is not read (T.800
+/// A.4.2). So for such a segment of a code Part 1 does not assign, and
+/// for a comment after a damaged segment, whose tile-part has no packet
+/// data. Every prefix warns of nothing more than those and the
+/// truncation, reads no tile-part from the comment, but where it ends
+/// inside the length of the comment's tile-part on which the length lands,
+/// and extended to in turn reaches and decodes as a fresh parse of it
+/// does. Where the segment's own length lands on bytes that are no marker
+/// or past the end of the codestream, or the tile-part's length on an SOT
+/// marker segment of length 0, where a tile-part may begin, the
+/// tile-part's length is taken, as before, and the search for its end
+/// begins where it lands; a prefix that holds the next tile's tile-part
+/// reads it. Strict mode fails on it.
+#[test]
+fn a_tile_part_length_inside_its_header_gives_way_to_the_headers_lengths() {
+    // A tile-part of tile 1 (Psot 15, TPsot 0, TNsot 1), as a comment may
+    // hold one.
+    let mut embedded = vec![0xFF, 0x90, 0, 10, 0, 1, 0, 0, 0, 15, 0, 1];
+    embedded.extend_from_slice(&[0xFF, 0x93, 0]);
+    let body = [&[0, 1][..], b"abcd", &embedded, b"efghijklmnop"].concat();
+    let mut short = Vec::new();
+    seg(&mut short, COM, &[0, 1, b'x']);
+    let mut bad = Vec::new();
+    seg(&mut bad, markers::COC, &[5, 0, 1, 4, 4, 0, 1]);
+    let main = main_header(2);
+    let sot = main.len();
+    let second = tile_part(1, &[], &[0, 0], None);
+    let req = crate::DecodeRequest::new();
+    for (case, code, damaged) in [
+        ("comment", COM, false),
+        ("unknown", 0xFF8A, false),
+        ("after damage", COM, true),
+    ] {
+        let mut holder = Vec::new();
+        seg(&mut holder, code, &body);
+        let before = if damaged {
+            [bad.as_slice(), &short].concat()
+        } else {
+            short.clone()
+        };
+        let header = [before.as_slice(), &holder].concat();
+        // Where the segment holding the comment's tile-part starts, and
+        // where SOD does, from the SOT marker.
+        let (at, sod) = (12 + before.len(), 12 + header.len());
+        let first = tile_part(0, &header, &[0, 0], None);
+        let (data, end) = (sot + sod + 2, sot + first.len());
+        for (place, psot) in [
+            ("on its marker", at),
+            ("inside its marker", at + 1),
+            ("inside its length", at + 3),
+            ("inside its body", at + 7),
+            ("on the SOT its body holds", at + 10),
+            ("on SOD", sod),
+        ] {
+            let name = format!("{case}, {place}");
+            let mut first = first.clone();
+            first[6..10].copy_from_slice(&(psot as u32).to_be_bytes());
+            let b = eoc([main.clone(), first, second.clone()].concat());
+            let cs = lenient(&b);
+            let mut want = vec![Warning::LengthMismatch { offset: sot }];
+            if damaged {
+                want.insert(
+                    0,
+                    Warning::InvalidSegment {
+                        code: markers::COC,
+                        offset: sot + 12,
+                    },
+                );
+            } else if code != COM {
+                want.insert(
+                    0,
+                    Warning::UnknownMarker {
+                        code,
+                        offset: sot + at,
+                        defined_by: None,
+                    },
+                );
+            }
+            assert_eq!(cs.warnings(), want, "{name}");
+            let parts = |t: usize| -> Vec<(usize, usize)> {
+                let tile = cs.tiles[t].as_ref().unwrap();
+                let part = |&i: &u32| {
+                    let p = &cs.tile_parts[i as usize];
+                    (p.data_start, p.claimed_end)
+                };
+                tile.parts.iter().map(part).collect()
+            };
+            let kept = if damaged { vec![] } else { vec![(data, end)] };
+            assert_eq!(parts(0), kept, "{name}");
+            assert_eq!(parts(1), [(end + 14, end + 16)], "{name}");
+            let comments = if damaged {
+                0
+            } else {
+                1 + usize::from(code == COM)
+            };
+            assert_eq!(cs.comments().len(), comments, "{name}");
+            assert!(Codestream::parse(&b, Mode::Strict).is_err(), "{name}");
+            let mut grown: Option<Codestream> = None;
+            for cut in sot + 2..=b.len() {
+                let data = &b[..cut];
+                let fresh = lenient(data);
+                // A prefix that ends inside the length of the tile-part the
+                // segment holds, past its SOT marker segment, on which the
+                // length lands, may hold a tile-part that begins there, and
+                // takes the length.
+                let inner = sot + at + 10;
+                if psot != at + 10 || !(inner + 12..inner + 17).contains(&cut) {
+                    assert!(
+                        fresh.warnings().iter().all(|w| want.contains(w)
+                            || matches!(w, Warning::Truncated | Warning::LengthPastEnd { .. })),
+                        "{name}, cut at {cut}: {:?}",
+                        fresh.warnings()
+                    );
+                    assert!(
+                        fresh.tiles.get(1).is_none_or(|t| t
+                            .as_ref()
+                            .is_none_or(|t| t.parts.len() < 2 && t.order.is_empty())),
+                        "{name}, cut at {cut}"
+                    );
+                }
+                match &mut grown {
+                    Some(g) => g.extend(data).unwrap(),
+                    None => grown = Some(fresh.clone()),
+                }
+                let g = grown.as_ref().unwrap();
+                assert_eq!(g.warnings(), fresh.warnings(), "{name}, cut at {cut}");
+                assert_eq!(g.reach(data), fresh.reach(data), "{name}, cut at {cut}");
+                assert_eq!(
+                    crate::Decoder::new().decode(g, data, &req),
+                    crate::Decoder::new().decode(&fresh, data, &req),
+                    "{name}, cut at {cut}"
+                );
+            }
+        }
+        // The comment's own length past the tile-part's, on to the second
+        // byte of the next tile's SOT marker, which is no marker, or past
+        // the end of a codestream that ends with EOC, where the tile-part's
+        // length lands on that SOT marker: the tile-part's length is taken,
+        // and the comment's tile-part is not searched for in it; a prefix
+        // that holds the next tile's tile-part reads it. (A segment of a
+        // code Part 1 does not assign whose length is wrong is searched
+        // past from where it begins, as ever.)
+        if code == COM {
+            let past = (end + 1 - (sot + at) - 2) as u16;
+            for len in [past, u16::MAX] {
+                let name = format!("{case}, length {len}");
+                let mut first = first.clone();
+                first[at + 2..at + 4].copy_from_slice(&len.to_be_bytes());
+                let b = eoc([main.clone(), first, second.clone()].concat());
+                let want = if damaged {
+                    Warning::InvalidSegment {
+                        code: markers::COC,
+                        offset: sot + 12,
+                    }
+                } else {
+                    Warning::SegmentOverrun {
+                        code,
+                        offset: sot + at,
+                    }
+                };
+                for cut in end..=b.len() {
+                    let cs = lenient(&b[..cut]);
+                    let name = format!("{name}, cut at {cut}");
+                    if cut == b.len() {
+                        assert_eq!(cs.warnings(), std::slice::from_ref(&want), "{name}");
+                        assert!(!cs.truncated, "{name}");
+                    } else {
+                        assert!(
+                            cs.warnings().iter().all(|w| *w == want
+                                || matches!(w, Warning::Truncated | Warning::LengthPastEnd { .. })),
+                            "{name}: {:?}",
+                            cs.warnings()
+                        );
+                    }
+                    assert!(cs.tiles[0].as_ref().unwrap().parts.is_empty(), "{name}");
+                    if cut >= end + 14 {
+                        let tile = cs.tiles[1].as_ref().unwrap();
+                        assert_eq!(tile.parts.len(), 1, "{name}");
+                        let part = &cs.tile_parts[tile.parts[0] as usize];
+                        assert_eq!(part.data_start, end + 14, "{name}");
+                    }
+                }
+            }
+        }
+        // The tile-part's length on an SOT marker the comment holds whose own
+        // length is 0, where a tile-part may begin: the tile-part's length
+        // is taken.
+        if case == "comment" {
+            let mut first = first.clone();
+            first[at + 16..at + 20].copy_from_slice(&[0; 4]);
+            first[6..10].copy_from_slice(&((at + 10) as u32).to_be_bytes());
+            let b = eoc([main.clone(), first, second.clone()].concat());
+            let overrun = Warning::SegmentOverrun {
+                code,
+                offset: sot + at,
+            };
+            assert_eq!(lenient(&b).warnings()[0], overrun);
+        }
+    }
+}
+
 #[test]
 fn ppm_headers_are_split_among_tile_parts() {
     let mut b = vec![0xFF, 0x4F];
@@ -1927,9 +2135,12 @@ fn damaged_header_reads_as_a_comment(
 /// After a damaged segment, a tile-part header's segments are passed by
 /// their lengths where those land on markers: a segment of a code Part 1
 /// does not define, holding a codestream's markers, as a comment is. A
-/// length that is wrong, landing on bytes that are no marker, below 2 or
-/// running past the tile-part, stops the walk at its segment, from which
-/// the search for the tile-part's end begins, past the comment before it;
+/// length that is wrong, landing on bytes that are no marker or below 2,
+/// stops the walk at its segment, from which the search for the
+/// tile-part's end begins, past the comment before it; one that runs past
+/// the tile-part, and the end of the codestream, gives way to the
+/// tile-part's length, and the search begins where that lands, though a
+/// prefix that ends inside the segment is truncated there, unsearched;
 /// and a header without SOD ends where its length does, or, where that is
 /// 0, at the next SOT marker. In each, the parse warns of the damage alone,
 /// and of that length of 0, and reads the next tile's tile-part where it

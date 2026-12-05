@@ -361,6 +361,19 @@ as written.
   into the next tile-part: a whole codestream could parse as truncated,
   packet data could start inside the segment's body, and the next tile's
   header and packet data were read as this tile's.
+- A tile-part length (Psot) that lands inside the tile-part's header, in
+  or on a marker segment from which the header's segments run on by
+  their lengths to SOD, gives way to them, as one that lands inside
+  packet data does (`Warning::LengthMismatch`): the header is read to
+  its SOD, the tile-part keeps its packet data, and its end is searched
+  for after it. It was taken over them: the header ended
+  (`Warning::SegmentOverrun`), the tile-part lost its packet data, and
+  the search for its end ran through the segment's body, so that a
+  tile-part a comment held was read as one of the codestream's. Where
+  the segments' lengths do not run on to SOD, or the tile-part's length
+  lands on an EOC marker or on an SOT marker segment a tile-part may
+  begin with, it is taken as before, and the search begins where it
+  lands, not in the segment.
 - Lenient mode discards a Part 2 marker segment (T.801 Table A.19) by its
   length, as T.800 A.1 has a decoder discard a segment it does not
   specify, where SIZ flags no Part 2 capability, and warns of it

@@ -351,7 +351,18 @@ In lenient mode:
   for the code an SOP marker segment's packet number (Nsop) and the byte
   after it may make, which the search passes over. So does a length that
   ends on one of them but holds another, which would take the tile-parts
-  it spans for packet data. In an image of one tile, lenient mode takes a
+  it spans for packet data. So does a length that ends inside the
+  tile-part's header, inside a marker segment or on one, where the
+  header's segments run on from there by their lengths to SOD, or past
+  the end of data that may be a prefix: the segments' lengths are taken
+  over it, the header is read on to its SOD, and the search begins in the
+  packet data after it, never in a body the segments' lengths cover,
+  which may hold another codestream's markers (A.4.2, A.4.3). Where they
+  do not run on so, or the length lands on an EOC marker or on an SOT
+  marker segment whose own length is 0, runs past the data or lands on
+  an SOT or EOC marker in turn, as a following tile-part's does, the
+  tile-part's length is taken (Damaged tile-part headers, below). In an
+  image of one tile, lenient mode takes a
   length that lands where the tile's next tile-part by its index (TPsot)
   begins, or on EOC once the tile has as many tile-parts as it counts
   (TNsot), without searching the bytes it spans: a tile-part hidden in
@@ -447,12 +458,16 @@ In lenient mode:
   longer than 38 + 3 Csiz, or bytes after a COD, COC, QCD, QCC, RGN or POC
   segment's fields) has them ignored. Each is `Warning::BadSegmentLength`.
 - **Damaged tile-part headers.** A tile-part header segment that runs past
-  its tile-part or the data, or has a length below 2
+  its tile-part, where the header's lengths do not run on to SOD past it
+  (Tile-part lengths, above), or past the data, or has a length below 2
   (`Warning::SegmentOverrun`), or holds a value T.800 does not allow, such
   as a COC for a component the image lacks or a POC with a reserved
   progression (`Warning::InvalidSegment`), ends that tile-part's header.
   The tile-part then has no packet data; the tiles and tile-parts before
-  and after it are read as usual. After a value T.800 does not allow, the
+  and after it are read as usual. One that runs past its tile-part gives
+  way to the tile-part's length, and the search for an SOT or EOC marker
+  that ends the tile-part begins where that length lands, not in the
+  segment. After a value T.800 does not allow, the
   header's segments are passed by their lengths, where those land on
   markers, so that the search for an SOT or EOC marker that ends the
   tile-part (Tile-part lengths, above) begins after them, never inside a
