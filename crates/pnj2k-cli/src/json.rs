@@ -95,7 +95,9 @@ fn pad(out: &mut String, n: usize) {
     out.extend(std::iter::repeat_n(' ', n));
 }
 
-/// Writes `s` as a JSON string, escaping what JSON requires.
+/// Writes `s` as a JSON string, escaping what JSON requires, and DEL and
+/// the C1 controls too, which JSON allows raw but a terminal shown the
+/// output would act on: a comment's text is the file's.
 fn write_string(out: &mut String, s: &str) {
     out.push('"');
     for c in s.chars() {
@@ -105,7 +107,7 @@ fn write_string(out: &mut String, s: &str) {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if u32::from(c) < 0x20 => {
+            c if u32::from(c) < 0x20 || ('\u{7F}'..='\u{9F}').contains(&c) => {
                 let _ = write!(out, "\\u{:04x}", u32::from(c));
             }
             c => out.push(c),
@@ -188,6 +190,14 @@ mod tests {
     fn strings_are_escaped() {
         let v = Value::from("a\"b\\c\nd\u{1}");
         assert_eq!(v.to_pretty(), "\"a\\\"b\\\\c\\nd\\u0001\"\n");
+    }
+
+    /// DEL and the C1 controls, which a comment may hold and a terminal
+    /// acts on, are escaped; the characters about them are not.
+    #[test]
+    fn del_and_c1_controls_are_escaped() {
+        let v = Value::from("~\u{7F}\u{80}\u{9B}\u{9F}\u{A0}é");
+        assert_eq!(v.to_pretty(), "\"~\\u007f\\u0080\\u009b\\u009f\u{A0}é\"\n");
     }
 
     #[test]

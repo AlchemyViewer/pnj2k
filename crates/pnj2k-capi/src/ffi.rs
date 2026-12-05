@@ -239,9 +239,11 @@ unsafe fn caller_size<T: Versioned>(ptr: *const T) -> Result<usize, Fail> {
     let size = unsafe { ptr.cast::<usize>().read_unaligned() };
     if !(T::MIN_SIZE..=MAX_STRUCT_SIZE).contains(&size) {
         return Err(arg(format!(
-            "{}.struct_size is {size}, not the sizeof(pnj2k_...) this library takes ({})",
-            T::NAME,
-            T::MIN_SIZE
+            "{name}.struct_size is {size}, not a sizeof({name}) this library takes: {} to \
+             {MAX_STRUCT_SIZE}, and {} in its own header",
+            T::MIN_SIZE,
+            size_of::<T>(),
+            name = T::NAME,
         )));
     }
     if size % align_of::<T>() != 0 {

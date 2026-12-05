@@ -209,7 +209,7 @@ fn line(out: &mut String, indent: usize, label: &str, value: impl Display) {
 }
 
 /// `n` and `word`, plural unless `n` is 1.
-fn count(n: impl Into<u64>, word: &str) -> String {
+pub(crate) fn count(n: impl Into<u64>, word: &str) -> String {
     match n.into() {
         1 => format!("1 {word}"),
         n => format!("{n} {word}s"),

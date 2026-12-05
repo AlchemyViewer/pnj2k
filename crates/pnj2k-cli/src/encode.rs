@@ -16,6 +16,7 @@ use pnj2k::{
 };
 
 use crate::failure::{Failure, not_an_input, print, read_file, warn, write_file};
+use crate::info::count;
 use crate::layers::layer_ends;
 use crate::pgx::{self, Pgx};
 use crate::raster::{self, Input, InputSamples};
@@ -940,12 +941,12 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<(), Failure> {
             };
             let bits = image.bits();
             let read = format!(
-                "read {}: {}x{}, {}, {} channels{}\n",
+                "read {}: {}x{}, {}, {}{}\n",
                 path.display(),
                 image.width,
                 image.height,
                 image.format,
-                image.channels,
+                count(image.channels, "channel"),
                 if bits == 8 {
                     String::new()
                 } else {
@@ -1029,7 +1030,7 @@ fn summary(args: &EncodeArgs, bytes: &[u8]) -> Result<String, Failure> {
         .map_err(|e| Failure::failed(&args.output, "cannot parse what was written", e))?;
     let info = cs.info();
     let mut out = format!(
-        "wrote {}: {} bytes, {}{}x{}, {} components, {} wavelet{}\n",
+        "wrote {}: {} bytes, {}{}x{}, {}, {} wavelet{}\n",
         args.output.display(),
         bytes.len(),
         match cs.jp2_header() {
@@ -1039,7 +1040,7 @@ fn summary(args: &EncodeArgs, bytes: &[u8]) -> Result<String, Failure> {
         },
         info.width,
         info.height,
-        info.components,
+        count(info.components, "component"),
         if info.reversible { "5/3" } else { "9/7" },
         if info.colour_transform {
             ", colour transform"

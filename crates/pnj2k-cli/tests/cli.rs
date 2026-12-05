@@ -982,7 +982,12 @@ fn decode_writes_sixteen_bits_when_asked() {
     ]);
     assert_exit(&out, 0);
     assert!(
-        stdout(&out).contains("1 channels, 16 bits"),
+        stdout(&out).contains("PNG, 1 channel, 16 bits"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(
+        stdout(&out).contains("24x16, 1 component, 5/3 wavelet"),
         "{}",
         stdout(&out)
     );

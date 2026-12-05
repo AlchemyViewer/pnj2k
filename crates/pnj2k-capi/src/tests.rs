@@ -426,6 +426,31 @@ fn probe_with_limits_takes_a_parses_limits() {
     }
 }
 
+/// A `struct_size` the library does not take is refused with a message
+/// that names the struct and the sizes it takes: from its first ABI's
+/// size to 4096, its own header's among them.
+#[test]
+fn a_wrong_struct_size_names_the_sizes_taken() {
+    let data = sample(1);
+    let dec = Dec::new();
+    let mut p = params();
+    p.struct_size = 64;
+    let mut buf = vec![0u8; 64];
+    let mut img = image(&mut buf);
+    // SAFETY: a live decoder, readable data, params whose size is refused
+    // before anything past it is read, and an image over `buf`.
+    let s = unsafe { pnj2k_decode(dec.0, data.as_ptr(), data.len(), &raw const p, &raw mut img) };
+    assert_eq!(s, PNJ2K_INVALID_ARGUMENT);
+    assert_eq!(
+        dec.error(),
+        format!(
+            "pnj2k_decode_params.struct_size is 64, not a sizeof(pnj2k_decode_params) this \
+             library takes: 72 to 4096, and {} in its own header",
+            size_of::<pnj2k_decode_params>()
+        )
+    );
+}
+
 #[test]
 #[expect(
     clippy::items_after_statements,
