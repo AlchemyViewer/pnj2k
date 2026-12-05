@@ -60,8 +60,11 @@ the output mends so that it conforms and decodes to the same samples:
 what a lenient decode does not look for, as codeword segments that end
 otherwise than the predictable termination their style declares, is
 written again conforming; a colour transform that a decode skips, as one
-named for a single component, is written as none; and a damaged
-code-block is coded again from what a lenient decode recovers of it, its
+named for a single component, is written as none; damaged packets are
+written again as a lenient read recovers them, those it cannot read
+written empty so that the packets after them keep their places; and a
+damaged code-block is coded again from what a lenient decode recovers of
+it, its
 background bits past Mb under a region-of-interest shift cut as the
 decode cuts them. A colour transform of components of other bit depths,
 which a lenient decode applies all the same and no other marker segment

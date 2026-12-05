@@ -6,7 +6,7 @@ use super::blocks::Worker;
 use super::markers::PartOut;
 use crate::Error;
 use crate::encoder::packets::{BitWriter, TagTree, UNKNOWN};
-use crate::tier2::Packet;
+use crate::tier2::{LOST, Packet};
 use crate::tile::{Band, Tile};
 
 /// What writing a tile's packets keeps, from tile to tile and transcode to
@@ -88,9 +88,11 @@ fn block_index(band: &Band, x: u32, y: u32) -> usize {
 /// their headers into the tile-part's packed headers where `packed`, else
 /// before their bodies; an SOP marker segment before each where `sop`,
 /// numbering the packets written, and EPH after each header where `eph`.
-/// Packets of layers from `layers` on are left out. Gives the bytes the
-/// tile-parts took, or [`Error::OutOfMemory`] where the system refuses
-/// them.
+/// Packets of layers from `layers` on are left out. A packet the read lost
+/// to damage ([`LOST`]) is written empty, as no code-block of its precinct
+/// contributes to it, so that those read after it keep their places. Gives
+/// the bytes the tile-parts took, or [`Error::OutOfMemory`] where the
+/// system refuses them.
 #[expect(
     clippy::too_many_arguments,
     reason = "a tile's packets, where they go, and how they are marked"
@@ -122,7 +124,7 @@ pub(super) fn write(
         if pkt.layer >= layers {
             continue;
         }
-        let Some(part) = at.get(part as usize).copied() else {
+        let Some(part) = at.get((part & !LOST) as usize).copied() else {
             continue;
         };
         let tc = tile.comps[usize::from(pkt.comp)];

@@ -57,6 +57,14 @@ use bits::Bad;
 pub(crate) use progression::{Order, Packet, Walk};
 use tagtree::Node;
 
+/// What a transcode's record of a tile's packets ([`Scratch::record`]) sets
+/// in the index of a packet's tile-part where the read could not read the
+/// packet: a damaged one, and each the read passes over to take up again at
+/// a later tile-part's SOP marker segment. A transcode writes each as an
+/// empty packet, so that those read after it keep their places, and gives
+/// it no contribution, as a decode gives it none.
+pub(crate) const LOST: u32 = 1 << 31;
+
 /// The SOP marker (T.800 A.8.1), which begins a six-byte segment.
 const SOP: [u8; 2] = [0xFF, 0x91];
 /// The EPH marker (T.800 A.8.2).
@@ -251,7 +259,9 @@ pub(crate) struct Scratch {
     packets: usize,
     /// Where set, each packet whose header was read, in the order read,
     /// with the index among the tile's tile-parts of the one it was read
-    /// from: what a transcode writes again, packet for packet.
+    /// from: what a transcode writes again, packet for packet. A packet the
+    /// read could not read after damage is among them, [`LOST`] set in its
+    /// index.
     pub(crate) record: Option<Vec<(Packet, u32)>>,
 }
 
@@ -1264,6 +1274,13 @@ impl Reader<'_, '_> {
     /// PPT's, reading takes up again at a later tile-part's first;
     /// otherwise the tile's reading ends, for every longer prefix too.
     fn damage(&mut self, tile: &mut Tile, pkt: Packet, from: At) -> ControlFlow<()> {
+        // A packet whose bodies run past its tile-part was recorded with
+        // its header; any other the damage leaves unread.
+        if let Some(rec) = self.s.record.as_mut()
+            && rec.last().is_none_or(|&(last, _)| last != pkt)
+        {
+            rec.push((pkt, self.part as u32 | LOST));
+        }
         self.break_precinct(tile, pkt.index);
         let end = self.s.parts[self.part].end;
         self.passed = end.saturating_sub(from.pos);
@@ -1376,6 +1393,9 @@ impl Reader<'_, '_> {
                 Resync::Read => {}
                 Resync::Skip => {
                     // Passed over, so its precinct's state is not known.
+                    if let Some(rec) = self.s.record.as_mut() {
+                        rec.push((pkt, self.part as u32 | LOST));
+                    }
                     self.break_precinct(tile, pkt.index);
                     self.forget();
                     return ControlFlow::Continue(());

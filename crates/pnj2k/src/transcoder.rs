@@ -213,6 +213,16 @@ impl Repairs {
     /// region-of-interest shift ([`Warning::BackgroundPastMb`]), those bits
     /// cut, as the decode cuts them (T.800 H.1).
     pub const CODE_BLOCKS: Self = Self(1 << 3);
+    /// Packets written again from what a lenient read of them recovers:
+    /// one damage leaves unread ([`Warning::BadPacketHeader`]), and each
+    /// the read passes over to take up again at a later tile-part's SOP
+    /// marker segment, written empty, as a decode gives them nothing, so
+    /// that those read after them keep their places; bytes that no packet
+    /// takes ([`Warning::TrailingPacketData`]) left out; an EPH marker the
+    /// coding style promises ([`Warning::MissingEph`]) put in; and packed
+    /// headers' marker segments ended with whole headers
+    /// ([`Warning::PackedHeaderSplit`]).
+    pub const PACKETS: Self = Self(1 << 2);
 
     /// What is carried rather than repaired.
     const CARRIED: u32 = Self::COLOUR_TRANSFORM_DEPTH.0;
@@ -344,11 +354,24 @@ fn mended(w: &Warning, truncated: bool) -> bool {
     }
 }
 
-/// Whether a lenient transcode takes a tile whose packets a lenient read
-/// warns of `w`: a code-block given more passes than its bit-planes allow,
-/// which the block's transcode ends where a decode ends it.
-fn read_through(w: &Warning) -> bool {
-    matches!(w, Warning::TooManyPasses { .. })
+/// What a lenient transcode repairs of a tile whose packets a lenient read
+/// warns of `w`, or `None` where it cannot: a code-block given more passes
+/// than its bit-planes allow, which the block's transcode ends where a
+/// decode ends it; and the packets, written again from what the read
+/// recovers, which leaves out bytes no packet takes, puts in each EPH
+/// marker the coding style promises, ends each packed header's marker
+/// segment with a whole header, and writes a packet damage leaves unread,
+/// and each the read passes over to take up again after it, empty
+/// ([`tier2::LOST`]).
+fn read_through(w: &Warning) -> Option<Repairs> {
+    match w {
+        Warning::TooManyPasses { .. } => Some(Repairs::CODE_BLOCKS),
+        Warning::BadPacketHeader { .. }
+        | Warning::TrailingPacketData { .. }
+        | Warning::MissingEph { .. }
+        | Warning::PackedHeaderSplit { .. } => Some(Repairs::PACKETS),
+        _ => None,
+    }
 }
 
 /// Why a codestream with an RGN marker segment of SPrgn past T.814 A.5's 37
@@ -499,6 +522,13 @@ impl Transcoder {
     ///   the reference grid or in their wavelets, which T.800 G.2 and G.3 do
     ///   not allow. The output's COD names none: the main header's, where
     ///   every tile that takes it skips it, and a tile's own.
+    /// - Damaged packets, written again from what a lenient read of them
+    ///   recovers ([`Repairs::PACKETS`]): one damage leaves unread, and each
+    ///   the read passes over to take up again at a later tile-part's SOP
+    ///   marker segment, written empty, as a decode gives them nothing, so
+    ///   that those read after them keep their places; bytes no packet
+    ///   takes left out; a missing EPH marker put in; and packed headers in
+    ///   marker segments that each end with a whole header.
     /// - Damaged code-blocks, which are coded again from what a lenient
     ///   decode recovers of them ([`Repairs::CODE_BLOCKS`]): data that
     ///   holds a marker or a raw segment that ends with 0xFF, read as the
@@ -815,14 +845,8 @@ impl Transcoder {
             );
             self.record = self.t2.record.take().unwrap_or_default();
             read?;
-            let read = w.since(before);
-            if let Some(w) = read.iter().find(|w| !read_through(w)) {
-                return Err(Error::Strict(w.clone()));
-            }
-            // The passes a read keeps of a block given too many are those a
-            // decode decodes, which the block's transcode ends at.
-            if !read.is_empty() {
-                repairs |= Repairs::CODE_BLOCKS;
+            for w in w.since(before) {
+                repairs |= read_through(w).ok_or_else(|| Error::Strict(w.clone()))?;
             }
             if let Some(w) = colour_after {
                 warned.push(w)?;

@@ -9,7 +9,7 @@ use super::tests::{
 };
 use super::{Layers, Repairs, TranscodeParams, TranscodeReport, Transcoder};
 use crate::decode::Samples;
-use crate::encode::{BlockStyle, ComponentRef, Components, Layer, Tiles};
+use crate::encode::{BlockStyle, ComponentRef, Components, Layer, Markers, TileParts, Tiles};
 use crate::executor::ScopedThreads;
 use crate::{Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, Error, Mode, Warning};
 
@@ -167,7 +167,11 @@ fn a_transcode_reports_what_a_lenient_decode_warns_of() {
 /// The refusal a strict decode and a strict transcode, in every form,
 /// alone and on threads, give `data`: each the same, which is given.
 fn strict_refusal(data: &[u8], what: &str) -> Error {
-    let cs = Codestream::parse(data, Mode::Strict).unwrap();
+    // A strict parse that refuses it leaves nothing to transcode.
+    let cs = match Codestream::parse(data, Mode::Strict) {
+        Ok(cs) => cs,
+        Err(e) => return e,
+    };
     let refused = Decoder::new()
         .decode_planes(&cs, data, &DecodeRequest::new())
         .err()
@@ -494,5 +498,188 @@ fn a_colour_transform_over_other_bit_depths_is_carried() {
             };
             assert_eq!((mct(&out.main), tiles), want, "{what}, {form:?}");
         }
+    }
+}
+
+/// A codestream of 96 by 80 samples of three components in two tiles of
+/// 48 by 80, three layers, SOP marker segments before each packet and EPH
+/// markers after each header, its tile-parts as `parts` says, and its
+/// headers packed as `markers` adds.
+fn marked(parts: TileParts, markers: Markers) -> Vec<u8> {
+    let params = EncodeParams::builder()
+        .tiles(Tiles::new(48, 80))
+        .levels(2)
+        .layers(&[Layer::Bytes(1500), Layer::Bytes(4000), Layer::All])
+        .tile_parts(parts)
+        .markers(Markers::SOP | Markers::EPH | markers)
+        .build()
+        .unwrap();
+    encode(params, 96, 80, 3, 11)
+}
+
+/// Where each SOP marker segment of a tile-part's bytes `body` begins.
+fn sops(body: &[u8]) -> Vec<usize> {
+    (0..body.len().saturating_sub(5))
+        .filter(|&i| body[i..i + 4] == [0xFF, 0x91, 0, 4])
+        .collect()
+}
+
+/// The header of packet `k` of the tile-part `part` of `a` damaged: its
+/// first two bytes 0xFF, a stuffing of bits B.10.1 does not allow.
+fn damage_header(a: &mut Apart, part: usize, k: usize) {
+    let at = sops(&a.parts[part].body)[k] + 6;
+    a.parts[part].body[at] = 0xFF;
+    a.parts[part].body[at + 1] = 0xFF;
+}
+
+/// A packet header damaged, of a tile of one tile-part, so that a lenient
+/// read of the tile ends there: a lenient transcode writes the packets read
+/// before it, and the damaged one empty. And of a tile of a tile-part a
+/// layer, whose SOP marker segments let the read take up again at the next
+/// tile-part: the packets it passes over are written empty, so that those
+/// read after them keep their places, as a decode reads them. Each in the
+/// first tile, the second following whole.
+#[test]
+fn damaged_packets_are_written_as_a_lenient_read_recovers_them() {
+    let warning = Warning::BadPacketHeader { tile: 0 };
+    let mut ended = take_apart(&marked(TileParts::One, Markers::NONE));
+    damage_header(&mut ended, 0, 7);
+    let mut resumed = take_apart(&marked(TileParts::Layers, Markers::NONE));
+    assert_eq!(resumed.parts[0].tile, 0);
+    damage_header(&mut resumed, 0, 3);
+    // Headers in PPM, which a read takes up again after too: the first
+    // tile-part's first header, after its Nppm, damaged.
+    let mut ppm = take_apart(&marked(TileParts::Layers, Markers::PPM));
+    let seg = ppm
+        .main
+        .iter_mut()
+        .find(|s| marker_of(s) == 0xFF60)
+        .unwrap();
+    seg[9] = 0xFF;
+    seg[10] = 0xFF;
+    for (what, a) in [
+        ("ended", &ended),
+        ("taken up again", &resumed),
+        ("taken up again under PPM", &ppm),
+    ] {
+        let data = put_together(a);
+        let (_, warned) = decode(&data, Mode::Lenient, 0, 3);
+        assert!(warned.contains(&warning), "{what}: {warned:?}");
+        let refused = strict_refusal(&data, what);
+        assert!(matches!(refused, Error::Strict(_)), "{what}: {refused}");
+        let repairs = repairs_of(&warned);
+        assert_eq!(assert_repaired(&data, what, repairs), warned, "{what}");
+    }
+}
+
+/// The repairs a lenient transcode makes of what a decode warns of, as the
+/// tests here damage codestreams.
+fn repairs_of(warned: &[Warning]) -> Repairs {
+    let mut repairs = Repairs::NONE;
+    for w in warned {
+        repairs |= match w {
+            Warning::BadPacketHeader { .. }
+            | Warning::TrailingPacketData { .. }
+            | Warning::MissingEph { .. }
+            | Warning::PackedHeaderSplit { .. } => Repairs::PACKETS,
+            Warning::TooManyPasses { .. }
+            | Warning::MarkerInCodeBlock { .. }
+            | Warning::BadSegmentationSymbol { .. }
+            | Warning::BadTermination { .. }
+            | Warning::BackgroundPastMb { .. } => Repairs::CODE_BLOCKS,
+            Warning::ColourTransformSkipped { .. } => Repairs::COLOUR_TRANSFORM,
+            Warning::ColourTransformDepth { .. } => Repairs::COLOUR_TRANSFORM_DEPTH,
+            Warning::Truncated | Warning::TrailingData { .. } => Repairs::NONE,
+            w => panic!("no repair of {w:?} is known here"),
+        };
+    }
+    repairs
+}
+
+/// An EPH marker the coding style promises missing after a packet header,
+/// and bytes that no packet takes after a tile-part's last packet: a
+/// lenient read reads past either, and a lenient transcode writes the
+/// marker and leaves the bytes out, to a conforming codestream.
+#[test]
+fn a_missing_eph_and_bytes_no_packet_takes_are_written_out() {
+    let mut eph = take_apart(&marked(TileParts::One, Markers::NONE));
+    let body = &mut eph.parts[1].body;
+    let at = sops(body)[4];
+    let gone = (at..body.len() - 1)
+        .find(|&i| body[i..i + 2] == [0xFF, 0x92])
+        .unwrap();
+    body.drain(gone..gone + 2);
+    let mut trailing = take_apart(&marked(TileParts::One, Markers::NONE));
+    trailing.parts[0]
+        .body
+        .extend_from_slice(&[0x12, 0x34, 0x56]);
+    for (what, a, warning) in [
+        ("a missing EPH", &eph, Warning::MissingEph { tile: 1 }),
+        (
+            "bytes after the last packet",
+            &trailing,
+            Warning::TrailingPacketData { offset: 0 },
+        ),
+    ] {
+        let data = put_together(a);
+        let (_, warned) = decode(&data, Mode::Lenient, 0, 3);
+        assert_eq!(warned.len(), 1, "{what}: {warned:?}");
+        assert_eq!(
+            std::mem::discriminant(&warned[0]),
+            std::mem::discriminant(&warning),
+            "{what}: {warned:?}"
+        );
+        assert!(matches!(strict_refusal(&data, what), Error::Strict(_)));
+        assert_eq!(assert_repaired(&data, what, Repairs::PACKETS), warned);
+    }
+}
+
+/// A PPT marker segment, and a PPM one, that ends inside a packet header,
+/// the header carried on in the next segment, which T.800 A.7.4 and A.7.5
+/// do not allow: a lenient read reads the header across, and a lenient
+/// transcode writes the headers again in segments that each end with a
+/// whole one.
+#[test]
+fn packed_headers_split_across_marker_segments_are_written_whole() {
+    // Splits the first segment of `marker` in `segs` in two, `cut` bytes
+    // into its headers, renumbering those after it: PPT's index is one
+    // byte, as is PPM's.
+    let split = |segs: &mut Vec<Vec<u8>>, marker: u16, cut: usize| {
+        let i = segs.iter().position(|s| marker_of(s) == marker).unwrap();
+        let seg = segs[i].clone();
+        let body = &seg[5..];
+        let index = seg[4];
+        let make = |z: u8, bytes: &[u8]| {
+            let mut s = vec![seg[0], seg[1]];
+            s.extend_from_slice(&(bytes.len() as u16 + 3).to_be_bytes());
+            s.push(z);
+            s.extend_from_slice(bytes);
+            s
+        };
+        segs[i] = make(index, &body[..cut]);
+        segs.insert(i + 1, make(index + 1, &body[cut..]));
+        for s in &mut segs[i + 2..] {
+            if marker_of(s) == marker {
+                s[4] += 1;
+            }
+        }
+    };
+    let mut ppt = take_apart(&marked(TileParts::One, Markers::PPT));
+    split(&mut ppt.parts[0].header, 0xFF61, 3);
+    let mut ppm = take_apart(&marked(TileParts::One, Markers::PPM));
+    // Past the first tile-part's Nppm, and three bytes into its headers.
+    split(&mut ppm.main, 0xFF60, 4 + 3);
+    for (what, a) in [("PPT", &ppt), ("PPM", &ppm)] {
+        let data = put_together(a);
+        let (_, warned) = decode(&data, Mode::Lenient, 0, 3);
+        assert!(
+            warned
+                .iter()
+                .all(|w| matches!(w, Warning::PackedHeaderSplit { .. })),
+            "{what}: {warned:?}"
+        );
+        assert!(!warned.is_empty(), "{what}");
+        assert!(matches!(strict_refusal(&data, what), Error::Strict(_)));
+        assert_eq!(assert_repaired(&data, what, Repairs::PACKETS), warned);
     }
 }
