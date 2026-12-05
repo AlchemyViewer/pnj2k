@@ -138,7 +138,7 @@ pub(crate) fn run(args: &[&str], root: &Path) -> Result<(), String> {
 
 /// Checks out `source`'s files at its commit into `dir`.
 fn fetch(source: &Source, dir: &Path) -> Result<(), String> {
-    if !dir.join(".git").exists() {
+    if !checked_out(source, dir)? {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         git(dir, &["init", "--quiet"])?;
         git(dir, &["remote", "add", "origin", source.repository])?;
@@ -161,6 +161,48 @@ fn fetch(source: &Source, dir: &Path) -> Result<(), String> {
     git(dir, &["checkout", "--quiet", "--detach", source.commit])
 }
 
+/// Whether `dir` is a checkout of `source`'s repository already, before
+/// anything is done to it: fails where it is a git checkout of another
+/// repository, whose worktree the sparse checkout would empty of every
+/// file its patterns do not name, or where it holds files and is no
+/// checkout, which the checkout would mix with. A directory that does not
+/// exist, or is empty, is to be made one.
+fn checked_out(source: &Source, dir: &Path) -> Result<bool, String> {
+    if dir.join(".git").exists() {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["remote", "get-url", "origin"])
+            .output()
+            .map_err(|e| format!("git: {e}"))?;
+        let origin = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if out.status.success() && origin == source.repository {
+            return Ok(true);
+        }
+        let what = if origin.is_empty() {
+            "a git checkout with no origin".to_owned()
+        } else {
+            format!("a git checkout of {origin}")
+        };
+        return Err(format!(
+            "{} is {what}, not of {}: name another directory for {}",
+            dir.display(),
+            source.repository,
+            source.name
+        ));
+    }
+    let holds_files = std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_some());
+    if holds_files {
+        return Err(format!(
+            "{} holds files and is no checkout of {}: name a new or empty directory for {}",
+            dir.display(),
+            source.repository,
+            source.name
+        ));
+    }
+    Ok(false)
+}
+
 fn git(dir: &Path, args: &[&str]) -> Result<(), String> {
     let status = Command::new("git")
         .arg("-C")
@@ -172,5 +214,80 @@ fn git(dir: &Path, args: &[&str]) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("git {} failed: {status}", args.join(" ")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fresh, empty directory under the system's temporary directory.
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "pnj2k-xtask-testdata-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A git repository in `dir` whose origin is `url`, where there is one.
+    fn repository(dir: &Path, url: Option<&str>) {
+        git(dir, &["init", "--quiet"]).unwrap();
+        if let Some(url) = url {
+            git(dir, &["remote", "add", "origin", url]).unwrap();
+        }
+    }
+
+    /// A checkout of another repository is refused before anything is done
+    /// to it, where the sparse checkout would have emptied its worktree of
+    /// every file the test data's patterns do not name: its committed file
+    /// stays. So are a checkout with no origin and a directory of files that
+    /// is no checkout, which is left with no repository; a new or empty
+    /// directory, and a checkout of the source's own repository, are taken.
+    #[test]
+    fn a_directory_that_is_not_the_sources_checkout_is_left_alone() {
+        let source = &SOURCES[0];
+        let other = scratch("other");
+        repository(&other, Some("https://example.invalid/other.git"));
+        std::fs::write(other.join("kept.txt"), b"kept").unwrap();
+        git(&other, &["add", "kept.txt"]).unwrap();
+        let identity = [
+            "-c",
+            "user.name=pnj2k",
+            "-c",
+            "user.email=pnj2k@example.invalid",
+        ];
+        let mut commit = identity.to_vec();
+        commit.extend(["commit", "--quiet", "-m", "kept"]);
+        git(&other, &commit).unwrap();
+        let error = fetch(source, &other).unwrap_err();
+        assert!(
+            error.contains("is a git checkout of https://example.invalid/other.git"),
+            "{error}"
+        );
+        assert!(other.join("kept.txt").is_file());
+
+        let bare = scratch("no-origin");
+        repository(&bare, None);
+        let error = fetch(source, &bare).unwrap_err();
+        assert!(error.contains("a git checkout with no origin"), "{error}");
+
+        let files = scratch("files");
+        std::fs::write(files.join("notes.txt"), b"notes").unwrap();
+        let error = fetch(source, &files).unwrap_err();
+        assert!(error.contains("holds files and is no checkout"), "{error}");
+        assert!(!files.join(".git").exists());
+
+        let empty = scratch("empty");
+        assert_eq!(checked_out(source, &empty), Ok(false));
+        assert_eq!(checked_out(source, &empty.join("new")), Ok(false));
+        let own = scratch("own");
+        repository(&own, Some(source.repository));
+        assert_eq!(checked_out(source, &own), Ok(true));
+        for dir in [other, bare, files, empty, own] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }
