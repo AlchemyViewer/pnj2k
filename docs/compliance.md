@@ -528,12 +528,26 @@ holds them. They split long series at different places: the encoder's
 PLT segments hold 65,000 bytes of lengths at most and its PLM never
 splits a tile-part's lengths, while the transcoder's fill each segment
 and may carry a tile-part's lengths on into the next, which A.7.2
-allows. The HT packets are the transcoder's own too, beside the
-encoder's: `one_layer_packets_are_the_ht_encoders` holds a one-layer
-transcode of a lossless Part 1 encode to the HT encode of the same image
-and parameters, tile-part for tile-part, byte for byte, over five
-levels, small code-blocks with precincts and tiles, and SOP and EPH with
-vertically causal contexts. Packets of several HT sets, which the
+allows. The values themselves are held to the output they describe,
+where a strict parse holds TLM to the tile-parts but no decode reads the
+packet lengths: in `tests/transcode.rs`,
+`pointer_marker_segments_describe_the_codestream_written` walks every
+transcode, in every form, of encoder-made codestreams with TLM, PLT and
+PLM, inline headers, PPM and PPT, tile-parts split each way, SOP marker
+segments or none, a TLM of ST 0 and one of ST 2 (256 tiles), and a
+prefix. Each TLM entry is held to its tile-part's tile and its length
+from SOT, each tile-part's PLT and PLM lengths to each other and to its
+bytes after SOD, and, where SOP marker segments begin the packets, each
+length to its packet's, the SOP found where the lengths place a packet
+and numbered as it; `Layers::Kept` and `Layers::Exact` list the input's
+packets in each tile-part. `every_part_1_stream_transcodes_exactly` walks
+the transcodes of T.803's streams so too, among them the TLM segments of
+five and `p0_07`'s PLT with SOP. The HT packets are the transcoder's
+own too, beside the encoder's: `one_layer_packets_are_the_ht_encoders`
+holds a one-layer transcode of a lossless Part 1 encode to the HT encode
+of the same image and parameters, tile-part for tile-part, byte for
+byte, over five levels, small code-blocks with precincts and tiles, and
+SOP and EPH with vertically causal contexts. Packets of several HT sets, which the
 encoder sizes by its own allocation, are held to the decoder alone, as
 every transcode test decodes them.
 
