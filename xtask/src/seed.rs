@@ -9,11 +9,11 @@
 //! `oracles` take it behind parameter bytes that decode it at full
 //! resolution in lenient mode, and `transcode` behind bytes that transcode
 //! it whole to one layer; `encode` and `encode_params` read images, `icc`
-//! ICC profiles and `capi` its own layout, and are left alone. A seed is
-//! named after its directory and file, so seeding again overwrites the
-//! same seeds and keeps the rest of a corpus. Files larger than
-//! `--max-bytes` are skipped: libFuzzer sizes its inputs by its corpus,
-//! and the targets' limits refuse such images anyway.
+//! ICC profiles, `cli_read` image files and `capi` its own layout, and are
+//! left alone. A seed is named after its directory and file, so seeding
+//! again overwrites the same seeds and keeps the rest of a corpus. Files
+//! larger than `--max-bytes` are skipped: libFuzzer sizes its inputs by
+//! its corpus, and the targets' limits refuse such images anyway.
 
 use std::fs;
 use std::path::{Path, PathBuf};

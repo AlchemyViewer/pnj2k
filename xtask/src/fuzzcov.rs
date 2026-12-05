@@ -1,5 +1,6 @@
 //! Reports which library and C API code the fuzz corpora reach.
-//! Run `cargo +nightly xtask fuzz-coverage [--corpus <dir>] [<target>...]`.
+//! Run `cargo +nightly xtask fuzz-coverage [--corpus <dir>] [--jobs <n>]
+//! [<target>...]`.
 //!
 //! Builds targets from `fuzz` and `fuzz/capi` with coverage instrumentation
 //! and AddressSanitizer, as `cargo fuzz coverage` does. On Windows, the
@@ -7,12 +8,15 @@
 //!
 //! Each target reads its corpus directory with libFuzzer's `-runs=0`.
 //! Passing the directory avoids the Windows command-line length limit
-//! that `cargo fuzz coverage` can hit by listing every corpus file.
+//! that `cargo fuzz coverage` can hit by listing every corpus file. The
+//! corpora run one after another, or `--jobs` of them at once: a corpus
+//! run can take a gigabyte of memory and a core for many minutes.
 //!
 //! Merges profiles across targets, prints results by file, and writes HTML
 //! to `target/fuzz-coverage/html`. Unreached files identify missing seeds
 //! or targets. Requires cargo-fuzz and nightly's `llvm-tools` component.
 
+use std::collections::VecDeque;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -25,11 +29,16 @@ use crate::ctest::{asan_runtime_path, host_triple, target_dir};
 const FUZZ_DIRS: [(&str, bool); 2] = [("fuzz", false), ("fuzz/capi", true)];
 
 /// Paths llvm-cov leaves out: dependencies, the standard library, and the
-/// fuzz targets themselves.
-const IGNORE: &str = r"[\\/](\.cargo|\.rustup|rustc|library|fuzz)[\\/]";
+/// fuzz targets themselves, the files of each fuzz directory's
+/// `fuzz_targets`. Those are named as files directly in a directory of
+/// that name, so that a checkout in a directory named `fuzz` keeps its
+/// own files, and so do the command-line tool's modules a target takes by
+/// a path through `fuzz_targets/../..`, which llvm-cov matches as written.
+const IGNORE: &str = r"[\\/](\.cargo|\.rustup|rustc|library)[\\/]|[\\/]fuzz_targets[\\/][^\\/]+$";
 
 pub(crate) fn run(args: &[&str], root: &Path) -> Result<(), String> {
     let mut corpus_root = None;
+    let mut jobs = 1usize;
     let mut only = Vec::new();
     let mut args = args.iter();
     while let Some(&arg) = args.next() {
@@ -37,6 +46,14 @@ pub(crate) fn run(args: &[&str], root: &Path) -> Result<(), String> {
             "--corpus" => {
                 let dir = args.next().ok_or("--corpus needs a directory")?;
                 corpus_root = Some(PathBuf::from(dir));
+            }
+            "--jobs" => {
+                let n = args.next().ok_or("--jobs needs a number")?;
+                jobs = n
+                    .parse()
+                    .ok()
+                    .filter(|&n| n > 0)
+                    .ok_or(format!("--jobs {n}: a number of runs at once, 1 or more"))?;
             }
             name if !name.starts_with('-') => only.push(name),
             _ => return Err(format!("fuzz-coverage: unknown option {arg}")),
@@ -97,14 +114,29 @@ pub(crate) fn run(args: &[&str], root: &Path) -> Result<(), String> {
         return Err("fuzz-coverage: no such target".to_owned());
     }
 
-    // Every corpus at once, each in a process of its own.
+    // Each corpus in a process of its own, `jobs` of them at once.
     let release = build_dir.join(&host).join("release");
     let runtime_path = if msvc {
         Some(asan_runtime_path(&host)?)
     } else {
         None
     };
-    let mut runs: Vec<(String, PathBuf, Child)> = Vec::new();
+    let mut runs: VecDeque<(String, PathBuf, Child)> = VecDeque::new();
+    let mut objects = Vec::new();
+    let mut failed = Vec::new();
+    // Waits for the run started first.
+    let mut finish = |runs: &mut VecDeque<(String, PathBuf, Child)>| -> Result<(), String> {
+        if let Some((name, bin, mut child)) = runs.pop_front() {
+            let status = child.wait().map_err(|e| format!("{name}: {e}"))?;
+            if status.success() {
+                println!("{name}: corpus run");
+            } else {
+                failed.push(format!("{name} ({status})"));
+            }
+            objects.push(bin);
+        }
+        Ok(())
+    };
     for (name, corpus) in &targets {
         if !corpus.is_dir() {
             println!("{name}: no corpus at {}, left out", corpus.display());
@@ -132,19 +164,14 @@ pub(crate) fn run(args: &[&str], root: &Path) -> Result<(), String> {
         if let Some(path) = &runtime_path {
             cmd.env("PATH", path);
         }
-        let child = cmd.spawn().map_err(|e| format!("{}: {e}", bin.display()))?;
-        runs.push((name.clone(), bin, child));
-    }
-    let mut objects = Vec::new();
-    let mut failed = Vec::new();
-    for (name, bin, mut child) in runs {
-        let status = child.wait().map_err(|e| format!("{name}: {e}"))?;
-        if status.success() {
-            println!("{name}: corpus run");
-        } else {
-            failed.push(format!("{name} ({status})"));
+        if runs.len() >= jobs {
+            finish(&mut runs)?;
         }
-        objects.push(bin);
+        let child = cmd.spawn().map_err(|e| format!("{}: {e}", bin.display()))?;
+        runs.push_back((name.clone(), bin, child));
+    }
+    while !runs.is_empty() {
+        finish(&mut runs)?;
     }
     if !failed.is_empty() {
         return Err(format!(

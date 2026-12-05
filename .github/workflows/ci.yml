@@ -338,7 +338,7 @@ jobs:
       - name: Run each target briefly
         run: |
           failed=0
-          for target in parse decode extend region transcode encode icc oracles encode_params; do
+          for target in parse decode extend region transcode encode icc oracles encode_params cli_read; do
             cargo fuzz run --target "$FUZZ_TARGET" --fuzz-dir fuzz "$target" -- \
               -max_total_time=45 -seed=1 -timeout=60 -rss_limit_mb=4096 || failed=1
           done

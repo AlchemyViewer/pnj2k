@@ -13,6 +13,8 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4.12"
 # `markers` for the parse target's Codestream::markers.
 pnj2k = { path = "../crates/pnj2k", features = ["unstable-measure", "markers"] }
+# The command-line tool's PNG reader, which the cli_read target compiles.
+png = "0.18.1"
 
 # A workspace of its own: fuzzing builds on nightly with sanitizers, apart
 # from the library's own workspace.
@@ -86,6 +88,13 @@ bench = false
 [[bin]]
 name = "encode_params"
 path = "fuzz_targets/encode_params.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cli_read"
+path = "fuzz_targets/cli_read.rs"
 test = false
 doc = false
 bench = false

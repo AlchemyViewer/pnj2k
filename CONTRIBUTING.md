@@ -324,6 +324,7 @@ Each target reads its input as follows:
 | `icc` | Byte 0: bits 0-1 the image's channels less 1 (grey, grey and alpha, RGB, RGBA), bit 2 16-bit output, bit 3 strict mode, bit 4 an enumerated colour space (the next four bytes) rather than an ICC profile, bit 5 a JPH file around an HTJ2K codestream, in which bit 4 asks for a parameterised colour space (method 5: H.273's colour primaries, transfer characteristics and matrix coefficients, two bytes each, then the range byte) rather than any profile (method 3), bit 6 channel definitions that make the last channel opacity. The rest: the profile or colour space, in the colour specification box of a JP2 or JPH file around a small lossless codestream of that many channels | A conversion to sRGB never panics, gives the shape `decoded_shape` gives or fails as it does, and gives the same pixels again; a conversion of planes never panics |
 | `capi` (`fuzz/capi`) | Byte 0: twice it, the bytes after it that choose the calls, every choice its first value once they run out. The choices: whether the caller's allocator refuses and when, and when it raises the decode's cancellation token; whether the run makes a pool, of how many threads, and which of its decodes and encodes name it; decoding (parse, or parse the main header alone, describe, extend, decode into the caller's buffer or the library's, or into planes, by codestream or by bytes, with a cancellation token), encoding (interleaved rows or planar components, with or without parameters, codestream parameters and JP2 parameters), resizing, or probing; and every struct's size (now and then not whole words), buffer's size and stride (a component's to its last sample), flag and parameter array, now and then a pointer NULL where its count, size or `fields` bit says it holds something. The rest: the codestream, or the samples, repeated | Under AddressSanitizer, no call reads or writes past what a pointer claims, on either side; every call returns a status the library names, never `PNJ2K_INTERNAL`, and fails where a struct it is given alone claims a size that is not whole words; a call that reads such a NULL pointer refuses it as `PNJ2K_INVALID_ARGUMENT`, or for an image's, read after the parameters, as `PNJ2K_INVALID_REQUEST` where those are refused; a pool has the threads asked for, no more than the machine runs; a decoder's or encoder's message is set exactly where a call on it failed; a call that succeeds zeroes a struct it fills past the fields it knows, and one that fails leaves its image or buffer as it was and its out pointer NULL; a token is raised exactly where the caller or its allocator raised it; the library gives back through the caller's allocator, with the size and alignment it took, all it took from it |
 | `encode` | Byte 0: even for Second Life's upload profile, odd for Part 1's parameters. For the profile, bytes 1 and 2: width and height less 1, modulo 128; byte 3: channels less 1, modulo 5; bytes 4 and 5: flags for the wavelet, content, weighting, packet lengths, fill, row flip, quality cap and resize. For Part 1, bytes 1 to 12: the image's size, components, precision, sign and origin, and the levels, code-blocks and style, progression and tile-parts, markers, layers, quantisation, tiles, region of interest, profile and JP2 output. The rest: samples, repeated to fill the image | The codestream parses and decodes in strict mode at every discard (and, for Part 1, with every number of layers), each of the profile's layers ends where the encoder reports, and a lossless encode decodes to the image; Part 1's parameters the encoder refuses as such are passed over |
+| `cli_read` | Any bytes: the image file | The command-line tool's readers of the images it encodes, PNG, PGM, PPM, PAM and PGX, never panic, and give width by height pixels of their channels, each sample within its bits, and of a PNG no more bytes of samples than 1100 times the file's and 64 MiB more; the target compiles the tool's own modules, which it keeps to its binary |
 | `encode_params` | Bytes 0 to 21: the image's size, origin, components, precision and sign, each component's separation and parameters of its own, the progression and its changes, the colour transform, tiles and how bytes are shared out among them, layers, wavelet, levels, HT code-blocks and threads. Byte 22: what the encoder encodes first, and the side of that image. The rest: samples, repeated to fill each component | With what `encode` leaves alone (subsampled components, a component's own parameters in COC and QCC, progression changes in POC, tiles each allocated on its own, the colour transform asked on or off), the codestream parses and decodes in strict mode at every discard and with every number of layers, and a lossless encode decodes to the image; an encoder that encoded another image with other parameters (`set_params`), or this one, writes the bytes a new encoder writes, and so it does on threads, unless it refuses the memory they take; parameters the encoder refuses as such are passed over |
 
 Corpus directories (`fuzz/corpus/<target>`) are never committed. Seed
@@ -331,8 +332,8 @@ Corpus directories (`fuzz/corpus/<target>`) are never committed. Seed
 `transcode` and `oracles` with the same codestreams behind their
 parameter bytes; `icc` with ICC profiles behind its byte (`\000` for
 grey, `\002` for RGB); `capi` with the same codestreams behind a `\000`,
-which decodes each with every default; `encode` and `encode_params`
-need no seeds.
+which decodes each with every default; `cli_read` with PNG, PGM, PPM,
+PAM and PGX files; `encode` and `encode_params` need no seeds.
 `cargo xtask seed` seeds `parse`, `decode`, `extend`, `region`,
 `transcode` and `oracles` from the JPEG 2000 files of the test data
 (`cargo xtask testdata`): the conformance files, the nonregression files,
@@ -364,13 +365,16 @@ cargo +nightly xtask fuzz-coverage
 ```
 
 builds every target of both workspaces with coverage instrumentation,
-runs each corpus once, and reports by file which of the library's and the
-C API's lines the targets reached together, as text and as HTML under
+runs each corpus once, one after another, and reports by file which of
+the library's, the C API's and the command-line tool's readers' lines the
+targets reached together, as text and as HTML under
 `target/fuzz-coverage/html`. A file the corpora barely reach wants seeds
 or a target. `--corpus <dir>` reads `<dir>/<target>` in place of each
-workspace's `corpus/<target>`, and naming targets covers those alone. It
-needs nightly's `llvm-tools` component. (`cargo fuzz coverage` names
-every corpus file on one command line, which is too long for Windows.)
+workspace's `corpus/<target>`, `--jobs <n>` runs `n` corpora at once (a
+corpus run can hold a gigabyte and a core for many minutes), and naming
+targets covers those alone. It needs nightly's `llvm-tools` component.
+(`cargo fuzz coverage` names every corpus file on one command line,
+which is too long for Windows.)
 
 ## Measuring
 
