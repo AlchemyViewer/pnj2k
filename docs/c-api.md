@@ -868,6 +868,11 @@ pools. These parts of the Rust API it does not reach:
   only that the data is a JP2 file, so a C program converts colour
   through `PNJ2K_SRGB` or not at all, cannot tell opacity from colour by
   the channel definitions, and reads no resolution.
+- Of the main header's summary (`Info`), the code-block style flags, the
+  precinct sizes and the SOP and EPH flags of its coding style
+  (`code_block_style`, `precincts()`, `sop`, `eph`), and the profile
+  numbers a PRF or CPF marker segment gives (`profile_number`,
+  `corresponding_profile`). `pnj2k_info` has the rest.
 - The component registration offsets read (`Codestream::registration`);
   an encode writes them (`PNJ2K_CS_REGISTRATION`).
 - `Codestream::parse_again`, which parses data again over a codestream's
