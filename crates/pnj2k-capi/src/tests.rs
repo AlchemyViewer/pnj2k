@@ -1216,6 +1216,46 @@ fn a_freed_image_takes_an_image_with_a_longer_row() {
     }
 }
 
+/// A caller's image handed to another call keeps the stride the last one
+/// wrote, which the next takes for the stride asked for, as the header
+/// says: a decode of a longer row into it is refused as too small until
+/// the caller zeroes `stride`, and then fills the buffer, which is large
+/// enough. Image info, which sizes a buffer, writes it alike.
+#[test]
+fn a_reused_image_takes_the_stride_it_holds() {
+    let data = sample(1);
+    let dec = Dec::new();
+    let mut buf = vec![0u8; 64];
+    let mut img = image(&mut buf);
+    let cs = Cs::parse(&dec, &data);
+    let at = |reduce: u32| {
+        let mut p = params();
+        p.reduce = reduce;
+        p
+    };
+    let decode = |p: pnj2k_decode_params, img: &mut pnj2k_image| {
+        // SAFETY: a live decoder, readable data, and an image over `buf`.
+        unsafe { pnj2k_decode(dec.0, data.as_ptr(), data.len(), &raw const p, img) }
+    };
+    let describe = |p: pnj2k_decode_params, img: &mut pnj2k_image| {
+        // SAFETY: a live decoder and codestream, and an image to describe.
+        unsafe { pnj2k_codestream_image_info(dec.0, cs.0, &raw const p, img) }
+    };
+    assert_eq!(decode(at(1), &mut img), PNJ2K_OK, "{}", dec.error());
+    assert_eq!(img.stride, 4);
+    assert_eq!(decode(at(0), &mut img), PNJ2K_BUFFER_TOO_SMALL);
+    img.stride = 0;
+    assert_eq!(decode(at(0), &mut img), PNJ2K_OK, "{}", dec.error());
+    assert_eq!(img.stride, 8);
+    let mut sized = image(&mut []);
+    assert_eq!(describe(at(2), &mut sized), PNJ2K_OK, "{}", dec.error());
+    assert_eq!((sized.stride, sized.size), (2, 4));
+    assert_eq!(describe(at(0), &mut sized), PNJ2K_BUFFER_TOO_SMALL);
+    sized.stride = 0;
+    assert_eq!(describe(at(0), &mut sized), PNJ2K_OK, "{}", dec.error());
+    assert_eq!((sized.stride, sized.size), (8, 64));
+}
+
 #[test]
 fn an_allocator_that_refuses_is_out_of_memory() {
     let data = sample(1);

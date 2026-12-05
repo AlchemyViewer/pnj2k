@@ -1541,8 +1541,12 @@ typedef struct pnj2k_image {
   /**
    * Bytes from one row to the next, even for a 16-bit format.
    *
-   * 0 on input for rows packed together. `pnj2k_image_free` clears it with
-   * the pixels it frees.
+   * 0 on input for rows packed together. A decode and
+   * `pnj2k_codestream_image_info` write the stride they used, which the
+   * next call given the struct takes for the stride asked for: zero it,
+   * or set your own, before a call whose rows may be longer, or that
+   * call gives `PNJ2K_BUFFER_TOO_SMALL`. `pnj2k_image_free` clears it
+   * with the pixels it frees.
    */
   size_t stride;
   /**

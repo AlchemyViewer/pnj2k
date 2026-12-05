@@ -317,7 +317,12 @@ static int decode_rgba(pnj2k_decoder *dec, const uint8_t *data, size_t len,
 ```
 
 The decode sets `width`, `height`, `format` and `stride`. Set the input
-`stride` to 0 for packed rows, or to at least the row's byte length.
+`stride` to 0 for packed rows, or to at least the row's byte length. The
+`stride` a call writes is the one the next call given the struct asks
+for: zero it, or set your own, before handing the image to a decode or
+image info whose rows may be longer, such as one that discards fewer
+levels, or that call gives `PNJ2K_BUFFER_TOO_SMALL` for a buffer that is
+large enough.
 An undersized buffer or a stride shorter than a row gives
 `PNJ2K_BUFFER_TOO_SMALL`. A nonzero stride whose rows exceed the valid address
 range gives `PNJ2K_INVALID_ARGUMENT`. The decoder writes nothing beyond `size`.
@@ -454,7 +459,8 @@ pnj2k_codestream_free(cs);
   discard, which a probe cannot know.
 - `pnj2k_codestream_image_info` fills an image's width, height, format,
   stride and the `size` a decode of the same parameters needs, without
-  decoding.
+  decoding. It takes the `stride` it is given as the one asked for, as a
+  decode does: zero it before sizing for a longer row.
 - `pnj2k_codestream_extend` accepts a longer prefix of the same file,
   parses its headers again, and resumes at each tile's first incomplete
   packet. Changes to parameters, tile-parts or packed-header placement
