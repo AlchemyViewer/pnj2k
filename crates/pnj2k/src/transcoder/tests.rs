@@ -12,7 +12,7 @@ use crate::executor::{Executor, ScopedThreads};
 use crate::jp2::Jp2Header;
 use crate::{
     Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, Error, ImageRef, Limits, Mode,
-    Progression,
+    Progression, Warning,
 };
 
 const FORMS: [Layers; 3] = [Layers::One, Layers::Kept, Layers::Exact];
@@ -499,21 +499,27 @@ fn one_block(a: &Apart) -> OneBlock {
 /// `p0` passes in the first, with the first `l0` bytes of its codeword, and
 /// its passes up to `p1` in the second, with the rest of its bytes.
 fn two_layers(a: &Apart, blk: &OneBlock, p0: u32, l0: usize, p1: u32) -> Vec<u8> {
+    let layers = [(p0, &blk.codeword[..l0]), (p1 - p0, &blk.codeword[l0..])];
+    in_layers(a, blk, &layers)
+}
+
+/// The codestream `a`, of one code-block `blk`, in a layer for each of
+/// `layers`, which gives the passes and the bytes the block has in it.
+fn in_layers(a: &Apart, blk: &OneBlock, layers: &[(u32, &[u8])]) -> Vec<u8> {
     use crate::encoder::packets::{BitWriter, TagTree, UNKNOWN};
     let mut a = Apart {
         main: a.main.clone(),
         parts: a.parts.clone(),
     };
     let cod = a.main.iter_mut().find(|s| marker_of(s) == 0xFF52).unwrap();
-    cod[6..8].copy_from_slice(&2u16.to_be_bytes());
+    cod[6..8].copy_from_slice(&(layers.len() as u16).to_be_bytes());
     let mut body = Vec::new();
     let mut inclusion = TagTree::new(1, 1, UNKNOWN);
     let mut zero = TagTree::new(1, 1, UNKNOWN);
     inclusion.lower(0, 0, 0);
     zero.lower(0, 0, blk.zero_planes);
     let mut lblock = 3;
-    let layers = [(p0, &blk.codeword[..l0]), (p1 - p0, &blk.codeword[l0..])];
-    for (layer, (passes, bytes)) in layers.into_iter().enumerate() {
+    for (layer, &(passes, bytes)) in layers.iter().enumerate() {
         let mut bits = BitWriter::default();
         bits.clear();
         bits.put(1);
@@ -909,6 +915,114 @@ fn what_cannot_be_transcoded_is_refused() {
         Transcoder::new(TranscodeParams::new()).transcode(&cs, &other),
         Err(Error::DataMismatch)
     ));
+}
+
+/// Inputs that only a strict decode refuses, each with the warning it
+/// refuses them with: predictable termination declared over segments
+/// flushed (T.800 D.4.2), lossless and of bypass in several layers; a
+/// code-block's bytes that end with 0xFF (B.10.7); and an SOP marker
+/// segment numbered otherwise than its packet (A.8.1).
+fn strict_gaps() -> Vec<(&'static str, Vec<u8>, Warning)> {
+    let termination = Warning::BadTermination { tile: 0 };
+    let erterm = |params: EncodeParams| {
+        let mut bytes = encode(params, 64, 48, 3, 5);
+        let cod = bytes.windows(2).position(|w| w == [0xFF, 0x52]).unwrap();
+        assert_eq!(bytes[cod + 12] & 0x10, 0, "COD's code-block style");
+        bytes[cod + 12] |= 0x10;
+        bytes
+    };
+    let lossless = EncodeParams::builder()
+        .reversible(true)
+        .levels(3)
+        .build()
+        .unwrap();
+    let bypass = EncodeParams::builder()
+        .block_style(BlockStyle::BYPASS)
+        .layers(&[Layer::Bytes(800), Layer::Bytes(3000)])
+        .build()
+        .unwrap();
+    // One code-block, its bytes and a 0xFF after them, which a decoder
+    // reads as the 0xFF it supplies past a segment's end (D.4.1).
+    let one = EncodeParams::builder()
+        .reversible(true)
+        .levels(0)
+        .code_blocks(32, 32)
+        .build()
+        .unwrap();
+    let a = take_apart(&encode(one, 32, 32, 1, 5));
+    let blk = one_block(&a);
+    assert_ne!(blk.codeword.last(), Some(&0xFF));
+    let mut codeword = blk.codeword.clone();
+    codeword.push(0xFF);
+    let ff = in_layers(&a, &blk, &[(blk.passes, &codeword)]);
+    assert_eq!(planes(&ff, 1), planes(&put_together(&a), 1));
+    // The second packet's SOP numbered 5.
+    let sop = EncodeParams::builder()
+        .reversible(true)
+        .levels(2)
+        .markers(Markers::SOP)
+        .build()
+        .unwrap();
+    let mut nsop = encode(sop, 32, 32, 1, 5);
+    let sops: Vec<usize> = (0..nsop.len() - 1)
+        .filter(|&i| nsop[i..i + 2] == [0xFF, 0x91])
+        .collect();
+    assert_eq!(nsop[sops[1] + 4..sops[1] + 6], [0, 1]);
+    nsop[sops[1] + 5] = 5;
+    let numbered = Warning::InvalidSegment {
+        code: 0xFF91,
+        offset: sops[1],
+    };
+    vec![
+        (
+            "predictable termination",
+            erterm(lossless),
+            termination.clone(),
+        ),
+        (
+            "predictable termination, bypass",
+            erterm(bypass),
+            termination.clone(),
+        ),
+        ("bytes ending with 0xFF", ff, termination),
+        ("an SOP numbered wrongly", nsop, numbered),
+    ]
+}
+
+/// A codestream parsed strictly transcodes strictly: what a strict decode
+/// of it refuses, the transcode refuses with the same warning, in every
+/// form and on threads. Parsed leniently, which does not look, each
+/// transcodes as before, to a codestream that decodes strictly to the
+/// input's samples: it is written again conforming.
+#[test]
+fn a_strict_codestream_transcodes_strictly() {
+    let threads = ScopedThreads::new(3);
+    for (what, bytes, warning) in strict_gaps() {
+        let refused = Some(Error::Strict(warning));
+        let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+        let decoded = Decoder::new().decode_planes(&cs, &bytes, &DecodeRequest::new());
+        assert_eq!(decoded.err(), refused, "{what}: a strict decode");
+        for form in FORMS {
+            let mut transcoder = Transcoder::new(TranscodeParams::new().layers(form));
+            let alone = transcoder.transcode(&cs, &bytes);
+            assert_eq!(alone.err(), refused, "{what}, {form:?}");
+            let spread = transcoder.on(&threads).transcode(&cs, &bytes);
+            assert_eq!(spread.err(), refused, "{what}, {form:?}, on threads");
+        }
+        assert_exact(&bytes, what);
+        let layers = layers_of(&bytes);
+        let full = planes(&bytes, layers);
+        for form in FORMS {
+            let (ht, _) = transcode(&bytes, TranscodeParams::new().layers(form)).unwrap();
+            let cs = Codestream::parse(&ht, Mode::Strict).unwrap();
+            let written = if form == Layers::One { 1 } else { layers };
+            let req = DecodeRequest::new().layers(written).float_planes(true);
+            let strict = Decoder::new().decode_planes(&cs, &ht, &req);
+            let strict = strict.unwrap_or_else(|e| panic!("{what}, {form:?}: {e}"));
+            assert!(strict.warnings().is_empty(), "{what}, {form:?}");
+            assert!(planes(&ht, written) == full, "{what}, {form:?}");
+        }
+    }
 }
 
 /// A transcoder kept from one codestream to the next gives what a new one

@@ -404,6 +404,19 @@ that keep it in the packets that held it, as T.803's BSETs, which carry
 CPF, count them. `Layers::One`, one layer, is not in CPF_N and writes no
 CPF.
 
+A transcode keeps the mode the codestream was parsed in. A strictly
+parsed codestream is refused, with `Error::Strict` of the same warning,
+what a strict decode of it refuses: among it a code-block declaring
+predictable termination whose segments end otherwise (T.800 D.4.2), a
+code-block's bytes in a packet that end with 0xFF (B.10.7), and an SOP
+marker segment numbered otherwise than its packet (A.8.1), which a
+lenient decode does not look for. A leniently parsed one is refused what
+a lenient decode works around, and the output has those three written
+again conforming: the HT code-blocks are coded afresh, their style
+declares no termination, and SOP numbers the packets written.
+`a_strict_codestream_transcodes_strictly` holds an input of each, in
+every form and on threads, to both.
+
 The output's Rsiz names no profile, as in T.803's BSETs (Rsiz 0x4000, CPF
 naming Profile 0 or 1): CPFnum is the profile the input's Rsiz names, or
 where Rsiz says 4095 its PRF marker segment's PRFnum (T.814 A.6). That

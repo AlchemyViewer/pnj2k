@@ -43,6 +43,14 @@ dropping as few of each block's last passes as that takes. The
 A prefix of a codestream, as a viewer holds of a texture still arriving,
 gives the layers it holds whole.
 
+A transcode keeps the mode the codestream was parsed in. A codestream
+parsed in strict mode is transcoded strictly: what a strict decode of it
+refuses, the transcode refuses, with the same warning. One parsed in
+lenient mode is refused what a lenient decode works around, and the
+output has what a lenient decode does not look for written again
+conforming, as codeword segments that end otherwise than the predictable
+termination their style declares.
+
 A JP2 file gives a JPH file (T.814 Annex D): its codestream transcoded,
 in a file of the JPH brand whose header box says what the input's does,
 written by the JP2 file writer ([`Jp2`](crate::jp2::Jp2)). Its first

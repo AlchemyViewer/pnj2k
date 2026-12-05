@@ -72,6 +72,9 @@ pub(super) struct Sweep<'a> {
     pub(super) bound: Option<u8>,
     /// The tile, for what a fault is reported against.
     pub(super) t: u32,
+    /// Whether the transcode is strict: its codestream was parsed in
+    /// [`Mode::Strict`](crate::Mode::Strict).
+    pub(super) strict: bool,
     /// What the transcode has written before the tile, and the most it may
     /// write with the tile's code-blocks' HT bytes
     /// ([`Limits::max_decoded_bytes`](crate::Limits::max_decoded_bytes)).
@@ -481,6 +484,7 @@ impl Sweep<'_> {
             zero_planes: u32::from(cb.zero_planes),
             reversible: lane.reversible,
             tile: self.t,
+            strict: self.strict,
         };
         // T.803's count of the bit-planes from Mb, and the bits 8.7.3
         // allows a magnitude, which lies within the planes below the zero
@@ -598,6 +602,7 @@ mod tests {
             out_layers: 1,
             bound: None,
             t: 0,
+            strict: false,
             written: 0,
             limit: u64::MAX,
             ht_bytes: AtomicU64::new(0),
@@ -628,6 +633,7 @@ mod tests {
             out_layers: 1,
             bound: None,
             t: 0,
+            strict: false,
             written: 0,
             limit: u64::MAX,
             ht_bytes: AtomicU64::new(0),

@@ -638,6 +638,13 @@ as written.
 - A prefix of a codestream gives the layers it holds whole; one that
   holds none whole is refused as an `Error::InvalidRequest`, which says
   so.
+- A transcode keeps the codestream's mode. One parsed in strict mode is
+  refused, as `Error::Strict` of the same warning, what a strict decode
+  refuses: among it segments that end otherwise than the predictable
+  termination their style declares, a code-block's bytes in a packet
+  that end with 0xFF, and SOP marker segments numbered wrongly. One
+  parsed in lenient mode is refused what a lenient decode works around,
+  and has those written again conforming.
 - A codestream with an RGN marker segment whose shift passes T.814
   A.5's 37 is refused, the output copying every RGN segment: one in a
   main header that every tile overrides with a shift within it among

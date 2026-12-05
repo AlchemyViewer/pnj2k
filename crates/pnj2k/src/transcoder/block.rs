@@ -48,6 +48,9 @@ pub(super) struct BlockIn {
     pub(super) reversible: bool,
     /// Its tile, for what a fault is reported against.
     pub(super) tile: u32,
+    /// Whether the transcode is strict, and holds the block to what a
+    /// strict decode alone looks for.
+    pub(super) strict: bool,
 }
 
 /// The bytes of a codeword segment in a tile's arena.
@@ -538,6 +541,13 @@ fn cut(contributions: &[Contribution], l: usize) -> usize {
 /// its last plane decoded set, which `m & (m - 1)` clears, and the sign goes
 /// in the top bit. Faults are refused where `check` says, and otherwise
 /// decoded through as a lenient decode does.
+///
+/// A strict transcode holds the decode that `check` says, of every
+/// contribution, to what a strict decode does: a block under predictable
+/// termination to the ends T.800 D.4.2 and D.6 give its segments
+/// ([`tier1::Strict`]; the magnitude bound is an HT block's alone), and
+/// its contributions to bytes that do not end with 0xFF (B.10.7), as the
+/// decoder's pipeline looks.
 fn decode(
     blk: &BlockIn,
     data: &[u8],
@@ -548,6 +558,7 @@ fn decode(
 ) -> Result<(), Error> {
     let (w, h) = (blk.width as usize, blk.height as usize);
     let contributions = &s.contributions[..upto];
+    let strict = check && blk.strict;
     let tb = tier1::Block {
         width: blk.width,
         height: blk.height,
@@ -556,7 +567,7 @@ fn decode(
         planes: blk.planes,
         top: blk.planes + blk.zero_planes,
         contributions,
-        strict: None,
+        strict: strict.then_some(tier1::Strict { magb: u32::MAX }),
     };
     let bytes: usize = contributions.iter().map(|c| c.len as usize).sum();
     let segments = contributions.iter().filter(|c| c.new_segment).count();
@@ -569,7 +580,12 @@ fn decode(
         tier1::Decoder::fits_fast(&tb),
     );
     t1.reserve(&room)?;
-    let faults = t1.decode(data, &tb);
+    let mut faults = t1.decode(data, &tb);
+    if strict {
+        faults.termination |= contributions
+            .iter()
+            .any(|c| data[c.range()].last() == Some(&0xFF));
+    }
     if let Some(w) = fault(faults, blk.tile).filter(|_| check) {
         return Err(Error::Strict(w));
     }

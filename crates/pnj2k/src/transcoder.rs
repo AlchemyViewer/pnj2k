@@ -355,8 +355,17 @@ impl Transcoder {
     ///   longer than Psot can say, a packet header longer than a marker
     ///   segment holds, and packet headers, packet lengths or tile-part
     ///   lengths past the 256 segments their index numbers.
-    /// - [`Error::Strict`] for anything a lenient decode would work around:
-    ///   a transcode copies only what it can read whole.
+    /// - [`Error::Strict`], with the warning a decode gives, for anything a
+    ///   decode in the codestream's [`mode`](Codestream::mode) would fail
+    ///   at or work around: a transcode copies only what it can read whole.
+    ///   A codestream parsed in [`Mode::Strict`] is transcoded strictly,
+    ///   and refused what a strict decode refuses. One parsed in
+    ///   [`Mode::Lenient`] is refused what a lenient decode works around,
+    ///   and what a lenient decode does not look for is written again
+    ///   conforming: the ends of codeword segments under predictable
+    ///   termination (T.800 D.4.2), a code-block's bytes in a packet that
+    ///   end with 0xFF (B.10.7), and SOP marker segments, numbered again
+    ///   (A.8.1).
     /// - [`Error::InvalidRequest`] for a prefix that holds no layer whole,
     ///   and on an executor that does not run every job it is given.
     /// - [`Error::InvalidParameter`] for a magnitude bound outside 8 to 74,
@@ -459,6 +468,9 @@ impl Transcoder {
             u16::MAX
         };
         let layers = self.params.layers;
+        // A codestream parsed strictly is transcoded strictly: what a strict
+        // decode of it refuses, the transcode refuses.
+        let mode = cs.mode();
 
         // Each tile-part of the output: every one whose header the data
         // holds, in its order, each in the buffers of the last
@@ -541,7 +553,10 @@ impl Transcoder {
                 layers: tile_held,
                 stop: None,
             };
-            let mut w = Warnings::new(Mode::Lenient);
+            // In the codestream's mode, so that a strict transcode holds the
+            // packets to what a strict decode does: SOP's Lsop and Nsop
+            // (T.800 A.8.1).
+            let mut w = Warnings::new(mode);
             self.record.clear();
             self.t2.record = Some(std::mem::take(&mut self.record));
             let read = tier2::read(
@@ -606,6 +621,7 @@ impl Transcoder {
                 out_layers,
                 bound,
                 t,
+                strict: mode == Mode::Strict,
                 written,
                 limit,
                 ht_bytes: AtomicU64::new(0),
