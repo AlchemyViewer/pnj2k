@@ -765,6 +765,21 @@ in `crates/pnj2k/tests/nonregression.rs`, and
 `bytes_past_a_tiles_packets_are_warned_of`, in
 `crates/pnj2k/src/tier2/mod.rs`, read each case in both modes.
 
+The pointer segments, which the decoder does not read, are held to what
+a parse can see of them without the packets: in a codestream whole,
+TLM's tile indices and lengths to the tile-parts it holds and their
+Psot (A.7.1), and each PLT and PLM segment, and each tile-part's series
+of lengths in PLM, to ending with a whole packet length (A.7.2, A.7.3);
+so are reserved Rsiz values (Table A.10), COM's Rcom (Table A.44) and a
+CAP of Pcap 0, each `Warning::InvalidSegment`, which strict mode fails
+on. The packet lengths PLT and PLM give are not checked against the
+packets, so a codestream whose lengths are wrong passes strict mode
+where they end whole: a client that seeks by them would misread it
+(`tile_part_lengths_are_those_of_the_tile_parts`,
+`packet_length_segments_end_with_whole_lengths` and
+`reserved_rsiz_rcom_and_an_empty_cap_are_warned_of`, in
+`crates/pnj2k/src/codestream/tests.rs`).
+
 Part 1 lets a code-block's zero bit-planes run to Mb and a region of
 interest's shift together, past 255 where the shift passes 218, and a
 length be written in any number of bits (B.10.7.1 NOTE 2): pnj2k reads

@@ -383,6 +383,23 @@ pub(crate) fn parse_cap(body: &[u8], offset: usize) -> Result<(Cap, bool), Error
     Ok((Cap { ccap15 }, r.remaining() > 0))
 }
 
+/// Whether Rsiz is a value T.800 Table A.10 reserves "for future use":
+/// bits 12 or 13 set, or a profile in its low twelve bits that the table
+/// does not list (Profiles 0 and 1, the cinema, long-term storage,
+/// broadcast and IMF profiles, and 4095, a profile PRF gives). Bit 14, a
+/// CAP marker segment, leaves the profile to the low bits; a codestream
+/// whose bit 15 is set is T.801's, whose Rsiz Part 1 does not read.
+pub(crate) const fn rsiz_reserved(rsiz: u16) -> bool {
+    if rsiz & 0x8000 != 0 {
+        return false;
+    }
+    rsiz & 0x3000 != 0
+        || !matches!(
+            rsiz & 0x0FFF,
+            0..=7 | 0x100..=0x10F | 0x200..=0x20F | 0x306 | 0x307 | 0x400..=0x9FF | 0xFFF
+        )
+}
+
 /// Whether Part 15's capabilities `ccap15` set a bit T.814 Table A.2
 /// reserves, which A.1 has a codestream hold at zero: bits 6 to 10 ("r"),
 /// or bits 15 and 14 as 01, "reserved for future use". Neither changes

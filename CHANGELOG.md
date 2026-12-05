@@ -281,6 +281,13 @@ as written.
   on it, and a strict decode fails on a packet that a later tile-part's
   POC gives in an earlier tile-part, which B.12.3 has described before
   its packets.
+- Values no decode reads are held to T.800 Annex A and warned of
+  (`Warning::InvalidSegment`), which strict mode fails on: an Rsiz Table
+  A.10 reserves, a COM registration other than 0 and 1, a CAP of no
+  capability, a PLT or PLM segment that ends inside a packet length, and,
+  in a codestream whole, TLM segments that do not give the tile-parts it
+  holds their tiles and lengths. PLT's and PLM's lengths are not held to
+  the packets.
 - A second COC, QCC or RGN marker segment for one component in one
   header, of which T.800 A.6.2, A.6.5 and A.6.3 allow one, is warned of
   as a second COD or QCD is (`Warning::DuplicateSegment`), which strict

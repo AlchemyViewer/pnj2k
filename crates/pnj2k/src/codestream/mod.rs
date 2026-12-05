@@ -450,6 +450,8 @@ struct Head {
     params: CodingParams,
     /// Its CAP marker segment.
     cap: Option<segments::Cap>,
+    /// Its TLM marker segments, which the walk holds the tile-parts to.
+    tlm: Vec<(u8, usize)>,
     /// Whether its COD or COC marker segments give HT code-blocks.
     ht: bool,
     /// How many of the codestream's comments it holds.
@@ -1679,6 +1681,13 @@ struct Parser<'a, L: MarkerLog = ()> {
     spared: usize,
     /// The main header's CAP marker segment, once read.
     cap: Option<segments::Cap>,
+    /// The main header's TLM and PLM marker segments: each one's index
+    /// (Ztlm, Zplm) and where it starts.
+    tlm: Vec<(u8, usize)>,
+    plm: Vec<(u8, usize)>,
+    /// Each tile-part met, where the main header holds TLM marker segments:
+    /// its tile (Isot), its length (Psot) and where its SOT marker starts.
+    parts_met: Vec<(u32, u32, usize)>,
     /// The latest place, in the order T.800 A.5.2, A.5.3 and T.814 A.6 put
     /// them after SIZ, of the main header segments read so far: 0 for
     /// none, then CAP, PRF and CPF, and 4 for any other Part 1 defines
@@ -1746,6 +1755,9 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
             counts: Vec::new(),
             spared: 0,
             cap: None,
+            tlm: Vec::new(),
+            plm: Vec::new(),
+            parts_met: Vec::new(),
             placed: 0,
             cpf: None,
             prf: None,
@@ -1768,6 +1780,7 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
     fn past(data: &'a [u8], cs: &Codestream, head: &Head, spare: Spare) -> Self {
         let mut p = Self::fresh(data, Warnings::new(cs.mode), cs.limits, spare);
         p.cap = head.cap;
+        p.tlm.clone_from(&head.tlm);
         p.cpf = cs.cpf;
         p.prf = cs.prf;
         p.rsiz = cs.siz.rsiz;
@@ -1822,6 +1835,7 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
             *head = Head {
                 params,
                 cap,
+                tlm: std::mem::take(&mut self.tlm),
                 ht,
                 comments,
                 plain,
@@ -1899,6 +1913,12 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
                 offset: pos,
             })?;
         }
+        if segments::rsiz_reserved(siz.rsiz) {
+            self.w.push(Warning::InvalidSegment {
+                code: SIZ,
+                offset: pos,
+            })?;
+        }
         if let Some((header, places)) = &self.jp2 {
             jp2::check_against(header, *places, &siz, &mut self.w)?;
         }
@@ -1955,6 +1975,9 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
         }
         self.log = std::mem::take(&mut header.log);
         self.repeated_components()?;
+        if !self.plm.is_empty() {
+            self.check_plm()?;
+        }
         let main_end = header.pos;
         let Some(cod) = main.cod else {
             return Err(Error::Invalid {
@@ -2034,6 +2057,10 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
             wrong.sort_unstable();
             for sot in wrong {
                 self.w.push(Warning::TilePartOrder { offset: sot })?;
+            }
+            // And so is a list of tile-part lengths (TLM).
+            if !self.tlm.is_empty() {
+                self.check_tlm(pos)?;
             }
         }
 
@@ -2191,10 +2218,19 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
             TLM | PLM => {
                 if let Some(&z) = body.first() {
                     self.index(code, z, pos)?;
+                    // Held to the tile-parts once they are read
+                    // (check_tlm), and to its own lengths once the main
+                    // header is (check_plm).
+                    let held = if code == TLM {
+                        &mut self.tlm
+                    } else {
+                        &mut self.plm
+                    };
+                    held.push((z, pos));
                 }
             }
             CRG => self.registration(body, pos, n)?,
-            COM => self.comment(body),
+            COM => self.comment(body, pos)?,
             PRF => {
                 // Rsiz's own profile leaves no room for another's number
                 // (A.5.3), and a number that is none says nothing.
@@ -2230,7 +2266,9 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
             }
             CAP => {
                 let (cap, extra) = segments::parse_cap(body, pos)?;
-                if cap.ccap15.is_some_and(segments::ccap15_reserved) {
+                // A CAP gives one part's capabilities at least (Pcap not 0,
+                // Lcap at least 8, T.800 Table A.11bis).
+                if cap.ccap15.is_none_or(segments::ccap15_reserved) {
                     self.w.push(Warning::InvalidSegment { code, offset: pos })?;
                 }
                 if self.cap.is_some() {
@@ -2451,8 +2489,17 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
         Ok(())
     }
 
-    fn comment(&mut self, body: &[u8]) {
+    /// Reads the COM marker segment at `pos`, warning where its
+    /// registration (Rcom) is neither 0 nor 1, which T.800 Table A.44
+    /// reserves; its bytes are kept all the same.
+    fn comment(&mut self, body: &[u8], pos: usize) -> Result<(), Error> {
         if body.len() >= 2 {
+            if u16::from_be_bytes([body[0], body[1]]) > 1 {
+                self.w.push(Warning::InvalidSegment {
+                    code: COM,
+                    offset: pos,
+                })?;
+            }
             let data = match self.spare.comments.pop() {
                 Some(mut data) => {
                     data.extend_from_slice(&body[2..]);
@@ -2465,6 +2512,7 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
                 data,
             });
         }
+        Ok(())
     }
 
     /// Reads the tile-part whose SOT marker is at `sot`, and gives where the
@@ -2497,7 +2545,11 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
             return Ok(find_sot_or_eoc::<false>(data, sot + 2, end).unwrap_or(end));
         }
         let isot = u32::from(u16_at(data, sot + 4).unwrap_or(0));
-        let psot = u32_at(data, sot + 6).unwrap_or(0) as usize;
+        let length = u32_at(data, sot + 6).unwrap_or(0);
+        let psot = length as usize;
+        if !self.tlm.is_empty() {
+            self.parts_met.push((isot, length, sot));
+        }
         // Profile 0 puts every tile's tile-part with TPsot 0 first, in the
         // tiles' order.
         if data[sot + 10] == 0 {
@@ -2858,6 +2910,119 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
         self.w.push(Warning::Truncated)
     }
 
+    /// The body of the main header marker segment at `at`, which the parse
+    /// read whole.
+    fn body_at(&self, at: usize) -> &'a [u8] {
+        let len = u16_at(self.data, at + 2).map_or(2, usize::from);
+        &self.data[at + 4..at + 2 + len]
+    }
+
+    /// Warns of the main header's TLM marker segments where, read in the
+    /// order of their index (Ztlm), they do not give the tile-parts the
+    /// codestream holds, whole, its EOC marker at `eoc`: each one's tile
+    /// (Ttlm) and length (Ptlm, its Psot, or where Psot is 0 the bytes
+    /// to the next tile-part or EOC), in the order the codestream holds
+    /// them, and no more (T.800 A.7.1). ST 0 numbers them 0, 1, 2 and on,
+    /// one to a tile, and ST 3 is reserved (Table A.34). The first segment
+    /// that differs is named. The decoder reads no TLM, so nothing else
+    /// changes.
+    #[cold]
+    #[inline(never)]
+    fn check_tlm(&mut self, eoc: usize) -> Result<(), Error> {
+        // Sorted stably, so that segments of one index, which are warned
+        // of, are read in the order the header holds them.
+        self.tlm.sort_by_key(|&(z, _)| z);
+        let (tlm, parts) = (&self.tlm, &self.parts_met);
+        let end = |j: usize| parts.get(j + 1).map_or(eoc, |p| p.2);
+        let mut j = 0;
+        let mut wrong = None;
+        'segments: for &(_, at) in tlm {
+            let body = self.body_at(at);
+            let Some(&stlm) = body.get(1) else {
+                wrong = Some(at);
+                break;
+            };
+            let (st, sp) = (
+                usize::from(stlm >> 4 & 3),
+                if stlm & 0x40 != 0 { 4 } else { 2 },
+            );
+            let (entries, rest) = (&body[2..], (body.len() - 2) % (st + sp));
+            if st == 3 || rest != 0 {
+                wrong = Some(at);
+                break;
+            }
+            for e in entries.chunks_exact(st + sp) {
+                let tile = match st {
+                    0 => j as u32,
+                    1 => u32::from(e[0]),
+                    _ => u32::from(u16::from_be_bytes([e[0], e[1]])),
+                };
+                let length = match sp {
+                    2 => u32::from(u16::from_be_bytes([e[st], e[st + 1]])),
+                    _ => u32::from_be_bytes([e[st], e[st + 1], e[st + 2], e[st + 3]]),
+                };
+                let held = parts.get(j).is_some_and(|&(isot, psot, sot)| {
+                    let whole = (end(j) - sot) as u64;
+                    isot == tile && (length == psot || psot == 0 && u64::from(length) == whole)
+                });
+                if !held {
+                    wrong = Some(at);
+                    break 'segments;
+                }
+                j += 1;
+            }
+        }
+        if wrong.is_none() && j != parts.len() {
+            wrong = tlm.last().map(|&(_, at)| at);
+        }
+        match wrong {
+            Some(offset) => self.w.push(Warning::InvalidSegment { code: TLM, offset }),
+            None => Ok(()),
+        }
+    }
+
+    /// Warns of the main header's PLM marker segments where, read in the
+    /// order of their index (Zplm), one ends inside a packet's length, or a
+    /// tile-part's series of lengths (Nplm bytes) does: T.800 A.7.2 has
+    /// every segment end with a whole length, the last of its bytes with
+    /// bit 7 clear (Table A.36). The lengths themselves are not held to
+    /// the packets, which the decoder finds itself.
+    #[cold]
+    #[inline(never)]
+    fn check_plm(&mut self) -> Result<(), Error> {
+        self.plm.sort_by_key(|&(z, _)| z);
+        // The bytes of lengths left of the tile-part's series being read.
+        let mut left = 0;
+        let mut wrong = None;
+        for &(_, at) in &self.plm {
+            let body = self.body_at(at);
+            let mut i = 1;
+            // The last byte read, where it is a length's.
+            let mut last = None;
+            while i < body.len() {
+                if left == 0 {
+                    left = usize::from(body[i]);
+                    i += 1;
+                    last = None;
+                    continue;
+                }
+                let take = left.min(body.len() - i);
+                let byte = body[i + take - 1];
+                (left, i, last) = (left - take, i + take, Some(byte));
+                if left == 0 && byte & 0x80 != 0 {
+                    wrong.get_or_insert(at);
+                }
+            }
+            if last.is_some_and(|byte| byte & 0x80 != 0) {
+                wrong.get_or_insert(at);
+            }
+        }
+        match wrong {
+            Some(offset) => self.w.push(Warning::InvalidSegment { code: PLM, offset }),
+            None => Ok(()),
+        }
+    }
+
     /// Where the search for the end of a tile-part begins whose header is
     /// read no further from the damaged marker segment at `seg`, which
     /// ends at `next`, before `limit`, and whether the data ends inside
@@ -3022,8 +3187,14 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
                 if let Some(&z) = body.first() {
                     self.index(code, z, pos)?;
                 }
+                // Each segment of the series ends with a whole packet
+                // length (T.800 A.7.3): its last byte has bit 7 clear
+                // (Table A.36).
+                if body.len() > 1 && body[body.len() - 1] & 0x80 != 0 {
+                    self.w.push(Warning::InvalidSegment { code, offset: pos })?;
+                }
             }
-            COM => self.comment(body),
+            COM => self.comment(body, pos)?,
             _ => {}
         }
         Ok(())

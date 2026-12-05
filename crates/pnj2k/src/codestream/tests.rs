@@ -1770,11 +1770,19 @@ fn damaged_header_reads_as_a_comment(
                 code,
                 offset: data.len() - cut + sot + 12,
             };
+            // The comment's registration is the damaged body's first two
+            // bytes, which may be one Table A.44 reserves: a warning the
+            // comment alone gives.
+            let registration = Warning::InvalidSegment {
+                code: COM,
+                offset: data.len() - cut + sot + 12,
+            };
             let whole = cut >= sot + 12 + damaged;
             let lenient = |d: &[u8]| Codestream::parse(d, Mode::Lenient);
             match (lenient(&data), lenient(&other)) {
                 (Ok(cs), Ok(read)) => {
                     let mut want = read.warnings().to_vec();
+                    want.retain(|w| *w != registration);
                     if whole {
                         want.insert(0, invalid.clone());
                     }
@@ -2485,20 +2493,26 @@ fn a_second_coc_qcc_or_rgn_for_a_component_is_reported() {
 /// not.
 #[test]
 fn an_index_given_twice_in_a_header_is_reported() {
+    // A code, its two segments' bodies, and the tile-parts.
+    type Case<'a> = (u16, &'a [u8], &'a [u8], &'a [u8]);
     // The first PPM holds the one tile-part's Nppm, so the second holds its
-    // index alone; a TLM is no shorter than its index, Stlm and one length,
-    // and a PLM than its index and a byte.
-    let again: [(u16, &[u8]); 3] = [
-        (markers::TLM, &[3, 0, 0, 0]),
-        (markers::PLM, &[3, 0]),
-        (PPM, &[3]),
+    // index alone, and a PLM is no shorter than its index and a byte. Each
+    // TLM gives one of two tile-parts its tile (Ttlm, 8 bits) and length,
+    // as T.800 A.7.1 has them.
+    let one = tile_part(0, &[], &[0, 0], None);
+    let two = [one.clone(), part_index(one.clone(), 1)].concat();
+    let tlm: &[u8] = &[3, 0x10, 0, 0, 16];
+    let again: [Case<'_>; 3] = [
+        (markers::TLM, tlm, tlm, &two),
+        (markers::PLM, &[3, 0, 0, 0, 0], &[3, 0], &one),
+        (PPM, &[3, 0, 0, 0, 0], &[3], &one),
     ];
-    for (code, second) in again {
+    for (code, first, second, parts) in again {
         let mut b = main_header(1);
-        seg(&mut b, code, &[3, 0, 0, 0, 0]);
+        seg(&mut b, code, first);
         let at = b.len();
         seg(&mut b, code, second);
-        let b = eoc([b, tile_part(0, &[], &[0, 0], None)].concat());
+        let b = eoc([b.as_slice(), parts].concat());
         assert_eq!(
             lenient(&b).warnings(),
             [Warning::DuplicateSegment { code, offset: at }],
@@ -2507,9 +2521,9 @@ fn an_index_given_twice_in_a_header_is_reported() {
         Codestream::parse(&b, Mode::Strict).unwrap_err();
         // Another index for the second.
         let mut b = main_header(1);
-        seg(&mut b, code, &[3, 0, 0, 0, 0]);
+        seg(&mut b, code, first);
         seg(&mut b, code, &[&[4], &second[1..]].concat());
-        strict(&eoc([b, tile_part(0, &[], &[0, 0], None)].concat()));
+        strict(&eoc([b.as_slice(), parts].concat()));
     }
     for code in [PLT, PPT] {
         let mut header = Vec::new();
@@ -4241,13 +4255,22 @@ fn rsiz_and_cap_declare_ht_code_blocks() {
     };
     let cap = segments::cap_body(0);
     assert_eq!(lenient(&stream(0x4000, Some(&cap))).warnings(), []);
-    for b in [
-        stream(0, Some(&cap)),
-        stream(0x4000, None),
-        stream(0x4000, Some(&[0, 0, 0, 0])),
-    ] {
+    for b in [stream(0, Some(&cap)), stream(0x4000, None)] {
         assert_eq!(lenient(&b).warnings(), [Warning::HtNotDeclared]);
     }
+    // A CAP of no capability, which is itself warned of.
+    let b = stream(0x4000, Some(&[0, 0, 0, 0]));
+    let cap_at = b.windows(2).position(|w| w == [0xFF, 0x50]).unwrap();
+    assert_eq!(
+        lenient(&b).warnings(),
+        [
+            Warning::InvalidSegment {
+                code: markers::CAP,
+                offset: cap_at
+            },
+            Warning::HtNotDeclared
+        ]
+    );
     // Part 2's capabilities.
     assert!(matches!(
         lenient_err(&stream(0x4000, Some(&[0x40, 2, 0, 0, 0, 0, 0, 0]))),
@@ -4595,8 +4618,9 @@ fn prf_gives_a_profile_number_past_rsiz() {
         let found = b.windows(2).enumerate().filter(|(_, w)| *w == [0xFF, 0x56]);
         found.map(|(i, _)| i).nth(nth).unwrap()
     };
-    // Rsiz names Profile 1, or no profile: no place for the segment.
-    for rsiz in [0, 2, 0x0FFE] {
+    // Rsiz names Profile 1, a cinema profile, or no profile: no place for
+    // the segment.
+    for rsiz in [0, 2, 3] {
         let b = stream(rsiz, &[&[0, 1]]);
         let misplaced = Warning::MisplacedMarker {
             code: markers::PRF,
@@ -4817,6 +4841,236 @@ fn segments_below_their_least_length_are_warned_of() {
     strict(&codestream(1, &main, &[]));
     let least = [(markers::PLT, &[0, 1][..])];
     strict(&codestream(1, &BOTH, &least));
+}
+
+/// Rsiz values T.800 Table A.10 reserves "for future use", a COM marker
+/// segment's registration other than 0 and 1 (Table A.44), and a CAP
+/// marker segment that gives no part's capabilities (Pcap 0, where Table
+/// A.11bis has Lcap at least 8) are warned of, naming their segment, and
+/// fail a strict parse; nothing else changes, a comment kept as it reads.
+#[test]
+fn reserved_rsiz_rcom_and_an_empty_cap_are_warned_of() {
+    let with_rsiz = |rsiz: u16| {
+        let mut body = siz(8, 8, 8, 1);
+        body[..2].copy_from_slice(&rsiz.to_be_bytes());
+        codestream_of(&body, &BOTH, &[])
+    };
+    let invalid = |code, offset| Warning::InvalidSegment { code, offset };
+    for rsiz in [0, 3, 7, 0x0105, 0x0207, 0x0306, 0x0413, 0x09FF, 0x0FFF] {
+        strict(&with_rsiz(rsiz));
+    }
+    for rsiz in [
+        0x0008, 0x0010, 0x0110, 0x0308, 0x0A00, 0x0FFE, 0x1000, 0x2000,
+    ] {
+        let b = with_rsiz(rsiz);
+        let warned = invalid(SIZ, 2);
+        assert_eq!(
+            lenient(&b).warnings(),
+            std::slice::from_ref(&warned),
+            "{rsiz:#06X}"
+        );
+        assert_eq!(
+            Codestream::parse(&b, Mode::Strict).unwrap_err(),
+            Error::Strict(warned)
+        );
+    }
+    // A comment, in the main header and a tile-part header.
+    for rcom in [0u16, 1, 2, 0xFFFF] {
+        let body = [&rcom.to_be_bytes()[..], b"pnj2k"].concat();
+        let main = [BOTH[0], BOTH[1], (COM, &*body)];
+        for b in [codestream(1, &main, &[]), codestream(1, &BOTH, &main[2..])] {
+            let at = b.windows(2).position(|w| w == COM.to_be_bytes()).unwrap();
+            let cs = lenient(&b);
+            assert_eq!(cs.comments()[0].registration, rcom);
+            assert_eq!(cs.comments()[0].data, b"pnj2k");
+            if rcom > 1 {
+                let warned = invalid(COM, at);
+                assert_eq!(cs.warnings(), std::slice::from_ref(&warned), "{rcom}");
+                let refused = Codestream::parse(&b, Mode::Strict).unwrap_err();
+                assert_eq!(refused, Error::Strict(warned));
+            } else {
+                strict(&b);
+            }
+        }
+    }
+    // A CAP of no capability, in an HTJ2K codestream of no HT code-block.
+    let mut body = siz(8, 8, 8, 1);
+    body[..2].copy_from_slice(&RSIZ_HT.to_be_bytes());
+    for (pcap, warned) in [(&[0, 2, 0, 0, 0x80, 0][..], false), (&[0, 0, 0, 0], true)] {
+        let main = [(markers::CAP, pcap), BOTH[0], BOTH[1]];
+        let b = codestream_of(&body, &main, &[]);
+        if warned {
+            let warned = invalid(markers::CAP, 2 + 4 + body.len());
+            assert_eq!(lenient(&b).warnings(), std::slice::from_ref(&warned));
+            assert_eq!(
+                Codestream::parse(&b, Mode::Strict).unwrap_err(),
+                Error::Strict(warned)
+            );
+        } else {
+            strict(&b);
+        }
+    }
+}
+
+/// Where each marker segment of code `code` starts among the run of them
+/// at `at` in `b`, up to an SOT, SOD or EOC marker.
+fn segments_of(b: &[u8], mut at: usize, code: u16) -> Vec<usize> {
+    let mut found = Vec::new();
+    while at + 4 <= b.len() {
+        let c = u16::from_be_bytes([b[at], b[at + 1]]);
+        if c == SOT || c == SOD || c == EOC {
+            break;
+        }
+        if c == code {
+            found.push(at);
+        }
+        at += 2 + usize::from(u16::from_be_bytes([b[at + 2], b[at + 3]]));
+    }
+    found
+}
+
+/// The main header's TLM marker segments give each tile-part the
+/// codestream holds its tile and length, in the order it holds them (T.800
+/// A.7.1). Once the codestream is whole, one that does not is warned of,
+/// naming the segment, which fails a strict parse: a length one more than
+/// its Psot, a tile index another's, tile-parts in another order than the
+/// list's, or one more than it lists. A prefix, which may hold the rest,
+/// is not warned of, and a parse again of a codestream of the same main
+/// header holds its tile-parts to the same list. Where ST is 0 the
+/// tile-parts are the tiles, in order, one each, and a last tile-part's
+/// Psot of 0 runs to EOC, the length the list gives it.
+#[test]
+fn tile_part_lengths_are_those_of_the_tile_parts() {
+    use crate::encode::{Layer, Markers, TileParts, Tiles};
+    let px: Vec<u8> = (0..32 * 16).map(|i| (i * 13 % 251) as u8).collect();
+    let image = crate::ImageRef::new(&px, 32, 16, 32, 1);
+    let params = crate::EncodeParams::builder()
+        .tiles(Tiles::new(16, 16))
+        .tile_parts(TileParts::Layers)
+        .layers(&[Layer::Bytes(200), Layer::All])
+        .reversible(true)
+        .markers(Markers::TLM)
+        .build()
+        .unwrap();
+    let good = crate::Encoder::new(params).encode(&image).unwrap();
+    assert_eq!(strict(&good).warnings(), []);
+    let tlm = segments_of(&good, 2, markers::TLM);
+    assert_eq!(tlm.len(), 1);
+    let (at, stlm) = (tlm[0], good[tlm[0] + 5]);
+    // Ttlm of 8 bits and Ptlm of 32, the first entry after Stlm.
+    assert_eq!(stlm, 0x50);
+    let warned = Warning::InvalidSegment {
+        code: markers::TLM,
+        offset: at,
+    };
+    let changed = |i: usize, f: fn(u8) -> u8| {
+        let mut b = good.clone();
+        b[i] = f(b[i]);
+        b
+    };
+    let (main, parts, tail) = tile_parts_of(&good);
+    assert_eq!(parts.len(), 4);
+    // Tile 1's tile-parts before tile 0's, each tile's in their order.
+    let mut swapped: Vec<usize> = (0..4).collect();
+    swapped.sort_by_key(|&i| std::cmp::Reverse(parts[i].0));
+    let order = |order: &[usize]| {
+        let parts: Vec<u8> = order.iter().flat_map(|&i| parts[i].1.to_vec()).collect();
+        [main, &*parts, tail].concat()
+    };
+    for bad in [
+        changed(at + 10, |p| p.wrapping_add(1)),
+        changed(at + 6, |_| 1),
+        order(&swapped),
+        order(&[0, 1, 2, 3, 3]),
+    ] {
+        let cs = lenient(&bad);
+        assert!(cs.warnings().contains(&warned), "{:?}", cs.warnings());
+        Codestream::parse(&bad, Mode::Strict).unwrap_err();
+        let prefix = &bad[..bad.len() - 2];
+        assert!(!lenient(prefix).warnings().contains(&warned));
+    }
+    assert_eq!(
+        lenient(&order(&swapped)).warnings(),
+        std::slice::from_ref(&warned)
+    );
+    assert_eq!(parse_each_again(&[&good, &order(&swapped)]), [1, 1]);
+
+    // ST 0 and a 16-bit Ptlm, the last tile-part's length 0.
+    let first = tile_part(0, &[], &[0, 0], None);
+    let mut last = tile_part(1, &[], &[0, 0, 0], None);
+    last[6..10].copy_from_slice(&[0; 4]);
+    for (second, held) in [(17u16, true), (0, true), (16, false)] {
+        let mut b = main_header(2);
+        let at = b.len();
+        seg(
+            &mut b,
+            markers::TLM,
+            &[&[0, 0, 0, 16][..], &second.to_be_bytes()].concat(),
+        );
+        let b = eoc([b, first.clone(), last.clone()].concat());
+        if held {
+            strict(&b);
+        } else {
+            let warned = Warning::InvalidSegment {
+                code: markers::TLM,
+                offset: at,
+            };
+            assert_eq!(lenient(&b).warnings(), [warned]);
+        }
+    }
+}
+
+/// Each PLT and PLM marker segment ends with a whole packet length, the
+/// last of its bytes with bit 7 clear (T.800 A.7.2, A.7.3, Table A.36), and
+/// so does each tile-part's series of lengths in PLM: one that ends inside
+/// a length is warned of, naming the segment, which fails a strict parse.
+/// The lengths are not held to the packets, which the decoder reads
+/// itself.
+#[test]
+fn packet_length_segments_end_with_whole_lengths() {
+    use crate::encode::{Layer, Markers, TileParts};
+    let px: Vec<u8> = (0..32 * 32).map(|i| (i * 29 % 251) as u8).collect();
+    let image = crate::ImageRef::new(&px, 32, 32, 32, 1);
+    let params = crate::EncodeParams::builder()
+        .tile_parts(TileParts::Layers)
+        .layers(&[Layer::Bytes(300), Layer::All])
+        .reversible(true)
+        .markers(Markers::PLT | Markers::PLM)
+        .build()
+        .unwrap();
+    let good = crate::Encoder::new(params).encode(&image).unwrap();
+    assert_eq!(strict(&good).warnings(), []);
+    let plm = segments_of(&good, 2, markers::PLM);
+    let sot = tile_parts_of(&good).0.len();
+    let plt = segments_of(&good, sot + 12, markers::PLT);
+    assert_eq!((plm.len(), plt.len()), (1, 1));
+    let end = |at: usize| at + 2 + usize::from(u16::from_be_bytes([good[at + 2], good[at + 3]]));
+    // The first tile-part's series of PLM's lengths ends after its Nplm.
+    let series = plm[0] + 5 + usize::from(good[plm[0] + 5]);
+    assert!(series < end(plm[0]) - 1, "a PLM of more than one series");
+    for (code, at, byte) in [
+        (markers::PLT, plt[0], end(plt[0]) - 1),
+        (markers::PLM, plm[0], end(plm[0]) - 1),
+        (markers::PLM, plm[0], series),
+    ] {
+        let mut b = good.clone();
+        assert_eq!(b[byte] & 0x80, 0);
+        b[byte] |= 0x80;
+        let warned = Warning::InvalidSegment { code, offset: at };
+        assert_eq!(
+            lenient(&b).warnings(),
+            std::slice::from_ref(&warned),
+            "{code:04X}"
+        );
+        assert_eq!(
+            Codestream::parse(&b, Mode::Strict).unwrap_err(),
+            Error::Strict(warned)
+        );
+    }
+    // A length one more, which no packet has, is not looked at.
+    let mut b = good.clone();
+    b[end(plt[0]) - 1] ^= 1;
+    strict(&b);
 }
 
 /// A codestream box that is whole keeps its end in data that goes on past

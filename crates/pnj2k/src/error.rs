@@ -250,6 +250,18 @@ pub enum Warning {
     /// marker segment's Ccap15, bits 6 to 10, or bits 15 and 14 as 01
     /// (Table A.2).
     ///
+    /// Or one of the segments a decoder does not read holds a value T.800
+    /// does not allow, and nothing changes: SIZ's Rsiz a value Table A.10
+    /// reserves; a COM marker segment's registration (Rcom) other than 0
+    /// and 1 (Table A.44); a CAP marker segment that gives no part's
+    /// capabilities (Pcap 0); a PLT or PLM marker segment, or a
+    /// tile-part's series of lengths in PLM, that ends inside a packet
+    /// length (A.7.2, A.7.3); or, in a codestream whole, TLM marker
+    /// segments that do not give each tile-part the codestream holds its
+    /// tile and length (Psot), in order (A.7.1), the first that differs
+    /// named. The packet lengths PLT and PLM give are not held to the
+    /// packets.
+    ///
     /// In strict mode alone, also an SOP marker segment whose packet number
     /// (Nsop) is not its packet's, counted from 0 in its tile modulo 65,536
     /// (T.800 A.8.1). Lenient mode reads past it.

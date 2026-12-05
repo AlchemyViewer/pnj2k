@@ -485,6 +485,21 @@ In lenient mode:
   the selective arithmetic coding bypass and termination bits (Table
   A.4); and in a CAP segment's Ccap15, bits 6 to 10 and the value 01 of
   bits 15 and 14 (Table A.2). None of T.803's HTJ2K codestreams sets one.
+- **Values no decode reads.** Some fields change no sample, and are read
+  only to be held to Annex A, each warned of naming its segment
+  (`Warning::InvalidSegment`), with nothing else changed: an Rsiz Table
+  A.10 reserves (bits 12 or 13, or a profile number it does not list;
+  one with bit 15 is Part 2's); a COM segment's registration other than
+  0 or 1 (Table A.44), whose comment is kept as it reads; a CAP segment
+  that gives no part's capabilities (Pcap 0); a PLT or PLM segment, or a
+  tile-part's series of lengths in PLM, whose last byte has bit 7 set,
+  ending inside a packet length (A.7.2, A.7.3, Table A.36); and, once
+  the codestream is whole, TLM segments that do not give each tile-part
+  the codestream holds, in order, its tile and its length as Psot gives
+  it, or the bytes to the next tile-part or EOC where Psot is 0 (A.7.1;
+  ST 0 numbering the tiles in order, one tile-part each). A prefix's
+  tile-parts are not held to TLM. The packet lengths PLT and PLM give are
+  not held to the packets: the decoder finds each packet's end itself.
 - **RPCL and PCRL over other sampling.** B.12.1.3 and B.12.1.4 have
   XRsiz and YRsiz powers of two for each component of an RPCL or PCRL
   progression. A tile whose packets follow either order over a
