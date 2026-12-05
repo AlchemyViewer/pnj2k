@@ -135,6 +135,19 @@ as written.
   to 3.4 ms at 128, 13.0 to 5.9 ms at 256, throughput level; on a pool
   of 16, 16 a decode, 1.4 times the throughput). A single job runs on the
   caller's thread on any rayon pool.
+- A decode over threads that `Limits::max_decoded_bytes` refuses is made
+  again on half the threads, and so on down to the caller's thread alone,
+  so the limit refuses only what it refuses on one thread, as
+  `DecodeRequest::executor` and the C API's `threads` promised. A
+  4096x4096 RGBA lossy texture of 8.4 MB under a limit of 128 MiB passed
+  on one thread and was refused from 8 threads up (175 MB counted on
+  32); it now passes on every count, and keeps all 32 of its jobs. The
+  budget counts the pipes a tile lays, one for each component at the
+  most, where it counted one for every thread past the first (1.6 MB
+  each at 4096 pixels wide); the copies of codewords count the workers a
+  tile starts, not the executor's threads; and a decode refused on its own
+  working memory keeps the decoder's buffers for the decode on fewer
+  threads that follows.
 - `Executor::groups`: an executor whose threads fall into groups that
   share a cache, such as a pool held to each cache group of a processor,
   says so, and runs job `i` in group `i % groups`. A decode into pixels

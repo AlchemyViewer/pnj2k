@@ -2798,6 +2798,23 @@ impl Drop for SpreadEvery {
     }
 }
 
+/// Leaves a decode made on this thread that the limit refuses over threads
+/// refused, rather than made again on fewer, until dropped: for tests of
+/// what a decode over threads counts.
+struct NoFewer(bool);
+
+impl NoFewer {
+    fn new() -> Self {
+        Self(super::FEWER_ON_REFUSAL.replace(false))
+    }
+}
+
+impl Drop for NoFewer {
+    fn drop(&mut self) {
+        super::FEWER_ON_REFUSAL.set(self.0);
+    }
+}
+
 /// Splits the tiles of the decodes made on this thread into two bands
 /// however few their rows, and spreads them over threads however little
 /// they hold ([`SpreadEvery`]), until dropped, and counts those split.
@@ -2873,6 +2890,69 @@ fn a_decode_on_other_groups_counts_what_the_decoder_keeps() {
     assert_eq!(small.split(), 2, "a decode in two bands each time");
 }
 
+/// A decode over threads that the limit on decoded bytes would refuse is
+/// made on fewer, down to the caller's thread alone: at the least limit a
+/// decode on one thread passes, a decode on any executor passes too and
+/// gives the same pixels and planes, and under it each fails as the decode
+/// on one thread fails. Left refused over threads, the decode at that
+/// limit is refused, so the threads' working memory is what was let go.
+#[test]
+fn the_limit_refuses_over_threads_only_what_it_refuses_on_one() {
+    use crate::decode::{Executor, ScopedThreads};
+    use crate::{EncodeParams, Encoder, ImageRef};
+
+    let (w, h) = (256u32, 192u32);
+    let px = busy_image(w, h, 4, 21);
+    let bytes = Encoder::new(EncodeParams::second_life())
+        .encode(&ImageRef::new(&px, w, h, 4 * w as usize, 4))
+        .unwrap();
+    let parse = |limit: u64| {
+        let limits = Limits::default().max_decoded_bytes(limit);
+        Codestream::parse_with_limits(&bytes, Mode::Strict, limits).unwrap()
+    };
+    let least = |passes: &dyn Fn(u64) -> bool| {
+        let (mut lo, mut hi) = (0u64, 1 << 30);
+        assert!(passes(hi));
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if passes(mid) {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        lo
+    };
+    let alone = DecodeRequest::new();
+    let pixels =
+        |limit: u64, req: &DecodeRequest<'_>| Decoder::new().decode(&parse(limit), &bytes, req);
+    let planes = |limit: u64, req: &DecodeRequest<'_>| {
+        Decoder::new().decode_planes(&parse(limit), &bytes, req)
+    };
+    let for_pixels = least(&|limit| pixels(limit, &alone).is_ok());
+    let for_planes = least(&|limit| planes(limit, &alone).is_ok());
+    let two = ScopedThreads::new(2);
+    let eight = ScopedThreads::new(8);
+    let grouped = InGroups(ScopedThreads::new(4), 2);
+    for executor in [&two as &dyn Executor, &eight, &grouped] {
+        let req = alone.clone().executor(executor);
+        let at = format!(
+            "{} threads, {} groups",
+            executor.threads(),
+            executor.groups()
+        );
+        for limit in [for_pixels, for_pixels - 1] {
+            assert_eq!(pixels(limit, &req), pixels(limit, &alone), "{at}, {limit}");
+        }
+        for limit in [for_planes, for_planes - 1] {
+            assert_eq!(planes(limit, &req), planes(limit, &alone), "{at}, {limit}");
+        }
+        let refused = NoFewer::new();
+        assert!(pixels(for_pixels, &req).is_err(), "{at}");
+        drop(refused);
+    }
+}
+
 /// A tile decoded beside other decoders' tiles counts the room each of
 /// its threads makes for a copy of a code-block's codewords as many times
 /// over as there are decoders, each making as much for its own tile: in
@@ -2885,6 +2965,7 @@ fn a_tile_beside_others_counts_their_copies_in_one_band_or_two() {
     use crate::{EncodeParams, Encoder, ImageRef};
 
     let small = SmallBands::new();
+    let _refused = NoFewer::new();
     let (w, h) = (128u32, 96u32);
     let px = busy_image(w, h, 3, 12);
     let bytes = Encoder::new(EncodeParams::second_life())
@@ -4051,9 +4132,9 @@ fn an_oversized_tile_layout_is_not_retried() {
         }
     ));
     let mut attempts = 0;
-    let result = decoder.cached(|d| {
+    let result = decoder.cached(&req, |d, req| {
         attempts += 1;
-        d.decode_image(&cs, &next, &req)
+        d.decode_image(&cs, &next, req)
     });
     assert_eq!(result.unwrap_err(), expected);
     assert_eq!(
@@ -4115,7 +4196,7 @@ fn only_failures_old_buffers_cause_are_retried() {
 mod kept_estimates {
     use std::fmt::Debug;
 
-    use super::{InGroups, SmallBands, SpreadEvery, busy_image};
+    use super::{InGroups, NoFewer, SmallBands, SpreadEvery, busy_image};
     use crate::decode::{Decoded, Image, ImageMut, PixelFormat, Planes, ScopedThreads};
     use crate::decoder::ESTIMATES_MADE;
     use crate::{
@@ -4501,6 +4582,7 @@ mod kept_estimates {
     #[test]
     fn a_kept_estimate_meets_a_later_limit_as_one_worked_out() {
         let _spread = SpreadEvery::new();
+        let _refused = NoFewer::new();
         let a = texture(64, 64, 4, 5);
         let prefix = &a[..a.len() / 16];
         let threads = ScopedThreads::new(2);
@@ -7494,10 +7576,17 @@ mod counted_chains {
             // component each is for.
             // Split in two, the second band's jobs have pipes of their own:
             // half the jobs' at the most, the first band's being counted
-            // among those of a tile decoded in one band.
-            let second = if banded { req.threads() as u64 / 2 } else { 0 };
+            // among those of a tile decoded in one band. A band lays a pipe
+            // for each component at the most.
+            let lined = (comps.len() + partners.clone().count()) as u64;
+            let second = if banded {
+                (req.threads() as u64 / 2).min(lined)
+            } else {
+                0
+            };
             let helpers = (req.threads() as u64)
                 .saturating_sub(1)
+                .min(lined)
                 .saturating_add(second);
             let pipes = relay::pipe_bytes(handed[0], 2)
                 .saturating_add(relay::pipe_bytes(handed[1], 4))

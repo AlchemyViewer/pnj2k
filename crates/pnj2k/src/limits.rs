@@ -79,7 +79,10 @@ pub struct Limits {
     ///
     /// It counts the output, the working planes, the strips and lines of the
     /// inverse transform, the code-block decoder's buffers and what the
-    /// decoder keeps for each component, together.
+    /// decoder keeps for each component, together. A decode spread over
+    /// threads counts their working memory too, and where that passes the
+    /// limit is made on fewer, down to one: what it refuses is what a decode
+    /// on one thread refuses.
     pub max_decoded_bytes: u64,
     /// The most memory the layout of code-blocks and precincts may take, in
     /// bytes.

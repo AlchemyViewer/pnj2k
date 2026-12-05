@@ -1486,7 +1486,10 @@ typedef struct pnj2k_decode_params {
    * Number of decode threads, including the caller.
    *
    * Other threads decode blocks ahead of the transform. Output, warnings
-   * and errors match a decode on the caller alone.
+   * and errors match a decode on the caller alone: a decode whose
+   * threads' working memory would take it past the parse's
+   * `max_decoded_bytes` runs on fewer threads, down to the caller's
+   * alone, rather than fail.
    *
    * 0 or 1 uses only the caller. The count is capped at the machine's
    * available parallelism. Threads start for each decode unless the

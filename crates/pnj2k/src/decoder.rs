@@ -314,13 +314,17 @@ impl<'a> DecodeRequest<'a> {
     ///
     /// Memory charged to [`Limits::max_decoded_bytes`](crate::Limits::max_decoded_bytes)
     /// grows with the thread count. It includes rows decoded ahead, a few
-    /// lines of a component synthesised ahead and one code-block decoder
+    /// lines of each component synthesised ahead and one code-block decoder
     /// per thread, and each thread's copy of the codewords for the tile's
     /// largest code-block. Tiles decoded at once count a decode's working
     /// memory and a tile's samples for each of them, and lay their tiles
     /// out in equal shares of
     /// [`Limits::max_layout_bytes`](crate::Limits::max_layout_bytes); where
-    /// either limit does not hold that, the tiles are decoded in turn.
+    /// either limit does not hold that, the tiles are decoded in turn. A
+    /// decode the limit on decoded bytes refuses on the executor's threads
+    /// is made again on half as many, and so on down to the caller's thread
+    /// alone, so that the limit refuses no decode over threads that it lets
+    /// through on one.
     #[must_use]
     pub fn executor(mut self, executor: &'a dyn Executor) -> Self {
         self.executor = Some(Exec(executor));
@@ -597,6 +601,11 @@ pub struct Decoder {
     lower: Lower,
     cache: Option<CachedDecode>,
     estimate: Estimate,
+    /// Whether the last budget refused its decode on the decode's own
+    /// working memory, which no buffer let go would bring under the
+    /// limit: such a decode is not tried again without them
+    /// ([`retry_without_cache`](Self::retry_without_cache)).
+    over_alone: bool,
 }
 
 /// What a band of a tile's rows is decoded line by line with, the decoder's
@@ -1126,6 +1135,7 @@ impl Default for Decoder {
             cache: None,
             estimate: Estimate::default(),
             layouts: Vec::new(),
+            over_alone: false,
         }
     }
 }
@@ -1619,6 +1629,55 @@ const DECODED_BYTES: &str = "decoded bytes";
 /// The most components a decode interleaves.
 const MAX_CHANNELS: usize = 4;
 
+/// Whether `result` is a decode's refusal on
+/// [`max_decoded_bytes`](crate::Limits::max_decoded_bytes).
+fn refused<T>(result: &Result<T, Error>) -> bool {
+    matches!(result, Err(Error::LimitExceeded { what, .. }) if *what == DECODED_BYTES)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Whether a decode on this thread that the limit refuses over threads
+    /// is made again on fewer ([`Decoder::cached`]): not, for tests of what
+    /// a decode over threads counts.
+    pub(crate) static FEWER_ON_REFUSAL: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Whether a decode the limit refuses over threads is made again on fewer
+/// ([`FEWER_ON_REFUSAL`]): always outside tests.
+fn fewer_on_refusal() -> bool {
+    #[cfg(test)]
+    return FEWER_ON_REFUSAL.get();
+    #[cfg(not(test))]
+    true
+}
+
+/// An executor's threads, fewer of them: those a decode is made on again
+/// where the limit refuses it on all of them ([`Decoder::cached`]). Its
+/// jobs run as the executor runs them, in its groups.
+struct Fewer<'e> {
+    executor: &'e dyn Executor,
+    threads: usize,
+}
+
+impl Executor for Fewer<'_> {
+    fn threads(&self) -> usize {
+        self.threads
+    }
+
+    fn groups(&self) -> usize {
+        self.executor.groups()
+    }
+
+    fn run(&self, count: usize, job: &(dyn Fn(usize) + Sync)) {
+        self.executor.run(count, job);
+    }
+
+    fn run_in(&self, group: usize, count: usize, job: &(dyn Fn(usize) + Sync)) {
+        self.executor.run_in(group, count, job);
+    }
+}
+
 /// What a decode's tiles reached and warned of.
 struct Run {
     reach: Reach,
@@ -1674,6 +1733,9 @@ impl Decoder {
     /// old buffers when their retained capacities make a later check fail,
     /// but not where the value is past the limit even without them.
     fn retry_without_cache<T>(&mut self, result: &Result<T, Error>) -> bool {
+        if self.over_alone {
+            return false;
+        }
         let (Err(Error::LimitExceeded { what, value, limit }), Some(cache)) = (result, &self.cache)
         else {
             return false;
@@ -1686,23 +1748,56 @@ impl Decoder {
         true
     }
 
-    /// Runs a decode, again without old buffers where
+    /// Runs a decode of `req`, again without old buffers where
     /// [`retry_without_cache`](Self::retry_without_cache) says, and
     /// forgets the budget and the estimate of one that fails: the estimate
     /// of a decode whose data is not the data parsed was kept for bytes it
     /// was not made from.
+    ///
+    /// A decode spread over threads that
+    /// [`max_decoded_bytes`](crate::Limits::max_decoded_bytes) refuses is
+    /// made again on half the threads, and so on down to the caller's
+    /// thread alone: its threads' working memory counts against the limit,
+    /// and the limit refuses no decode over threads that it lets through on
+    /// one thread. It gives what it gives on one thread, and fails as that
+    /// fails.
     fn cached<T>(
         &mut self,
-        mut run: impl FnMut(&mut Self) -> Result<T, Error>,
+        req: &DecodeRequest<'_>,
+        mut run: impl FnMut(&mut Self, &DecodeRequest<'_>) -> Result<T, Error>,
     ) -> Result<T, Error> {
-        let mut result = run(self);
-        if self.retry_without_cache(&result) {
-            result = run(self);
+        let mut result = self.once(req, &mut run);
+        if let (Some(Exec(executor)), true) = (req.executor, fewer_on_refusal()) {
+            let mut threads = req.threads();
+            while threads > 1 && refused(&result) {
+                threads /= 2;
+                let fewer = Fewer { executor, threads };
+                let req = DecodeRequest {
+                    executor: (threads > 1).then_some(Exec(&fewer)),
+                    ..req.clone()
+                };
+                result = self.once(&req, &mut run);
+            }
         }
         if result.is_err() {
             self.cache = None;
             self.estimate.made = None;
             self.estimate.shapes = Default::default();
+        }
+        result
+    }
+
+    /// Runs a decode of `req`, again without old buffers where
+    /// [`retry_without_cache`](Self::retry_without_cache) says.
+    fn once<T>(
+        &mut self,
+        req: &DecodeRequest<'_>,
+        run: &mut impl FnMut(&mut Self, &DecodeRequest<'_>) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        self.over_alone = false;
+        let result = run(self, req);
+        if self.retry_without_cache(&result) {
+            return run(self, req);
         }
         result
     }
@@ -1845,6 +1940,11 @@ impl Decoder {
     ) -> Result<u64, Error> {
         let stream = cs.cache_identity(data.len());
         let request = CachedRequest::new(req, pixels);
+        // A decode past the limit on its own is refused with the decoder's
+        // buffers kept, for the decode that may follow on fewer threads
+        // ([`cached`](Self::cached)).
+        self.over_alone = fresh > cs.limits.max_decoded_bytes;
+        limits::check(DECODED_BYTES, fresh, cs.limits.max_decoded_bytes)?;
         let mut extra = match (&self.cache, &stream) {
             (Some(old), Some(stream)) if old.stream == Some(*stream) && old.request == request => {
                 old.extra
@@ -1927,7 +2027,7 @@ impl Decoder {
         data: &[u8],
         req: &DecodeRequest<'_>,
     ) -> Result<Image, Error> {
-        self.cached(|d| d.decode_image(cs, data, req))
+        self.cached(req, |d, req| d.decode_image(cs, data, req))
     }
 
     fn decode_image(
@@ -2075,7 +2175,7 @@ impl Decoder {
         req: &DecodeRequest<'_>,
         mut out: ImageMut<'_>,
     ) -> Result<Decoded, Error> {
-        self.cached(|d| d.decode_buffer(cs, data, req, &mut out))
+        self.cached(req, |d, req| d.decode_buffer(cs, data, req, &mut out))
     }
 
     fn decode_buffer(
@@ -2194,7 +2294,7 @@ impl Decoder {
                 "decode_planes gives components, which no colour conversion applies to",
             ));
         }
-        self.cached(|d| d.run_planes(cs, data, req, 0, false))
+        self.cached(req, |d, req| d.run_planes(cs, data, req, 0, false))
     }
 
     /// Decodes into 8-bit pixels from what [`start`] gave, `counted` bytes
@@ -2894,9 +2994,9 @@ impl Decoder {
                 strict: cs.mode == Mode::Strict,
             };
             let (room, contributions) = self.ahead.plan(&input)?;
-            self.check_copies(cs, &room, contributions, threads)?;
             // Workers only for the threads the tile's decode starts.
             let started = self.ahead.threads_for(jobs);
+            self.check_copies(cs, &room, contributions, started)?;
             self.ahead
                 .ready(started, self.level, &room, contributions)?;
             self.t1.reserve(&room)?;
@@ -2991,7 +3091,8 @@ impl Decoder {
         )))
     }
 
-    /// Checks against the limit the room each of a tile's `threads` makes
+    /// Checks against the limit the room each of the `threads` a tile
+    /// starts makes
     /// for a copy of any of its code-blocks' codewords and contributions,
     /// `room` and `contributions` as [`Ahead::plan`] gives them, which on
     /// one thread grows with the input: as many times over as there are
@@ -3145,11 +3246,11 @@ impl Decoder {
             strict: cs.mode == Mode::Strict,
         };
         let (room, contributions) = self.ahead.plan(&input)?;
-        self.check_copies(cs, &room, contributions, threads)?;
         // Workers for the threads the tile's decode starts: a job for
         // each band's rows at the least, however little there is to
         // decode ahead.
         let started = self.ahead.threads_for(jobs).max(2);
+        self.check_copies(cs, &room, contributions, started)?;
         self.ahead
             .ready(started, self.level, &room, contributions)?;
         self.t1.reserve(&room)?;
@@ -6334,15 +6435,22 @@ fn chain_bytes(cs: &Codestream, req: &DecodeRequest<'_>, pixels: bool) -> u64 {
     }
     if ahead {
         // The pipes of the jobs that synthesise a component each: as many
-        // as the jobs beside the output's, each counted in every sample
-        // type at the widest line a component hands out in it, with the
-        // component each is for.
-        // Split in two, the second band's jobs have pipes of their own:
-        // half the jobs' at the most, the first band's being counted
-        // among those of a tile decoded in one band.
-        let second = if banded { req.threads() as u64 / 2 } else { 0 };
+        // as the jobs beside the output's, and no more than the components
+        // decoded, a band laying one for each at the most
+        // ([`BandState::lay_pipes`]); each counted in every sample type at
+        // the widest line a component hands out in it, with the component
+        // each is for. Split in two, the second band's jobs have pipes of
+        // their own: half the jobs' at the most, the first band's being
+        // counted among those of a tile decoded in one band.
+        let lined = (comps.len() + partners.clone().count()) as u64;
+        let second = if banded {
+            (req.threads() as u64 / 2).min(lined)
+        } else {
+            0
+        };
         let helpers = (req.threads() as u64)
             .saturating_sub(1)
+            .min(lined)
             .saturating_add(second);
         let pipes = relay::pipe_bytes(handed[0], 2)
             .saturating_add(relay::pipe_bytes(handed[1], 4))
