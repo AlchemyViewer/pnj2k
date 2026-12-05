@@ -670,7 +670,7 @@ as written.
   UTF-8 and written in Latin-9, and the rate is above 0 and at most 1.
 - Conventions: every struct opens with `struct_size` and names its padding
   as reserved fields; statuses are `uint32_t` values with named constants
-  (`pnj2k_status_message` describes each); decode flags use bits 0 to 4
+  (`pnj2k_status_message` describes each); decode flags use bits 0 to 5
   and encode flags bits 16 and up; an image or buffer still holding the
   library's memory is refused until freed; every stride and size is
   checked, and a NULL pointer refused where its count or size is not 0

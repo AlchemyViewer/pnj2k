@@ -28,8 +28,7 @@ pub(crate) struct InfoArgs {
     #[arg(long)]
     json: bool,
     /// Also find where each quality layer ends: the shortest prefix that
-    /// holds it whole at full size. Each layer takes a binary search over
-    /// the file's length, reading packet headers at every step.
+    /// holds it whole at full size. It reads the packet headers once.
     #[arg(long)]
     layer_ends: bool,
 }
@@ -963,6 +962,80 @@ mod tests {
         let j = json(Path::new("w.j2c"), &Ok(f)).to_pretty();
         assert!(j.contains("\"style\": [\"bypass\", \"segmark\"]"), "{j}");
         assert!(j.contains("\"sop\": false"), "{j}");
+    }
+
+    /// The member names of the README's table that follows the line
+    /// holding `anchor`, in order: each row's first cell, split at commas.
+    fn readme_members(anchor: &str) -> Vec<String> {
+        let readme = include_str!("../README.md");
+        let start = readme.find(anchor).expect(anchor);
+        readme[start..]
+            .lines()
+            .skip_while(|l| !l.starts_with('|'))
+            .skip(2)
+            .take_while(|l| l.starts_with('|'))
+            .flat_map(|row| {
+                row.split('|')
+                    .nth(1)
+                    .unwrap_or_default()
+                    .split(',')
+                    .map(|m| m.trim().trim_matches('`').to_owned())
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// An object's keys, in order.
+    fn keys(v: &Value) -> Vec<String> {
+        match v {
+            Value::Object(fields) => fields.iter().map(|(k, _)| (*k).to_owned()).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The README's tables of the JSON members, top level and the `jp2`
+    /// object's, name every member `json` writes, in its order, and the
+    /// `container` row names each value it takes, a JPH file's among them.
+    #[test]
+    fn the_readme_describes_the_json_info_writes() {
+        let pixels = vec![128u8; 16 * 16];
+        let image = pnj2k::ImageRef::new(&pixels, 16, 16, 16, 1);
+        let readme = include_str!("../README.md");
+        let row = readme
+            .lines()
+            .find(|l| l.starts_with("| `container` |"))
+            .unwrap();
+        for (jp2, ht) in [(false, false), (true, false), (true, true)] {
+            let mut p = pnj2k::EncodeParams::builder();
+            if jp2 {
+                p = p.jp2(pnj2k::jp2::Jp2::new());
+            }
+            if ht {
+                p = p.block_style(pnj2k::encode::BlockStyle::HT);
+            }
+            let data = pnj2k::Encoder::new(p.build().unwrap())
+                .encode(&image)
+                .unwrap();
+            let v = json(Path::new("f"), &facts(&data, Mode::Lenient, false));
+            let Value::Object(fields) = &v else {
+                panic!("not an object");
+            };
+            assert_eq!(keys(&v), readme_members("these members, in this order:"));
+            let field = |name: &str| &fields.iter().find(|(k, _)| *k == name).unwrap().1;
+            let Value::String(container) = field("container") else {
+                panic!("no container");
+            };
+            assert!(
+                row.contains(&format!("`\"{container}\"`")),
+                "{container} in {row}"
+            );
+            if jp2 {
+                assert_eq!(
+                    keys(field("jp2")),
+                    readme_members("The `jp2` object has these members:")
+                );
+            }
+        }
     }
 
     #[test]

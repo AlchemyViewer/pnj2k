@@ -405,12 +405,13 @@ these members, in this order:
 | Member | Type | Meaning |
 |--------|------|---------|
 | `file` | string | The path as given. |
-| `container` | string | `"codestream"` or `"jp2"`. |
+| `container` | string | `"codestream"`, `"jp2"` or `"jph"`. |
 | `bytes` | number | The file's length. |
 | `mode` | string | `"lenient"` or `"strict"`. |
 | `width`, `height` | number | The image size. |
 | `x_offset`, `y_offset` | number | The image's offset on the reference grid. |
 | `profile` | number | The capabilities field (Rsiz). |
+| `profile_number` | number or null | The profile number a PRF marker segment gives, past what Rsiz holds; `null` where there is none. |
 | `corresponding_profile` | number or null | For an HTJ2K codestream with a CPF marker segment, the Rsiz of the Part 1 codestream it corresponds to: 1 for Profile 0, 2 for Profile 1. |
 | `components` | array | Per component: `precision` (bits), `signed`, `dx` and `dy` (sub-sampling), and `levels` (the main header's decomposition levels, or `null` where its coding style could not be read). |
 | `tiles` | object | `count`, nominal `width` and `height`, and `parts`, the tile-parts found. |
@@ -439,7 +440,7 @@ The `jp2` object has these members:
 | `bits_per_component` | BPC: precision minus 1, with the high bit set for signed samples. 255 means components differ. |
 | `compression`, `colourspace_unknown`, `intellectual_property` | The image header's C, UnkC and IPR fields. |
 | `component_bits` | Bits-per-component box values in BPC form. Empty if the box is absent. |
-| `colour` | Colour specifications in file order. The first is used. Entries are `{"kind": "enumerated", "space": N}` with 16 for sRGB, 17 for greyscale or 18 for sYCC, or `{"kind": "icc", "length": N}`. |
+| `colour` | Colour specifications in file order. The first is used. Entries are `{"kind": "enumerated", "space": N}` with 16 for sRGB, 17 for greyscale or 18 for sYCC; `{"kind": "icc", "length": N}`; `{"kind": "parameterised", "primaries": N, "transfer": N, "matrix": N, "full_range": B}`, a JPH file's colour specification by ITU-T H.273's code points (T.814 Table D.3); or `{"kind": "unknown"}` for a kind a later library reads that this tool does not describe. |
 | `palette` | `null`, or an object with `entries` and `columns`. Each column gives `precision` and `signed`. |
 | `mapping` | Per channel, `component` and `palette_column`. The latter is `null` for a direct mapping. |
 | `channels` | Per definition, `channel`, `kind` and `association`. Kinds are 0 for colour, 1 for opacity, 2 for premultiplied opacity and 65535 for unspecified. |
