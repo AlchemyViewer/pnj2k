@@ -304,7 +304,8 @@ and where a codestream asks for more than they hold it does this:
   limit falls at as A.1.3 and A.1.5 would have it. Within Cclass 1's
   sizes only precincts of a few samples come near it: 2048 by 2048
   samples of four components in precincts of 4 by 4 samples pass it.
-  `max_code_blocks`' default of 2^24 is never the first limit met.
+  Under the default limits, `max_code_blocks`' 2^24 is never the first
+  met.
 - **Deep code-blocks** (A.1.6). A code-block of more than 62 bit-planes,
   which only a large region-of-interest shift can give (Mb is at most 37,
   and the shift at most 255), decodes its 62 most significant planes, in

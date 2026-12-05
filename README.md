@@ -197,7 +197,8 @@ textures from one viewer's cache:
   fetches first, decoded at full size, scored 0.8 dB higher in PSNR on
   average than OpenJPEG 2.5.4's as an OpenJPEG-based viewer uploads
   them. At larger layers pnj2k's encodes came out 3 to 5% smaller under
-  its quality cap, and scored 0.2 to 1.6 dB lower in PSNR at full size
+  the quality cap the preset then had, and scored 0.2 to 1.6 dB lower in
+  PSNR at full size
   and 0.03 to 0.9 dB higher with two levels discarded.
 
 ## Known limits

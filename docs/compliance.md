@@ -245,7 +245,7 @@ comparison, it supports this:
 |---|---|---|---|
 | W × H | 2048 × 2048 | 16384 × 16384 | 65535 × 65535 by default (`max_width`, `max_height`, `max_area`). Decoded into a plane, one 16384 × 16384 component takes 1 GiB of 32-bit samples, the whole of the default `max_decoded_bytes`, which a caller decoding such images raises |
 | C | 4 | 256 | 16384 by default (`max_components`) |
-| Ncb | 66 048 | 268 468 224 | The layout of one tile within 256 MiB by default (`max_layout_bytes`), about four million code-blocks at one precinct to a resolution, and 2^24 code-blocks in each tile (`max_code_blocks`), which the first meets before; a tile past either is refused, not decoded up to its Ncb-th code-block, so a tile of more needs both raised |
+| Ncb | 66 048 | 268 468 224 | The layout of one tile within 256 MiB by default (`max_layout_bytes`), about four million code-blocks at one precinct to a resolution, which a tile meets before the 2^24 code-blocks of `max_code_blocks`; a tile past either is refused, not decoded up to its Ncb-th code-block, so a tile of more needs both raised |
 | Ncomp | 256 | 16 384 | 16384, as C |
 | Lbody | 2^23 bytes | 2^30 bytes | No limit of its own: the data is read as handed, and what its packets add to a tile's layout counts towards `max_layout_bytes` |
 | M | 15 | 30 | 62 bit-planes; a code-block of more decodes its 62 most significant and drops the passes of the rest, as A.1.6 allows |
