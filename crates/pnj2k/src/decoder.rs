@@ -3932,6 +3932,19 @@ fn planes_first() -> bool {
     false
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tiles whose pixels decodes on this thread have written a row of
+    /// code-blocks at a time from chains of no level
+    /// ([`Parts::pixels_run`]), for tests that compare that with each
+    /// line written alone ([`pipeline::LINES_ALONE`]) to show it was
+    /// taken.
+    pub(crate) static RUNS_WRITTEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Tiles whose pixels decodes on this thread have written at once from
+    /// levels held whole ([`Parts::pixels_held`]), for the same tests.
+    pub(crate) static HELD_WRITTEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Pulls a tile's lines through the chains of `parts` into `target`.
 fn pull_lines(
     parts: &mut Parts<'_>,
@@ -3958,6 +3971,8 @@ fn pull_lines(
             if let Some(path) = straight
                 && parts.runs(path, comps, ctx, held)
             {
+                #[cfg(test)]
+                RUNS_WRITTEN.set(RUNS_WRITTEN.get() + 1);
                 let mut y = rect.y0;
                 while y < rect.y1 {
                     y += parts.pixels_run(path, target, comps, mct, y, rect.y1, ctx, held)?;
@@ -3972,6 +3987,8 @@ fn pull_lines(
                     if y == rect.y0 + 1
                         && parts.pixels_held(path, target, comps, mct, y, rect.y1, held)
                     {
+                        #[cfg(test)]
+                        HELD_WRITTEN.set(HELD_WRITTEN.get() + 1);
                         break;
                     }
                     parts.pixels_straight(path, target, comps, mct, y, ctx, held)?;

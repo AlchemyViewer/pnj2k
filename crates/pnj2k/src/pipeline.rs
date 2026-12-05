@@ -327,6 +327,15 @@ thread_local! {
     /// for tests that compare that with the lines taken from the rows the
     /// strips hold ([`load_held`], [`gather_held`]).
     pub(crate) static LOADED_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Levels held whole that decodes on this thread have decoded
+    /// code-blocks straight into ([`fill_direct`]), for tests that compare
+    /// that with strips ([`STRIPS_ONLY`]) to show it was taken.
+    pub(crate) static FILLED_DIRECT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Lines of levels held whole that decodes on this thread have taken
+    /// from the rows their strips hold ([`load_held`], [`gather_held`]),
+    /// for tests that compare that with the strips' calls
+    /// ([`LOADED_ONLY`]) to show it was taken.
+    pub(crate) static TAKEN_HELD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Whether levels held whole load and gather every line through their
@@ -2769,6 +2778,8 @@ fn synthesise_whole<T: Lane>(
 ) -> Result<(), Error> {
     let rect = levels[j].rect;
     if levels[j].direct && ctx.ahead.is_none() {
+        #[cfg(test)]
+        FILLED_DIRECT.set(FILLED_DIRECT.get() + 1);
         fill_direct(levels, strips, j, ops, ctx)?;
         levels[j].horizontal_lines(j > 0, ops, ctx.level);
     } else if levels[j].by_lines() {
@@ -2776,7 +2787,10 @@ fn synthesise_whole<T: Lane>(
         // call a strip, as are most of a small level's.
         let (halves, held) = (levels[j].halves(), !loaded_only());
         for y in rect.y0..rect.y1 {
-            if !(held && gather_held(levels, strips, j, y, &halves, ops, ctx.level)) {
+            let taken = held && gather_held(levels, strips, j, y, &halves, ops, ctx.level);
+            #[cfg(test)]
+            TAKEN_HELD.set(TAKEN_HELD.get() + u64::from(taken));
+            if !taken {
                 gather(levels, strips, j, y, ops, ctx)?;
             }
         }
@@ -2785,7 +2799,10 @@ fn synthesise_whole<T: Lane>(
     } else {
         let (halves, held) = (levels[j].halves(), !loaded_only());
         for y in rect.y0..rect.y1 {
-            if !(held && load_held(levels, strips, j, y, &halves, ops, ctx.level)) {
+            let taken = held && load_held(levels, strips, j, y, &halves, ops, ctx.level);
+            #[cfg(test)]
+            TAKEN_HELD.set(TAKEN_HELD.get() + u64::from(taken));
+            if !taken {
                 load(levels, strips, j, y, ops, ctx)?;
             }
         }

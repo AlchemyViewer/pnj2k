@@ -5,15 +5,19 @@
 
 use super::*;
 
+/// What an encode gives: its bytes, the allocation's steps, and the
+/// packets it took from what it kept rather than sized again.
+type Encoded = (Vec<u8>, u64, u64);
+
 /// Encodes `image` with `params` sizing every packet every time, and as
-/// an encode does: the bytes and the allocation's steps of each, or the
-/// error.
-fn both(params: &EncodeParams, image: &ImageRef<'_>) -> [Result<(Vec<u8>, u64), Error>; 2] {
+/// an encode does: what each gives, or the error.
+fn both(params: &EncodeParams, image: &ImageRef<'_>) -> [Result<Encoded, Error>; 2] {
     [true, false].map(|uncached| {
         let mut encoder = Encoder::new(params.clone());
         encoder.working.alloc.uncached = uncached;
         let bytes = encoder.encode(image)?;
-        Ok((bytes, encoder.working.alloc.work()))
+        let alloc = &encoder.working.alloc;
+        Ok((bytes, alloc.work(), alloc.reused))
     })
 }
 
@@ -22,7 +26,9 @@ fn both(params: &EncodeParams, image: &ImageRef<'_>) -> [Result<(Vec<u8>, u64), 
 /// PSNR and every pass; tiles together and one by one; precincts of a few
 /// code-blocks, which make many packets; the markers that put packet
 /// lengths and headers out of the packets, which allocate again; HT
-/// code-blocks with one set and with several; and the preset.
+/// code-blocks with one set and with several; and the preset. Sizing
+/// every packet takes none from what it kept, and an encode as it runs
+/// takes some.
 #[test]
 fn sizing_again_only_where_packets_change_changes_nothing() {
     let sl = || EncodeParams::second_life().into_builder();
@@ -96,22 +102,27 @@ fn sizing_again_only_where_packets_change_changes_nothing() {
             sl().roi(Roi::new().rect(40, 30, 90, 70)),
         ),
     ];
+    let mut reused = 0;
     for (name, channels, params) in sets {
         let params = params.build().unwrap();
         for (w, h, seed) in [(256u32, 192u32, 3u32), (203, 137, 8)] {
             let px = texture(w, h, channels, seed);
             let image = ImageRef::new(&px, w, h, (w * u32::from(channels)) as usize, channels);
             let [every, cached] = both(&params, &image);
-            let (bytes, work) = every.unwrap_or_else(|e| panic!("{name}: {e}"));
+            let (bytes, work, none) = every.unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(none, 0, "{name}, {w}x{h}: sizing every packet");
             assert!(
                 cached.as_ref().is_ok_and(|c| c.0 == bytes),
                 "{name}, {w}x{h}: {} bytes against {}",
                 cached.as_ref().map_or(0, |c| c.0.len()),
                 bytes.len()
             );
-            assert_eq!(cached.unwrap().1, work, "{name}, {w}x{h}: steps");
+            let cached = cached.unwrap();
+            assert_eq!(cached.1, work, "{name}, {w}x{h}: steps");
+            reused += cached.2;
         }
     }
+    assert!(reused > 0, "no packet was taken from what a sizing kept");
 }
 
 /// A search that sizes its layer between the ends stops at a threshold

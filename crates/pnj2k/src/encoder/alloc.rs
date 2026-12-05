@@ -240,6 +240,10 @@ pub(crate) struct Allocator {
     /// Whether, for the tests, every sizing sizes every packet.
     #[cfg(test)]
     pub(crate) uncached: bool,
+    /// For the tests, the packets a sizing took from what it kept rather
+    /// than sized again.
+    #[cfg(test)]
+    pub(crate) reused: u64,
     /// For the tests, how each search that sized its layer between the
     /// ends ended.
     #[cfg(test)]
@@ -1211,9 +1215,17 @@ impl Allocator {
                     let [later, earlier] = self.sizes[at];
                     if !uncached && later.holds(self.era, l, t) {
                         bytes += later.bytes;
+                        #[cfg(test)]
+                        {
+                            self.reused += 1;
+                        }
                     } else if !uncached && earlier.holds(self.era, l, t) {
                         bytes += earlier.bytes;
                         self.sizes[at] = [earlier, later];
+                        #[cfg(test)]
+                        {
+                            self.reused += 1;
+                        }
                     } else {
                         self.restore(tile, &mut st, res, p);
                         let (n, lo, hi) = self.packet(coded, tile, &mut st, res, p, l, t, false);

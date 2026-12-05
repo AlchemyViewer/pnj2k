@@ -699,6 +699,9 @@ thread_local! {
     /// Whether layouts on this thread lay every tile-component out in
     /// full, for tests that compare the copies of templates with it.
     static IN_FULL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The tile-components layouts on this thread have laid out as copies
+    /// of a template, for those tests to show copies were made.
+    static COPIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Whether a layout lays every tile-component out in full, copying none
@@ -993,6 +996,8 @@ impl Tile {
                 && precincts + t.precincts <= most
                 && blocks + t.blocks <= most
             {
+                #[cfg(test)]
+                COPIES.set(COPIES.get() + 1);
                 let first = self.bands.len() as u32;
                 for i in 0..=usize::from(levels) {
                     let mut res = self.resolutions[t.res as usize + i];
@@ -2412,17 +2417,17 @@ mod tests {
         )
     }
 
-    proptest::proptest! {
-        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(1024))]
-
-        /// A layout made anew lays out each tile-component like an earlier
-        /// one, of the same sample separations, precision and parameters,
-        /// as a copy of it ([`Template`]), and comes to what laying every
-        /// one out in full comes to: the same arrays and bytes, or the same
-        /// error where a limit stops it, laid into a fresh tile or one that
-        /// held another layout.
-        #[test]
-        fn copies_of_tile_components_lay_out_as_in_full(
+    /// A layout made anew lays out each tile-component like an earlier one,
+    /// of the same sample separations, precision and parameters, as a copy
+    /// of it ([`Template`]), and comes to what laying every one out in full
+    /// comes to: the same arrays and bytes, or the same error where a limit
+    /// stops it, laid into a fresh tile or one that held another layout.
+    /// Over the cases some tile-components are copies, and none is where
+    /// every one is laid out in full.
+    #[test]
+    fn copies_of_tile_components_lay_out_as_in_full() {
+        let copied = std::cell::Cell::new(0u64);
+        proptest::proptest!(proptest::prelude::ProptestConfig::with_cases(1024), |(
             origin in (0u32..24, 0u32..24),
             size in (1u32..90, 1u32..90),
             tile in (1u32..70, 1u32..70),
@@ -2435,7 +2440,7 @@ mod tests {
             limits in (0u64..4, 0u64..4),
             t in 0u32..4,
             first in 0usize..4,
-        ) {
+        )| {
             let (x0, y0) = origin;
             let (tx0, ty0) = (tile_origin.0.min(x0), tile_origin.1.min(y0));
             // A tile reaches past the image's origin.
@@ -2480,6 +2485,7 @@ mod tests {
                 Some(([300, 200, 0, 0, 300, 200, 0, 0], qcd.clone())),
                 Some((sizes, requantised)),
             ][first].clone();
+            // What it comes to, and the copies its last layout made.
             let lay = |in_full: bool, before: bool| {
                 IN_FULL.set(in_full);
                 let mut tile = Tile::default();
@@ -2488,18 +2494,24 @@ mod tests {
                     let t = t % cs.siz.tiles();
                     let _ = tile.lay(&cs.siz, &limits, cs.siz.tile_rect(t), cs.tile_params(t), true);
                 }
+                let copies = COPIES.get();
                 let laid = tile.lay(&cs.siz, &limits, rect, p, true);
                 IN_FULL.set(false);
-                (format!("{laid:?}"), arrays(&tile), tile.layout_bytes())
+                let laid = (format!("{laid:?}"), arrays(&tile), tile.layout_bytes());
+                (laid, COPIES.get() - copies)
             };
-            let copied = lay(false, true);
-            proptest::prop_assert_eq!(&copied, &lay(true, true));
+            let (copies, made) = lay(false, true);
+            let (full, none) = lay(true, true);
+            proptest::prop_assert_eq!(&copies, &full);
+            proptest::prop_assert_eq!(none, 0);
+            copied.set(copied.get() + made);
             // Laid out where another was, it is as a fresh layout is.
-            let fresh = lay(true, false);
+            let (fresh, _) = lay(true, false);
             if fresh.0 == "Ok(())" {
-                proptest::prop_assert_eq!(&copied.0, &fresh.0);
-                proptest::prop_assert_eq!(&copied.1, &fresh.1);
+                proptest::prop_assert_eq!(&copies.0, &fresh.0);
+                proptest::prop_assert_eq!(&copies.1, &fresh.1);
             }
-        }
+        });
+        assert!(copied.get() > 0, "no tile-component was laid out as a copy");
     }
 }

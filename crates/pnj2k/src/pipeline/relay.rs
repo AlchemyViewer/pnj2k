@@ -98,8 +98,12 @@ impl<T: Lane> Source<T> for Chain<T> {
 }
 
 #[cfg(test)]
-/// The batches helpers have filled, for tests of what a decode's jobs do.
-pub(crate) static HELPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+thread_local! {
+    /// The batches helpers have filled on this thread, for tests of what a
+    /// decode's jobs do: a count of this thread's alone, so that no other
+    /// test's decode adds to it.
+    pub(crate) static HELPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// Lines of a chain, synthesised ahead of their writing out.
 #[derive(Debug)]
@@ -460,7 +464,7 @@ impl<T: Lane> Pipe<T> {
             }
             crew.fill(chain, ops, &mut batch, lines, width);
             #[cfg(test)]
-            HELPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            HELPED.set(HELPED.get() + 1);
             let mut state = lock(&self.state);
             state.filling = false;
             state.stopped |= batch.error.is_some();

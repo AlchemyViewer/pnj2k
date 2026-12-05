@@ -3588,10 +3588,11 @@ fn the_lowest_resolution_and_small_images_decode_in_floating_point() {
 /// far as it has the jobs. Run before the output's job, each fills the
 /// batches its pipe has room for and returns; the output's job writes
 /// those out and synthesises the rest itself, to the pixels of one thread.
+/// Run after it, they find nothing to fill. The executor runs every job on
+/// this thread, which counts the batches its helpers fill and no other
+/// test's.
 #[test]
 fn components_are_synthesised_on_jobs_of_their_own() {
-    use std::sync::atomic::Ordering;
-
     use crate::pipeline::relay::{HELPED, RING};
     use crate::{EncodeParams, Encoder, ImageRef};
 
@@ -3604,22 +3605,25 @@ fn components_are_synthesised_on_jobs_of_their_own() {
     let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
     let req = DecodeRequest::new();
     let want = Decoder::new().decode(&cs, &bytes, &req).unwrap();
-    // Three jobs, the output's last: two helpers, a component each.
+    // Three jobs, the output's last: two helpers, a component each, each
+    // filling its pipe, which holds a component's lines.
     let turn = InTurn { reverse: true };
-    let before = HELPED.load(Ordering::Relaxed);
+    let before = HELPED.get();
     let got = Decoder::new()
         .decode(&cs, &bytes, &req.clone().executor(&turn))
         .unwrap();
-    let helped = HELPED.load(Ordering::Relaxed) - before;
+    let helped = HELPED.get() - before;
     assert_eq!(got, want);
-    assert!(helped >= 2 * RING, "helpers filled {helped} batches");
+    assert_eq!(helped, 2 * RING, "helpers filled {helped} batches");
     // The output's job first: no helper comes while it runs, and it
     // synthesises every component itself.
     let turn = InTurn { reverse: false };
+    let before = HELPED.get();
     let got = Decoder::new()
         .decode(&cs, &bytes, &req.clone().executor(&turn))
         .unwrap();
     assert_eq!(got, want);
+    assert_eq!(HELPED.get() - before, 0, "helpers after the output");
 }
 
 /// Changing layouts must count retained capacities, even where the new
@@ -6614,21 +6618,21 @@ mod into_whole_levels {
 
     use super::busy_image;
     use crate::encode::Roi;
-    use crate::pipeline::STRIPS_ONLY;
+    use crate::pipeline::{FILLED_DIRECT, STRIPS_ONLY};
     use crate::{Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, ImageRef, Mode};
 
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(48))]
-
-        /// Code-blocks decoded straight into levels held whole give the
-        /// pixels, reach and warnings, and the error, of code-blocks
-        /// decoded into strips and gathered from them: for both wavelets,
-        /// one to four components, code-blocks of 4 to 64 a side, with a
-        /// region of interest and without, whole and cut short, with
-        /// markers through the packet data, at every reduction, in fixed
-        /// and floating point, leniently and strictly.
-        #[test]
-        fn code_blocks_decoded_into_whole_levels_decode_as_through_strips(
+    /// Code-blocks decoded straight into levels held whole give the
+    /// pixels, reach and warnings, and the error, of code-blocks decoded
+    /// into strips and gathered from them: for both wavelets, one to four
+    /// components, code-blocks of 4 to 64 a side, with a region of
+    /// interest and without, whole and cut short, with markers through the
+    /// packet data, at every reduction, in fixed and floating point,
+    /// leniently and strictly. Over the cases some levels are decoded
+    /// straight into, and none where the decode is through strips.
+    #[test]
+    fn code_blocks_decoded_into_whole_levels_decode_as_through_strips() {
+        let filled = std::cell::Cell::new(0u64);
+        proptest!(ProptestConfig::with_cases(48), |(
             width in 1u32..140,
             height in 1u32..140,
             channels in 1u8..=4,
@@ -6639,7 +6643,7 @@ mod into_whole_levels {
             seed in any::<u32>(),
             cut in 0.3f64..1.0,
             marked in any::<bool>(),
-        ) {
+        )| {
             let px = busy_image(width, height, channels, seed);
             let stride = width as usize * usize::from(channels);
             let image = ImageRef::new(&px, width, height, stride, channels);
@@ -6675,10 +6679,13 @@ mod into_whole_levels {
                 for reduce in 0..=levels {
                     for fixed in [true, false] {
                         let req = DecodeRequest::new().reduce(reduce).fixed_point(fixed);
+                        let before = FILLED_DIRECT.get();
                         STRIPS_ONLY.with(|s| s.set(true));
                         let strips = decoder.decode(&cs, &bytes, &req);
                         STRIPS_ONLY.with(|s| s.set(false));
+                        prop_assert_eq!(FILLED_DIRECT.get(), before, "through strips");
                         let direct = decoder.decode(&cs, &bytes, &req);
+                        filled.set(filled.get() + FILLED_DIRECT.get() - before);
                         prop_assert!(
                             direct == strips,
                             "{mode:?}, reduce {reduce}, fixed {fixed}: {:?} against {:?}",
@@ -6688,7 +6695,8 @@ mod into_whole_levels {
                     }
                 }
             }
-        }
+        });
+        assert!(filled.get() > 0, "no level was decoded straight into");
     }
 
     /// A flat texture's code-blocks, which code nothing and are left
@@ -6803,22 +6811,33 @@ mod into_whole_levels {
 mod lines_together {
     use proptest::prelude::*;
 
+    use super::super::{HELD_WRITTEN, RUNS_WRITTEN};
     use super::busy_image;
-    use crate::pipeline::{LINES_ALONE, LOADED_ONLY};
+    use crate::pipeline::{LINES_ALONE, LOADED_ONLY, TAKEN_HELD};
     use crate::{Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, ImageRef, Mode};
 
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(48))]
+    /// What the decodes `f` makes on this thread add to `counter`.
+    fn counted<R>(
+        counter: &'static std::thread::LocalKey<std::cell::Cell<u64>>,
+        f: impl FnOnce() -> R,
+    ) -> (R, u64) {
+        let before = counter.get();
+        let r = f();
+        (r, counter.get() - before)
+    }
 
-        /// The lines of chains of no level, written a row of code-blocks
-        /// at a time and joined into one where they follow one another,
-        /// give the pixels, reach and warnings, and the error, of each line
-        /// pulled and written alone: one to four components and an alpha in
-        /// floating point, both wavelets, code-blocks of 4 to 64 a side,
-        /// rows written last first and a region, whole and cut short, at
-        /// every reduction, in fixed and floating point.
-        #[test]
-        fn lines_packed_together_decode_as_each_alone(
+    /// The lines of chains of no level, written a row of code-blocks at a
+    /// time and joined into one where they follow one another, give the
+    /// pixels, reach and warnings, and the error, of each line pulled and
+    /// written alone: one to four components and an alpha in floating
+    /// point, both wavelets, code-blocks of 4 to 64 a side, rows written
+    /// last first and a region, whole and cut short, at every reduction,
+    /// in fixed and floating point. Over the cases some tiles' lines are
+    /// written a row at a time, and none where each is written alone.
+    #[test]
+    fn lines_packed_together_decode_as_each_alone() {
+        let runs = std::cell::Cell::new(0u64);
+        proptest!(ProptestConfig::with_cases(48), |(
             width in 1u32..200,
             height in 1u32..200,
             channels in 1u8..=4,
@@ -6829,7 +6848,7 @@ mod lines_together {
             cut in 0.3f64..1.0,
             flip in any::<bool>(),
             region in any::<bool>(),
-        ) {
+        )| {
             let px = busy_image(width, height, channels, seed);
             let stride = width as usize * usize::from(channels);
             let image = ImageRef::new(&px, width, height, stride, channels);
@@ -6860,9 +6879,11 @@ mod lines_together {
                         req = req.region(width / 3, height / 4, width / 2 + 1, height / 2 + 1);
                     }
                     LINES_ALONE.with(|s| s.set(true));
-                    let alone = decoder.decode(&cs, &bytes, &req);
+                    let (alone, none) = counted(&RUNS_WRITTEN, || decoder.decode(&cs, &bytes, &req));
                     LINES_ALONE.with(|s| s.set(false));
-                    let together = decoder.decode(&cs, &bytes, &req);
+                    prop_assert_eq!(none, 0, "each line alone");
+                    let (together, written) = counted(&RUNS_WRITTEN, || decoder.decode(&cs, &bytes, &req));
+                    runs.set(runs.get() + written);
                     prop_assert!(
                         together == alone,
                         "reduce {reduce}, fixed {fixed}: {:?} against {:?}",
@@ -6871,17 +6892,25 @@ mod lines_together {
                     );
                 }
             }
-        }
+        });
+        assert!(
+            runs.get() > 0,
+            "no tile's lines were written a row at a time"
+        );
+    }
 
-        /// The lines of levels held whole, written into the pixels at once
-        /// once the first has synthesised them, give the pixels, reach and
-        /// warnings, and the error, of each line pulled and written alone:
-        /// resolutions whose lines are 16 to 256 samples, the widths written
-        /// at once, of one to four components and an alpha in floating
-        /// point, both wavelets, rows written last first, whole and cut
-        /// short, in fixed and floating point.
-        #[test]
-        fn lines_of_levels_held_whole_decode_as_each_alone(
+    /// The lines of levels held whole, written into the pixels at once
+    /// once the first has synthesised them, give the pixels, reach and
+    /// warnings, and the error, of each line pulled and written alone:
+    /// resolutions whose lines are 16 to 256 samples, the widths written at
+    /// once, of one to four components and an alpha in floating point,
+    /// both wavelets, rows written last first, whole and cut short, in
+    /// fixed and floating point. Over the cases some tiles' lines are
+    /// written at once, and none where each is written alone.
+    #[test]
+    fn lines_of_levels_held_whole_decode_as_each_alone() {
+        let held = std::cell::Cell::new(0u64);
+        proptest!(ProptestConfig::with_cases(48), |(
             sixteens in 1u32..=16,
             reduce in 0u8..=2,
             height in 2u32..120,
@@ -6890,7 +6919,7 @@ mod lines_together {
             seed in any::<u32>(),
             cut in 0.3f64..1.0,
             flip in any::<bool>(),
-        ) {
+        )| {
             let width = (16 * sixteens) << reduce;
             let px = busy_image(width, height, channels, seed);
             let stride = width as usize * usize::from(channels);
@@ -6918,9 +6947,11 @@ mod lines_together {
                     .fixed_point(fixed)
                     .flip_rows(flip);
                 LINES_ALONE.with(|s| s.set(true));
-                let alone = decoder.decode(&cs, &bytes, &req);
+                let (alone, none) = counted(&HELD_WRITTEN, || decoder.decode(&cs, &bytes, &req));
                 LINES_ALONE.with(|s| s.set(false));
-                let together = decoder.decode(&cs, &bytes, &req);
+                prop_assert_eq!(none, 0, "each line alone");
+                let (together, written) = counted(&HELD_WRITTEN, || decoder.decode(&cs, &bytes, &req));
+                held.set(held.get() + written);
                 prop_assert!(
                     together == alone,
                     "fixed {fixed}: {:?} against {:?}",
@@ -6928,19 +6959,25 @@ mod lines_together {
                     alone.as_ref().map(|d| d.warnings().to_vec()),
                 );
             }
-        }
+        });
+        assert!(held.get() > 0, "no tile's lines were written at once");
+    }
 
-        /// Images a few samples wide, whose levels hold their lines whole
-        /// but synthesise them a line at a time, give the pixels, reach and
-        /// warnings, and the error, of each line loaded and gathered
-        /// through the strips' calls and written alone, where their lines
-        /// are taken from the rows the strips hold and written from where
-        /// the levels hold them: widths 1 to 6 at either parity of the
-        /// origin, one to four components, both wavelets, code-blocks of 4
-        /// to 64 a side, whole and cut short, at every reduction, in fixed
-        /// and floating point.
-        #[test]
-        fn narrow_lines_taken_from_held_rows_decode_as_through_calls(
+    /// Images a few samples wide, whose levels hold their lines whole but
+    /// synthesise them a line at a time, give the pixels, reach and
+    /// warnings, and the error, of each line loaded and gathered through
+    /// the strips' calls and written alone, where their lines are taken
+    /// from the rows the strips hold and written from where the levels
+    /// hold them: widths 1 to 6 at either parity of the origin, one to
+    /// four components, both wavelets, code-blocks of 4 to 64 a side,
+    /// whole and cut short, at every reduction, in fixed and floating
+    /// point. Over the cases some lines are taken from the rows held and
+    /// some tiles' lines written from where the levels hold them, and
+    /// none where every line goes through the calls.
+    #[test]
+    fn narrow_lines_taken_from_held_rows_decode_as_through_calls() {
+        let (taken, held) = (std::cell::Cell::new(0u64), std::cell::Cell::new(0u64));
+        proptest!(ProptestConfig::with_cases(48), |(
             width in 1u32..=6,
             height in 2u32..160,
             x0 in 0u32..4,
@@ -6951,7 +6988,7 @@ mod lines_together {
             blocks in 2u32..=6,
             seed in any::<u32>(),
             cut in 0.2f64..1.0,
-        ) {
+        )| {
             let px = busy_image(width, height, channels, seed);
             let stride = width as usize * usize::from(channels);
             let image = ImageRef::new(&px, width, height, stride, channels).offset(x0, y0);
@@ -6975,21 +7012,35 @@ mod lines_together {
             for reduce in 0..=levels {
                 for fixed in [true, false] {
                     let req = DecodeRequest::new().reduce(reduce).fixed_point(fixed);
+                    let mut decode = || {
+                        let ((r, lines), rows) = counted(&TAKEN_HELD, || {
+                            counted(&HELD_WRITTEN, || decoder.decode(&cs, &bytes, &req))
+                        });
+                        (r, rows, lines)
+                    };
                     LINES_ALONE.with(|s| s.set(true));
                     LOADED_ONLY.with(|s| s.set(true));
-                    let called = decoder.decode(&cs, &bytes, &req);
+                    let (called, rows, lines) = decode();
                     LINES_ALONE.with(|s| s.set(false));
                     LOADED_ONLY.with(|s| s.set(false));
-                    let held = decoder.decode(&cs, &bytes, &req);
+                    prop_assert_eq!((rows, lines), (0, 0), "through the calls");
+                    let (from_held, rows, lines) = decode();
+                    taken.set(taken.get() + rows);
+                    held.set(held.get() + lines);
                     prop_assert!(
-                        held == called,
+                        from_held == called,
                         "reduce {reduce}, fixed {fixed}: {:?} against {:?}",
-                        held.as_ref().map(|d| d.warnings().to_vec()),
+                        from_held.as_ref().map(|d| d.warnings().to_vec()),
                         called.as_ref().map(|d| d.warnings().to_vec()),
                     );
                 }
             }
-        }
+        });
+        assert!(taken.get() > 0, "no line was taken from the rows held");
+        assert!(
+            held.get() > 0,
+            "no tile's lines were written from the levels"
+        );
     }
 }
 
