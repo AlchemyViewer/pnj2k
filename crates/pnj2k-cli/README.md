@@ -146,9 +146,10 @@ Options:
 - `--interpolate` has `--upsample` and `--srgb` interpolate linearly
   between a sub-sampled component's samples rather than repeat them, each
   component placed by its registration offset (CRG): a smoother picture,
-  with colour where the samples lie, in no more time. It is not the
-  picture ITU-T T.803 Annex G's reference image of a sub-sampled file
-  holds, which repeats samples.
+  with colour where the samples lie, in no more time. A component a JP2
+  file's palette looks up holds indices, not samples to blend, and is
+  repeated all the same. It is not the picture ITU-T T.803 Annex G's
+  reference image of a sub-sampled file holds, which repeats samples.
 
 A file cut short decodes to what its whole packets give, with a warning,
 and the line on standard output says how many layers the data held at the

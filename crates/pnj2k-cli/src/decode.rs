@@ -74,7 +74,8 @@ pub(crate) struct DecodeArgs {
     /// linearly between its samples rather than repeating them, each
     /// placed by its registration offset (CRG): a smoother picture, but
     /// not the one ITU-T T.803 Annex G's reference image of a subsampled
-    /// file holds.
+    /// file holds. A component a JP2 palette looks up holds indices and is
+    /// repeated all the same.
     #[arg(long)]
     interpolate: bool,
 }

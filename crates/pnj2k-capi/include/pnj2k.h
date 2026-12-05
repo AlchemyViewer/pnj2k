@@ -172,8 +172,11 @@
  * against the first component's. A pixel on a sample takes it, and one
  * between samples is interpolated linearly from the four about it:
  * integers exactly, rounded once to the nearest and a half upwards. Past a
- * component's first or last sample, that sample stands. The picture is
- * the smoother, at no more time than repeating takes. The reference image
+ * component's first or last sample, that sample stands. A component a
+ * JP2 file's palette looks up holds indices, which blended would name a
+ * third entry, and is repeated, unless the request names components,
+ * which turns the palette off. The picture is the smoother, at no more
+ * time than repeating takes. The reference image
  * ITU-T T.803 Annex G compares a subsampled file with repeats samples,
  * so a decode held to its limits leaves this out. Without `PNJ2K_UPSAMPLE`
  * or `PNJ2K_SRGB` it does nothing.

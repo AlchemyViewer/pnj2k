@@ -388,10 +388,12 @@ its registration offset (CRG) against the first component's, whose own
 samples are the pixels. A pixel on a sample takes it; one between samples
 is interpolated linearly from the two about it along each axis, integers
 exactly and rounded once to the nearest, a half upwards; past a
-component's first or last sample, that sample stands. It takes no longer
-than repeating. The reference image ITU-T T.803 Annex G compares a
-subsampled file with repeats samples, so a decode held to its limits
-leaves the flag out. Alone, it does nothing.
+component's first or last sample, that sample stands. A component a JP2
+file's palette looks up holds indices, which blended would name a third
+entry, and is repeated, unless the request names components, which turns
+the palette off. It takes no longer than repeating. The reference image
+ITU-T T.803 Annex G compares a subsampled file with repeats samples, so a
+decode held to its limits leaves the flag out. Alone, it does nothing.
 
 Unsupported colour spaces give `PNJ2K_UNSUPPORTED`. Unreadable profiles
 give `PNJ2K_INVALID_DATA`. `PNJ2K_SRGB` with an explicit component selection,

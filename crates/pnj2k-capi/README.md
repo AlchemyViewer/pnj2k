@@ -7,7 +7,9 @@ decoding into caller-owned buffers or component planes, warnings, reach
 and cancellation. Encoding supports Part 1 defaults and Second Life's
 upload profile, with codestream or JP2 output through `pnj2k_encode` and
 `pnj2k_encode_components`. `pnj2k_resize` resizes images separately.
-See [docs/c-api.md] for usage.
+See [docs/c-api.md] for usage. What of the Rust API it does not reach,
+the transcoder to HTJ2K and a JP2 file's header as read among it, is
+listed under [Not in the C API].
 
 ## Building
 
@@ -58,6 +60,7 @@ your option.
 
 [pnj2k]: ../pnj2k
 [docs/c-api.md]: ../../docs/c-api.md
+[Not in the C API]: ../../docs/c-api.md#not-in-the-c-api
 [cargo-c]: https://github.com/lu-zero/cargo-c
 [Apache License, Version 2.0]: https://www.apache.org/licenses/LICENSE-2.0
 [MIT license]: https://opensource.org/licenses/MIT

@@ -294,7 +294,8 @@ on the reference grid, whatever registration offsets CRG gives.
 
 `DecodeRequest::interpolate` (`PNJ2K_INTERPOLATE`, `--interpolate`)
 interpolates between a subsampled component's samples instead, and places
-them by the CRG offsets. T.803 G.3 leaves the upsampling method open, and
+them by the CRG offsets; a component a palette looks up holds indices and
+is repeated all the same. T.803 G.3 leaves the upsampling method open, and
 T.800 A.9.1 has CRG change nothing a decoder decodes, but the claim is
 made without the option: `file3.jp2`, the one file of the nine with
 subsampled components, then differs from its reference image by up to 110,
@@ -723,14 +724,21 @@ preset. Validation uses the following tests and decoders:
   mapping, channel definition and resolution box at most; the image
   header and bits per component boxes to SIZ, field by field (T.800
   I.5.3.1, I.5.3.2); a palette and a component mapping to each other and
-  to the components (I.5.3.4, I.5.3.5); the channel definitions to the
-  channels, and their types and associations to Tables I.16 to I.18
-  (I.5.3.6); an enumerated colour space, and opacity, to
-  unsigned channels (Tables I.10 and I.16); and the colour specification
-  to its method, enumerated space, layout and, for a restricted ICC
-  profile, class and tags (I.3.3, I.5.3.3, Table I.9); and the file type
-  box's compatibility list to its brand, and a JPH file's codestream to
-  HTJ2K (I.5.2, T.814 D.3 and D.5). The headers read back through
+  to the components, the palette's values to NPC times NE, each padded
+  with zeros above its bits, and the mapping to one entry at least
+  (I.5.3.4, I.5.3.5); the channel definitions to the channels, and their
+  types and associations to Tables I.16 to I.18, and without them the
+  colour space to no more colours than channels (I.5.3.6); an enumerated
+  colour space, and opacity, to unsigned channels (Tables I.10 and
+  I.16); the colour specification to its method, enumerated space,
+  layout and, for a restricted ICC profile, class and tags (I.3.3,
+  I.5.3.3, Table I.9); the resolution box to whole capture and display
+  resolution boxes, each numerator and denominator 1 to 65,535 (I.5.3.7,
+  Tables I.20 and I.21); and the file type box's compatibility list to
+  its brand, and a JPH file's codestream to HTJ2K (I.5.2, T.814 D.3 and
+  D.5). A JPH file's parameterised colour space (T.814 D.4.3) is written
+  with the H.273 code points given, whether or not `DecodeRequest::srgb`
+  converts them. The headers read back through
   pnj2k's JP2 reader as written: colour specifications enumerated and
   ICC, palettes, component mappings, channel definitions, resolutions and
   bits per component.
