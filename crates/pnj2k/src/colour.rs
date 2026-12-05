@@ -214,6 +214,58 @@ impl<'a> Channel<'a> {
 /// The deepest unsigned channels a conversion looks up in a table.
 const TABLE_PRECISION: u8 = 16;
 
+/// The colours of the colour space the first colour specification of the
+/// image `header` describes gives, over a codestream of `components`
+/// components: what T.800 I.5.3.6's rules for channels count, whether or
+/// not a conversion to sRGB takes the space ([`Conversion::colours`]).
+///
+/// sRGB and sYCC have 3 and greyscale 1; an ICC profile has those of the
+/// colour space its header names, 1 for 'GRAY' and 3 for 'RGB ', read
+/// without its tags; H.273's code points have 1 where the channels are
+/// grey, as a conversion reads them, and 3 otherwise. 0 where they are not
+/// known: an enumerated space T.800 Table I.10 does not define, a profile
+/// of another colour space or shorter than its 128-byte header, or no
+/// colour specification.
+pub(crate) fn colours(header: &Jp2Header, components: usize) -> usize {
+    match header.colour.first() {
+        Some(Colour::Enumerated(16 | 18)) => 3,
+        Some(Colour::Enumerated(17)) => 1,
+        Some(Colour::Icc(profile)) if profile.len() >= 128 => match &profile[16..20] {
+            b"GRAY" => 1,
+            b"RGB " => 3,
+            _ => 0,
+        },
+        Some(Colour::Parameterised { .. }) => {
+            if parameterised_grey(header, components) {
+                1
+            } else {
+                3
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Whether a parameterised colour space (T.814 D.4.3) is luma alone, over
+/// a codestream of `components` components: of one colour channel,
+/// whatever the matrix, the one colour the channel definitions name,
+/// beside an opacity channel or not, or the image's one channel, as the
+/// codestream and the component mapping make them. The image header's
+/// component count is not read: where it differs from the codestream's, a
+/// reader goes by the codestream (T.800 I.5.3.1).
+fn parameterised_grey(header: &Jp2Header, components: usize) -> bool {
+    let named = header
+        .channels
+        .iter()
+        .filter(|d| d.kind == ChannelDefinition::COLOUR)
+        .map(|d| d.association)
+        .max();
+    match named {
+        Some(last) => last == 1,
+        None => header.channel_count(components) == 1,
+    }
+}
+
 impl Conversion {
     /// The conversion a decode of the image `header` describes, or of a
     /// raw codestream where there is none, applies, of a codestream of
@@ -242,24 +294,7 @@ impl Conversion {
                 matrix,
                 full_range,
             } => {
-                // One colour channel is luma alone, whatever the matrix:
-                // the one colour the channel definitions name, beside an
-                // opacity channel or not, or the image's one channel, as
-                // the codestream and the component mapping make them. The
-                // image header's component count is not read: where it
-                // differs from the codestream's, a reader goes by the
-                // codestream (T.800 I.5.3.1).
-                let named = header.and_then(|h| {
-                    let colours = h
-                        .channels
-                        .iter()
-                        .filter(|d| d.kind == ChannelDefinition::COLOUR);
-                    colours.map(|d| d.association).max()
-                });
-                let grey = match named {
-                    Some(last) => last == 1,
-                    None => header.is_some_and(|h| h.channel_count(components) == 1),
-                };
+                let grey = header.is_some_and(|h| parameterised_grey(h, components));
                 let space = cicp::Cicp::new(primaries, transfer, matrix, full_range, grey)?;
                 // sRGB by its code points: BT.709's primaries, sRGB's
                 // transfer and no matrix, over the samples' whole range.
@@ -273,6 +308,9 @@ impl Conversion {
     }
 
     /// The colour channels it reads: the first this many of the image's.
+    ///
+    /// Of a colour space it converts; [`colours`] counts those of one it
+    /// may not.
     pub(crate) fn colours(&self) -> usize {
         match self {
             Self::Unspecified => 0,

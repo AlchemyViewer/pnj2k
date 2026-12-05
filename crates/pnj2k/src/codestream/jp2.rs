@@ -1267,9 +1267,12 @@ impl<'a> Signs<'a> {
 }
 
 /// The colours of the colour space `h` gives, over a codestream of
-/// `components` components, where the decoder knows it.
+/// `components` components, where the decoder knows it: read from the
+/// colour specification alone, an ICC profile's header, so that a parse
+/// builds no curve and the channel rules hold for a space an sRGB decode
+/// does not convert ([`crate::colour::colours`]).
 fn colours(h: &Jp2Header, components: usize) -> usize {
-    crate::colour::Conversion::of(Some(h), components).map_or(0, |c| c.colours())
+    crate::colour::colours(h, components)
 }
 
 /// Checks channel definitions against T.800 I.5.3.6: every channel index
@@ -3485,6 +3488,53 @@ mod tests {
             &[ihdr(1), colr(16), pclr, boxed(b"cmap", &entries)],
             &one,
         ));
+    }
+
+    /// The channel rules of T.800 I.5.3.6 count the colours of the colour
+    /// space the file gives, whether an sRGB decode converts it or not: a
+    /// restricted RGB profile that also holds a transform by lookup tables,
+    /// and H.273's code points of BT.2100 PQ, each have three colours, so
+    /// that either over too few channels is warned of (`InvalidBox` of the
+    /// colour specification box), as sRGB is.
+    #[test]
+    fn colours_are_counted_whatever_an_srgb_decode_converts() {
+        use crate::colour::test_profiles::{gamma, profile, tag_data, xyz};
+        let tabled = profile(
+            b"scnr",
+            b"RGB ",
+            &[
+                (b"rXYZ", xyz(0.4361, 0.2225, 0.0139)),
+                (b"gXYZ", xyz(0.3851, 0.7169, 0.0971)),
+                (b"bXYZ", xyz(0.1431, 0.0606, 0.7141)),
+                (b"rTRC", gamma(1.0)),
+                (b"gTRC", gamma(1.0)),
+                (b"bTRC", gamma(1.0)),
+                (b"A2B0", tag_data(b"mAB ", &[3, 3, 0, 0])),
+            ],
+        );
+        let icc = boxed(b"colr", &[&[2, 0, 0][..], &tabled].concat());
+        let one = lossless(&samples(1), 8, 1);
+        let three = lossless(&samples(3), 8, 3);
+        let invalid = |f: &[u8]| Warning::InvalidBox {
+            kind: COLR,
+            offset: f.windows(4).position(|w| w == b"colr").unwrap() - 4,
+        };
+        let f = jp2(&[ihdr(1), icc.clone()], &one);
+        assert_eq!(warned(&f), (vec![invalid(&f)], true));
+        strict(&jp2(&[ihdr(3), icc], &three));
+        // PQ: BT.2020's primaries, transfer 16 and matrix 9, in a JPH file.
+        let pq = boxed(b"colr", &[5, 0, 0, 0, 9, 0, 16, 0, 9, 0]);
+        let jph = |nc: u8, cs: &[u8]| {
+            file_of(&[
+                boxed(b"ftyp", b"jph \0\0\0\0jph "),
+                header_box(&[ihdr(nc), pq.clone()]),
+                boxed(b"jp2c", cs),
+            ])
+        };
+        let f = jph(2, &lossless_ht(&samples(2), 8, 2));
+        assert_eq!(warned(&f), (vec![invalid(&f)], true));
+        strict(&jph(3, &lossless_ht(&samples(3), 8, 3)));
+        strict(&jph(1, &lossless_ht(&samples(1), 8, 1)));
     }
 
     /// An HTJ2K codestream of `px`, as [`lossless`] makes one.

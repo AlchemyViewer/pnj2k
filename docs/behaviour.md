@@ -742,6 +742,10 @@ In lenient mode:
   palette column other than 0, or ends with part of an entry, which is
   not read, or holds no entry, which makes no channel and is ignored
   with its palette (I.5.3.5). The channels are decoded as before.
+- **Palette indices.** A sample a palette looks up that lies past its
+  last entry takes the last, and one below 0 the first, in either mode
+  and without a warning: T.800 I.5.3.4 does not say what a reader does
+  with one.
 - **File type.** A file type box of the JP2 brand whose compatibility
   list lacks JP2's, or holds JPH's, which goes only with the JPH brand,
   and one of the JPH brand whose list lacks JPH's (I.5.2, T.814 D.3),

@@ -1182,6 +1182,9 @@ pub(crate) fn jp2_channels(
                     });
                     continue;
                 };
+                // An index past the palette's last entry takes the last,
+                // and one below 0 the first: T.800 does not say what a
+                // reader does, and either mode reads them so, unwarned.
                 let last = i64::from(palette.entries) - 1;
                 let n = src.len();
                 let look = |i: usize| {

@@ -222,3 +222,71 @@ fn main_header_components_are_not_held_again_for_each_tile() {
         data.len()
     );
 }
+
+/// A restricted ICC profile of three components (T.800 I.3.2) whose three
+/// curves share one tag of `entries` 16-bit entries, and whose colorants
+/// share one too.
+fn shared_curve_profile(entries: u32) -> Vec<u8> {
+    let mut curve = b"curv\0\0\0\0".to_vec();
+    curve.extend_from_slice(&entries.to_be_bytes());
+    for i in 0..entries {
+        curve.extend_from_slice(&((i * 65535 / (entries - 1)) as u16).to_be_bytes());
+    }
+    let mut colorant = b"XYZ \0\0\0\0".to_vec();
+    for v in [0x6000i32, 0x3000, 0x0400] {
+        colorant.extend_from_slice(&v.to_be_bytes());
+    }
+    let tags: [&[u8; 4]; 6] = [b"rXYZ", b"gXYZ", b"bXYZ", b"rTRC", b"gTRC", b"bTRC"];
+    let table_end = 132 + 12 * tags.len();
+    let (colorant_at, curve_at) = (table_end, table_end + colorant.len());
+    let mut p = vec![0u8; 128];
+    p[12..16].copy_from_slice(b"scnr");
+    p[16..20].copy_from_slice(b"RGB ");
+    p[20..24].copy_from_slice(b"XYZ ");
+    p[36..40].copy_from_slice(b"acsp");
+    p.extend_from_slice(&(tags.len() as u32).to_be_bytes());
+    for (i, sig) in tags.iter().enumerate() {
+        let (at, len) = if i < 3 {
+            (colorant_at, colorant.len())
+        } else {
+            (curve_at, curve.len())
+        };
+        p.extend_from_slice(*sig);
+        p.extend_from_slice(&(at as u32).to_be_bytes());
+        p.extend_from_slice(&(len as u32).to_be_bytes());
+    }
+    p.extend(colorant);
+    p.extend(curve);
+    let size = p.len() as u32;
+    p[..4].copy_from_slice(&size.to_be_bytes());
+    p
+}
+
+/// A lenient parse, whose decode does not depend on the colour space,
+/// counts a restricted ICC profile's colours from its header and builds
+/// none of its curves: a profile of three curves that share one tag of
+/// 65,536 entries, 128 KiB, would make 1.5 MB of tables. A strict parse,
+/// which holds the profile to T.800 I.3.2, reads it.
+#[test]
+fn a_lenient_parse_builds_no_icc_curve() {
+    let _one = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let profile = shared_curve_profile(65536);
+    let pixels = [128u8; 8 * 8 * 3];
+    let image = pnj2k::ImageRef::new(&pixels, 8, 8, 24, 3);
+    let params = pnj2k::EncodeParams::builder()
+        .jp2(pnj2k::jp2::Jp2::new().colour(pnj2k::jp2::Colour::Icc(profile.clone())))
+        .build()
+        .unwrap();
+    let f = pnj2k::Encoder::new(params).encode(&image).unwrap();
+    Codestream::parse(&f, Mode::Strict).unwrap();
+    let (peak, parsed) = peak_of_parse(&f);
+    assert_eq!(parsed, Ok(()));
+    // The header the parse keeps holds the profile's bytes, once.
+    assert!(
+        peak < 2 * profile.len() + (64 << 10),
+        "{peak} bytes at the peak for a profile of {}",
+        profile.len()
+    );
+}
