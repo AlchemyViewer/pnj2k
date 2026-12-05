@@ -745,8 +745,8 @@ as written.
   application-defined colours, takes the main header's code-block
   style, precincts and packet markers from `Info`, so that past damage
   the parse works around it prints what the parse read, and says the
-  quantisation or a component's levels its own walk did not reach are
-  unknown.
+  quantisation its own walk did not reach is unknown, as are the levels
+  of components a COC it did not reach may change.
 - Exit code 1 for a file that could not be read, parsed, decoded, encoded
   or written, and 2 for a usage error, an output that names an input
   file among them.

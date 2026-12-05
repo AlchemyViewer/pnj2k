@@ -97,8 +97,9 @@ segment's length and stops where a length leads to no marker, where the
 parse searches on. Where that is in the main header,
 the quantisation, if the walk read no QCD, is printed as unknown (in
 JSON, `null`), and so are the levels of each component it read no COC
-for. Packet markers that only a tile-part header past that point asks
-for go unseen.
+for, unless the parse met no COC at all, when they are COD's. Packet
+markers that only a tile-part header past that point asks for go
+unseen.
 
 ### `pnj2k decode <input> -o <output>`
 
@@ -437,7 +438,7 @@ these members, in this order:
 | `profile` | number | The capabilities field (Rsiz). |
 | `profile_number` | number or null | The profile number a PRF marker segment gives, past what Rsiz holds; `null` where there is none. |
 | `corresponding_profile` | number or null | For an HTJ2K codestream with a CPF marker segment, the Rsiz of the Part 1 codestream it corresponds to: 1 for Profile 0, 2 for Profile 1. |
-| `components` | array | Per component: `precision` (bits), `signed`, `dx` and `dy` (sub-sampling), and `levels` (the main header's decomposition levels for it, a COC's or else COD's, or `null` where the walk above stopped before it could tell). |
+| `components` | array | Per component: `precision` (bits), `signed`, `dx` and `dy` (sub-sampling), and `levels` (the main header's decomposition levels for it, a COC's or else COD's, or `null` where the walk above stopped before it could tell which). |
 | `tiles` | object | `count`, nominal `width` and `height`, and `parts`, the tile-parts found. |
 | `levels` | number | The main header's decomposition levels. |
 | `min_levels` | number | The fewest levels any tile-component has: the most a decode can discard. |

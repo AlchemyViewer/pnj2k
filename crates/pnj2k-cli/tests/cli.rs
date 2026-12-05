@@ -339,9 +339,10 @@ fn info_describes_codestreams_as_json() {
 /// Of a codestream whose main header holds a segment of a wrong length
 /// before its COD, which the parse searches past, `info` prints the
 /// coding style the parse read, beside its warning: the code-block style,
-/// the precincts and the packet markers of the undamaged file, as text
-/// and as JSON. The quantisation and the components' levels, which lie
-/// past where its own walk of the header stops, it calls unknown.
+/// the precincts, the packet markers and, the header holding no COC, the
+/// levels of the undamaged file, as text and as JSON. The quantisation,
+/// which lies past where its own walk of the header stops, it calls
+/// unknown.
 #[test]
 fn info_prints_the_coding_style_the_parse_read_past_damage() {
     let dir = scratch("info_damaged_header");
@@ -378,13 +379,13 @@ fn info_prints_the_coding_style_the_parse_read_past_damage() {
             "  code-blocks       64x64, bypass, segmark\n",
             "  precincts         32x32 64x64 64x64\n",
             "  packet markers    SOP yes, EPH yes\n",
+            "sub-sampling, 2 levels\n",
         ] {
             assert!(text.contains(want), "{want:?} missing from:\n{text}");
         }
-        let (whole, known) = (path == &j2c, ["2 levels\n", "  quantisation      scalar"]);
-        for want in known {
-            assert_eq!(text.contains(want), whole, "{want:?} in:\n{text}");
-        }
+        let whole = path == &j2c;
+        let quantisation = text.contains("  quantisation      scalar");
+        assert_eq!(quantisation, whole, "{text}");
         assert_eq!(text.contains("wrong length"), !whole, "{text}");
 
         let out = pnj2k(["info", "--json", path_str(path)]);
@@ -408,8 +409,7 @@ fn info_prints_the_coding_style_the_parse_read_past_damage() {
         assert_eq!(precincts, [[32.0, 32.0], [64.0, 64.0], [64.0, 64.0]]);
         assert_eq!(f.get("sop"), &json::Value::Bool(true));
         assert_eq!(f.get("eph"), &json::Value::Bool(true));
-        let levels = f.get("components").array()[0].get("levels");
-        assert_eq!(levels == &json::Value::Null, !whole);
+        assert_eq!(f.get("components").array()[0].get("levels").num(), 2.0);
         assert_eq!(f.get("quantisation") == &json::Value::Null, !whole);
         assert_eq!(f.get("warnings").array().is_empty(), whole);
     }

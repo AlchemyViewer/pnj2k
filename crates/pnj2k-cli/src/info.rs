@@ -123,6 +123,9 @@ fn facts(data: &[u8], mode: Mode, want_ends: bool) -> Result<Facts, String> {
 /// SOT marker's code (T.800 Table A.2).
 const SOT: u16 = 0xFF90;
 
+/// COC marker's code (T.800 Table A.2).
+const COC: u16 = 0xFF53;
+
 impl Facts {
     /// The tile-parts the parse met: its SOT markers.
     fn tile_parts(&self) -> u32 {
@@ -130,6 +133,12 @@ impl Facts {
             .iter()
             .find(|m| m.code == SOT)
             .map_or(0, |m| m.count)
+    }
+
+    /// Whether the parse met a COC marker segment, in the main header or
+    /// a tile-part header.
+    fn has_coc(&self) -> bool {
+        self.markers.iter().any(|m| m.code == COC)
     }
 }
 
@@ -201,12 +210,14 @@ fn reach_layers(reach: &Reach) -> Vec<u16> {
 }
 
 /// Component `c`'s decomposition levels in the main header: those of a
-/// COC marker segment the walk read for it, or else COD's, where the walk
-/// read the whole main header and so every COC; `None` where neither.
+/// COC marker segment the walk read for it, or else COD's, where no COC
+/// the walk missed can give it others: where the walk read the whole main
+/// header, and so every COC it holds, or where the parse met no COC at
+/// all. `None` where neither.
 fn component_levels(f: &Facts, c: usize) -> Option<u8> {
     match f.scan.component_levels.get(c).copied().flatten() {
         Some(levels) => Some(levels),
-        None => f.scan.whole_main_header.then_some(f.info.levels),
+        None => (f.scan.whole_main_header || !f.has_coc()).then_some(f.info.levels),
     }
 }
 
@@ -918,14 +929,15 @@ mod tests {
     /// Where the walk stops before the main header's COD, at a segment
     /// whose length leads to no marker and which the parse searches past,
     /// the code-block style, precincts and packet markers are those the
-    /// parse read, as of the undamaged file; the quantisation and each
-    /// component's levels, which the walk reads, are unknown, not the
-    /// walk's defaults for "not found": the text says "unknown" and the
-    /// JSON gives `null`. The undamaged file's are all named.
+    /// parse read, as of the undamaged file. The quantisation and each
+    /// component's levels, which a COC past the stop gives one of them,
+    /// are unknown, not the walk's defaults for "not found": the text
+    /// says "unknown" and the JSON gives `null`. The undamaged file's are
+    /// all named.
     #[test]
     fn a_coding_style_past_where_the_walk_stops_is_the_parses() {
-        let pixels: Vec<u8> = (0..32 * 32).map(|i| (i * 7 % 251) as u8).collect();
-        let image = pnj2k::ImageRef::new(&pixels, 32, 32, 32, 1);
+        let pixels: Vec<u8> = (0..32 * 32 * 3).map(|i| (i * 7 % 251) as u8).collect();
+        let image = pnj2k::ImageRef::new(&pixels, 32, 32, 32 * 3, 3);
         let params = pnj2k::EncodeParams::builder()
             .levels(2)
             .block_style(
@@ -933,6 +945,7 @@ mod tests {
             )
             .precincts(&[(4, 5), (5, 6)])
             .markers(pnj2k::encode::Markers::SOP | pnj2k::encode::Markers::EPH)
+            .component(1, pnj2k::encode::ComponentParams::new().levels(1))
             .build()
             .unwrap();
         let whole = pnj2k::Encoder::new(params).encode(&image).unwrap();
@@ -978,16 +991,43 @@ mod tests {
         assert_eq!(member(&v, "precincts").to_pretty(), precincts);
         let f = facts(&whole, Mode::Lenient, false).unwrap();
         let t = text(Path::new("w.j2c"), &f);
-        for want in coding.iter().chain(&["sub-sampling, 2 levels\n"]) {
+        for want in coding.iter().chain(&[
+            "    0               8 bits, unsigned, 1x1 sub-sampling, 2 levels\n",
+            "    1               8 bits, unsigned, 1x1 sub-sampling, 1 level\n",
+            "    2               8 bits, unsigned, 1x1 sub-sampling, 2 levels\n",
+        ]) {
             assert!(t.contains(want), "{want:?} in\n{t}");
         }
         assert!(!t.contains("unknown"), "{t}");
         let v = json(Path::new("w.j2c"), &Ok(f));
         let j = v.to_pretty();
-        for want in coded.iter().chain(&["\"levels\": 2", "\"guard_bits\""]) {
+        for want in coded.iter().chain(&["\"levels\": 1", "\"guard_bits\""]) {
             assert!(j.contains(want), "{want:?} in\n{j}");
         }
+        for absent in ["\"levels\": null", "\"quantisation\": null"] {
+            assert!(!j.contains(absent), "{absent:?} in\n{j}");
+        }
         assert_eq!(member(&v, "precincts").to_pretty(), precincts);
+    }
+
+    /// Where the walk stops before the main header's COD and the parse
+    /// met no COC, every component's levels are COD's, as the parse read
+    /// them: no COC past the stop can give one of them others.
+    #[test]
+    fn levels_past_where_the_walk_stops_are_cods_without_a_coc() {
+        let pixels: Vec<u8> = (0..32 * 32).map(|i| (i * 7 % 251) as u8).collect();
+        let image = pnj2k::ImageRef::new(&pixels, 32, 32, 32, 1);
+        let params = pnj2k::EncodeParams::builder().levels(3).build().unwrap();
+        let mut data = pnj2k::Encoder::new(params).encode(&image).unwrap();
+        let cod = 4 + usize::from(u16::from_be_bytes([data[4], data[5]]));
+        // A comment whose length, 6, leaves two of its eight bytes out.
+        let comment = [0xFF, 0x64, 0, 6, 0, 1, b'a', b'b', b'c', b'd'];
+        data.splice(cod..cod, comment);
+        let f = facts(&data, Mode::Lenient, false).unwrap();
+        assert!(!f.scan.whole_main_header && !f.has_coc());
+        let t = text(Path::new("d.j2c"), &f);
+        assert!(t.contains("sub-sampling, 3 levels\n"), "{t}");
+        assert!(t.contains("  quantisation      unknown\n"), "{t}");
     }
 
     /// The member `name` of the object `v`.
