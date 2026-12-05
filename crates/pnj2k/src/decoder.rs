@@ -186,18 +186,22 @@ impl<'a> DecodeRequest<'a> {
     /// Where `fixed` is false, their wavelet runs in 32-bit floating point.
     ///
     /// Fixed point has twice the samples per vector instruction and is
-    /// the faster. Its samples lie within about a code value of the
-    /// floating point's, about 0.1 code values RMS with no shift in the
-    /// mean, and within the limits ITU-T T.803 sets its class 1 test
-    /// codestreams, as floating point's are. Deeper components always use
-    /// floating point, as do [floating-point planes](Self::float_planes).
+    /// the faster. Where a codestream's image lies within its components'
+    /// range, as an image does, fixed point's samples lie within about a
+    /// code value of the floating point's, about 0.1 code values RMS with
+    /// no shift in the mean, and within the limits ITU-T T.803 sets its
+    /// class 1 test codestreams, as floating point's are. Deeper
+    /// components always use floating point, as do
+    /// [floating-point planes](Self::float_planes).
     ///
-    /// A truncated codestream may decode to samples far outside a
-    /// component's range. Fixed point holds a flat area out to about 1.3
-    /// times the range from its middle and saturates past that: the area
-    /// keeps its end of the range, as it does in floating point, and
-    /// samples beside a wide such area may lie more than a code value
-    /// from the floating point's.
+    /// A codestream may decode to samples far outside a component's range:
+    /// a truncated one often does, and so may a damaged one, or one whose
+    /// coefficients were made for another image's geometry, though it
+    /// parses without a warning. Fixed point holds a flat area out to
+    /// about 1.3 times the range from its middle and saturates past that:
+    /// the area keeps its end of the range, as it does in floating point,
+    /// and samples beside such an area may lie tens of code values from
+    /// the floating point's.
     ///
     /// So does an image's alpha, the second component of two or the
     /// fourth of four, whatever `fixed` says. Over a flat area fixed point's

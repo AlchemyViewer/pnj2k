@@ -35,7 +35,10 @@
 //!
 //! What a decode makes of a codestream's first bytes is not an image's
 //! transform: where a code-block's data is cut, a coefficient may come out
-//! several times what the whole file gives it. A level's low-pass samples
+//! several times what the whole file gives it. Nor is a damaged
+//! codestream's, though it may parse without a warning: an image's
+//! coefficients synthesised on another geometry than theirs came out two
+//! to three times the range from its middle. A level's low-pass samples
 //! enter at K squared times their value, and a step adds two of them: a
 //! flat area further than about 1.3 times the component's range from its
 //! middle, 338 code values from 128 in 8 bits, takes that sum past 16

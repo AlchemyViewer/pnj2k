@@ -26,7 +26,12 @@ One of these is not a decode's default. Left to itself, a decode runs the
 faster ([performance.md](performance.md)) and lies within about a code
 value of floating point, but in floating point where the packets it reads
 hold data fine enough for fixed point's own rounding to count
-([architecture.md](architecture.md)). The Cclass 1 and Cclass 1h claims
+([architecture.md](architecture.md)). That holds where the image lies
+within its components' range. A codestream that decodes to samples far
+outside it, as a truncated one often does and a damaged one may though it
+parses without a warning, saturates fixed point past about 1.3 times the
+range from its middle, and samples beside such an area may lie tens of
+code values from floating point's (`DecodeRequest::fixed_point`). The Cclass 1 and Cclass 1h claims
 hold with the default too ([below](#the-default-in-fixed-point)), and the Cclass 1HF and
 Cclass 1HFh claims were tested both ways. The others were tested in
 floating point alone: the Cclass 0 test converts floating-point planes,
