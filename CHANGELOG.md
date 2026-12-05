@@ -694,7 +694,9 @@ as written.
   transcode, in the main header's COD or a tile's own, so that the
   output conforms and decodes to the same samples; a strict transcode
   refuses it. A main header's transform that some tiles apply and others
-  skip is refused.
+  skip is refused, and so, in either mode, is one over components of
+  other bit depths, which a lenient decode applies all the same
+  (`Warning::ColourTransformDepth`).
 - A codestream with an RGN marker segment whose shift passes T.814
   A.5's 37 is refused, the output copying every RGN segment: one in a
   main header that every tile overrides with a shift within it among

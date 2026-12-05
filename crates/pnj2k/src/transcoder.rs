@@ -379,7 +379,9 @@ impl Transcoder {
     ///
     /// A colour transform of three components of other bit depths, which G.2
     /// and G.3 do not allow either and a lenient decode applies all the same
-    /// ([`Warning::ColourTransformDepth`]), is copied.
+    /// ([`Warning::ColourTransformDepth`]), is refused in either mode: an
+    /// output that names it keeps the flaw, and one that names none decodes
+    /// otherwise.
     ///
     /// A JP2 file, or a prefix of one, gives a JPH file (T.814 Annex D):
     /// its codestream transcoded, after the boxes the JP2 file writer
@@ -411,10 +413,11 @@ impl Transcoder {
     ///   decode in the codestream's mode would fail at, or work around and
     ///   the transcode does not mend (above): a transcode copies only what
     ///   it can read whole. Among it, in a lenient transcode, a colour
-    ///   transform in the main header that some tiles apply and others
-    ///   skip: no one COD says both, and the transcoder adds no COD to a
-    ///   tile-part header, which T.814 8.8 does not let a transcoding
-    ///   introduce.
+    ///   transform of components of other bit depths
+    ///   ([`Warning::ColourTransformDepth`], above), and one in the main
+    ///   header that some tiles apply and others skip: no one COD says
+    ///   both, and the transcoder adds no COD to a tile-part header, which
+    ///   T.814 8.8 does not let a transcoding introduce.
     /// - [`Error::InvalidRequest`] for a prefix that holds no layer whole,
     ///   and on an executor that does not run every job it is given.
     /// - [`Error::InvalidParameter`] for a magnitude bound outside 8 to 74,
@@ -595,13 +598,16 @@ impl Transcoder {
             // T.800 G.2 and G.3 do not allow, is written as none, which
             // decodes alike and conforms: in the tile's own COD where it has
             // one, and otherwise in the main header's, where every tile that
-            // takes it skips it. A strict transcode refuses it, and one
-            // applied to components of other bit depths, as a strict decode
-            // does; a lenient one copies the latter, which a lenient decode
-            // applies.
+            // takes it skips it. A strict transcode refuses it, as a strict
+            // decode does. One applied to components of other bit depths,
+            // which a lenient decode works around by applying it all the
+            // same, is refused in either mode: an output that copied it
+            // would keep the flaw, and no COD the output could have says
+            // what the decode does.
             let own = markers::has_own_cod(&self.scan, &self.at);
             match colour_transform(&cs.siz, p, t) {
                 Some(w) if mode == Mode::Strict => return Err(Error::Strict(w)),
+                Some(w @ Warning::ColourTransformDepth { .. }) => return Err(Error::Strict(w)),
                 Some(Warning::ColourTransformSkipped { .. }) if own => {
                     for &i in &self.at {
                         self.parts[i].mct_off = true;

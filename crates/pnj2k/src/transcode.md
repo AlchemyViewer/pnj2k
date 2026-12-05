@@ -60,7 +60,9 @@ the output mends so that it conforms and decodes to the same samples:
 what a lenient decode does not look for, as codeword segments that end
 otherwise than the predictable termination their style declares, is
 written again conforming, and a colour transform that a decode skips, as
-one named for a single component, is written as none.
+one named for a single component, is written as none. A colour transform
+of components of other bit depths, which a lenient decode applies all the
+same, is refused in either mode.
 
 A JP2 file gives a JPH file (T.814 Annex D): its codestream transcoded,
 in a file of the JPH brand whose header box says what the input's does,

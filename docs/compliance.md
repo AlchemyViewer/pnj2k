@@ -433,12 +433,16 @@ same: it is the T.814 8.8 transcoding of the input with that byte
 mended, a conforming codestream of the same profile that decodes to the
 same samples. A main header's transform that some tiles apply and others
 skip is refused: no one COD says both, and 8.8 lets a transcoding add no
-COD to a tile-part header. A transform of other bit depths, which the
-decode applies, is copied, and the output keeps the input's flaw.
+COD to a tile-part header. A transform of other bit depths, which a
+lenient decode applies, is refused in either mode, with
+`Error::Strict(ColourTransformDepth)`: an output that names it keeps the
+input's flaw, and one that names none decodes otherwise.
 `a_colour_transform_a_decode_skips_is_written_as_none` holds one
 component, a component subsampled, tiles of their own COD and a tile's
 own COC to that, and `a_colour_transform_of_one_component_transcodes_to_none`,
 in `tests/transcode.rs`, holds `123.j2c` to it.
+`a_colour_transform_over_other_bit_depths_is_refused` holds three
+components of 8, 8 and 6 bits to the refusal, parsed either way.
 
 The output's Rsiz names no profile, as in T.803's BSETs (Rsiz 0x4000, CPF
 naming Profile 0 or 1): CPFnum is the profile the input's Rsiz names, or
