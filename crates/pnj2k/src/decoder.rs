@@ -537,9 +537,13 @@ impl<'a> DecodeRequest<'a> {
 /// the parsed codestream, data and request are unchanged, lines go directly
 /// into pixels, no tile-component is too deep for the line-based paths
 /// (one that is, is decoded whole), and there are no more than two
-/// warnings. See [`decode_into`](Self::decode_into). A decode that
-/// reports more allocates a warning list, and one over threads that takes
-/// an image's tiles at once a list of the output's rows.
+/// warnings: from the second decode on, or for an image of more than five
+/// tiles from the sixth at the latest. A decoder keeps the layouts of five
+/// tiles, its tile's and four beside it, and the tiles of a larger image
+/// take turns in their storage, which grows to the largest tile's over
+/// those decodes. See [`decode_into`](Self::decode_into). A decode that
+/// reports more warnings allocates a list of them, and one over threads
+/// that takes an image's tiles at once a list of the output's rows.
 ///
 /// # Examples
 ///
@@ -2154,13 +2158,15 @@ impl Decoder {
     /// the same parsed codestream and its parsed data again with the same
     /// request then allocates nothing unless a tile-component is
     /// decoded whole, the decode warns, or it is spread over threads and
-    /// takes the image's tiles at once. Where the format is 16-bit and the
-    /// pixels are the components, each of up to 16 bits and not
-    /// subsampled, with no JP2 palette or channel definitions to apply,
-    /// and the decode does not take tiles at once over threads, the lines
-    /// go straight into the buffer too, through two lines of the image's
-    /// width that each decode allocates. Other decodes make planes first,
-    /// and allocate them on every decode.
+    /// takes the image's tiles at once; an image of more than five tiles
+    /// may allocate in the four decodes after the first too, as its tiles'
+    /// layouts take turns in the five the decoder keeps ([`Decoder`]).
+    /// Where the format is 16-bit and the pixels are the components, each
+    /// of up to 16 bits and not subsampled, with no JP2 palette or channel
+    /// definitions to apply, and the decode does not take tiles at once
+    /// over threads, the lines go straight into the buffer too, through two
+    /// lines of the image's width that each decode allocates. Other decodes
+    /// make planes first, and allocate them on every decode.
     ///
     /// # Errors
     ///

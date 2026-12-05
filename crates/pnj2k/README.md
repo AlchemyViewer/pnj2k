@@ -86,7 +86,10 @@ exceed the next decode's limits. Repeated successful decodes reuse buffers
 when the parsed `Codestream`, input data and request are unchanged.
 Writing into a caller's buffer then allocates nothing if lines go directly
 into pixels, no tile-component is too deep for line-based decoding (one
-that is, is decoded whole), and there are no more than two warnings.
+that is, is decoded whole), and there are no more than two warnings:
+from the second decode on, or for an image of more than five tiles from
+the sixth at the latest, as its tiles' layouts take turns in the five a
+decoder keeps.
 
 ## Prefixes and reach
 

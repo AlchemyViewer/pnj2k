@@ -56,10 +56,13 @@ decoder's and an encoder's buffers, parsed codestreams and messages, to
 
 What the library hands to the caller still comes from the caller's
 `pnj2k_allocator`. A program that keeps a decoder for each thread, as
-`pnj2k_decoder_new` asks, gains nothing: after its first decode a decoder
-allocates only the tables of each parse. A program that makes a decoder
-for each image, or decodes on many threads at once, gains a few per cent,
-and up to a sixth with sixteen decodes at once. With the feature:
+`pnj2k_decoder_new` asks, gains nothing: once its buffers have grown to
+the images it decodes, a decoder allocates only the tables of each parse.
+Decoding one image again, they have grown after one decode, or after up
+to five for an image of more than five tiles, whose layouts take turns in
+the five a decoder keeps. A program that makes a decoder for each image, or
+decodes on many threads at once, gains a few per cent, and up to a sixth
+with sixteen decodes at once. With the feature:
 
 - A static link needs mimalloc's system libraries beside the standard
   library's: on Windows `advapi32`, `bcrypt`, `psapi`, `shell32` and

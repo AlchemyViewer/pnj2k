@@ -1071,7 +1071,11 @@ Repeated successful decodes reuse buffers when the parsed `Codestream`,
 input data and request are unchanged. Writing into a caller's buffer then
 allocates nothing if lines go directly into 8-bit pixels, no
 tile-component is decoded whole and there are no more than two warnings,
-which the result holds in place (`few.rs`).
+which the result holds in place (`few.rs`): from the second decode on, or
+for an image of more than five tiles from the sixth at the latest. A
+decoder keeps five tile layouts (`Decoder::lay_kept`), its tile's and
+four beside it, which a larger image's tiles take turns in, and their
+storage grows to the largest tile's over those decodes.
 `allocations` checks this with a counting allocator. It also checks peak
 memory against the sample and layout limits, with the measured
 worker-thread running cost allowed for parallel decodes.
