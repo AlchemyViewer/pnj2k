@@ -8384,7 +8384,8 @@ mod counted_chains {
     }
 }
 
-/// Every instruction set level this host can run, best first.
+/// Every instruction set level this host can run, best first, down to the
+/// scalar fallback, which a target without SIMD runs.
 fn host_levels() -> Vec<fearless_simd::Level> {
     use fearless_simd::Level;
     let best = Level::new();
@@ -8397,16 +8398,20 @@ fn host_levels() -> Vec<fearless_simd::Level> {
         all.extend(best.as_sse2().map(Level::Sse2));
     };
     all.push(Level::baseline());
+    all.push(Level::fallback());
     all
 }
 
-/// Decodes at every instruction set level the host has fit in half the
-/// stack of a Windows program's main thread ([`crate::HALF_MAIN_STACK`]):
-/// Part 1 and HT, the 9/7 in 16-bit fixed point and in floating point and
-/// the 5/3, levels held as rings, whole and in groups, into pixels of 8 and
-/// 16 bits and into planes. With `fix_lanes` inlined in an unoptimised
-/// build, the 16-bit 9/7's lifting took 1.2 MB at SSE2 and SSE4.2, past all
-/// the thread has, and this test overflowed there.
+/// Decodes at every instruction set level the host has, and at the scalar
+/// fallback a target without SIMD runs, fit in half the stack of a Windows
+/// program's main thread ([`crate::HALF_MAIN_STACK`]): Part 1 and HT, the
+/// 9/7 in 16-bit fixed point and in floating point and the 5/3, levels held
+/// as rings, whole and in groups, into pixels of 8 and 16 bits and into
+/// planes. With `fix_lanes` inlined in an unoptimised build, the 16-bit
+/// 9/7's lifting took 1.2 MB at SSE2 and SSE4.2, past all the thread has,
+/// and this test overflowed there; with the rounding high multiply inlined,
+/// and the kernels that pack and synthesise lines in groups, it overflowed
+/// at the fallback, whose vectors are arrays.
 #[test]
 fn decodes_at_every_level_fit_a_main_threads_stack() {
     use crate::encode::{BlockStyle, Layer};

@@ -769,7 +769,13 @@ impl<S: Simd> Lanes<S> for i16x16<S> {
     /// the products are taken a pair of lanes at a time ([`mulhrs_pairs`]),
     /// which is the shorter way, and otherwise widened and narrowed back
     /// ([`mulhrs_wide`]).
-    #[inline(always)]
+    ///
+    /// Inlined only without debug assertions, as is the wider vector's: an
+    /// unoptimised build inlines it too, a frame of its own at each use,
+    /// and at the scalar fallback level, whose vectors are arrays, the
+    /// copies in [`fix_lanes`] and [`pack_fix_lanes`] took a decode past a
+    /// main thread's stack.
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn mulhrs(self, simd: S, q: i16) -> Self {
         #[cfg(target_arch = "aarch64")]
         if q != i16::MIN
@@ -813,7 +819,7 @@ impl<S: Simd> Lanes<S> for i16x16<S> {
 }
 
 impl<S: Simd> Lanes<S> for i16x32<S> {
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn mulhrs(self, simd: S, q: i16) -> Self {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         if let Some(avx512) = simd.level().as_avx512() {
@@ -1376,7 +1382,12 @@ const LANES: [i16; W] = {
 ///
 /// Where `BLOCKS` a group lies inside a 128-bit block and the swizzles
 /// are taken within each block ([`in_blocks`]).
-#[inline(always)]
+///
+/// Inlined only without debug assertions: an unoptimised build inlines
+/// it too, a frame of its own for each of [`groups16`]'s three, and at the
+/// scalar fallback level, whose vectors are arrays, they took
+/// [`across_fix_groups`]' frame to 0.7 MB, past a main thread's stack.
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn across_groups<S: Simd, V: Lanes<S>, const BLOCKS: bool>(
     simd: S,
     wavelet: Wavelet,
@@ -1770,8 +1781,9 @@ fn pack16<S: Simd>(simd: S, mct: bool, out: &mut [u8], rows: &[&[i16]], width: u
     }
 }
 
-/// A vector's pixels from `x0` on, as [`pack16`] packs them.
-#[inline(always)]
+/// A vector's pixels from `x0` on, as [`pack16`] packs them. Inlined only
+/// without debug assertions, as [`pack_fix_lanes`].
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn pack16_lanes<S: Simd, V: Lanes<S>>(
     simd: S,
     mct: bool,
@@ -2238,7 +2250,13 @@ fn pack_fix16<S: Simd>(simd: S, mct: bool, out: &mut [u8], rows: &[&[i16]], widt
 }
 
 /// A vector's pixels from `x0` on, as [`pack_fix16`] packs them.
-#[inline(always)]
+///
+/// Inlined only without debug assertions, as is [`pack16_lanes`]: an
+/// unoptimised build inlines them too, a frame of its own for each width
+/// of vector at each call, and at the scalar fallback level they took
+/// [`level16_lanes`]' frame to 0.5 MB and [`pack_fix_floats`]' to 0.55 MB,
+/// past a main thread's stack with the frames that call them.
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn pack_fix_lanes<S: Simd, V: Lanes<S>>(
     simd: S,
     mct: bool,
@@ -2450,7 +2468,12 @@ pub(crate) fn pack_level(
 }
 
 /// [`pack_level`] of lines in fixed point or integers alone.
-#[inline(always)]
+///
+/// Inlined only without debug assertions, as are [`level16_floats`] and
+/// [`level_f32`]: an unoptimised build inlines them too, a frame of its
+/// own for each count of channels, and at the scalar fallback level they
+/// took [`pack_level`]'s frame to 0.7 MB, past a main thread's stack.
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn level16<S: Simd, const C: usize>(
     simd: S,
     (packer, mct): (Packer, bool),
@@ -2517,7 +2540,8 @@ fn level16_lanes<S: Simd, V: Lanes<S>>(
 
 /// [`pack_level`] of lines in fixed point and the channels
 /// [`Level16::float`] names in floating point ([`Packer::FixFloat`]).
-#[inline(always)]
+/// Inlined only without debug assertions, as [`level16`].
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn level16_floats<S: Simd, const C: usize>(
     simd: S,
     mct: bool,
@@ -2608,7 +2632,9 @@ pub(crate) fn pack_level_f32(
     });
 }
 
-#[inline(always)]
+/// [`pack_level_f32`] of `C` channels. Inlined only without debug
+/// assertions, as [`level16`].
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn level_f32<S: Simd, const C: usize>(
     simd: S,
     mct: bool,

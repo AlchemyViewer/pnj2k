@@ -33,6 +33,10 @@ thiserror.workspace = true
 rayon = { workspace = true, optional = true }
 
 [dev-dependencies]
+# The scalar fallback level, which a target without SIMD runs and an x86 or
+# AArch64 build leaves out unless asked for, for the tests that hold every
+# level's frames to a main thread's stack.
+fearless_simd = { workspace = true, features = ["force_support_fallback"] }
 proptest.workspace = true
 
 [lints]
