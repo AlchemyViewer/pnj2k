@@ -386,7 +386,9 @@ pub struct Codestream {
     main_end: usize,
     /// Whether the main header was read alone
     /// ([`parse_main_header`](Self::parse_main_header)), as
-    /// [`markers`](Self::markers) reads it again.
+    /// [`markers`](Self::markers) reads it again: kept with that method's
+    /// feature alone.
+    #[cfg(feature = "markers")]
     alone: bool,
     /// The length of the data parsed, and its [`digest`].
     data_len: usize,
@@ -1950,6 +1952,7 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
             prf: self.prf,
             jp2: self.jp2.map(|(header, _)| header),
             main_end,
+            #[cfg(feature = "markers")]
             alone: self.alone,
             data_len: data.len(),
             data_digest: digest(data),
