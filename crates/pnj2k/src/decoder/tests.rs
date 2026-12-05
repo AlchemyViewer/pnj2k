@@ -2469,13 +2469,22 @@ fn executors() -> Vec<Box<dyn crate::decode::Executor>> {
 /// pixels, planes, warnings and reach, for both wavelets and every sample
 /// type the transform runs in, at every reduction, whole and in regions,
 /// on each executor however its jobs run.
+///
+/// Each request goes to two executors, and each reduction's requests
+/// start one executor further on than the last's: so every executor
+/// decodes every kind of request, of images and codings that differ.
+/// Every executor for every request took nearly four minutes in a debug
+/// build on a runner of two cores.
 #[test]
 fn threaded_decodes_match_one_thread() {
     use crate::{EncodeParams, Encoder, ImageRef};
 
     let executors = executors();
     let mut decoder = Decoder::new();
-    let mut compared = 0;
+    // The decodes each executor has made of each kind of request, and the
+    // reductions so far.
+    let mut made = vec![[0u32; 3]; executors.len()];
+    let mut turn = 0;
     for (width, height, channels) in [
         (200, 137, 3),
         (64, 64, 4),
@@ -2503,11 +2512,11 @@ fn threaded_decodes_match_one_thread() {
                     whole.clone().region(w / 3, h / 4, w / 2 + 1, h / 3 + 1),
                     whole.clone().region(0, h / 2, w, 1),
                 ];
-                for req in requests {
+                for (kind, req) in requests.into_iter().enumerate() {
                     let pixels = decoder.decode(&cs, &bytes, &req);
                     let planes = decoder.decode_planes(&cs, &bytes, &req);
-                    for ex in &executors {
-                        let threaded = req.clone().executor(ex.as_ref());
+                    for e in [turn + kind, turn + kind + 1].map(|e| e % executors.len()) {
+                        let threaded = req.clone().executor(executors[e].as_ref());
                         let at = format!(
                             "{width}x{height}x{channels} rev {reversible} fixed {fixed} reduce {reduce} {req:?}"
                         );
@@ -2519,13 +2528,16 @@ fn threaded_decodes_match_one_thread() {
                             decoder.decode_planes(&cs, &bytes, &threaded) == planes,
                             "{at}: planes"
                         );
-                        compared += 1;
+                        made[e][kind] += 1;
                     }
                 }
+                turn += 1;
             }
         }
     }
-    assert!(compared > 500, "{compared} decodes compared");
+    for (e, made) in made.iter().enumerate() {
+        assert!(made.iter().all(|&n| n > 0), "executor {e}: {made:?}");
+    }
 }
 
 /// Runs jobs in turn, keeping the most it was asked to run at once.
@@ -2858,6 +2870,12 @@ fn a_tile_beside_others_counts_their_copies_in_one_band_or_two() {
 /// regions, flipped and of some channels alone, on each executor however
 /// its jobs run. Planes, which are decoded in one band, are a decode's on
 /// one thread too.
+///
+/// Each request goes to two executors, and each reduction's requests
+/// start one executor further on than the last's: so every executor
+/// decodes every kind of request, and planes, of images and codings that
+/// differ. Every executor for every request took five minutes in a debug
+/// build on a runner of two cores.
 #[test]
 fn threaded_decodes_in_two_bands_match_one_thread() {
     use crate::{EncodeParams, Encoder, ImageRef, encode::Tiles};
@@ -2866,6 +2884,10 @@ fn threaded_decodes_in_two_bands_match_one_thread() {
     let small = SmallBands::new();
     let mut decoder = Decoder::new();
     let mut compared = 0;
+    // The decodes each executor has made of each kind of request, planes
+    // last, and the reductions so far.
+    let mut made = vec![[0u32; 8]; executors.len()];
+    let mut turn = 0;
     // The code-blocks' size, the levels, and the tiles' size.
     let codings = [
         (64, 64, 5, None),
@@ -2911,10 +2933,13 @@ fn threaded_decodes_in_two_bands_match_one_thread() {
                     if channels >= 3 {
                         requests.push(whole.clone().components(1..u16::from(channels)));
                     }
-                    for req in requests {
+                    let two =
+                        |kind: usize| [turn + kind, turn + kind + 1].map(|e| e % executors.len());
+                    for (kind, req) in requests.into_iter().enumerate() {
                         let pixels = decoder.decode(&cs, &bytes, &req);
                         assert!(pixels.is_ok(), "{pixels:?}");
-                        for ex in &executors {
+                        for e in two(kind) {
+                            let ex = &executors[e];
                             let threaded = req.clone().executor(ex.as_ref());
                             assert!(
                                 decoder.decode(&cs, &bytes, &threaded) == pixels,
@@ -2923,23 +2948,29 @@ fn threaded_decodes_in_two_bands_match_one_thread() {
                                  {req:?} on {} threads: pixels",
                                 ex.threads()
                             );
+                            made[e][kind] += 1;
                             compared += 1;
                         }
                     }
                     let planes = decoder.decode_planes(&cs, &bytes, &whole);
-                    for ex in &executors {
+                    for e in two(7) {
+                        let ex = &executors[e];
                         let threaded = whole.clone().executor(ex.as_ref());
                         assert!(
                             decoder.decode_planes(&cs, &bytes, &threaded) == planes,
                             "planes on {} threads",
                             ex.threads()
                         );
+                        made[e][7] += 1;
                     }
+                    turn += 1;
                 }
             }
         }
     }
-    assert!(compared > 2000, "{compared} decodes compared");
+    for (e, made) in made.iter().enumerate() {
+        assert!(made.iter().all(|&n| n > 0), "executor {e}: {made:?}");
+    }
     let split = small.split();
     assert!(
         split > compared,
