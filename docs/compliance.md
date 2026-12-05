@@ -90,23 +90,23 @@ on Linux.
 
 The default `Limits` and decoder support cover Annex A's parameters for
 these classes, W, H, C, Ncb, Ncomp, Lbody, M, P, B, TL, L, progressions,
-tile-parts and precincts, but at two edges
-([behaviour.md](behaviour.md#compliance-classes)):
+tile-parts and precincts, but at one edge
+([behaviour.md](behaviour.md#compliance-classes)). A tile is laid out
+whole, every component and resolution whatever a decode discards, within
+`max_layout_bytes`: 256 MiB by default, about four million code-blocks
+at one precinct to a resolution. A tile past that is refused
+(`Error::LimitExceeded`), where A.1.2, A.1.3 and A.1.5 have a decoder
+decode a codestream past its class's sizes at a lower resolution, or up
+to its class's Ncb or Lbody. Inside Cclass 1's sizes only precincts of a
+few samples come near it: 2048 × 2048 samples of four components in
+precincts of 4 × 4 samples pass it.
 
-- A tile is laid out whole, every component and resolution whatever a
-  decode discards, within `max_layout_bytes`: 256 MiB by default, about
-  four million code-blocks at one precinct to a resolution. A tile past
-  that is refused (`Error::LimitExceeded`), where A.1.2, A.1.3 and A.1.5
-  have a decoder decode a codestream past its class's sizes at a lower
-  resolution, or up to its class's Ncb or Lbody. Inside Cclass 1's sizes
-  only precincts of a few samples come near it: 2048 × 2048 samples of
-  four components in precincts of 4 × 4 samples pass it.
-- A tile's walk takes up to 9,361 progression volumes from its POC
-  segments by default (`max_progression_volumes`), the most one segment
-  holds, and does not read the packets only later volumes give, where
-  A.1.11 lets a decoder above Cclass 0 skip packets only for Ncb or
-  Lbody. Only a tile with POC segments in more than one of its tile-part
-  headers has more.
+A tile's walk takes up to 2,387,055 progression volumes from its POC
+segments by default (`max_progression_volumes`): a full segment of 9,361
+in each of the 255 tile-part headers a tile can have, the most a
+conforming codestream gives a tile. So no packet is skipped for the
+number of progression order changes, as A.1.11 asks of a decoder above
+Cclass 0.
 
 The Cclass 2 table below gives the bounds.
 The tests establish coverage only for combinations present in the suite.
@@ -253,7 +253,7 @@ comparison, it supports this:
 | B | 12 | 16 | The 5/3 and the reversible colour transform in integers, for components of 1 to 38 bits |
 | TL | 7 | 12 | 32 decomposition levels, any of them discarded |
 | L | 255 | 65 535 | 65535 layers |
-| Progressions, tile-parts, precincts | All, up to Ncb and Lbody | All, up to Ncb and Lbody | Every progression order and progression order change, every tile-part, every precinct; a tile's walk takes up to 9,361 progression volumes from its POC segments by default (`max_progression_volumes`), past which its packets are not read, a limit of pnj2k's own that a tile with POC segments in several headers can pass |
+| Progressions, tile-parts, precincts | All, up to Ncb and Lbody | All, up to Ncb and Lbody | Every progression order and progression order change, every tile-part, every precinct; a tile's walk takes up to 2,387,055 progression volumes from its POC segments by default (`max_progression_volumes`), the most a conforming codestream gives a tile |
 
 The tests above exercise these only as far as the Cclass 0 and 1 suites
 do. Beyond them, OpenJPEG's nonregression files

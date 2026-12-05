@@ -101,25 +101,28 @@ pub struct Limits {
     /// The most progression volumes a tile's packet walk takes from its POC
     /// marker segments.
     ///
-    /// T.800 bounds the progressions of one POC segment, not of a tile,
-    /// whose tile-part headers may each add a segment. The default, 9,361,
-    /// is the most one segment holds, so that a tile one segment orders is
-    /// walked whole. Each volume costs the walk a step for every component
-    /// and resolution it covers, even once its packets have all been read.
+    /// T.800 bounds the progressions of one POC segment, 9,361 (7,281 for
+    /// an image of more than 256 components), not those of a tile, whose
+    /// tile-part headers may each add a segment. The default, 2,387,055,
+    /// is 255 times 9,361: a full segment in each of the 255 tile-part
+    /// headers a tile can have, the most a conforming codestream gives a
+    /// tile. So every tile T.800 allows is walked whole, as T.803 A.1.11
+    /// asks of a decoder of its classes above 0: it sets no limit on the
+    /// progression order changes a codestream holds, and lets such a
+    /// decoder skip packets only for its other limits, such as Ncb and
+    /// Lbody. Only a damaged codestream gives a tile more.
+    ///
+    /// Each volume costs the walk a step for every component and resolution
+    /// it covers, even once its packets have all been read. A volume takes
+    /// seven bytes of a POC segment, so this cost grows with the
+    /// codestream's length whatever the limit, as one tile's segments or
+    /// many tiles' add up; a lower limit bounds the walk of one tile.
     /// Unlike the other limits, this one refuses nothing: a tile whose POC
     /// segments give more volumes is walked through the first this many,
     /// its packets that only later volumes give are not read, and the
     /// decode warns of it with
     /// [`Warning::TooManyVolumes`](crate::Warning::TooManyVolumes), which
     /// strict mode fails on.
-    ///
-    /// The default is a limit of pnj2k's own, past what T.803 allows a
-    /// decoder of its classes above 0 to skip: A.1.11 sets no limit on the
-    /// progression order changes a codestream holds, and lets such a
-    /// decoder skip packets only for its other limits, such as Ncb and
-    /// Lbody. A tile whose tile-part headers each hold a POC segment can
-    /// have up to 255 times the default's volumes; raise the limit to walk
-    /// one whole.
     pub max_progression_volumes: u32,
 }
 
@@ -139,7 +142,9 @@ impl Default for Limits {
             // working lines.
             max_decoded_bytes: 1 << 30,
             max_layout_bytes: 1 << 28,
-            max_progression_volumes: 9361,
+            // A full POC segment, 9,361 volumes, in each of the 255
+            // tile-part headers TPsot numbers (T.800 Table A.5).
+            max_progression_volumes: 255 * 9361,
         }
     }
 }

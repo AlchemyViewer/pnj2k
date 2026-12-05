@@ -3307,9 +3307,10 @@ mod tests {
     }
 
     /// A tile's walk takes at most `max_progression_volumes` progression
-    /// volumes, 9,361 by default, and warns where its POC segments give
-    /// more, which fails strict mode: here the volume past the limit would
-    /// hold the tile's one packet.
+    /// volumes, and warns where its POC segments give more, which fails
+    /// strict mode: here the volume past the limit would hold the tile's
+    /// one packet. A full POC segment, 9,361 volumes, is walked under the
+    /// default.
     #[test]
     fn volumes_past_the_limit_are_warned_of_and_not_walked() {
         use crate::{Codestream, Limits, Mode};
@@ -3344,6 +3345,57 @@ mod tests {
         let strict = read_with(&build(3), Mode::Strict, 3);
         assert_eq!(strict, Err(Error::Strict(past)));
         read_with(&build(3), Mode::Strict, 4).unwrap();
+    }
+
+    /// T.803 A.1.11 lets a decoder above Cclass 0 skip packets only for its
+    /// other limits, and each of a tile's tile-part headers may hold a POC
+    /// segment of up to 9,361 volumes (T.800 A.6.6). A tile of three
+    /// tile-parts, each bringing a full segment whose first volume gives
+    /// the next layer's packet (the rest repeat it, and a packet already
+    /// included is not included again), is walked whole under the default
+    /// limits: strict mode reads every packet and decodes it. A limit of
+    /// one segment's volumes, the default before, leaves the later two
+    /// packets unread.
+    #[test]
+    fn full_poc_segments_in_several_tile_parts_are_walked_whole() {
+        use crate::{Codestream, DecodeRequest, Decoder, Limits, Mode};
+        let most = 9361;
+        assert_eq!(Limits::default().max_progression_volumes, 255 * most);
+        let mut b = header(1, 0, 3, 0);
+        let bodies = [
+            packet(0x11),
+            vec![0xC8, 0x22, 0x22, 0x22, 0x22],
+            vec![0xC8, 0x33, 0x33, 0x33, 0x33],
+        ];
+        for (i, body) in (0u8..).zip(&bodies) {
+            let mut pocs = Vec::new();
+            poc(&mut pocs, most as usize, u16::from(i) + 1);
+            // Each segment as long as Lpoc allows.
+            assert_eq!(pocs.len(), 4 + 7 * most as usize);
+            tile_part(&mut b, i, 3, &pocs, body, 0);
+        }
+        b.extend_from_slice(&[0xFF, 0xD9]);
+        let read = |mode: Mode, limits: Limits| {
+            let cs = Codestream::parse_with_limits(&b, mode, limits).unwrap();
+            assert_eq!(cs.tile_params(0).pocs.len(), 3 * most as usize);
+            let mut tile = Tile::default();
+            let mut w = Warnings::new(mode);
+            read_parsed(&cs, &b, &mut tile, &mut w, &mut Scratch::default(), None)?;
+            let layers: Vec<u16> = contributions(&tile).iter().map(|c| c.3).collect();
+            Ok((layers, w.into_vec()))
+        };
+        let whole = read(Mode::Strict, Limits::default());
+        assert_eq!(whole, Ok((vec![0, 1, 2], vec![])));
+        let cs = Codestream::parse(&b, Mode::Strict).unwrap();
+        let image = Decoder::new()
+            .decode(&cs, &b, &DecodeRequest::new())
+            .unwrap();
+        assert_eq!(image.warnings(), []);
+
+        let past = Warning::TooManyVolumes { tile: 0 };
+        let one = Limits::default().max_progression_volumes(most);
+        assert_eq!(read(Mode::Lenient, one), Ok((vec![0], vec![past.clone()])));
+        assert_eq!(read(Mode::Strict, one), Err(Error::Strict(past)));
     }
 
     /// A 16x8 image of two components, the second sampled `dx` apart

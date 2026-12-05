@@ -143,8 +143,10 @@ such a packet, as its own read would have.
 positions. Position-driven orders merge precincts through a heap with
 one cursor per component and resolution. Other skips pass over completed
 layers, resolutions and progression volumes in one step. A tile reads at
-most `Limits::max_progression_volumes`, default 9,361, the maximum in one
-POC segment. Additional volumes produce `Warning::TooManyVolumes`.
+most `Limits::max_progression_volumes`, default 2,387,055, the most a
+conforming codestream gives a tile: a full POC segment of 9,361 in each
+of its 255 tile-part headers. Additional volumes produce
+`Warning::TooManyVolumes`.
 
 An HT code-block's passes (T.814 Annex B) come in HT sets of three: a
 cleanup pass, a codeword segment of its own, and a significance

@@ -312,8 +312,9 @@ as written.
   samples a decode holds (with what the decoder keeps from earlier
   decodes, unless it repeats the last decode on an executor of as many
   threads and groups), and the progression volumes a tile's walk takes
-  from its POC segments (`max_progression_volumes`), past which a decode
-  warns (`Warning::TooManyVolumes`) rather than fails; in the C API,
+  from its POC segments (`max_progression_volumes`, by default the most
+  a conforming codestream gives a tile), past which a decode warns
+  (`Warning::TooManyVolumes`) rather than fails; in the C API,
   `pnj2k_parse_params.max_progression_volumes`, where its reserved field
   was.
 - `Codestream::comments`, read as ISO/IEC 8859-15 (Latin-9) by

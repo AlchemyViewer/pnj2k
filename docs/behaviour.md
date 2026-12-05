@@ -49,7 +49,7 @@ and how many progression volumes a tile's walk takes:
 | `max_code_blocks` | the code-blocks, and the precincts, in one tile, checked as it is laid out | 2^24 |
 | `max_layout_bytes` | tile layouts, including code-blocks, precincts, tag trees and packet contributions; accounting is described below | 256 MiB |
 | `max_decoded_bytes` | output samples and decode workspace, including parallel decoding and colour conversion; accounting is described below | 1 GiB |
-| `max_progression_volumes` | the progression volumes a tile's walk through its packets takes from its POC segments, each of which costs a step for every component and resolution it covers | 9,361, the most one POC segment holds |
+| `max_progression_volumes` | the progression volumes a tile's walk through its packets takes from its POC segments, each of which costs a step for every component and resolution it covers | 2,387,055, the most a conforming codestream gives a tile: a full POC segment of 9,361 in each of 255 tile-part headers |
 
 All limits except `max_progression_volumes` fail with `Error::LimitExceeded`.
 When POC segments exceed that limit, the decoder walks only the permitted
@@ -322,15 +322,16 @@ and where a codestream asks for more than they hold it does this:
   limit on the progression order changes a codestream holds, and let a
   decoder skip packets only for its other limits, such as Ncb and Lbody.
   pnj2k's walk of a tile takes as many volumes from its POC segments as
-  `Limits::max_progression_volumes` allows, 9,361 by default (the most
-  one POC segment holds, so that a tile one segment orders is walked
-  whole), and warns where they give more (`Warning::TooManyVolumes`),
-  leaving unread the packets only later volumes give; strict mode fails.
-  That default is pnj2k's own limit, past what A.1.11 lets a decoder of
-  those classes skip: a tile whose tile-part headers each hold a POC
-  segment can have up to 255 times as many volumes, and such a tile,
-  which T.800 allows, loses packets by default. Raising the limit walks
-  them all.
+  `Limits::max_progression_volumes` allows, 2,387,055 by default: a full
+  POC segment of 9,361 volumes in each of the 255 tile-part headers a
+  tile can have, the most a conforming codestream gives a tile, so that
+  every tile T.800 allows is walked whole. Only a damaged codestream
+  gives a tile more; the walk then warns (`Warning::TooManyVolumes`) and
+  leaves unread the packets only later volumes give, and strict mode
+  fails. Each volume costs the walk a step for every component and
+  resolution it covers; a caller can lower the limit to bound one tile's
+  walk, though the steps a codestream's POC segments give still grow
+  with its length, since each volume takes seven of its bytes.
 
 ## Damage
 

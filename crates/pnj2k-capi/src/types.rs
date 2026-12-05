@@ -486,8 +486,8 @@ pub struct pnj2k_allocator {
 /// All zeros are the defaults: lenient mode, at most 65535
 /// samples per side, an area of 65535 times 65535, 16384 components,
 /// 65535 tiles, 2^24 code-blocks per tile, decodes of up to 1 GiB, tile
-/// layouts of up to 256 MiB and walks of up to 9361 progression volumes
-/// per tile, the most one POC marker segment holds.
+/// layouts of up to 256 MiB and walks of up to 2387055 progression volumes
+/// per tile, the most a conforming codestream gives a tile.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct pnj2k_parse_params {
@@ -519,8 +519,10 @@ pub struct pnj2k_parse_params {
     /// The most progression volumes a tile's packet walk takes from its POC
     /// marker segments.
     ///
-    /// 0 for the default, 9361. A tile whose POC segments give more is walked
-    /// through that many, and the decode warns
+    /// 0 for the default, 2387055: a full POC segment of 9361 volumes in
+    /// each of the 255 tile-part headers a tile can have, the most a
+    /// conforming codestream gives a tile. A tile whose POC segments give
+    /// more is walked through that many, and the decode warns
     /// `PNJ2K_WARNING_TOO_MANY_VOLUMES`, which strict mode fails on.
     pub max_progression_volumes: u32,
     /// The most memory the layout of code-blocks and precincts may take, in
