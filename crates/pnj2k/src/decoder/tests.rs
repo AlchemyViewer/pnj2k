@@ -7320,9 +7320,6 @@ mod counted_chains {
             total = total
                 .saturating_add(ahead::list_bytes(most))
                 .saturating_add(ahead::worker_bytes(req.threads()));
-            if banded {
-                total = total.saturating_add(ahead::BAND_LOCKS * ahead::LOCK_BYTES);
-            }
         }
         total
     }

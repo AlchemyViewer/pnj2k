@@ -191,10 +191,6 @@ pub(crate) fn kept_row_bytes(cells: u64, group: u64, edge: u64) -> u64 {
     cells.saturating_mul(slots.saturating_mul(cell.saturating_add(faults)) + strip)
 }
 
-/// The locks a tile decoded in two bands shares among its jobs beside the
-/// others: the second band's state and its result.
-pub(crate) const BAND_LOCKS: u64 = 2;
-
 /// The most a [`Mutex`] or [`Condvar`] takes beside itself: where the
 /// standard library builds them on pthreads, as on Apple's systems, each
 /// allocates its pthread lock when first used, 64 bytes on macOS. Counted
@@ -202,9 +198,10 @@ pub(crate) const BAND_LOCKS: u64 = 2;
 pub(crate) const LOCK_BYTES: u64 = 64;
 
 /// The locks a decode ahead shares among its jobs: the list's, the
-/// condition the transform waits on and the one workers wait on, and the
-/// transform's state and result the decoder hands its jobs.
-const SHARED_LOCKS: u64 = 5;
+/// condition the transform waits on and the one workers wait on. The
+/// transform's state and result, which the decoder hands its jobs for
+/// each band, are held by locks that allocate nothing.
+const SHARED_LOCKS: u64 = 3;
 
 /// The bytes `feeds` feeds take themselves, beside their rows, with what
 /// the list keeps of each.

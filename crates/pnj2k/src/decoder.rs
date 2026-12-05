@@ -29,7 +29,7 @@
 
 use std::ops::{Bound, Range, RangeBounds};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError, RwLock};
 
 use crate::codestream::{Codestream, CodingStyle, Component, Rect, Siz};
 use crate::colour::Conversion;
@@ -2929,8 +2929,8 @@ impl Decoder {
             level: self.level,
         };
         let mode = cs.mode;
-        let main = Mutex::new(Some((&mut parts, &mut ctx, target)));
-        let result = Mutex::new(None);
+        let main = Slot::new(Some((&mut parts, &mut ctx, target)));
+        let result = Slot::new(None);
         let count = ahead.threads_for(threads);
         let groups = executor.0.groups().max(1);
         executor.0.run(count, &|i| {
@@ -2950,24 +2950,20 @@ impl Decoder {
                 });
                 return;
             }
-            let taken = main.lock().unwrap_or_else(PoisonError::into_inner).take();
-            if let Some((parts, ctx, target)) = taken {
+            if let Some((parts, ctx, target)) = main.take() {
                 // Finished when dropped, however the output ends, so that
                 // no worker and no helper waits on after it.
                 let _running = ahead.start();
                 let _closing = helpers.closing();
                 let r = pull_lines(parts, ctx, target, comps, mct);
-                *result.lock().unwrap_or_else(PoisonError::into_inner) = Some(r);
+                result.put(r);
             }
         });
         // An executor that returns with the transform's job not run, or
         // caught unwinding, leaves the tile undecoded.
-        result
-            .into_inner()
-            .unwrap_or_else(PoisonError::into_inner)
-            .unwrap_or(Err(Error::InvalidRequest(
-                "the executor did not run the transform's job to its end",
-            )))
+        result.into_inner().unwrap_or(Err(Error::InvalidRequest(
+            "the executor did not run the transform's job to its end",
+        )))
     }
 
     /// Checks against the limit the room each of a tile's `threads` makes
@@ -3217,14 +3213,13 @@ impl Decoder {
         };
         let mode = cs.mode;
         let mut w1 = Warnings::new(mode);
-        let main0 = Mutex::new(Some((&mut above, &mut ctx, &mut target0)));
-        let main1 = Mutex::new(Some((&mut below, &mut w1, &mut target1)));
-        let result0 = Mutex::new(None);
-        let result1 = Mutex::new(None);
+        let main0 = Slot::new(Some((&mut above, &mut ctx, &mut target0)));
+        let main1 = Slot::new(Some((&mut below, &mut w1, &mut target1)));
+        let result0 = Slot::new(None);
+        let result1 = Slot::new(None);
         executor.0.run(started, &|i| {
             if i == 0 {
-                let taken = main0.lock().unwrap_or_else(PoisonError::into_inner).take();
-                let Some((parts, ctx, target)) = taken else {
+                let Some((parts, ctx, target)) = main0.take() else {
                     return;
                 };
                 let r = {
@@ -3241,15 +3236,14 @@ impl Decoder {
                     }
                     r
                 };
-                *result0.lock().unwrap_or_else(PoisonError::into_inner) = Some(r);
+                result0.put(r);
                 // Its band written, the thread decodes for the other.
                 ahead.work_with(ctx.t1, ctx.gather, &shared, 0);
                 return;
             }
             ahead.with_worker(i - 1, |t1, gather| {
                 if i == 1 {
-                    let taken = main1.lock().unwrap_or_else(PoisonError::into_inner).take();
-                    let Some((parts, w1, target)) = taken else {
+                    let Some((parts, w1, target)) = main1.take() else {
                         return;
                     };
                     let r = {
@@ -3273,7 +3267,7 @@ impl Decoder {
                         let _closing = help1.closing();
                         pull_lines(parts, &mut ctx, target, comps, mct)
                     };
-                    *result1.lock().unwrap_or_else(PoisonError::into_inner) = Some(r);
+                    result1.put(r);
                     ahead.work_with(t1, gather, &shared, 1);
                     return;
                 }
@@ -3302,14 +3296,8 @@ impl Decoder {
                 "the executor did not run the transform's job to its end",
             ))
         };
-        let first = result0
-            .into_inner()
-            .unwrap_or_else(PoisonError::into_inner)
-            .unwrap_or_else(unrun);
-        let second = result1
-            .into_inner()
-            .unwrap_or_else(PoisonError::into_inner)
-            .unwrap_or_else(unrun);
+        let first = result0.into_inner().unwrap_or_else(unrun);
+        let second = result1.into_inner().unwrap_or_else(unrun);
         #[cfg(test)]
         TILES_IN_BANDS.set(TILES_IN_BANDS.get() + 1);
         // A strict decode's first fault, which one thread may meet another
@@ -4386,6 +4374,38 @@ const NO_PIPE: u32 = u32::MAX;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What a decode hands one of its jobs, or that job hands back, through
+/// the closure every job shares: an output's state and its result.
+///
+/// It is made for each decode, so it is an [`RwLock`], which the standard
+/// library builds without allocating on every system. A [`Mutex`] is built
+/// on pthreads on Apple's systems, where each allocates its pthread lock
+/// when first taken ([`ahead::LOCK_BYTES`]), and one made for each decode
+/// would allocate in every decode over threads.
+struct Slot<T>(RwLock<Option<T>>);
+
+impl<T> Slot<T> {
+    fn new(value: Option<T>) -> Self {
+        Self(RwLock::new(value))
+    }
+
+    /// The value, leaving none.
+    fn take(&self) -> Option<T> {
+        self.0
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+
+    fn put(&self, value: T) {
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = Some(value);
+    }
+
+    fn into_inner(self) -> Option<T> {
+        self.0.into_inner().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// What `m` holds, of which the caller has the only hold.
@@ -6234,9 +6254,6 @@ fn chain_bytes(cs: &Codestream, req: &DecodeRequest<'_>, pixels: bool) -> u64 {
         total = total
             .saturating_add(ahead::list_bytes(most))
             .saturating_add(ahead::worker_bytes(req.threads()));
-        if banded {
-            total = total.saturating_add(ahead::BAND_LOCKS * ahead::LOCK_BYTES);
-        }
     }
     total
 }
