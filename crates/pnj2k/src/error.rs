@@ -741,7 +741,7 @@ impl fmt::Display for Warning {
             }
             Warning::BadTermination { tile } => write!(
                 f,
-                "a raw code-block segment ending with 0xFF in tile {tile} (T.800 D.6)"
+                "code-block data in tile {tile} that ends as T.800 forbids: with 0xFF (D.6, B.10.7), or otherwise than predictable termination ends it (D.4.2, D.6)"
             ),
             Warning::HtNotDeclared => {
                 f.write_str("HT code-blocks that neither SIZ nor a CAP marker segment declares")

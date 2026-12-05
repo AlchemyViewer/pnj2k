@@ -203,8 +203,11 @@ pub(crate) struct Block<'a> {
 
 /// The rules a strict decode holds a code-block to whose breach changes
 /// nothing a decoder gives it: a lenient decode decodes such a block as
-/// any, and does not look for them. Each found is a fault of the block
-/// ([`Faults::irregular`]).
+/// any, and does not look for them. A block that has one is held to all
+/// of them: an HT block's magnitudes to `magb` bits and its quads to their
+/// exponent bounds U_q, a breach a fault of the block
+/// ([`Faults::irregular`]), and a block under predictable termination to
+/// the ends D.4.2 and D.6 give its segments ([`Faults::termination`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Strict {
     /// The most bits an HT cleanup magnitude has in the MAGBP set the

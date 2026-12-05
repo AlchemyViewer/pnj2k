@@ -804,10 +804,14 @@ typedef enum pnj2k_warning_kind {
    */
   PNJ2K_WARNING_PROGRESSION_SAMPLING = 30,
   /**
-   * A raw segment of selective arithmetic coding bypass in `tile` ends
-   * with 0xFF, which T.800 D.6 forbids.
+   * A code-block's data in `tile` does not end as T.800 has it end.
    *
-   * Its passes are decoded as they would be without that byte.
+   * A raw segment of selective arithmetic coding bypass ends with 0xFF,
+   * which D.6 forbids; or, which a strict decode alone looks for, a
+   * segment under predictable termination ends otherwise than D.4.2 or
+   * D.6 has it end, or a packet gives a code-block bytes that end with
+   * 0xFF, which B.10.7 forbids. A lenient decode decodes a raw
+   * segment's passes as they would be without its last 0xFF.
    */
   PNJ2K_WARNING_BAD_TERMINATION = 31,
   /**
