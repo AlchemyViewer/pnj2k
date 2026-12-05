@@ -632,6 +632,200 @@ fn plt_lengths_are_the_packets_of_their_tile_part() {
     }
 }
 
+/// The packet lengths the main header's PLM marker segments list, a list
+/// for each tile-part in the order the codestream holds them (T.800
+/// A.7.2): the segments' bodies after Zplm joined in its order, each
+/// tile-part's Nplm and as many bytes of lengths in Table A.36's form, a
+/// run of which may go on into the next segment; every segment ends with a
+/// whole length.
+fn plm_lengths(bytes: &[u8]) -> Vec<Vec<u64>> {
+    let at = |i: usize| u16::from_be_bytes([bytes[i], bytes[i + 1]]);
+    let mut segments = Vec::new();
+    let mut m = 2;
+    while at(m) != 0xFF90 {
+        let len = usize::from(at(m + 2));
+        if at(m) == 0xFF57 {
+            segments.push(&bytes[m + 4..m + 2 + len]);
+        }
+        m += 2 + len;
+    }
+    segments.sort_by_key(|s| s[0]);
+    let zplm: Vec<usize> = segments.iter().map(|s| usize::from(s[0])).collect();
+    assert_eq!(zplm, (0..segments.len()).collect::<Vec<_>>(), "Zplm");
+    let (mut parts, mut left, mut length) = (Vec::new(), 0, 0u64);
+    for segment in &segments {
+        for &b in &segment[1..] {
+            if left == 0 {
+                assert_eq!(length, 0, "a tile-part's lengths end whole");
+                left = usize::from(b);
+                parts.push(Vec::new());
+                continue;
+            }
+            left -= 1;
+            length = length << 7 | u64::from(b & 0x7F);
+            if b & 0x80 == 0 {
+                parts.last_mut().unwrap().push(length);
+                length = 0;
+            }
+        }
+        assert_eq!(length, 0, "a PLM segment ends with a whole length");
+    }
+    assert_eq!(left, 0, "the last tile-part's Nplm bytes are all there");
+    parts
+}
+
+/// Each tile-part's tile, where its SOT is and its packet data, in the
+/// order the codestream holds them.
+fn tile_part_data(bytes: &[u8]) -> Vec<(u16, usize, std::ops::Range<usize>)> {
+    let mut sot = main_header_end(bytes);
+    let mut data = Vec::new();
+    for &(tile, .., psot) in &tile_parts(bytes) {
+        let (_, start) = tile_part_segments(bytes, sot, 0xFF57);
+        data.push((tile, sot, start..sot + psot as usize));
+        sot += psot as usize;
+    }
+    data
+}
+
+/// PLM lists the length of each packet of each tile-part, in the order the
+/// codestream holds the tile-parts, which counts the packet's header where
+/// the packet holds it and not where PPM or PPT does (T.800 A.7.2).
+///
+/// Where SOP marker segments begin the packets, numbered through each tile
+/// from 0 (A.8.1), each length is held to the packet it describes: walking
+/// a tile-part's data by its lengths meets an SOP of the next number at
+/// each step, and the data's end at the last. An encode without them, its
+/// layers met by PSNR or every pass, which bytes do not move, holds the
+/// same packets less their SOP: its tile-parts' data is the other's with
+/// them cut out, and its lengths the other's less their six bytes. Over
+/// one tile and twelve, each tile-part split, both allocations, the five
+/// progressions, PPM, PPT, PLT, TLM and EPH; and, walked by SOP alone,
+/// layers of a size, where PLM's own bytes move what the layers take.
+#[test]
+fn plm_lengths_are_the_packets_of_each_tile_part() {
+    let (w, h) = (100u32, 70u32);
+    let px = texture(w, h, 3, 41);
+    let image = ImageRef::new(&px, w, h, (w * 3) as usize, 3);
+    let progressions = [
+        Progression::Lrcp,
+        Progression::Rlcp,
+        Progression::Rpcl,
+        Progression::Pcrl,
+        Progression::Cprl,
+    ];
+    let encode = |params: &EncodeParamsBuilder, markers: Markers| {
+        let bytes = Encoder::new(params.clone().markers(markers).build().unwrap())
+            .encode(&image)
+            .unwrap();
+        Codestream::parse(&bytes, Mode::Strict).unwrap();
+        bytes
+    };
+    // Walks a codestream of SOP by its PLM, giving each tile-part's data
+    // with its SOP cut out, and its lengths.
+    let walk = |bytes: &[u8], at: &str, tiles: usize| {
+        let lengths = plm_lengths(bytes);
+        let data = tile_part_data(bytes);
+        assert_eq!(lengths.len(), data.len(), "{at}");
+        let mut nsop = vec![0u16; tiles];
+        let mut cut = Vec::new();
+        for (k, ((tile, sot, range), lens)) in data.iter().zip(&lengths).enumerate() {
+            let n = &mut nsop[usize::from(*tile)];
+            let mut pos = range.start;
+            let mut without = Vec::new();
+            for (j, &l) in lens.iter().enumerate() {
+                let sop = [0xFF, 0x91, 0, 4, (*n >> 8) as u8, *n as u8];
+                assert_eq!(
+                    bytes.get(pos..pos + 6),
+                    Some(&sop[..]),
+                    "{at}: tile-part {k}, packet {j}"
+                );
+                *n += 1;
+                let end = pos + l as usize;
+                assert!(end <= range.end, "{at}: tile-part {k}, packet {j}");
+                without.extend_from_slice(&bytes[pos + 6..end]);
+                pos = end;
+            }
+            assert_eq!(pos, range.end, "{at}: tile-part {k}");
+            // PLT, where it is there too, lists the same.
+            let (plt, _) = tile_part_segments(bytes, *sot, 0xFF58);
+            if !plt.is_empty() {
+                assert_eq!(plt_lengths(&plt).0, *lens, "{at}: tile-part {k}");
+            }
+            cut.push(without);
+        }
+        // Three layers, four resolutions and three components a tile, each
+        // resolution of every tile one precinct.
+        assert!(nsop.iter().all(|&n| n == 3 * 4 * 3), "{at}: {nsop:?}");
+        (cut, lengths)
+    };
+    let splits = [
+        TileParts::One,
+        TileParts::Resolutions,
+        TileParts::Layers,
+        TileParts::Components,
+    ];
+    let markers = [
+        Markers::NONE,
+        Markers::PPM,
+        Markers::PPT,
+        Markers::PLT | Markers::EPH,
+        Markers::TLM | Markers::EPH,
+        Markers::PPM | Markers::EPH,
+    ];
+    for tiles in [None, Some(Tiles::new(32, 32))] {
+        let count = if tiles.is_some() { 12 } else { 1 };
+        for (s, &split) in splits.iter().enumerate() {
+            for (i, &extra) in markers.iter().enumerate() {
+                let allocation = if (s + i) % 2 == 0 {
+                    TileAllocation::Global
+                } else {
+                    TileAllocation::PerTile
+                };
+                let mut params = EncodeParams::builder()
+                    .levels(3)
+                    .layers(&[Layer::Psnr(30.0), Layer::Psnr(38.0), Layer::All])
+                    .tile_parts(split)
+                    .tile_allocation(allocation)
+                    .progression(progressions[(s + i) % 5]);
+                if let Some(tiles) = tiles {
+                    params = params.tiles(tiles);
+                }
+                let at = format!("{tiles:?}, {split:?}, {allocation:?}, {extra:?}");
+                let markers = Markers::PLM | extra;
+                let with = encode(&params, markers | Markers::SOP);
+                let (cut, lengths) = walk(&with, &at, count);
+                let bytes = encode(&params, markers);
+                let plain = plm_lengths(&bytes);
+                let less: Vec<Vec<u64>> = lengths
+                    .iter()
+                    .map(|lens| lens.iter().map(|l| l - 6).collect())
+                    .collect();
+                assert_eq!(plain, less, "{at}");
+                let data = tile_part_data(&bytes);
+                assert_eq!(data.len(), cut.len(), "{at}");
+                for (k, ((.., range), cut)) in data.iter().zip(&cut).enumerate() {
+                    assert!(bytes[range.clone()] == cut[..], "{at}: tile-part {k}");
+                }
+            }
+        }
+    }
+    // Layers of a size, which the bytes of PLM, and of PPM, move.
+    for (markers, allocation) in [
+        (Markers::PLM | Markers::PPM, TileAllocation::PerTile),
+        (Markers::PLM | Markers::EPH, TileAllocation::Global),
+        (Markers::PLM | Markers::PLT, TileAllocation::PerTile),
+    ] {
+        let params = EncodeParams::builder()
+            .levels(3)
+            .layers(&[Layer::Bytes(2500), Layer::Bytes(6000), Layer::Bytes(12_000)])
+            .tiles(Tiles::new(32, 32))
+            .tile_parts(TileParts::Layers)
+            .tile_allocation(allocation);
+        let at = format!("{markers:?}, {allocation:?}, sizes");
+        walk(&encode(&params, markers | Markers::SOP), &at, 12);
+    }
+}
+
 /// Zppt counts a PPT segment among those of its own tile-part header
 /// (T.800 A.7.5), so every header's first is 0, whichever of its tile's
 /// tile-parts it is. The decoder orders a tile's packed headers by their
