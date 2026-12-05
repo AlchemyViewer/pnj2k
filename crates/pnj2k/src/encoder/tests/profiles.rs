@@ -193,6 +193,101 @@ fn profile_1_bounds_its_tiles_by_the_finest_sample_separation() {
     Codestream::parse(&bytes, Mode::Strict).unwrap();
 }
 
+/// Each tile-part's tile index (Isot) and index in its tile (TPsot), in
+/// the order the codestream holds them.
+fn tile_part_order(bytes: &[u8]) -> Vec<(u16, u8)> {
+    let at = |i: usize| u16::from_be_bytes([bytes[i], bytes[i + 1]]);
+    let mut i = 2;
+    while at(i) != 0xFF90 {
+        i += 2 + usize::from(at(i + 2));
+    }
+    let mut order = Vec::new();
+    while at(i) == 0xFF90 {
+        order.push((at(i + 4), bytes[i + 10]));
+        i += u32::from_be_bytes([bytes[i + 6], bytes[i + 7], bytes[i + 8], bytes[i + 9]]) as usize;
+    }
+    order
+}
+
+/// Profile 0 has every tile's first tile-part (TPsot 0) before any other,
+/// in the order of the tiles (T.800 Table A.45). Written tile by tile, a
+/// split that gives a tile before the last a second tile-part puts it
+/// before the next tile's first, and is refused; a split that gives each
+/// tile one tile-part keeps the rule and is taken, as the first of these
+/// is, one of the review's random encodes (a component of 268x30 in tiles
+/// of 128x128, split by components). Over every tile, every split keeps
+/// it.
+#[test]
+fn profile_0_refuses_tile_by_tile_only_a_second_tile_part_before_a_first() {
+    let zero = |w: u32, n: u8, parts: TileParts| {
+        EncodeParams::builder()
+            .profile(Profile::Zero)
+            .tiles(Tiles::new(128, 128))
+            .tile_parts(parts)
+            .tile_allocation(TileAllocation::PerTile)
+            .layers(&[Layer::Bytes(u64::from(w) * 30 * u64::from(n) / 2)])
+    };
+    let one_layer = [Layer::Bytes(4000)];
+    let two_layers = [Layer::Bytes(2000), Layer::All];
+    // An image's width and channels, and the parameters; whether each tile
+    // has one tile-part.
+    let cases = [
+        (268, 1, zero(268, 1, TileParts::Components), true),
+        (300, 3, zero(300, 3, TileParts::Components), false),
+        (
+            300,
+            3,
+            zero(300, 3, TileParts::Layers).layers(&one_layer),
+            true,
+        ),
+        (
+            300,
+            3,
+            zero(300, 3, TileParts::Layers).layers(&two_layers),
+            false,
+        ),
+        (300, 1, zero(300, 1, TileParts::Resolutions).levels(0), true),
+        (300, 1, zero(300, 1, TileParts::Resolutions), false),
+    ];
+    for (w, n, params, one_each) in cases {
+        let px = texture(w, 30, n, 31);
+        let image = ImageRef::new(&px, w, 30, (w * u32::from(n)) as usize, n);
+        let tiles = w.div_ceil(128) as u16;
+        let at = format!("{w}x30x{n}, {params:?}");
+        let per_tile = Encoder::new(params.clone().build().unwrap()).encode(&image);
+        if one_each {
+            let bytes = per_tile.unwrap();
+            assert_eq!(rsiz(&bytes), 1, "{at}");
+            let order: Vec<(u16, u8)> = (0..tiles).map(|t| (t, 0)).collect();
+            assert_eq!(tile_part_order(&bytes), order, "{at}");
+            // A strict parse holds a codestream of Profile 0 to the table.
+            Codestream::parse(&bytes, Mode::Strict).unwrap();
+        } else {
+            match per_tile.unwrap_err() {
+                Error::InvalidParameter(m) => {
+                    assert!(
+                        m.starts_with("Profile 0: tile 0's ") && m.contains("Table A.45"),
+                        "{at}: {m}"
+                    );
+                }
+                e => panic!("{at}: {e}"),
+            }
+        }
+        // Every tile's first tile-part, then every second.
+        let global = params
+            .tile_allocation(TileAllocation::Global)
+            .build()
+            .unwrap();
+        let bytes = Encoder::new(global).encode(&image).unwrap();
+        assert_eq!(rsiz(&bytes), 1, "{at}");
+        let order = tile_part_order(&bytes);
+        let firsts = order.iter().take_while(|&&(_, k)| k == 0).count();
+        assert_eq!(firsts, usize::from(tiles), "{at}: {order:?}");
+        assert_eq!(order.len() > firsts, !one_each, "{at}: {order:?}");
+        Codestream::parse(&bytes, Mode::Strict).unwrap();
+    }
+}
+
 /// The marker segments of `code` in the main and tile-part headers.
 fn markers_of(bytes: &[u8], code: u16) -> usize {
     let at = |i: usize| u16::from_be_bytes([bytes[i], bytes[i + 1]]);

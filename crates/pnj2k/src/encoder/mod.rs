@@ -1611,6 +1611,7 @@ impl Working {
             let tile_parts = self.coded.tiles.iter().map(|t| t.parts.len()).sum();
             write::tlm_fits(tile_parts, self.coded.tiles.len())?;
         }
+        plan::check_tile_parts(params, self.coded.tiles.iter().map(|t| t.parts.len()))?;
         // A region's rectangles are clipped to every tile-component it
         // applies to, each time the tile's mask is made.
         if let Some(roi) = &params.roi {

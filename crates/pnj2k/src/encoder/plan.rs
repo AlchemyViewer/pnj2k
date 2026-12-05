@@ -7,7 +7,7 @@ use std::sync::{Arc, LazyLock};
 
 use super::params::{
     BlockStyle, Content, EncodeParams, MAX_WIDE_PROGRESSION_CHANGES, Markers, Profile,
-    Quantisation, TileAllocation, TileParts,
+    Quantisation, TileAllocation,
 };
 use super::samples::Kind;
 use crate::codestream::{CodingStyle, CompList, Poc, Quant, RSIZ_HT, Rect, Siz, block_style};
@@ -383,7 +383,8 @@ pub(crate) fn check_precincts(profile: Profile, layout: &crate::tile::Tile) -> R
 
 /// Refuses parameters that break the profile they declare (T.800 Table
 /// A.45), as far as the parameters and the image tell: the precincts of
-/// Profile 0 wait for the layout ([`check_precincts`]).
+/// Profile 0 wait for the layout ([`check_precincts`]), and so do its
+/// tile-parts written tile by tile ([`check_tile_parts`]).
 fn check_profile(params: &EncodeParams, siz: &Siz, comps: &[CompPlan]) -> Result<(), Error> {
     let name = match params.profile {
         Profile::Unrestricted => return Ok(()),
@@ -502,13 +503,40 @@ fn check_profile(params: &EncodeParams, siz: &Siz, comps: &[CompPlan]) -> Result
     {
         return fail("a first progression change not from resolution 0 and component 0".to_owned());
     }
-    if params.allocation == TileAllocation::PerTile
-        && params.tile_parts != TileParts::One
-        && !one_tile
-    {
-        return fail(
-            "tile-parts written tile by tile: every tile's first tile-part comes first".to_owned(),
-        );
+    Ok(())
+}
+
+/// Refuses, under Profile 0, tile-parts written tile by tile where a tile
+/// before the last has more than one, `parts` giving each tile's count as
+/// the layout split its packets.
+///
+/// Table A.45 has "Tile-parts with TPsot = 0 of every tile before any
+/// tile-parts with TPsot > 0, Tile-parts Isot = 0 to Isot =
+/// number_of_tiles - 1, in sequential order for all tile-parts with TPsot
+/// = 0". Written tile by tile ([`TileAllocation::PerTile`]), each tile's
+/// tile-parts follow one another, so a tile's second comes before the next
+/// tile's first unless the tile has one; a split that gives each tile
+/// before the last one tile-part (a split by layers of one layer, by
+/// components of one component, or by resolutions of none past the
+/// lowest) keeps the rule. Over every tile ([`TileAllocation::Global`])
+/// every tile's first tile-part is written first, in tile order, whatever
+/// the split.
+pub(crate) fn check_tile_parts(
+    params: &EncodeParams,
+    parts: impl ExactSizeIterator<Item = usize>,
+) -> Result<(), Error> {
+    if params.profile != Profile::Zero || params.allocation != TileAllocation::PerTile {
+        return Ok(());
+    }
+    let tiles = parts.len();
+    for (t, n) in parts.enumerate() {
+        if n > 1 && t + 1 < tiles {
+            return Err(invalid(format!(
+                "Profile 0: tile {t}'s {n} tile-parts written tile by tile, its second before \
+                 tile {}'s first: every tile's first tile-part comes first (T.800 Table A.45)",
+                t + 1
+            )));
+        }
     }
     Ok(())
 }
