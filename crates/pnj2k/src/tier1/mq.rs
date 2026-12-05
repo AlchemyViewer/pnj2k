@@ -74,7 +74,12 @@ impl Context {
 }
 
 /// The MQ decoder over one codeword segment.
-pub(crate) struct Mq<'a> {
+///
+/// One that `CHECK`s, as a strict decode's does under predictable
+/// termination, watches the code value for
+/// [`ends_predictably`](Self::ends_predictably); one that does not, every
+/// other, keeps no watch, and its decoding is the same code without it.
+pub(crate) struct Mq<'a, const CHECK: bool = false> {
     data: &'a [u8],
     pos: usize,
     c: u32,
@@ -82,11 +87,27 @@ pub(crate) struct Mq<'a> {
     ct: u32,
     /// The bytes of 0xFF fed past the marker that ends the data (C.3.4).
     past: u32,
+    /// Where `CHECK`, whether the code value has stood at or above the
+    /// interval's top, which no encoder's codeword puts it: the code
+    /// register at or above the interval register, which a shift may then
+    /// take the excess out of, leaving no trace in either.
+    above: bool,
 }
 
+#[cfg(test)]
 impl<'a> Mq<'a> {
-    /// Starts decoding `data`, which must end with 0xFF 0xFF (INITDEC).
+    /// Starts decoding `data`, which must end with 0xFF 0xFF (INITDEC),
+    /// keeping no watch. The decoder starts its own with
+    /// [`start`](Mq::start); tests name the unwatched one by this.
     pub(crate) fn new(data: &'a [u8]) -> Self {
+        Self::start(data)
+    }
+}
+
+impl<'a, const CHECK: bool> Mq<'a, CHECK> {
+    /// Starts decoding `data`, which must end with 0xFF 0xFF (INITDEC),
+    /// and where `CHECK` keeps watch on the code value.
+    pub(crate) fn start(data: &'a [u8]) -> Self {
         debug_assert!(
             data.ends_with(&[0xFF, 0xFF]),
             "a codeword segment of {} bytes without the 0xFF 0xFF that ends it",
@@ -99,6 +120,7 @@ impl<'a> Mq<'a> {
             a: 0x8000,
             ct: 0,
             past: 0,
+            above: false,
         };
         mq.byte_in();
         mq.c <<= 7;
@@ -130,6 +152,13 @@ impl<'a> Mq<'a> {
             if self.ct == 0 {
                 self.byte_in();
             }
+            // Within the interval the code register stays below the
+            // interval register. Past its top, the 32-bit register can
+            // shift the excess out, or an add carry it out, and then
+            // decode as from within it: a strict decode's watch.
+            if CHECK {
+                self.above |= self.c >> 16 >= self.a;
+            }
             self.a <<= 1;
             self.c <<= 1;
             self.ct -= 1;
@@ -152,11 +181,18 @@ impl<'a> Mq<'a> {
     /// code value lies within the interval, which its bits from there up
     /// are the base of, and the 1 bits below, from the 0xFF bytes, less
     /// than a unit above it: the register, the code value less the
-    /// interval's base, holds none of them.
+    /// interval's base, holds none of them. It has lain within every
+    /// interval before, each holding the next: a codeword whose value has
+    /// stood above one, whose excess the register can have lost, ends
+    /// otherwise, though it decode the same decisions and leave the same
+    /// registers.
+    ///
+    /// Only a decoder that `CHECK`s keeps the watch that last needs.
     pub(crate) fn ends_predictably(&self) -> bool {
+        debug_assert!(CHECK, "a predictable end asked of an unwatched decoder");
         // The segment's own bytes, before the 0xFF 0xFF that end it.
         let len = self.data.len() - 2;
-        if self.pos != len {
+        if self.above || self.pos != len {
             return false;
         }
         // The bytes of 0xFF fed: the first after the segment, then those
@@ -621,7 +657,8 @@ mod tests {
         }
 
         /// And what it wrote under predictable termination (D.4.2), which
-        /// never ends with 0xFF: the decoder feeds one in its place.
+        /// never ends with 0xFF: the decoder feeds one in its place. A
+        /// decoder that watches finds that it ends predictably.
         #[test]
         fn decodes_what_predictable_termination_wrote(
             symbols in proptest::collection::vec((0usize..4, proptest::bool::weighted(0.3)), 0..400)
@@ -635,11 +672,12 @@ mod tests {
             let bytes = enc.finish_predictable();
             prop_assert!(bytes.last() != Some(&0xFF));
             let data = with_sentinel(bytes);
-            let mut dec = Mq::new(&data);
+            let mut dec = Mq::<true>::start(&data);
             let mut cx = init;
             for &(k, d) in &symbols {
                 prop_assert_eq!(dec.decode(&mut cx[k]), u32::from(d));
             }
+            prop_assert!(dec.ends_predictably());
         }
 
         #[test]
@@ -725,6 +763,83 @@ mod tests {
         assert!(!ends(&[0xFF, 0x90], 9));
         assert!(!ends(&[0xFF, 0x90], 15));
         assert!(!ends(&[0xFF, 0x90], 16));
+    }
+
+    /// Under predictable termination a codeword is D.4.2's, whose value
+    /// lies within every interval decoding takes it through. Nine decisions
+    /// in the UNIFORM context, 1 1 1 1 1 0 1 0 0, terminate as 0xFF 0x69.
+    /// 0xFF 0x89, the second byte's carry bit set, decodes the same
+    /// decisions and leaves the same registers, the value's excess over the
+    /// interval's top shifted out of the 32-bit code register: it does not
+    /// end predictably.
+    #[test]
+    fn a_codeword_above_its_interval_does_not_end_predictably() {
+        let decisions = [1, 1, 1, 1, 1, 0, 1, 0, 0];
+        let uniform = spec::initial()[18];
+        let mut enc = MqEncoder::new();
+        let mut cx = uniform;
+        for &d in &decisions {
+            enc.encode(&mut cx, d);
+        }
+        assert_eq!(enc.finish_predictable(), [0xFF, 0x69]);
+        let decode = |bytes: &[u8]| {
+            let data = with_sentinel(bytes.to_vec());
+            let mut mq = Mq::<true>::start(&data);
+            let mut cx = uniform;
+            let got: Vec<u32> = decisions.iter().map(|_| mq.decode(&mut cx)).collect();
+            let registers = (mq.a, mq.c, mq.ct, mq.past, mq.pos);
+            (got, registers, mq.ends_predictably())
+        };
+        let (got, registers, ends) = decode(&[0xFF, 0x69]);
+        assert_eq!((got, ends), (decisions.to_vec(), true));
+        let (got, twin, ends) = decode(&[0xFF, 0x89]);
+        assert_eq!((got, ends), (decisions.to_vec(), false));
+        assert_eq!(twin, registers);
+    }
+
+    /// Every run of up to 13 decisions in the UNIFORM context terminates
+    /// predictably (D.4.2) to a codeword that ends predictably; and where
+    /// that codeword's last byte follows 0xFF, no other byte in its place
+    /// that decodes the same decisions does: among them 26 that would but
+    /// for the watch, whose value passes the interval's top.
+    #[test]
+    fn no_other_last_byte_after_ff_ends_predictably() {
+        let uniform = spec::initial()[18];
+        let mut unwatched = 0;
+        for len in 0..=13 {
+            for bits in 0..1u32 << len {
+                let decisions: Vec<u32> = (0..len).rev().map(|i| bits >> i & 1).collect();
+                let mut enc = MqEncoder::new();
+                let mut cx = uniform;
+                for &d in &decisions {
+                    enc.encode(&mut cx, d);
+                }
+                let bytes = enc.finish_predictable();
+                let decode = |bytes: &[u8]| {
+                    let data = with_sentinel(bytes.to_vec());
+                    let mut mq = Mq::<true>::start(&data);
+                    let mut cx = uniform;
+                    let same = decisions.iter().all(|&d| mq.decode(&mut cx) == d);
+                    let ends = mq.ends_predictably();
+                    // As the decoder would have it with no watch.
+                    mq.above = false;
+                    (same, ends, mq.ends_predictably())
+                };
+                assert_eq!(decode(&bytes), (true, true, true), "{decisions:?}");
+                let n = bytes.len();
+                if n < 2 || bytes[n - 2] != 0xFF {
+                    continue;
+                }
+                for b in (0..=0x8F).filter(|&b| b != bytes[n - 1]) {
+                    let mut other = bytes.clone();
+                    other[n - 1] = b;
+                    let (same, ends, unwatched_ends) = decode(&other);
+                    assert!(!(same && ends), "{decisions:?}: {bytes:02X?}, {other:02X?}");
+                    unwatched += u32::from(same && unwatched_ends);
+                }
+            }
+        }
+        assert_eq!(unwatched, 26);
     }
 
     #[test]

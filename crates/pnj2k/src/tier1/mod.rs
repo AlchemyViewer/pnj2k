@@ -506,8 +506,10 @@ pub(crate) const fn raw_pass(bypass: bool, k: u32) -> bool {
     bypass && k >= 10 && !k.is_multiple_of(3)
 }
 
-enum Coder<'a> {
-    Mq(Mq<'a>),
+/// The coder of a segment's passes: arithmetic, watched for its end under
+/// predictable termination where `CHECK` ([`Mq`]), or raw.
+enum Coder<'a, const CHECK: bool> {
+    Mq(Mq<'a, CHECK>),
     Raw(Raw<'a>),
 }
 
@@ -659,6 +661,22 @@ impl Decoder {
     /// layers cut short, or the block's last of fewer passes, which an
     /// encoder may have cut short as well, is not held to it.
     pub(crate) fn decode_generic(&mut self, data: &[u8], blk: &Block<'_>) -> Faults {
+        // The arithmetic decoder that watches for the end is a compiled
+        // decoder of its own, so that no other decode pays for the watch.
+        if blk.strict.is_some() && blk.style & block_style::ERTERM != 0 {
+            self.decode_generic_as::<true>(data, blk)
+        } else {
+            self.decode_generic_as::<false>(data, blk)
+        }
+    }
+
+    /// [`decode_generic`](Self::decode_generic), holding each segment to
+    /// its predictable end where `PREDICTABLE`.
+    fn decode_generic_as<const PREDICTABLE: bool>(
+        &mut self,
+        data: &[u8],
+        blk: &Block<'_>,
+    ) -> Faults {
         self.fast_used = false;
         let planes = blk.planes.min(MAX_PLANES);
         self.dropped = blk.planes - planes;
@@ -690,7 +708,6 @@ impl Decoder {
             Orient::Hh => 2,
         };
         let vcausal = blk.style & block_style::VCAUSAL != 0;
-        let predictable = blk.strict.is_some() && blk.style & block_style::ERTERM != 0;
         let mut cx = INITIAL;
         let mut k = 0u32;
         let mut buf = std::mem::take(&mut self.buf);
@@ -707,10 +724,10 @@ impl Decoder {
             buf.extend_from_slice(&[0xFF, 0xFF]);
             let bypass = blk.style & block_style::BYPASS != 0;
             let raw = |k: u32| raw_pass(bypass, k);
-            let mut coder = if raw(k) {
+            let mut coder: Coder<'_, PREDICTABLE> = if raw(k) {
                 Coder::Raw(Raw::new(&buf))
             } else {
-                Coder::Mq(Mq::new(&buf))
+                Coder::Mq(Mq::start(&buf))
             };
             let (first, end) = (k, k.saturating_add(passes));
             while k < end {
@@ -754,7 +771,7 @@ impl Decoder {
                 k += 1;
             }
             let terminated = end >= segment_end(blk.style, first) || end == 3 * blk.planes - 2;
-            if predictable && terminated {
+            if PREDICTABLE && terminated {
                 faults.termination |= !match &coder {
                     Coder::Mq(mq) => mq.ends_predictably(),
                     Coder::Raw(raw) => raw.ends_predictably(),
@@ -843,12 +860,12 @@ impl Decoder {
         y0..(y0 + 4).min(self.height)
     }
 
-    fn significance(
+    fn significance<const CHECK: bool>(
         &mut self,
         plane: u32,
         orient: usize,
         vcausal: bool,
-        mq: &mut Mq<'_>,
+        mq: &mut Mq<'_, CHECK>,
         cx: &mut [Context; 19],
     ) {
         let mag = 3u64 << plane;
@@ -894,7 +911,13 @@ impl Decoder {
         }
     }
 
-    fn refinement(&mut self, plane: u32, vcausal: bool, mq: &mut Mq<'_>, cx: &mut [Context; 19]) {
+    fn refinement<const CHECK: bool>(
+        &mut self,
+        plane: u32,
+        vcausal: bool,
+        mq: &mut Mq<'_, CHECK>,
+        cx: &mut [Context; 19],
+    ) {
         let step = 1u64 << plane;
         for y0 in (0..self.height).step_by(4) {
             for x in 0..self.width {
@@ -945,12 +968,12 @@ impl Decoder {
         }
     }
 
-    fn cleanup(
+    fn cleanup<const CHECK: bool>(
         &mut self,
         plane: u32,
         orient: usize,
         vcausal: bool,
-        mq: &mut Mq<'_>,
+        mq: &mut Mq<'_, CHECK>,
         cx: &mut [Context; 19],
     ) {
         let mag = 3u64 << plane;

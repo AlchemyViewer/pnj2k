@@ -847,6 +847,98 @@ fn a_segment_ending_otherwise_than_predictable_termination_is_a_fault() {
     assert!(faulty > 1000, "{faulty} cuts held a segment that differs");
 }
 
+/// Under predictable termination an arithmetic segment is D.4.2's
+/// codeword, whose value lies within every interval decoding takes it
+/// through. Where its last byte follows 0xFF, a byte of 0x80 to 0x8F in
+/// its place, its carry bit set, can decode the same decisions and leave
+/// the same registers, the value's excess over the interval's top shifted
+/// out of the code register. Blocks the reference coded with predictable
+/// termination on every pass, with and without bypass, one such
+/// segment's last byte replaced by each of those that keeps the block's
+/// coefficients, decode in either decoder to the reference's
+/// coefficients: with [`Faults::termination`] where the decode is strict,
+/// and with no fault where it is lenient. Few such bytes leave the
+/// registers as D.4.2's codeword does: five in these blocks, which the
+/// registers left alone would take.
+#[test]
+fn a_segment_whose_value_passes_its_interval_is_a_fault_of_a_strict_decode() {
+    let mut rng = Rng(0xD042_CA44_0000_0001);
+    let mut decoder = Decoder::default();
+    let mut failures = Vec::new();
+    // The segments changed.
+    let mut changed = 0;
+    for block in 0..8_000 {
+        let style = block_style::ERTERM
+            | block_style::TERMALL
+            | if block % 2 == 0 {
+                0
+            } else {
+                block_style::BYPASS
+            };
+        let (w, h) = (1 + rng.below(16) as usize, 1 + rng.below(16) as usize);
+        let planes = 1 + rng.below(12) as u32;
+        let orient = rng.pick(&ORIENTS);
+        let c = Coefficients::random(&mut rng, w, h, orient, planes);
+        let total = 3 * planes - 2;
+        let coded = reference::encode(&c, style, total);
+        let want = coded.after(total, planes, w * h);
+        for s in (0..coded.segments.len()).filter(|&s| !coded.segments[s].raw) {
+            let bytes = &coded.segments[s].bytes;
+            let n = bytes.len();
+            if n < 2 || bytes[n - 2] != 0xFF {
+                continue;
+            }
+            for to in (0x80..=0x8F).filter(|&b| b != bytes[n - 1]) {
+                let mut other = coded.clone();
+                other.segments[s].bytes[n - 1] = to;
+                let (data, contributions) = reference::contributions(&other, total, None);
+                let at = format!(
+                    "block {block}: {w}x{h} {orient:?}, style {style:#04x}, {planes} planes, \
+                     segment {s} ending {:02X?}, now {to:#04x}",
+                    &bytes[n - 2..]
+                );
+                let blk = |strict| Block {
+                    width: w as u32,
+                    height: h as u32,
+                    orient,
+                    style,
+                    planes,
+                    top: planes,
+                    contributions: &contributions,
+                    strict,
+                };
+                // Kept where a lenient decode gives the reference's
+                // coefficients: the same decisions.
+                let faults = decoder.decode_generic(&data, &blk(None));
+                let wanted = Faults::default();
+                if reference::differs(&decoder, (faults, wanted), &c, &want).is_some() {
+                    continue;
+                }
+                for strict in [None, Some(Strict { magb: u32::MAX })] {
+                    for generic in [false, true] {
+                        let faults = if generic {
+                            decoder.decode_generic(&data, &blk(strict))
+                        } else {
+                            decoder.decode(&data, &blk(strict))
+                        };
+                        let wanted = Faults {
+                            termination: strict.is_some(),
+                            ..Faults::default()
+                        };
+                        if let Some(e) = reference::differs(&decoder, (faults, wanted), &c, &want) {
+                            let strict = strict.is_some();
+                            failures.push(format!("{at}, strict {strict}, generic {generic}: {e}"));
+                        }
+                    }
+                }
+                changed += 1;
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    assert!(changed >= 300, "{changed} segments changed");
+}
+
 /// Any style: Table A.19's six flags, each set or not.
 fn any_style(rng: &mut Rng) -> u8 {
     rng.below(64) as u8

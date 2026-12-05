@@ -652,18 +652,21 @@ arithmetic segment and D.6's padding of alternating bits a raw one
 (`Warning::BadTermination`): the decoder has read every byte of an
 arithmetic segment and then the one or two 0xFF bytes it supplies past
 its end that put the procedure's last byte, or the 0xFF it leaves off,
-at the top of the code register, which holds no bit from there up; and
-a raw segment's bits after the last read alternate 0 and 1 to the end
-of its last byte, which is its last, or, where that byte is 0xFF, which
-D.6 says a last byte shall not be, one byte more of the stuffed 0 and
-seven such bits, 0x2A or 0x55. D.6 says the alternation "should start
-with a 0": a recommendation, which pnj2k's encoder follows, so strict
-mode takes either start. A segment that a decode's layers cut short,
-or a code-block's last of fewer passes than its bit-planes allow, is
-not held to it: an encoder may have stopped coding there, or cut it
-short. Lenient mode does not look. The specialised decoder keeps its
-coders' state in registers, so a strict decode sends a code-block under
-the flag to the generic one, which looks at each segment's end.
+at the top of the code register, which holds no bit from there up, and
+the code value has never stood at or above the top of the interval,
+where a byte's carry bit can put it and the 32-bit register shift the
+excess out of sight; and a raw segment's bits after the last read
+alternate 0 and 1 to the end of its last byte, which is its last, or,
+where that byte is 0xFF, which D.6 says a last byte shall not be, one
+byte more of the stuffed 0 and seven such bits, 0x2A or 0x55. D.6 says
+the alternation "should start with a 0": a recommendation, which pnj2k's
+encoder follows, so strict mode takes either start. A segment that a
+decode's layers cut short, or a code-block's last of fewer passes than
+its bit-planes allow, is not held to it: an encoder may have stopped
+coding there, or cut it short. Lenient mode does not look. The
+specialised decoder keeps its coders' state in registers, so a strict
+decode sends a code-block under the flag to the generic one, which looks
+at each segment's end.
 `a_segment_ending_otherwise_than_predictable_termination_is_a_fault`,
 in `crates/pnj2k/src/tier1/tests.rs`, codes blocks under every style
 with the flag by the reference encoder, and again flushed (C.2.9) and
@@ -677,6 +680,12 @@ in both modes. `a_raw_segment_padded_from_1_passes_a_strict_decode`, in
 `raw_padding_from_either_bit_passes_strict_mode`, in
 `crates/pnj2k/src/decoder/tests.rs`, decode raw segments padded from 1
 strictly with no fault.
+`a_segment_whose_value_passes_its_interval_is_a_fault_of_a_strict_decode`,
+in `crates/pnj2k/src/tier1/tests.rs`, puts a byte of 0x80 to 0x8F after
+a segment's last 0xFF where it decodes the same, and
+`no_other_last_byte_after_ff_ends_predictably`, in
+`crates/pnj2k/src/tier1/mq.rs`, tries every other last byte after 0xFF
+of every codeword of up to 13 decisions in the UNIFORM context.
 
 ## Position orders in strict mode
 
