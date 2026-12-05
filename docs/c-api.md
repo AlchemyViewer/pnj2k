@@ -237,17 +237,21 @@ most of the pool's threads the decode spreads over: 0 for all of them, 1
 for the caller's thread alone. Output, warnings and errors are those of a
 decode on one thread, as ever.
 
-With the crate's `parallel` feature the pool keeps its threads, a decode's
-jobs queue behind those already running on it, and the calling thread
-waits while they run. Without the feature a pool is a count of threads its
+With the crate's `parallel` feature the pool keeps its threads. The
+calling thread decodes too: it runs the job that writes the output, which
+can finish the decode alone, and hands the decode's other jobs to the
+pool, whose threads take them up as they come free. So a decode starts at
+once however busy the pool is, and is never stuck behind other decodes'
+jobs. A decode whose code-blocks code too few bytes to repay other threads,
+as most small textures and early prefixes do, runs on the calling thread
+alone and hands the pool nothing. Without the feature a pool is a count of threads its
 decodes may start between them: each decode starts what is spare when it
 begins, up to what it asks for, and runs on its caller's thread alone when
 none is. The library starts no thread a program did not ask for either
 way: a decode with no pool and no `threads` runs on its caller's thread.
 
 A pool that keeps its threads is best made of as many as the machine
-runs at once, which 0 asks for: the calling threads wait, so a smaller
-pool leaves the rest of the machine idle. A decode's threads with no
+runs at once, which 0 asks for. A decode's threads with no
 code-block to decode wait for its transform rather than take up another
 decode's work, so a program with about as many decoders at work as the
 pool has threads decodes more by giving each a `threads` of 2 to 4 than

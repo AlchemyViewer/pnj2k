@@ -11,7 +11,10 @@ use std::borrow::Borrow;
 /// [`Transcoder::on`](crate::transcode::Transcoder::on).
 ///
 /// A decode submits up to [`threads`](Self::threads) jobs per tile, fewer
-/// for tiles with little code-block work. One writes the output; the
+/// for tiles with little code-block work, and none for a tile whose
+/// code-blocks code too few bytes to repay other threads: that tile is
+/// decoded on the caller's thread, as with no executor. One writes the
+/// output; the
 /// others decode code-blocks ahead of the inverse transform, and as many
 /// of them as there are components each run a component's transform
 /// ahead of the output. An image of many
@@ -245,7 +248,19 @@ impl Executor for ScopedThreads {
     }
 }
 
-/// A rayon pool's threads; the caller's thread waits while they run.
+/// A rayon pool's threads.
+///
+/// Called from a thread of the pool, the jobs run on the pool's threads,
+/// that one among them. Called from any other, the caller's thread runs the
+/// first job, which in a decode writes the output and can finish the
+/// decode alone, and hands the rest to the pool, whose threads take them as
+/// they come free; the call returns once they have. So a decode started on
+/// a thread of the caller's own, such as a program's worker for decodes,
+/// starts at once and goes on there however busy the pool is, where
+/// handed whole to the pool it would wait for a thread first and keep its
+/// caller's idle. That hand-off allocates once, as rayon's own queue does.
+///
+/// A single job runs on the caller's thread, wherever it is.
 #[cfg(feature = "parallel")]
 #[cfg_attr(docsrs, doc(cfg(feature = "parallel")))]
 impl Executor for rayon::ThreadPool {
@@ -255,7 +270,16 @@ impl Executor for rayon::ThreadPool {
 
     fn run(&self, count: usize, job: &(dyn Fn(usize) + Sync)) {
         use rayon::iter::{IntoParallelIterator, ParallelIterator};
-        self.install(|| (0..count).into_par_iter().for_each(job));
+        if count <= 1 {
+            (0..count).for_each(job);
+        } else if self.current_thread_index().is_some() {
+            self.install(|| (0..count).into_par_iter().for_each(job));
+        } else {
+            self.in_place_scope(|s| {
+                s.spawn(|_| (1..count).into_par_iter().for_each(job));
+                job(0);
+            });
+        }
     }
 }
 

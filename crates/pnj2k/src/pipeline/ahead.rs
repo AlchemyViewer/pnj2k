@@ -118,12 +118,6 @@ const NONE: u32 = u32::MAX;
 /// through for one it can claim from.
 const LOOK_AHEAD: usize = 64;
 
-/// The samples of code-blocks to decode a thread is started for, at the
-/// least: the largest code-block's. Starting a thread, tens of
-/// microseconds, then costs no more than decoding about one such block,
-/// however small a tile's code-blocks are.
-const SAMPLES_PER_THREAD: u64 = 1 << 12;
-
 /// The samples of code-blocks a thread claims at once at the least, where
 /// its row has them: the largest code-block's, so that the list's lock is
 /// taken no more often for small code-blocks than for large ones.
@@ -735,8 +729,6 @@ pub(crate) struct Ahead {
     workers: Vec<Mutex<Worker>>,
     /// The code-blocks listed.
     blocks: usize,
-    /// The samples of the code-blocks listed that have passes to decode.
-    samples: u64,
     /// The bands of rows the tile is decoded in, and the slots each of its
     /// feeds uses.
     bands: u32,
@@ -971,7 +963,6 @@ impl Ahead {
         let mut room = Room::default();
         let mut contributions = 0;
         self.blocks = 0;
-        self.samples = 0;
         for row in &mut self.rows {
             let entry = self.index[row.feed as usize];
             let f = entry.feed as usize;
@@ -1001,7 +992,6 @@ impl Ahead {
                 if needs.passes == 0 {
                     continue;
                 }
-                self.samples += u64::from(cb.rect.width()) * u64::from(cb.rect.height());
                 bytes += needs.bytes as u64;
                 needs.room(&mut room, cb, planes, style, input.strict);
             }
@@ -1070,15 +1060,12 @@ impl Ahead {
         Ok(())
     }
 
-    /// The threads, of the `threads` a decode may spread over, that the
-    /// tile planned starts: the transform's, and a worker for each
-    /// [`SAMPLES_PER_THREAD`] samples of code-blocks it decodes, no more
-    /// than it has code-blocks. A decode is the same on any number.
-    pub(crate) fn threads_for(&self, threads: usize) -> usize {
-        let workers = usize::try_from(self.samples / SAMPLES_PER_THREAD).unwrap_or(usize::MAX);
-        threads
-            .min(self.blocks.saturating_add(1))
-            .min(workers.saturating_add(1))
+    /// The threads, of the `jobs` the decoder found the tile's coded bytes
+    /// worth, that the tile planned starts: the transform's, and a worker
+    /// for each of its code-blocks at the most. A decode is the same on any
+    /// number.
+    pub(crate) fn threads_for(&self, jobs: usize) -> usize {
+        jobs.min(self.blocks.saturating_add(1))
     }
 
     /// Marks a thread that writes output running, a band's or the tile's

@@ -167,10 +167,14 @@ impl Executor for Share<'_> {
 /// whose `pnj2k_encode_params.pool` does, spreads over the pool's threads
 /// rather than its decoder's or encoder's own, so that decoders and
 /// encoders on many threads run no more threads between them than the pool
-/// has. With the crate's `parallel` feature the pool keeps its threads, and
-/// calls that find them busy wait their turn. Without it the pool starts
-/// threads for each call, as a decoder does, and a call that finds them all
-/// taken runs on its caller's thread.
+/// has. With the crate's `parallel` feature the pool keeps its threads: a
+/// decode runs on its caller's thread, which writes its output, and the
+/// rest of its jobs go to the pool, whose threads take them as they come
+/// free, so a call that finds them busy goes on alone until they do. A
+/// decode with too little to repay other threads runs on its caller's
+/// thread alone and hands the pool nothing. Without the feature the pool
+/// starts threads for each call, as a decoder does, and a call that finds
+/// them all taken runs on its caller's thread.
 ///
 /// NULL only after an internal error, a panic caught at the boundary;
 /// running out of memory aborts. Free it with `pnj2k_pool_free`.

@@ -2479,6 +2479,7 @@ fn executors() -> Vec<Box<dyn crate::decode::Executor>> {
 fn threaded_decodes_match_one_thread() {
     use crate::{EncodeParams, Encoder, ImageRef};
 
+    let _spread = SpreadEvery::new();
     let executors = executors();
     let mut decoder = Decoder::new();
     // The decodes each executor has made of each kind of request, and the
@@ -2589,6 +2590,41 @@ fn tiles_start_the_threads_their_blocks_repay() {
         assert!(spread == alone, "{tiles}x{tiles} tiles");
         let most = counting.most.into_inner();
         assert_eq!(most > 1, threaded, "{tiles}x{tiles} tiles ran {most} jobs");
+    }
+}
+
+/// A tile whose code-blocks code too few bytes to repay other threads is
+/// decoded on the caller's thread, the executor handed no job, and one
+/// whose code-blocks code many is spread over the executor's threads, no
+/// more than it has. Its pixels are those of one thread either way.
+#[test]
+fn tiles_go_to_the_executor_only_where_their_bytes_repay_it() {
+    use crate::{EncodeParams, Encoder, ImageRef};
+
+    for (side, busy, spread) in [(32u32, true, false), (128, false, false), (256, true, true)] {
+        let px = if busy {
+            busy_image(side, side, 3, 11)
+        } else {
+            vec![90u8; (side * side * 3) as usize]
+        };
+        let stride = side as usize * 3;
+        let bytes = Encoder::new(EncodeParams::second_life())
+            .encode(&ImageRef::new(&px, side, side, stride, 3))
+            .unwrap();
+        let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+        let counting = Counting {
+            most: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let req = DecodeRequest::new();
+        let alone = Decoder::new().decode(&cs, &bytes, &req);
+        let threaded = Decoder::new().decode(&cs, &bytes, &req.clone().executor(&counting));
+        assert!(threaded == alone, "{side}x{side}, busy {busy}");
+        let most = counting.most.into_inner();
+        if spread {
+            assert!((2..=8).contains(&most), "{side}x{side} ran {most} jobs");
+        } else {
+            assert_eq!(most, 0, "{side}x{side}, {} bytes, ran jobs", bytes.len());
+        }
     }
 }
 
@@ -2745,14 +2781,38 @@ fn grouped() -> Vec<Box<dyn crate::decode::Executor>> {
     all
 }
 
+/// Spreads the tiles of the decodes made on this thread over their
+/// executor's threads however little they hold, until dropped: a tile too
+/// small to repay threads is otherwise decoded on the caller's.
+struct SpreadEvery(u64);
+
+impl SpreadEvery {
+    fn new() -> Self {
+        Self(super::LEAST_PARALLEL_BYTES.replace(0))
+    }
+}
+
+impl Drop for SpreadEvery {
+    fn drop(&mut self) {
+        super::LEAST_PARALLEL_BYTES.set(self.0);
+    }
+}
+
 /// Splits the tiles of the decodes made on this thread into two bands
-/// however few their rows, until dropped, and counts those split.
-struct SmallBands(u32);
+/// however few their rows, and spreads them over threads however little
+/// they hold ([`SpreadEvery`]), until dropped, and counts those split.
+struct SmallBands {
+    rows: u32,
+    _spread: SpreadEvery,
+}
 
 impl SmallBands {
     fn new() -> Self {
         super::TILES_IN_BANDS.set(0);
-        Self(super::LEAST_BAND_ROWS.replace(0))
+        Self {
+            rows: super::LEAST_BAND_ROWS.replace(0),
+            _spread: SpreadEvery::new(),
+        }
     }
 
     /// The tiles decoded in two bands since.
@@ -2764,7 +2824,7 @@ impl SmallBands {
 
 impl Drop for SmallBands {
     fn drop(&mut self) {
-        super::LEAST_BAND_ROWS.set(self.0);
+        super::LEAST_BAND_ROWS.set(self.rows);
     }
 }
 
@@ -4055,7 +4115,7 @@ fn only_failures_old_buffers_cause_are_retried() {
 mod kept_estimates {
     use std::fmt::Debug;
 
-    use super::{InGroups, SmallBands, busy_image};
+    use super::{InGroups, SmallBands, SpreadEvery, busy_image};
     use crate::decode::{Decoded, Image, ImageMut, PixelFormat, Planes, ScopedThreads};
     use crate::decoder::ESTIMATES_MADE;
     use crate::{
@@ -4131,6 +4191,7 @@ mod kept_estimates {
     /// fresh decoder, into an image, into a buffer and into planes.
     #[test]
     fn a_kept_estimate_decodes_as_a_fresh_decoder() {
+        let _spread = SpreadEvery::new();
         let a = texture(64, 64, 4, 1);
         let like_a = texture(64, 64, 4, 2);
         let b = texture(48, 32, 3, 3);
@@ -4439,6 +4500,7 @@ mod kept_estimates {
     /// estimate to be refused, whatever the bytes a decoder's state takes.
     #[test]
     fn a_kept_estimate_meets_a_later_limit_as_one_worked_out() {
+        let _spread = SpreadEvery::new();
         let a = texture(64, 64, 4, 5);
         let prefix = &a[..a.len() / 16];
         let threads = ScopedThreads::new(2);

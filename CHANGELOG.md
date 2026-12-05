@@ -117,6 +117,24 @@ as written.
   and errors those of a decode on one thread. An image of many tiles is
   decoded with its tiles at once, a tile to a thread. The `parallel`
   feature implements `Executor` for rayon's `ThreadPool`.
+- A tile goes to the executor only where its code-blocks code bytes
+  enough to repay other threads (about 3 KB, a hundred and fifty
+  microseconds or so on one thread), and then with a worker for each 768
+  bytes, one at the least, beside the job that writes the output. Below
+  that it decodes on the caller's thread, with no decode ahead readied and
+  no job handed out, as with no executor: a 32x32 texture on a 16-thread
+  rayon pool took 25 to 60 us and now takes what it takes alone (about
+  4 us), and textures of 64 to 256 pixels, which jobs counted by samples
+  sent to 2 to 16 jobs, are 1.1 to 1.6 times as fast on an idle pool. Called from a thread of no pool,
+  rayon's `ThreadPool` runs the first job, which writes a decode's
+  output, on the caller's thread and hands the rest to the pool, where it
+  handed over every job and kept the caller waiting: a program's decode
+  workers on one shared pool no longer queue small decodes behind large
+  ones' jobs (nine workers over the 154-texture sample on a pool of 32
+  threads, 4 a decode: 99th percentile 8.5 to 2.1 ms at 64 pixels, 10.8
+  to 3.4 ms at 128, 13.0 to 5.9 ms at 256, throughput level; on a pool
+  of 16, 16 a decode, 1.4 times the throughput). A single job runs on the
+  caller's thread on any rayon pool.
 - `Executor::groups`: an executor whose threads fall into groups that
   share a cache, such as a pool held to each cache group of a processor,
   says so, and runs job `i` in group `i % groups`. A decode into pixels

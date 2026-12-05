@@ -2793,8 +2793,19 @@ fn panics_are_caught_at_the_boundary() {
 #[test]
 #[cfg_attr(miri, ignore = "minutes under Miri")]
 fn a_panic_inside_a_decode_leaves_what_it_ran_on_usable() {
-    let (w, h) = (96u32, 64u32);
-    let px = gradient(w, h, false);
+    // Busy pixels, so that half the codestream still codes bytes enough
+    // for the decode to spread over the pool: a smooth image's tile is
+    // decoded on the caller's thread, which hands the pool nothing.
+    let (w, h) = (128u32, 128u32);
+    let mut state = 0x2545_f491_u32;
+    let px: Vec<u8> = (0..w * h * 3)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as u8
+        })
+        .collect();
     let enc = Enc::new();
     let mut buf = buffer();
     // SAFETY: valid encoder, source and buffer.

@@ -268,3 +268,18 @@ fn a_run_from_inside_a_job_keeps_each_job_in_its_own() {
         }
     }
 }
+
+/// One pool runs a single job on the caller's thread, wherever that is.
+/// Called from a thread of no pool, it runs the first of several jobs
+/// there too, which in a decode writes the output, and the rest on its own
+/// threads; called from one of its threads, it runs them all on its
+/// threads.
+#[test]
+fn one_pool_runs_the_first_job_on_a_caller_from_outside_it() {
+    let pool = pool(0, 2);
+    assert_eq!(groups_of(&pool, 1), vec![None]);
+    assert_eq!(groups_of(&pool, 0), Vec::<Option<usize>>::new());
+    assert_eq!(groups_of(&pool, 4), vec![None, Some(0), Some(0), Some(0)]);
+    assert_eq!(pool.install(|| groups_of(&pool, 4)), vec![Some(0); 4]);
+    assert_eq!(pool.install(|| groups_of(&pool, 1)), vec![Some(0)]);
+}

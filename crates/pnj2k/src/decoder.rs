@@ -2754,18 +2754,33 @@ impl Decoder {
                 return Ok(());
             }
             let mct = mct_ok && !whole;
-            return self.lines_tile(cs, data, t, p, req, comps, mct, tile, target, w);
+            let jobs = self.tile_jobs(tile, req);
+            return self.lines_tile(cs, data, t, p, req, comps, mct, tile, target, w, jobs);
         }
-        // Two bands of its rows at once, where its executor's threads
-        // fall into groups; else, or where its rows cannot be split,
-        // one.
+        // On the caller's thread alone where the tile has too little to
+        // decode for more. Else two bands of its rows at once, where its
+        // executor's threads fall into groups; else, or where its rows
+        // cannot be split, one.
+        let jobs = self.tile_jobs(tile, req);
         let pixels = matches!(target, Target::Pixels { .. });
-        if let Some(mid) = band_line(cs, t, p, req, comps, area, pixels)
-            && self.lines_tile_bands(cs, data, t, p, req, comps, mct_ok, tile, target, w, mid)?
+        if jobs > 1
+            && let Some(mid) = band_line(cs, t, p, req, comps, area, pixels)
+            && self.lines_tile_bands(
+                cs, data, t, p, req, comps, mct_ok, tile, target, w, mid, jobs,
+            )?
         {
             return Ok(());
         }
-        self.lines_tile(cs, data, t, p, req, comps, mct_ok, tile, target, w)
+        self.lines_tile(cs, data, t, p, req, comps, mct_ok, tile, target, w, jobs)
+    }
+
+    /// The jobs a decode of `req` spreads `tile` over, of the components it
+    /// decodes line by line, each handing out its window: as
+    /// [`tile_jobs`] gives.
+    fn tile_jobs(&self, tile: &Tile, req: &DecodeRequest<'_>) -> usize {
+        let lined =
+            (0..self.paths.len()).filter(|&c| self.needed[c] && self.paths[c] != Path::Deep);
+        tile_jobs(tile, req, lined, &self.windows)
     }
 
     /// Sends to floating point each component of tile `tile`, its packets
@@ -2819,7 +2834,9 @@ impl Decoder {
     }
 
     /// Decodes a tile line by line: the components it needs that are not
-    /// decoded whole.
+    /// decoded whole, over `jobs` jobs ([`tile_jobs`]). One is the
+    /// caller's thread alone, as with no executor: nothing is decoded
+    /// ahead, and no job goes to the executor.
     #[expect(
         clippy::too_many_arguments,
         reason = "a decode's inputs and running state, grouped by no other call"
@@ -2836,6 +2853,7 @@ impl Decoder {
         tile: &Tile,
         target: &mut Target<'_>,
         w: &mut Warnings,
+        jobs: usize,
     ) -> Result<(), Error> {
         let n = p.comps.len();
         let lined = |c: usize| self.needed[c] && self.paths[c] != Path::Deep;
@@ -2849,7 +2867,7 @@ impl Decoder {
         // Spread over threads, every strip's code-blocks are listed to be
         // decoded ahead.
         let threads = req.threads();
-        if threads > 1 {
+        if jobs > 1 {
             let mut feeds = [0; 3];
             for c in (0..n).filter(|&c| lined(c)) {
                 let Some(l) = self.paths[c].lane() else {
@@ -2878,7 +2896,7 @@ impl Decoder {
             let (room, contributions) = self.ahead.plan(&input)?;
             self.check_copies(cs, &room, contributions, threads)?;
             // Workers only for the threads the tile's decode starts.
-            let started = self.ahead.threads_for(threads);
+            let started = self.ahead.threads_for(jobs);
             self.ahead
                 .ready(started, self.level, &room, contributions)?;
             self.t1.reserve(&room)?;
@@ -2893,7 +2911,7 @@ impl Decoder {
             self.first
                 .lay_pipes(helpers, piped, &self.paths, &self.windows)?;
         }
-        let ahead = (threads > 1).then_some(&self.ahead);
+        let ahead = (jobs > 1).then_some(&self.ahead);
         let layers = req.layers.unwrap_or(u16::MAX);
         let mut ctx = Ctx {
             data,
@@ -2931,9 +2949,9 @@ impl Decoder {
         let mode = cs.mode;
         let main = Slot::new(Some((&mut parts, &mut ctx, target)));
         let result = Slot::new(None);
-        let count = ahead.threads_for(threads);
+        let count = ahead.threads_for(jobs);
         let groups = executor.0.groups().max(1);
-        executor.0.run(count, &|i| {
+        let job = |i: usize| {
             if i > 0 {
                 ahead.with_worker(i - 1, |t1, gather| {
                     let mut crew = Crew {
@@ -2958,7 +2976,14 @@ impl Decoder {
                 let r = pull_lines(parts, ctx, target, comps, mct);
                 result.put(r);
             }
-        });
+        };
+        // A tile of code-blocks fewer than its jobs may come to one, which
+        // the caller's thread runs.
+        if count > 1 {
+            executor.0.run(count, &job);
+        } else {
+            job(0);
+        }
         // An executor that returns with the transform's job not run, or
         // caught unwinding, leaves the tile undecoded.
         result.into_inner().unwrap_or(Err(Error::InvalidRequest(
@@ -3016,7 +3041,8 @@ impl Decoder {
     /// Gives whether the tile was decoded: not where a subband's rows at
     /// the bands' edge cannot be kept for both, which is found before
     /// anything is decoded, nor where it is to be decoded again; the tile
-    /// is then decoded in one band.
+    /// is then decoded in one band. `jobs`, two or more, is what the tile
+    /// is worth ([`tile_jobs`]).
     #[expect(
         clippy::too_many_arguments,
         reason = "a decode's inputs and running state, grouped by no other call"
@@ -3034,6 +3060,7 @@ impl Decoder {
         target: &mut Target<'_>,
         w: &mut Warnings,
         mid: u32,
+        jobs: usize,
     ) -> Result<bool, Error> {
         let Some(executor) = req.executor else {
             return Ok(false);
@@ -3122,7 +3149,7 @@ impl Decoder {
         // Workers for the threads the tile's decode starts: a job for
         // each band's rows at the least, however little there is to
         // decode ahead.
-        let started = self.ahead.threads_for(threads).max(2);
+        let started = self.ahead.threads_for(jobs).max(2);
         self.ahead
             .ready(started, self.level, &room, contributions)?;
         self.t1.reserve(&room)?;
@@ -3802,6 +3829,106 @@ fn pipe_of(i: usize, count: usize, groups: usize) -> usize {
         // After the output's group's, and the others before it.
         (count - 1) / groups + (i - 1) - (i - 1) / groups
     }
+}
+
+/// The coded bytes, or their worth in samples handed out, under which a
+/// tile is decoded on its caller's thread alone whatever its executor: a
+/// hundred and fifty microseconds or so of decoding on one thread, which
+/// readying the decode ahead and handing jobs to other threads would cost
+/// more than they save.
+const PARALLEL_BYTES: u64 = 3 << 10;
+
+/// The samples a tile's components hand out that take about as long to
+/// synthesise and write as a coded byte takes to decode.
+const SAMPLES_PER_BYTE: u64 = 128;
+
+/// The coded bytes of a tile's code-blocks worth a thread that decodes
+/// them ahead: tens of microseconds of decoding, more than waking a pool's
+/// thread for it costs.
+const BYTES_PER_WORKER: u64 = 768;
+
+/// The jobs a decode of `req` spreads `tile` over, of the components
+/// `lined` it decodes line by line, each handing out its window of
+/// `windows`.
+///
+/// One, the caller's thread alone, on an executor of one thread, and where
+/// the bytes the tile's code-blocks take from the layers kept, with the
+/// samples the components hand out at [`SAMPLES_PER_BYTE`], come to fewer
+/// than [`PARALLEL_BYTES`]: a texture's small decodes then run on the
+/// thread that asks for them, and its large ones on the executor.
+/// Otherwise the job that writes the output and a worker for each
+/// [`BYTES_PER_WORKER`] coded bytes, one at the least, no more than the
+/// code-blocks that code any or than the executor's other threads.
+///
+/// The code-blocks counted are all of the resolutions kept, a region's
+/// decode counting those outside it too. The count changes the threads a
+/// tile is decoded on, never what it decodes to.
+fn tile_jobs(
+    tile: &Tile,
+    req: &DecodeRequest<'_>,
+    lined: impl Iterator<Item = usize> + Clone,
+    windows: &[Rect],
+) -> usize {
+    let threads = req.threads();
+    if threads < 2 {
+        return 1;
+    }
+    let others = threads as u64 - 1;
+    let layers = req.layers.unwrap_or(u16::MAX);
+    let samples: u64 = lined.clone().map(|c| windows[c].area()).sum();
+    // Past these the count is at its most, and the rest need not be read.
+    let enough = others.saturating_mul(BYTES_PER_WORKER).max(PARALLEL_BYTES);
+    let (mut bytes, mut blocks) = (0u64, 0u64);
+    'comps: for c in lined {
+        let comp = &tile.comps[c];
+        let kept = u32::from(comp.levels.saturating_sub(req.reduce));
+        for r in comp.res..=comp.res + kept {
+            let res = &tile.resolutions[r as usize];
+            for b in res.bands..res.bands + u32::from(res.band_count) {
+                let band = &tile.bands[b as usize];
+                let first = band.blocks as usize;
+                let count = band.bw as usize * band.bh as usize;
+                for cb in &tile.blocks[first..first + count] {
+                    if cb.passes == 0 {
+                        continue;
+                    }
+                    let coded: u64 = tile
+                        .block_contributions(cb)
+                        .take_while(|k| k.layer < layers)
+                        .map(|k| u64::from(k.len))
+                        .sum();
+                    bytes += coded;
+                    blocks += u64::from(coded > 0);
+                }
+                if bytes >= enough && blocks >= others {
+                    break 'comps;
+                }
+            }
+        }
+    }
+    if bytes.saturating_add(samples / SAMPLES_PER_BYTE) < parallel_bytes() {
+        return 1;
+    }
+    let workers = (bytes / BYTES_PER_WORKER).min(others).min(blocks).max(1);
+    1 + workers as usize
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`PARALLEL_BYTES`] for the decodes a test makes on its thread: none,
+    /// so that tiles too small to repay threads are still spread over them,
+    /// for tests of what a decode over threads does with them.
+    pub(crate) static LEAST_PARALLEL_BYTES: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(PARALLEL_BYTES) };
+}
+
+/// [`PARALLEL_BYTES`], or what a test asks for in its place.
+fn parallel_bytes() -> u64 {
+    #[cfg(test)]
+    let bytes = LEAST_PARALLEL_BYTES.get();
+    #[cfg(not(test))]
+    let bytes = PARALLEL_BYTES;
+    bytes
 }
 
 /// The rows of the top level's code-blocks a tile has at the least where
