@@ -332,13 +332,13 @@ jobs:
       - run: cargo --locked xtask seed
       # Each target runs its seeds first, every oracle on every file of the
       # test data, and then mutates them for what is left of 45 seconds,
-      # from a fixed seed: about seven minutes in all. A target that fails
+      # from a fixed seed: about eight minutes in all. A target that fails
       # leaves the others to run, and the step fails at the end; a failing
       # input is kept as an artifact of the run.
       - name: Run each target briefly
         run: |
           failed=0
-          for target in parse decode extend region transcode encode icc; do
+          for target in parse decode extend region transcode encode icc oracles encode_params; do
             cargo fuzz run --target "$FUZZ_TARGET" --fuzz-dir fuzz "$target" -- \
               -max_total_time=45 -seed=1 -timeout=60 -rss_limit_mb=4096 || failed=1
           done

@@ -1,16 +1,16 @@
 //! `cargo xtask seed`: the corpora of the fuzz targets that read
-//! codestreams (`parse`, `decode`, `extend`, `region` and `transcode`),
-//! seeded with every JPEG 2000 file of the test data `cargo xtask
-//! testdata` fetches, the conformance files, the nonregression files, and
-//! the HTJ2K test codestreams, HiFi codestreams and JPH files, each in the
-//! layout its target reads (CONTRIBUTING.md, "Fuzzing").
+//! codestreams (`parse`, `decode`, `extend`, `region`, `transcode` and
+//! `oracles`), seeded with every JPEG 2000 file of the test data `cargo
+//! xtask testdata` fetches, the conformance files, the nonregression
+//! files, and the HTJ2K test codestreams, HiFi codestreams and JPH files,
+//! each in the layout its target reads (CONTRIBUTING.md, "Fuzzing").
 //!
-//! `parse` takes a file as it is; `decode`, `extend` and `region` take it
-//! behind parameter bytes that decode it at full resolution in lenient
-//! mode, and `transcode` behind bytes that transcode it whole to one
-//! layer; `encode` reads images, `icc` ICC profiles and `capi` its own
-//! layout, and are left alone. A seed
-//! is named after its directory and file, so seeding again overwrites the
+//! `parse` takes a file as it is; `decode`, `extend`, `region` and
+//! `oracles` take it behind parameter bytes that decode it at full
+//! resolution in lenient mode, and `transcode` behind bytes that transcode
+//! it whole to one layer; `encode` and `encode_params` read images, `icc`
+//! ICC profiles and `capi` its own layout, and are left alone. A seed is
+//! named after its directory and file, so seeding again overwrites the
 //! same seeds and keeps the rest of a corpus. Files larger than
 //! `--max-bytes` are skipped: libFuzzer sizes its inputs by its corpus,
 //! and the targets' limits refuse such images anyway.
@@ -19,7 +19,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Each target's parameter bytes, put before the codestream.
-const TARGETS: [(&str, &[u8]); 5] = [
+const TARGETS: [(&str, &[u8]); 6] = [
     ("parse", &[]),
     // Lenient, pixels, every layer, the whole data; 255 also sets the bit
     // that asks for the 9/7 in fixed point.
@@ -32,6 +32,9 @@ const TARGETS: [(&str, &[u8]); 5] = [
     ("region", &[0x00, 0xff, 0x55, 0x40, 0x55, 0x80, 0x01]),
     // One layer, no magnitude bound, one thread; the whole data.
     ("transcode", &[0x00, 0xff]),
+    // Into a caller's buffer, no discard, floating point, 8 bits, lenient;
+    // the whole data; rows top down, each at its length.
+    ("oracles", &[0x00, 0xff, 0x00]),
 ];
 
 /// The directories of the test data that hold JPEG 2000 files, and those

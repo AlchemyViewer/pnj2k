@@ -52,15 +52,19 @@ pub(crate) fn check(input: &[u8]) {
         if extension.is_err() {
             return;
         }
+        // The extended codestream decodes on the decoder that decoded the
+        // shorter prefixes, as a viewer's does, and the fresh one on a new
+        // decoder: what a decoder keeps from one decode for the next cannot
+        // then make both sides alike where a new decoder decodes otherwise.
         if planes {
             let a = decoder.decode_planes(&extended, prefix, &req);
-            let b = decoder.decode_planes(&fresh, prefix, &req);
+            let b = Decoder::new().decode_planes(&fresh, prefix, &req);
             assert_eq!(a, b);
         } else {
             let n = fresh.info().components.min(4);
             let req = req.clone().components(0..n);
             let a = decoder.decode(&extended, prefix, &req);
-            let b = decoder.decode(&fresh, prefix, &req);
+            let b = Decoder::new().decode(&fresh, prefix, &req);
             assert_eq!(a, b);
         }
         assert_eq!(fresh.reach(prefix), extended.reach(prefix));

@@ -75,3 +75,17 @@ path = "fuzz_targets/transcode.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "oracles"
+path = "fuzz_targets/oracles.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "encode_params"
+path = "fuzz_targets/encode_params.rs"
+test = false
+doc = false
+bench = false
