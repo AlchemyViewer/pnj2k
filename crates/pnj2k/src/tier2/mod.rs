@@ -1210,6 +1210,27 @@ impl Reader<'_, '_> {
         })
     }
 
+    /// Strict mode's warning of the PPT marker segment holding the packet
+    /// header at `at` in the packed headers, of a packet that begins in the
+    /// data of a tile-part ending at `end`, where the segment lies past
+    /// that: in a later tile-part's header. A PPT segment appears in the
+    /// header of the tile-part whose data holds its packets or of an
+    /// earlier one of the tile (T.800 A.7.5).
+    fn check_ppt_placement(&mut self, at: usize, end: usize) -> ControlFlow<()> {
+        let run = self.s.packed_from.partition_point(|&(from, _)| from <= at);
+        if let Some(&(_, pos)) = run.checked_sub(1).and_then(|r| self.s.packed_from.get(r))
+            && pos >= end
+        {
+            // Its packet headers follow the marker, its length and its
+            // index.
+            self.warn(Warning::MisplacedMarker {
+                code: PPT,
+                offset: pos - 5,
+            })?;
+        }
+        ControlFlow::Continue(())
+    }
+
     /// Marks precinct `p` as one whose later headers cannot be read.
     fn break_precinct(&mut self, tile: &mut Tile, p: u32) {
         if !tile.is_broken(p) {
@@ -1464,6 +1485,9 @@ impl Reader<'_, '_> {
         }
         if self.headers != Headers::Inline {
             self.warn_of_cut_segments(start.packed_pos, self.packed_pos)?;
+        }
+        if STRICT && self.headers == Headers::PerTile && start.pos < part.end {
+            self.check_ppt_placement(start.packed_pos, part.end)?;
         }
         if matches!(eph, Eph::Cut | Eph::Missing) {
             self.warn(Warning::MissingEph { tile: self.tile })?;
@@ -2472,6 +2496,54 @@ mod tests {
         let (resumed, fresh) = resumed_and_fresh(&b, &[cut]);
         assert_eq!(fresh.0.len(), 2);
         assert_eq!(resumed, fresh);
+    }
+
+    /// A PPT marker segment appears in the header of the tile-part whose
+    /// data holds the packets whose headers it holds, or of an earlier one
+    /// of the tile (T.800 A.7.5). Strict mode refuses one in a later
+    /// tile-part's header, naming it; lenient mode reads it as before, with
+    /// no warning. Here a tile of two layers in two tile-parts, a layer
+    /// each: the headers in each tile-part's own header, both in the first
+    /// one's, and both in the second one's, which comes after the first
+    /// layer's data. No prefix of the first two warns in strict mode.
+    #[test]
+    fn a_ppt_segment_after_its_packets_data_fails_strict_mode() {
+        let two = |first: &[&[u8]], second: &[&[u8]]| {
+            let mut b = main_header(1, 0);
+            let mut ppt = Vec::new();
+            for &body in first {
+                segment(&mut ppt, 0xFF61, body);
+            }
+            tile_part(&mut b, 0, 2, &ppt, &[0x11, 0x22, 0x33, 0x44], 0);
+            let at = b.len() + 12;
+            let mut ppt = Vec::new();
+            for &body in second {
+                segment(&mut ppt, 0xFF61, body);
+            }
+            tile_part(&mut b, 1, 2, &ppt, &[0x55, 0x66, 0x77, 0x08], 0);
+            b.extend_from_slice(&[0xFF, 0xD9]);
+            (b, at)
+        };
+        let (own, _) = two(&[&[0, 0xE4]], &[&[0, 0xC8]]);
+        let (first, _) = two(&[&[0, 0xE4], &[1, 0xC8]], &[]);
+        let (late, at) = two(&[], &[&[0, 0xE4], &[1, 0xC8]]);
+        for data in [&own, &first] {
+            let (tile, warnings) = read_in(data, Mode::Strict).unwrap();
+            assert_eq!((passes(&tile), warnings), (vec![2], vec![]));
+            let sot = main_header(1, 0).len();
+            for len in sot + 14..data.len() {
+                let prefix = &data[..len];
+                assert!(read_in(prefix, Mode::Strict).is_ok(), "{len} bytes");
+            }
+        }
+        let (tile, warnings) = read_in(&late, Mode::Lenient).unwrap();
+        assert_eq!((passes(&tile), warnings), (vec![2], vec![]));
+        let misplaced = Warning::MisplacedMarker {
+            code: 0xFF61,
+            offset: at,
+        };
+        let strict = read_in(&late, Mode::Strict).map(|_| ());
+        assert_eq!(strict, Err(Error::Strict(misplaced)));
     }
 
     /// A one-layer header with PPM marker segments holding `chunks`, each

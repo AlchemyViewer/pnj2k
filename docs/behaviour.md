@@ -556,7 +556,12 @@ In lenient mode:
   read, so for those a decode reads. A PPM segment may end between a
   tile-part's Nppm and its first header. A tile's PPT
   segments are read in the order of the tile-parts whose headers hold
-  them, then by Zppt within each header (A.7.5). Packed headers that end
+  them, then by Zppt within each header (A.7.5). A.7.5 puts a PPT
+  segment in the header of the tile-part whose data holds the packets it
+  describes, or of an earlier one; strict mode refuses one in a later
+  tile-part's header, found as the packets are read
+  (`Warning::MisplacedMarker`, naming the segment), and lenient mode
+  reads it with no warning. Packed headers that end
   inside a packet's header, or PPT bodies past the last tile-part's data,
   are damage once the codestream is whole, and truncation while it is cut
   short.

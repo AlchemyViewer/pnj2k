@@ -250,6 +250,11 @@ as written.
   on: one that ends inside a packet header, or between one and its EPH
   marker, as a decode reads the packet; one that ends inside a
   tile-part's Nppm as the codestream is parsed.
+- Strict mode refuses a PPT marker segment in the header of a tile-part
+  after one whose data holds a packet whose header it holds, which T.800
+  A.7.5 puts in that tile-part's header or an earlier one
+  (`Warning::MisplacedMarker`, naming the segment), as a decode reads
+  the packet; lenient mode reads it with no warning.
 - A tile whose packets follow RPCL or PCRL over a component sampled
   other than a power of two apart, which T.800 B.12.1.3 and B.12.1.4 do
   not allow, is read in the order B.12 gives all the same and warned of

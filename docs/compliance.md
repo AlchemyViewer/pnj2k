@@ -560,6 +560,16 @@ short of the packet, or reads other tiles, does not look at its header.
 A PPM segment that ends between a tile-part's Nppm and its first header
 is read as it stands.
 
+A.7.5 also has a tile's PPT segments appear before the packet data whose
+headers they hold: in the header of its tile-part or of one with a lower
+TPsot. Strict mode refuses a packet whose data a tile-part holds and
+whose header a PPT segment in a later tile-part's header holds
+(`Warning::MisplacedMarker`, naming the segment), found as packets are
+read; lenient mode reads it with no warning.
+`a_ppt_segment_after_its_packets_data_fails_strict_mode`, in
+`crates/pnj2k/src/tier2/mod.rs`, moves a tile-part's PPT segment into the
+next one's header.
+
 The suite's codestreams of packed headers keep the rule, and pass in
 strict mode as the tables above say. Of those in several segments,
 `p1_05` holds its headers in 225 PPM segments, `p1_06` in a PPT segment

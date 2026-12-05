@@ -275,6 +275,12 @@ pub enum Warning {
     /// A segment is skipped; an SOT or EOC marker in a tile-part header ends
     /// the header, and the tile-part has no packet data.
     ///
+    /// Also, in strict mode alone, a PPT marker segment in the header of a
+    /// tile-part after one whose data holds a packet whose header it holds,
+    /// which T.800 A.7.5 puts in that tile-part's header or an earlier one.
+    /// It is found as the packets are read, so in those a decode reads, and
+    /// lenient mode reads the segment with no warning.
+    ///
     /// Also a PRF marker segment in a codestream whose Rsiz names a
     /// profile itself, which T.800 A.5.3 allows none: its number is left
     /// unread. And a CAP, PRF or CPF marker segment after a main header
