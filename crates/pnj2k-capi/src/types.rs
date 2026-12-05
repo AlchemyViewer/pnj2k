@@ -347,6 +347,12 @@ pub enum pnj2k_warning_kind {
     ///
     /// They are ignored.
     PNJ2K_WARNING_TRAILING_PACKET_DATA = 32,
+    /// A whole codestream holds tile-parts, but none of `tile`, though
+    /// T.800 B.11 has each tile hold one.
+    ///
+    /// The tile is missing. A prefix, which a longer one may complete, is
+    /// not warned of.
+    PNJ2K_WARNING_MISSING_TILE = 33,
 }
 
 /// `pnj2k_decode_params.flags`: writes the last row first, as images

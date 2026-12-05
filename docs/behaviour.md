@@ -377,7 +377,11 @@ In lenient mode:
   count of its tile's tile-parts (TNsot) is neither 0 nor, in a codestream
   whole, how many it holds is warned of the same way, and the count is not
   used. A codestream whose EOC follows its main header, with no tile-part
-  at all, decodes every tile as missing (`Warning::NoTileParts`).
+  at all, decodes every tile as missing (`Warning::NoTileParts`). One that
+  holds tile-parts, but none of some tile, which B.11 has hold one at
+  least, decodes that tile as missing too, and is warned of each such
+  tile once its EOC marker is met (`Warning::MissingTile`): a prefix, of
+  which a longer one may hold the tile's tile-parts, is not.
 - **The end of the codestream.** A missing EOC marker is truncation. Bytes
   after EOC are ignored (`Warning::TrailingData`).
 

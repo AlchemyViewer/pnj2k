@@ -1999,6 +1999,12 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
             self.cut_short()?;
         } else if !any_sot {
             self.w.push(Warning::NoTileParts)?;
+        } else {
+            // Each tile holds a tile-part at least (T.800 B.11), which only
+            // a whole codestream shows: a longer prefix may hold it.
+            for (t, _) in (0u32..).zip(tiles.iter()).filter(|(_, t)| t.is_none()) {
+                self.w.push(Warning::MissingTile { tile: t })?;
+            }
         }
         // A count of a tile's tile-parts is how many the codestream holds
         // (T.800 A.4.2), which only a whole one shows.

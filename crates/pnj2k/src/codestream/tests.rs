@@ -314,16 +314,19 @@ fn a_length_spanning_tile_parts_ends_at_the_first_sot() {
             Error::Strict(mismatch)
         );
     }
-    // Spanning EOC, landing on the end of the data after it.
+    // Spanning EOC, landing on the end of the data after it, in an image of
+    // the one tile.
     let mut first = first.clone();
     let psot = first.len() + 2 + 4;
     first[6..10].copy_from_slice(&(psot as u32).to_be_bytes());
-    let mut b = eoc([main_header(3), first].concat());
+    let mut b = eoc([main_header(1), first].concat());
     b.extend_from_slice(b"heap");
     assert_eq!(
         lenient(&b).warnings(),
         [
-            Warning::LengthMismatch { offset: at },
+            Warning::LengthMismatch {
+                offset: main_header(1).len()
+            },
             Warning::TrailingData {
                 offset: b.len() - 4
             }
@@ -2093,6 +2096,59 @@ fn a_codestream_without_tile_parts_is_reported() {
     assert_eq!(lenient_err(&main_header(1)), Error::Truncated);
     let sot = [main_header(1), vec![0xFF, 0x90]].concat();
     assert_eq!(lenient(&sot).warnings(), [Warning::Truncated]);
+}
+
+/// Each tile holds a tile-part at least (T.800 B.11). A codestream whole,
+/// its EOC marker met, that holds none of some tile is warned of for each
+/// such tile, which strict mode refuses, and the tile decodes as missing,
+/// each sample mid-grey, the others as they were encoded. A prefix may be
+/// followed by the tile's tile-parts in a longer one, and is not warned
+/// of.
+#[test]
+fn a_whole_codestream_missing_a_tiles_tile_parts_is_reported() {
+    use crate::encode::Tiles;
+    let px: Vec<u8> = (0..32 * 32).map(|i| (i * 37 % 251) as u8).collect();
+    let image = crate::ImageRef::new(&px, 32, 32, 32, 1);
+    let params = crate::EncodeParams::builder()
+        .tiles(Tiles::new(16, 16))
+        .reversible(true)
+        .build()
+        .unwrap();
+    let b = crate::Encoder::new(params).encode(&image).unwrap();
+    assert_eq!(strict(&b).warnings(), []);
+    let (main, parts, tail) = tile_parts_of(&b);
+    assert_eq!(parts.iter().map(|p| p.0).collect::<Vec<_>>(), [0, 1, 2, 3]);
+    for missing in [&[1u16][..], &[3], &[0, 2]] {
+        let kept = parts.iter().filter(|p| !missing.contains(&p.0));
+        let kept: Vec<u8> = kept.flat_map(|p| p.1.to_vec()).collect();
+        let cut = [main, &*kept, tail].concat();
+        let warned: Vec<Warning> = missing
+            .iter()
+            .map(|&t| Warning::MissingTile { tile: t.into() })
+            .collect();
+        let cs = lenient(&cut);
+        assert_eq!(cs.warnings(), warned, "{missing:?}");
+        assert_eq!(
+            Codestream::parse(&cut, Mode::Strict).unwrap_err(),
+            Error::Strict(warned[0].clone()),
+            "{missing:?}"
+        );
+        let req = crate::DecodeRequest::new();
+        let decoded = crate::Decoder::new().decode(&cs, &cut, &req).unwrap();
+        let samples = decoded.as_u8().unwrap();
+        for (i, (&got, &was)) in samples.iter().zip(&px).enumerate() {
+            let tile = (i / 32 / 16 * 2 + i % 32 / 16) as u16;
+            let want = if missing.contains(&tile) { 128 } else { was };
+            assert_eq!(got, want, "{missing:?}, sample {i}");
+        }
+        // Without its EOC marker, a prefix.
+        let prefix = &cut[..cut.len() - 2];
+        assert_eq!(
+            lenient(prefix).warnings(),
+            [Warning::Truncated],
+            "{missing:?}"
+        );
+    }
 }
 
 /// A main header read alone parses in lenient mode as a codestream of no

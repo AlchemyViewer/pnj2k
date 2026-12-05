@@ -326,6 +326,17 @@ pub enum Warning {
     /// Its EOC marker comes straight after its main header. Every tile is
     /// missing.
     NoTileParts,
+    /// A codestream holds tile-parts, but none of this tile, though T.800
+    /// B.11 has each tile hold at least one.
+    ///
+    /// It is found once the codestream is whole, at its EOC marker: a
+    /// prefix, of which a longer one may hold the tile's tile-parts, is not
+    /// warned of. The tile is missing, each of its samples at the middle of
+    /// its component's range.
+    MissingTile {
+        /// The tile.
+        tile: u32,
+    },
     /// A tile-part's index (TPsot) is not the number of its tile's tile-parts
     /// before it.
     ///
@@ -719,6 +730,10 @@ impl fmt::Display for Warning {
                 "a second marker segment 0x{code:04X} in its header at byte {offset}"
             ),
             Warning::NoTileParts => f.write_str("the codestream holds no tile-part"),
+            Warning::MissingTile { tile } => write!(
+                f,
+                "the codestream holds no tile-part of tile {tile} (T.800 B.11)"
+            ),
             Warning::TilePartOrder { offset } => {
                 write!(
                     f,

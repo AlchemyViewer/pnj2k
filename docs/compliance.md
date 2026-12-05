@@ -730,8 +730,12 @@ Strict mode holds an SOP marker segment to Table A.40's length, 4
 mode reads past either. Both modes warn of tile-part data that no
 packet of a codestream whole takes (B.11, `Warning::TrailingPacketData`):
 bytes after a tile-part's last packet that its length counts, and the
-data of a tile-part whose packets' headers PPM or PPT does not hold.
-Among the OpenJPEG data, `issue726.j2k`, written by OpenJPEG 1.2.0,
+data of a tile-part whose packets' headers PPM or PPT does not hold. So
+they do of each tile of which a codestream whole holds no tile-part,
+where it holds others (B.11, `Warning::MissingTile`): the tile decodes
+as missing, and a prefix, which a longer one may complete, is not warned
+of (`a_whole_codestream_missing_a_tiles_tile_parts_is_reported`, in
+`crates/pnj2k/src/codestream/tests.rs`). Among the OpenJPEG data, `issue726.j2k`, written by OpenJPEG 1.2.0,
 holds such bytes and fails strict mode. B.10.7's "must not end in a
 0xFF", of the bytes a packet gives a code-block, is held in strict mode
 too (`Warning::BadTermination`, one warning where a raw segment's last

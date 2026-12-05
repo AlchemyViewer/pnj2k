@@ -270,6 +270,11 @@ as written.
   bytes after a tile's last packet that its tile-part's length counts,
   and data of a tile-part whose packets' headers PPM or PPT does not
   hold (T.800 B.11). They are ignored.
+- A codestream whole, its EOC marker met, that holds no tile-part of some
+  tile, though T.800 B.11 has each tile hold one, is warned of for each
+  such tile (`Warning::MissingTile`; in C, `PNJ2K_WARNING_MISSING_TILE`),
+  which strict mode fails on; the tile decodes as missing, as it did
+  without a word. A prefix is not warned of.
 - A second COC, QCC or RGN marker segment for one component in one
   header, of which T.800 A.6.2, A.6.5 and A.6.3 allow one, is warned of
   as a second COD or QCD is (`Warning::DuplicateSegment`), which strict
