@@ -3608,7 +3608,8 @@ mod tests {
     /// 33, 40, 100 and 1000, alone, in a TERMALL code-block beside one of 2
     /// bytes (two passes, each its own segment), and as an HT code-block's
     /// cleanup pass; and Part 1's passes in one length read across two
-    /// fields in a tile-component of both kinds.
+    /// fields in a tile-component of both kinds, and there an HT cleanup
+    /// pass's length past 32 bits.
     #[test]
     fn lengths_may_take_more_than_32_bits() {
         use crate::{Codestream, DecodeRequest, Decoder, Mode};
@@ -3694,6 +3695,36 @@ mod tests {
                 }
                 None => assert_eq!(warnings, [Warning::BadPacketHeader { tile: 0 }]),
             }
+        }
+        // There, two passes whose first field, of more than 32 bits, begins
+        // with a 0, as every such length that fits 32 bits does, and holds
+        // more than 1: an HT code-block's cleanup pass of 200 bytes, its
+        // refinement pass in a field of its own (T.814 A.4), and not
+        // T.800's two passes in one length of a bit more. The 200 takes
+        // bits past those that shifting a 32-bit length by Lblock's 32 or
+        // more could test.
+        for lblock in [33, 40, 100] {
+            let mut b = header(1, 0, 1, block_style::HT | block_style::MIXED);
+            let mut h = HeaderBits::default();
+            h.bits(1, 1).bits(1, 1).bits(1, 1).bits(0b10, 2);
+            for _ in 3..lblock {
+                h.bits(1, 1);
+            }
+            h.bits(0, 1);
+            for len in [200, 3] {
+                for _ in 32..lblock {
+                    h.bits(0, 1);
+                }
+                h.bits(len, 32);
+            }
+            let mut body = h.finish();
+            body.extend((0..203).map(|v| v as u8));
+            tile_part(&mut b, 0, 1, &[], &body, 0);
+            b.extend_from_slice(&[0xFF, 0xD9]);
+            let (tile, warnings) = fresh_tile(&b);
+            let cb = tile.blocks[0];
+            assert_eq!(given(&tile, &cb), [(200, 1, 0), (3, 1, 0)], "{lblock}");
+            assert_eq!((cb.kind, warnings), (Kind::Ht, vec![]), "{lblock}");
         }
     }
 
