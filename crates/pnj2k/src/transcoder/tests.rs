@@ -1423,15 +1423,18 @@ fn a_jp2_file_transcodes_to_a_jph_file() {
     );
 
     // Opacity of one colour, which a JP2 file may hold and a JPH file may
-    // not (T.814 D.6.1).
+    // not (T.814 D.6.1). The refusal's message reads as one sentence.
     let mut one = defs;
     one[3] = ChannelDefinition::new(3, ChannelDefinition::OPACITY, 1);
     let bytes = rgba(Jp2::new().channels(&one));
     Codestream::parse(&bytes, Mode::Strict).unwrap();
-    assert!(matches!(
-        transcode(&bytes, TranscodeParams::new()),
-        Err(Error::Unsupported(_))
-    ));
+    assert_eq!(
+        transcode(&bytes, TranscodeParams::new()).err(),
+        Some(Error::Unsupported(
+            "a JP2 file of opacity channels a JPH file cannot hold: more than one, or one of a \
+             single colour (T.814 D.6.1)"
+        ))
+    );
     // A JPH file holds an HTJ2K codestream already.
     let ht = EncodeParams::builder()
         .block_style(BlockStyle::HT)

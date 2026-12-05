@@ -175,7 +175,8 @@ fn jph_boxes(cs: &Codestream, h: &Jp2Header) -> Result<Vec<u8>, Error> {
         || opacities.next().is_some()
     {
         return Err(Error::Unsupported(
-            "a JP2 file of opacity channels a JPH file cannot hold: more than one, or one of a              single colour (T.814 D.6.1)",
+            "a JP2 file of opacity channels a JPH file cannot hold: more than one, or one of a \
+             single colour (T.814 D.6.1)",
         ));
     }
     let mut file = Jp2::new()
