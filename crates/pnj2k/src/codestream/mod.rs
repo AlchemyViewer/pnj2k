@@ -517,8 +517,9 @@ struct Head {
     params: CodingParams,
     /// Its CAP marker segment.
     cap: Option<segments::Cap>,
-    /// Its TLM marker segments, which the walk holds the tile-parts to.
-    tlm: Vec<(u8, usize)>,
+    /// Its TLM marker segments, which the walk holds the tile-parts to,
+    /// as the parser's `tlm` notes them.
+    tlm: Vec<(u8, usize, usize)>,
     /// Whether its COD or COC marker segments give HT code-blocks.
     ht: bool,
     /// How many of the codestream's comments it holds.
@@ -1765,9 +1766,10 @@ struct Parser<'a, L: MarkerLog = ()> {
     /// The main header's CAP marker segment, once read.
     cap: Option<segments::Cap>,
     /// The main header's TLM and PLM marker segments: each one's index
-    /// (Ztlm, Zplm) and where it starts.
-    tlm: Vec<(u8, usize)>,
-    plm: Vec<(u8, usize)>,
+    /// (Ztlm, Zplm), where it starts, and where its body ends as the parse
+    /// took it ([`body_at`](Self::body_at)).
+    tlm: Vec<(u8, usize, usize)>,
+    plm: Vec<(u8, usize, usize)>,
     /// Each tile-part met, where the main header holds TLM marker segments:
     /// its tile (Isot), its length (Psot) and where its SOT marker starts.
     parts_met: Vec<(u32, u32, usize)>,
@@ -2334,7 +2336,7 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
                     } else {
                         &mut self.plm
                     };
-                    held.push((z, pos));
+                    held.push((z, pos, pos + 4 + body.len()));
                 }
             }
             CRG => self.registration(body, pos, n)?,
@@ -3059,11 +3061,12 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
         self.w.push(Warning::Truncated)
     }
 
-    /// The body of the main header marker segment at `at`, which the parse
-    /// read whole.
-    fn body_at(&self, at: usize) -> &'a [u8] {
-        let len = u16_at(self.data, at + 2).map_or(2, usize::from);
-        &self.data[at + 4..at + 2 + len]
+    /// The body of the main header marker segment at `at` as the parse
+    /// took it, which ends at `end`: where its length is wrong, as one
+    /// that runs past the data of a codestream that ends with it is, at
+    /// the marker the search past it found, not where its length says.
+    fn body_at(&self, at: usize, end: usize) -> &'a [u8] {
+        &self.data[at + 4..end]
     }
 
     /// Warns of the main header's TLM marker segments where, read in the
@@ -3080,13 +3083,13 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
     fn check_tlm(&mut self, eoc: usize) -> Result<(), Error> {
         // Sorted stably, so that segments of one index, which are warned
         // of, are read in the order the header holds them.
-        self.tlm.sort_by_key(|&(z, _)| z);
+        self.tlm.sort_by_key(|&(z, ..)| z);
         let (tlm, parts) = (&self.tlm, &self.parts_met);
         let end = |j: usize| parts.get(j + 1).map_or(eoc, |p| p.2);
         let mut j = 0;
         let mut wrong = None;
-        'segments: for &(_, at) in tlm {
-            let body = self.body_at(at);
+        'segments: for &(_, at, body_end) in tlm {
+            let body = self.body_at(at, body_end);
             let Some(&stlm) = body.get(1) else {
                 wrong = Some(at);
                 break;
@@ -3122,7 +3125,7 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
             }
         }
         if wrong.is_none() && j != parts.len() {
-            wrong = tlm.last().map(|&(_, at)| at);
+            wrong = tlm.last().map(|&(_, at, _)| at);
         }
         match wrong {
             Some(offset) => self.w.push(Warning::InvalidSegment { code: TLM, offset }),
@@ -3139,12 +3142,12 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
     #[cold]
     #[inline(never)]
     fn check_plm(&mut self) -> Result<(), Error> {
-        self.plm.sort_by_key(|&(z, _)| z);
+        self.plm.sort_by_key(|&(z, ..)| z);
         // The bytes of lengths left of the tile-part's series being read.
         let mut left = 0;
         let mut wrong = None;
-        for &(_, at) in &self.plm {
-            let body = self.body_at(at);
+        for &(_, at, body_end) in &self.plm {
+            let body = self.body_at(at, body_end);
             let mut i = 1;
             // The last byte read, where it is a length's.
             let mut last = None;

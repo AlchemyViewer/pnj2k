@@ -5725,6 +5725,156 @@ fn packet_length_segments_end_with_whole_lengths() {
     strict(&b);
 }
 
+/// A TLM or PLM marker segment whose length runs past the end of a
+/// codestream that ends with the data, as one ending with EOC does, has a
+/// wrong length: the parse takes its body to the next marker the search
+/// past it finds (`Warning::BadSegmentLength`, which fails a strict
+/// parse), and the checks of its contents read that body, never the bytes
+/// its length counts past the data. Whole, raw or in a codestream box that
+/// is whole, the codestream parses, and every prefix of it ends inside
+/// the segment and is truncated, in either mode. The three inputs, found
+/// by fuzzing and cut down, parsed with a panic. So with a length that
+/// lands on bytes that are no marker: the checks read no further than the
+/// marker after it.
+#[test]
+fn pointer_segments_past_the_data_are_read_as_far_as_the_parse_took_them() {
+    // A PLM, a PLM after a SIZ only, and a TLM, each running past the data
+    // to EOC.
+    let found: [&[u8]; 3] = [
+        &[
+            0xFF, 0x4F, 0xFF, 0x51, 0x00, 0x32, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
+            0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00,
+            0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04,
+            0x00, 0x01, 0x01, 0x00, 0x01, 0x01, 0x00, 0x01, 0x01, 0x00, 0x01, 0x01, 0xFF, 0x57,
+            0x00, 0x31, 0x00, 0xFF, 0x90, 0x00, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0xFF, 0xD9,
+        ],
+        &[
+            0xFF, 0x4F, 0xFF, 0x51, 0x00, 0x29, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00,
+            0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+            0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+            0x00, 0x2B, 0x38, 0xFF, 0x57, 0x00, 0x6F, 0x00, 0xFF, 0x90, 0x00, 0x0A, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xD9,
+        ],
+        &[
+            0xFF, 0x4F, 0xFF, 0x51, 0x00, 0x2F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x00, 0x00,
+            0x00, 0x0C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03,
+            0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03,
+            0x00, 0x01, 0x01, 0x00, 0x01, 0x01, 0x00, 0x01, 0x01, 0xFF, 0x52, 0x00, 0x0C, 0x00,
+            0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0x5C, 0x00, 0x13, 0x00,
+            0x00, 0xFF, 0x55, 0x00, 0x1A, 0x00, 0xFF, 0x90, 0x00, 0x0A, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0xFF, 0xD9,
+        ],
+    ];
+    let strict_err = |data: &[u8]| Codestream::parse(data, Mode::Strict).unwrap_err();
+    // The PLMs: their main headers hold no COD, which a lenient parse
+    // finds once their lengths are checked; a strict one fails on the
+    // length first.
+    for (data, at) in [(found[0], 54), (found[1], 45)] {
+        assert!(matches!(
+            lenient_err(data),
+            Error::Invalid {
+                what: "main header without COD",
+                ..
+            }
+        ));
+        let bad = Warning::BadSegmentLength {
+            code: markers::PLM,
+            offset: at,
+        };
+        assert_eq!(strict_err(data), Error::Strict(bad));
+    }
+    // The TLM, taken to the SOT marker after its index (Ztlm), lists no
+    // tile-part, and is warned of as one that does not give those the
+    // codestream holds.
+    let cs = lenient(found[2]);
+    for w in [
+        Warning::BadSegmentLength {
+            code: TLM,
+            offset: 71,
+        },
+        Warning::InvalidSegment {
+            code: TLM,
+            offset: 71,
+        },
+    ] {
+        assert!(cs.warnings().contains(&w), "{w:?}: {:?}", cs.warnings());
+    }
+    let qcd = Warning::BadSegmentLength {
+        code: markers::QCD,
+        offset: 65,
+    };
+    assert_eq!(strict_err(found[2]), Error::Strict(qcd));
+
+    // A PLM of one tile-part's series of one length, and a TLM giving the
+    // tile-part its tile and length, each with a length of 256.
+    let tp = tile_part(0, &[], &[0, 0], None);
+    let psot = tp.len() as u16;
+    let plm: (u16, Vec<u8>) = (markers::PLM, vec![0, 1, 5]);
+    let tlm: (u16, Vec<u8>) = (TLM, [&[0, 0x10, 0][..], &psot.to_be_bytes()].concat());
+    for (code, body) in [plm, tlm] {
+        let mut segment = Vec::new();
+        seg(&mut segment, code, &body);
+        segment[2..4].copy_from_slice(&256u16.to_be_bytes());
+        let at = main_header(1).len();
+        let b = eoc([main_header(1), segment, tp.clone()].concat());
+        let bad = Warning::BadSegmentLength { code, offset: at };
+        let cs = lenient(&b);
+        assert_eq!(cs.warnings(), std::slice::from_ref(&bad), "{code:04X}");
+        assert_eq!(cs.tile_parts.len(), 1, "{code:04X}");
+        assert_eq!(
+            Codestream::parse(&b, Mode::Strict).unwrap_err(),
+            Error::Strict(bad.clone()),
+            "{code:04X}"
+        );
+        let ihdr = [
+            &8u32.to_be_bytes()[..],
+            &8u32.to_be_bytes(),
+            &[0, 1, 7, 7, 0, 0],
+        ]
+        .concat();
+        let jp2h = header(&[jp2_box(b"ihdr", &ihdr), jp2_box(b"colr", &GREY)]);
+        // Without its EOC marker, ending inside the box.
+        let boxed = jp2_file(&[file_type(), jp2h, jp2_box(b"jp2c", &b[..b.len() - 2])]);
+        let cs = lenient(&boxed);
+        assert!(
+            cs.warnings().contains(&Warning::BadSegmentLength {
+                code,
+                offset: boxed.len() - b.len() + 2 + at
+            }),
+            "{code:04X}: {:?}",
+            cs.warnings()
+        );
+        for cut in at..b.len() {
+            for mode in [Mode::Lenient, Mode::Strict] {
+                assert_eq!(
+                    Codestream::parse(&b[..cut], mode).map(|_| ()),
+                    Err(Error::Truncated),
+                    "{code:04X}, {mode:?}, cut at {cut}"
+                );
+            }
+        }
+    }
+    // A TLM whose length counts two bytes of the comment after it, where
+    // it lands on no marker: its body runs to the comment, as the parse
+    // took it, and gives the tile-part its tile and length.
+    let mut b = main_header(1);
+    let at = b.len();
+    seg(
+        &mut b,
+        TLM,
+        &[&[0, 0x10, 0][..], &psot.to_be_bytes()].concat(),
+    );
+    b[at + 3] += 2;
+    seg(&mut b, COM, &[0, 1, b'h', b'i', b'!', b'!']);
+    let b = eoc([b, tp].concat());
+    let bad = Warning::BadSegmentLength {
+        code: TLM,
+        offset: at,
+    };
+    assert_eq!(lenient(&b).warnings(), [bad]);
+}
+
 /// A codestream box that is whole keeps its end in data that goes on past
 /// it: parsed from a file that ends with the box, the codestream is later
 /// given the file with a free box after it, whose bytes are not the
