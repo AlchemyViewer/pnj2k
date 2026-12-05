@@ -26,6 +26,12 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo --locked xtask header --check
       - run: cargo deny --locked check
+      # The fuzz targets are workspaces of their own, with lockfiles the
+      # line above never reads. They ship nothing, so their licences are
+      # not held to the policy (libfuzzer-sys's NCSA is outside it), but
+      # their advisories, bans and sources are.
+      - run: cargo deny --manifest-path fuzz/Cargo.toml --locked check advisories bans sources
+      - run: cargo deny --manifest-path fuzz/capi/Cargo.toml --locked check advisories bans sources
       - run: cargo doc --workspace --no-deps --locked
         env:
           RUSTDOCFLAGS: -D warnings
