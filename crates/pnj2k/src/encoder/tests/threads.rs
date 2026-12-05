@@ -693,7 +693,11 @@ proptest! {
     /// Any valid combination of parameters encodes on threads to what it
     /// encodes to on one, or fails with the same error: every tile spread
     /// however small, on jobs that run at once and on jobs that run in
-    /// turn with every block staged before its bound is known.
+    /// turn with every block staged before its bound is known. A case that
+    /// fails on one thread is compared, then put aside and another drawn,
+    /// so that every case counted encodes: the cases' parameters are
+    /// refused often, and an error compared with itself shows nothing of
+    /// the threads.
     #[test]
     fn any_parameters_encode_on_threads_as_on_one(c in encode_cases::case()) {
         let want = c.encode();
@@ -705,5 +709,6 @@ proptest! {
         let mut in_turn = spreading(&c.params, true);
         let got = c.encode_with(&mut in_turn, Some(&turns));
         prop_assert!(got == want, "in turn: {:?}", got.map(|b| b.len()));
+        prop_assume!(want.is_ok(), "fails on one thread");
     }
 }
