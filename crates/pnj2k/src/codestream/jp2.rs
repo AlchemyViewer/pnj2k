@@ -9,7 +9,7 @@
 use std::ops::Range;
 
 use super::reader::Reader;
-use super::segments::{RSIZ_HT, Siz};
+use super::segments::{Component, RSIZ_HT, Siz};
 use crate::error::Warnings;
 use crate::{Error, Mode, Warning};
 
@@ -284,6 +284,7 @@ impl Jp2Header {
         // The header keeps no box's offset, so no segment is named.
         let bad = |what| Error::Invalid { what, offset: 0 };
         Some(self.mapping.iter().map(move |m| {
+            step();
             let component = usize::from(m.component);
             if component >= components {
                 return Err(bad("JP2 component mapping"));
@@ -300,6 +301,20 @@ impl Jp2Header {
             Ok(MappedChannel { component, column })
         }))
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The component mapping entries and channel descriptions the header's
+    /// checks have looked at on this thread.
+    static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts a look at a mapping entry or a channel description, for tests
+/// that hold a parse's work linear in a header's boxes.
+fn step() {
+    #[cfg(test)]
+    STEPS.with(|s| s.set(s.get() + 1));
 }
 
 /// A channel a JP2 file's component mapping makes.
@@ -1058,20 +1073,18 @@ pub(crate) fn check_against(
     // sRGB, greyscale and sYCC are each "used with channels carrying
     // unsigned values only" (T.800 Table I.10): their colour channels, the
     // channels defined so or with no definitions the first, a colour each.
-    let colour_channels: Vec<usize> = if h.channels.is_empty() {
-        (0..colours).collect()
+    let signs = Signs::of(h, siz);
+    let signed_colour = if h.channels.is_empty() {
+        (0..colours).any(|i| signs.signed(i))
     } else {
-        h.channels
-            .iter()
-            .filter(|d| d.kind == ChannelDefinition::COLOUR)
-            .map(|d| usize::from(d.channel))
-            .collect()
+        h.channels.iter().any(|d| {
+            step();
+            d.kind == ChannelDefinition::COLOUR && signs.signed(usize::from(d.channel))
+        })
     };
     if let Some(offset) = places.colr
         && matches!(h.colour.first(), Some(Colour::Enumerated(16..=18)))
-        && colour_channels
-            .iter()
-            .any(|&i| signed_channel(h, siz, i) == Some(true))
+        && signed_colour
     {
         w.push(Warning::InvalidBox { kind: COLR, offset })?;
     }
@@ -1083,8 +1096,8 @@ pub(crate) fn check_against(
     ];
     if let Some(offset) = places.cdef
         && h.channels.iter().any(|d| {
-            opacity.contains(&d.kind)
-                && signed_channel(h, siz, usize::from(d.channel)) == Some(true)
+            step();
+            opacity.contains(&d.kind) && signs.signed(usize::from(d.channel))
         })
     {
         w.push(Warning::InvalidBox { kind: CDEF, offset })?;
@@ -1092,21 +1105,48 @@ pub(crate) fn check_against(
     Ok(())
 }
 
-/// Whether channel `i` of the file `h` heads, of a codestream of `siz`,
-/// carries signed values: its palette column's, where the component
-/// mapping looks it up in one, or its component's (T.800 I.5.3.3's BPCi).
-/// `None` for a channel the file does not have.
-fn signed_channel(h: &Jp2Header, siz: &Siz, i: usize) -> Option<bool> {
-    let components = &siz.components;
-    match h.mapped(components.len()) {
-        Some(mut channels) => {
-            let channel = channels.nth(i)?.ok()?;
-            match channel.column {
-                Some((_, _, signed)) => Some(signed),
-                None => components.get(channel.component).map(|c| c.signed),
-            }
+/// Whether each channel of a file carries signed values: its palette
+/// column's, where the component mapping looks it up in one, or its
+/// component's (T.800 I.5.3.3's BPCi). The mapping is walked once, not
+/// for each channel asked about, which a header of many channel
+/// descriptions would make quadratic.
+enum Signs<'a> {
+    /// The channels the component mapping makes, each `None` where the
+    /// mapping names a component or column the file does not have.
+    Mapped(Vec<Option<bool>>),
+    /// The codestream's components, which are the channels.
+    Components(&'a [Component]),
+}
+
+impl<'a> Signs<'a> {
+    /// The signs of the channels of the file `h` heads, of a codestream of
+    /// `siz`.
+    fn of(h: &Jp2Header, siz: &'a Siz) -> Self {
+        let components = &siz.components;
+        match h.mapped(components.len()) {
+            Some(channels) => Self::Mapped(
+                channels
+                    .map(|c| {
+                        let c = c.ok()?;
+                        match c.column {
+                            Some((_, _, signed)) => Some(signed),
+                            None => components.get(c.component).map(|c| c.signed),
+                        }
+                    })
+                    .collect(),
+            ),
+            None => Self::Components(components),
         }
-        None => components.get(i).map(|c| c.signed),
+    }
+
+    /// Whether channel `i` carries signed values: false for a channel the
+    /// file does not have.
+    fn signed(&self, i: usize) -> bool {
+        match self {
+            Self::Mapped(signs) => signs.get(i).copied().flatten(),
+            Self::Components(components) => components.get(i).map(|c| c.signed),
+        }
+        .unwrap_or(false)
     }
 }
 
@@ -1195,27 +1235,37 @@ fn channels_allowed(
 /// neither" (T.800 I.5.3.6). One of the whole image goes with every
 /// colour (Table I.17), and a channel described for several colours, or
 /// twice alike, is one channel.
+///
+/// The descriptions are sorted once by association, so that a box of
+/// many, up to the 65,535 Table I.19 allows, is checked in time that
+/// grows with them rather than with their square.
 fn one_opacity(defs: &[ChannelDefinition]) -> bool {
     let opacity = [
         ChannelDefinition::OPACITY,
         ChannelDefinition::PREMULTIPLIED_OPACITY,
     ];
-    let opacities: Vec<&ChannelDefinition> =
-        defs.iter().filter(|d| opacity.contains(&d.kind)).collect();
-    opacities
+    // Each association's opacity channels, each once however often it is
+    // described so; the whole image's, association 0, first.
+    let mut with: Vec<(u16, u16)> = defs
         .iter()
-        .map(|d| d.association)
-        .filter(|&a| a != ChannelDefinition::NO_ASSOCIATION)
-        .all(|a| {
-            let mut with: Vec<u16> = opacities
-                .iter()
-                .filter(|d| d.association == ChannelDefinition::WHOLE_IMAGE || d.association == a)
-                .map(|d| d.channel)
-                .collect();
-            with.sort_unstable();
-            with.dedup();
-            with.len() <= 1
+        .filter(|d| {
+            step();
+            opacity.contains(&d.kind) && d.association != ChannelDefinition::NO_ASSOCIATION
         })
+        .map(|d| (d.association, d.channel))
+        .collect();
+    with.sort_unstable();
+    with.dedup();
+    let whole = with.partition_point(|&(a, _)| a == ChannelDefinition::WHOLE_IMAGE);
+    if whole > 1 {
+        return false;
+    }
+    // A colour's own opacity channel, one at most, must be the whole
+    // image's where that has one.
+    let whole = with.first().filter(|_| whole == 1).map(|&(_, c)| c);
+    with.chunk_by(|a, b| a.0 == b.0)
+        .filter(|own| own[0].0 != ChannelDefinition::WHOLE_IMAGE)
+        .all(|own| own.len() == 1 && whole.is_none_or(|c| own[0].1 == c))
 }
 
 /// Reads the capture and display resolution boxes of resolution box `res`,
@@ -2857,6 +2907,52 @@ mod tests {
             &[(3, 2, 0), (4, 65535, 65535)],
         ] {
             strict(&file(extra));
+        }
+    }
+
+    /// Table I.19 allows a channel definition box 65,535 descriptions, and
+    /// I.5.3.6 several of one channel; a component mapping box holds as
+    /// many channels as its length gives (I.5.3.5). A parse checks them in
+    /// steps that grow with their number, not with its square: a box of
+    /// one colour and then 65,534 times the opacity of the whole image,
+    /// and a JPH file's 65,535 channels of one colour, each a palette's,
+    /// parse strictly, each mapping entry and description looked at a few
+    /// times.
+    #[test]
+    fn many_channel_descriptions_are_checked_in_steps_that_grow_with_them() {
+        let grey = lossless(&samples(1), 8, 1);
+        let opacities = |n: u16| {
+            let mut defs = vec![(0, 0, 1)];
+            defs.extend((1..n).map(|_| (0, 1, 0)));
+            jp2(&[ihdr(1), boxed(b"colr", &GREYSCALE), cdef(&defs)], &grey)
+        };
+        let ht = lossless_ht(&samples(1), 8, 1);
+        let palette = |n: u16| {
+            let cmap: Vec<u8> = (0..n).flat_map(|_| [0, 0, 1, 0]).collect();
+            let defs: Vec<_> = (0..n).map(|i| (i, 0, 1)).collect();
+            file_of(&[
+                boxed(b"ftyp", b"jph \0\0\0\0jph "),
+                header_box(&[
+                    ihdr(1),
+                    boxed(b"colr", &GREYSCALE),
+                    boxed(b"pclr", &[0, 2, 1, 7, 10, 20]),
+                    boxed(b"cmap", &cmap),
+                    cdef(&defs),
+                ]),
+                boxed(b"jp2c", &ht),
+            ])
+        };
+        // A small box first, whose square of steps is quick to count.
+        for n in [1000, 65535] {
+            for (f, name) in [(opacities(n), "opacities"), (palette(n), "palette")] {
+                for mode in [Mode::Lenient, Mode::Strict] {
+                    STEPS.with(|s| s.set(0));
+                    let cs = crate::Codestream::parse(&f, mode).unwrap();
+                    assert_eq!(cs.warnings(), [], "{name} of {n}");
+                    let steps = STEPS.with(std::cell::Cell::get);
+                    assert!(steps <= 8 * usize::from(n), "{name} of {n}: {steps} steps");
+                }
+            }
         }
     }
 
