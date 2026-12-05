@@ -342,8 +342,10 @@ assert_eq!(image.width(), 256);
   with [`Error::Unsupported`].
 - Upsampling repeats samples, or with [`DecodeRequest::interpolate`]
   interpolates linearly between them, each component placed by its
-  registration (CRG) offset against the first's. No longer filter is
-  offered, and repeated samples take no account of the offsets.
+  registration (CRG) offset against the first's; a component a JP2
+  palette looks up holds indices, and is repeated either way. No longer
+  filter is offered, and repeated samples take no account of the
+  offsets.
 - Interleaved encoding accepts 8-bit pixels with 1 to 16 channels, up to
   32,768 samples per side. [`Encoder::encode_components`] accepts planar
   components of 1 to 38 bits, signed or unsigned, subsampled and offset

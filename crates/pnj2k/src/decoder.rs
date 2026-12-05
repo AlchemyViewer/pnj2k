@@ -427,6 +427,11 @@ impl<'a> DecodeRequest<'a> {
     /// separation on from luma in a 4:2:0 image, then gives each pixel
     /// three parts of its nearer sample and one of its farther.
     ///
+    /// A component a JP2 file's palette looks up (T.800 I.5.3.5) holds
+    /// indices, not samples to blend: two indices blended name a third
+    /// entry, the colour of neither. It is repeated, unless the request
+    /// names components, which turns the palette off.
+    ///
     /// The picture is the smoother, and its colour lies where the samples
     /// do: repeated, a sample is drawn as a block that reaches right of and
     /// below it. It takes no longer than repeating. A
@@ -2247,12 +2252,23 @@ impl Decoder {
             &mut walked,
         )?;
         if let (Some(out), false) = (pixels, rows) {
+            // A JP2 file's palette looks up its components' samples as
+            // indices (T.800 I.3.4): two blended give a third, whose entry
+            // is the colour of neither, so they are repeated, whatever
+            // the request says.
+            let indexed = match cs.jp2_header() {
+                Some(h) if req.interpolate && req.components.is_none() => {
+                    h.indexed(cs.siz.components.len())
+                }
+                _ => Vec::new(),
+            };
             planes = planes
                 .into_iter()
                 .zip(comps.clone())
                 .map(|(p, c)| {
                     let (x, y) = lattices(cs, req, comps.start, c);
-                    p.upsample(x, y, out, req.interpolate)
+                    let index = indexed.get(usize::from(c)).copied().unwrap_or(false);
+                    p.upsample(x, y, out, req.interpolate && !index)
                 })
                 .collect::<Result<_, _>>()?;
         }

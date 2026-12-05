@@ -272,6 +272,21 @@ impl Jp2Header {
         self.mapped(components).map_or(components, Iterator::count)
     }
 
+    /// Which of a codestream's `components` components the component
+    /// mapping looks up in the palette, whose samples are so indices
+    /// (T.800 I.5.3.5), each true where it does; empty where no palette
+    /// maps them.
+    pub(crate) fn indexed(&self, components: usize) -> Vec<bool> {
+        let Some(channels) = self.mapped(components) else {
+            return Vec::new();
+        };
+        let mut indexed = vec![false; components];
+        for c in channels.flatten() {
+            indexed[c.component] |= c.column.is_some();
+        }
+        indexed
+    }
+
     /// The channels the component mapping makes where a palette maps them
     /// (T.800 I.5.3.5), of a codestream of `components` components, in
     /// order; `None` where the components are the channels.
@@ -3961,5 +3976,71 @@ mod tests {
             let img = crate::Decoder::new().decode(&cs, &f, &req).unwrap();
             assert_eq!(img.as_u8().unwrap(), px);
         }
+    }
+
+    /// T.800 I.3.4: the palette turns a sample of its component into a
+    /// tuple of colours, so the sample is an index, and an index between
+    /// two others names an entry of neither's colour. An upsampling decode
+    /// that interpolates repeats the samples of a component the palette
+    /// looks up, as one that does not, and interpolates the rest: here a
+    /// 4 by 2 image of indices 0 and 6, black and orange, each over two
+    /// pixels, and an opacity of 0 and 200, both subsampled 2 by 1, the
+    /// palette's entry 3 white.
+    #[test]
+    fn an_interpolating_decode_repeats_a_palettes_indices() {
+        let index: Vec<u8> = vec![0, 6, 0, 6];
+        let alpha: Vec<u8> = vec![0, 200, 0, 200];
+        let comps = [
+            crate::encode::ComponentRef::new(&*index, 2, 2, 2).subsampling(2, 1),
+            crate::encode::ComponentRef::new(&*alpha, 2, 2, 2).subsampling(2, 1),
+        ];
+        let params = crate::EncodeParams::builder()
+            .reversible(true)
+            .build()
+            .unwrap();
+        let cs = crate::Encoder::new(params)
+            .encode_components(&crate::encode::Components::new(4, 2, &comps))
+            .unwrap();
+        let mut pclr = vec![0, 7, 3, 7, 7, 7];
+        for entry in [
+            [0, 0, 0],
+            [1, 1, 1],
+            [2, 2, 2],
+            [255, 255, 255],
+            [4, 4, 4],
+            [5, 5, 5],
+            [200, 100, 50],
+        ] {
+            pclr.extend_from_slice(&entry);
+        }
+        let f = jp2(
+            &[
+                boxed(b"ihdr", &[0, 0, 0, 2, 0, 0, 0, 4, 0, 2, 7, 7, 0, 0]),
+                boxed(b"colr", &SRGB),
+                boxed(b"pclr", &pclr),
+                boxed(b"cmap", &[0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 1, 2, 0, 1, 0, 0]),
+                cdef(&[(0, 0, 1), (1, 0, 2), (2, 0, 3), (3, 1, 0)]),
+            ],
+            &cs,
+        );
+        let parsed = strict(&f);
+        let decode = |req: crate::DecodeRequest<'_>| {
+            let req = req.format(crate::decode::PixelFormat::Rgba8);
+            let img = crate::Decoder::new().decode(&parsed, &f, &req).unwrap();
+            img.as_u8().unwrap()[..16].to_vec()
+        };
+        let (black, orange) = ([0, 0, 0], [200, 100, 50]);
+        let row = |alpha: [u8; 4]| {
+            let colours = [black, black, orange, orange];
+            let px = colours.iter().zip(alpha);
+            px.flat_map(|(c, a)| [c[0], c[1], c[2], a])
+                .collect::<Vec<u8>>()
+        };
+        let up = crate::DecodeRequest::new().upsample(true);
+        assert_eq!(decode(up.clone()), row([0, 0, 200, 200]));
+        assert_eq!(decode(up.interpolate(true)), row([0, 100, 200, 200]));
+        let srgb = crate::DecodeRequest::new().srgb(true);
+        assert_eq!(decode(srgb.clone()), row([0, 0, 200, 200]));
+        assert_eq!(decode(srgb.interpolate(true)), row([0, 100, 200, 200]));
     }
 }
