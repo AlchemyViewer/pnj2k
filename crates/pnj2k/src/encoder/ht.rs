@@ -501,7 +501,9 @@ impl Coder {
     /// The coder, for a caller that reads of what it codes only the bytes
     /// and the sets' values, as a transcode does: it measures no error, so
     /// that every cut's gain is 0 and no slope stops it, but codes the
-    /// same bytes.
+    /// same bytes; but for an irreversible block coded whole, which no
+    /// such caller asks for, whose set it cannot choose without the error,
+    /// and codes as its last.
     pub(crate) fn unmeasured(self) -> Self {
         Self {
             measured: false,
@@ -510,9 +512,12 @@ impl Coder {
     }
 
     /// Codes `job` onto the end of `out`: an HT set for each bit-plane,
-    /// from the highest, or only the last where `whole` says every pass is
-    /// kept. Of the sets, only those `within` names are coded, the last
-    /// of them without its refinement passes where it says so. Where
+    /// from the highest; or, where `whole` says every pass is kept, the
+    /// one set that is written, as one cut: a reversible block's last, and
+    /// an irreversible one's of the cut that leaves the least error, every
+    /// set coded to find it. Of the sets, only those `within` names are
+    /// coded, the last of them without its refinement passes where it
+    /// says so. Where
     /// `layered` says the block may be written over several
     /// quality layers, each set's magnitude refinement pass is kept apart
     /// as well. Gives a [`PassOut`] for each cut onto `passes`, whose length
@@ -580,6 +585,21 @@ impl Coder {
         sets.resize(first_set + SET_VALUES * job.planes as usize, 0);
         let vcausal = job.style & block_style::VCAUSAL != 0;
         let (frac, reversible) = (job.frac, job.reversible);
+        // Where every pass is kept, a reversible block is its last set,
+        // exact at plane 0. An irreversible one is the cut that leaves it
+        // the least error, as a Part 1 block's every pass ends at its
+        // hull's last point: decoded to plane 0 each coefficient lies at
+        // the middle of its step, and coefficients on a grid coarser than
+        // the step, as an image decoded from an earlier encode has them,
+        // lie nearer the middles of a plane above, or of a refinement pass
+        // a plane or more above. Every set is coded to find it. A coder
+        // that measures no error cannot tell, and codes the last set.
+        let choose = whole && !reversible && MEASURED;
+        let (whole, within) = if choose {
+            (false, Sets::EVERY)
+        } else {
+            (whole, within)
+        };
         // The block as the passes of `fast` take it, where they do.
         let quick = self
             .level
@@ -702,6 +722,38 @@ impl Coder {
             if set >= last {
                 break;
             }
+        }
+        if choose {
+            // One cut, as the last set alone would be: the cut that leaves
+            // the least error, its gain all the error it removes, and every
+            // cut before it of no bytes and no gain. The gains are
+            // differences of the errors left, so their sum to a cut is the
+            // error it removes.
+            let (mut best, mut removed, mut sum) = (0, f64::NEG_INFINITY, 0.0);
+            for (i, &(_, gain)) in self.cuts.iter().enumerate() {
+                sum += gain;
+                if sum > removed {
+                    (best, removed) = (i, sum);
+                }
+            }
+            let len = self.cuts[best].0;
+            self.cuts.truncate(best + 1);
+            self.cuts.fill((0, 0.0));
+            self.cuts[best] = (len, removed);
+            // Its set's bytes first and alone, as a set coded alone has
+            // them; the other sets' values none.
+            let set = best / 3;
+            let at = first_set + SET_VALUES * set;
+            let values: [u32; SET_VALUES] = sets[at..at + SET_VALUES]
+                .try_into()
+                .expect("a set's values");
+            let total = values[1..].iter().sum::<u32>() as usize;
+            let begin = start + values[0] as usize;
+            out.copy_within(begin..begin + total, start);
+            out.truncate(start + total);
+            sets[first_set..first_set + SET_VALUES * job.planes as usize].fill(0);
+            sets[at..at + SET_VALUES].copy_from_slice(&values);
+            sets[at] = 0;
         }
         // Each cut that a later one does not better in bytes.
         let mut least = u32::MAX;

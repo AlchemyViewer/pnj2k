@@ -1426,27 +1426,31 @@ below.
 
 Where the estimates say the size takes every pass of every block, there
 is no threshold to code near, and a layer that takes every pass takes
-each block's last set. One tile is then coded as an encode with no size
-is, each block as its last set alone, or under a quality cap as the last
-set its estimate has above the cap, where the cap ends its passes; the
-allocation says whether the size did take every pass, and where it did
-not the blocks are coded again, over every set. With no cap the
-codestream is then the one no size gives, or over several layers the one
-a last layer of every pass gives. For an image that was not coded
-before, that is the image coding every set gives, sample for sample, in
-a thousandth or two more bytes: a set with its refinement passes
-sometimes says in fewer bytes what the set after it says, and the
-allocation takes it where it has both. An image decoded from a JPEG 2000
-codestream is not so. Its coefficients lie where that codestream's last
-passes left them, in the middle of what a bit-plane leaves open, and a
-set that stops at that plane decodes to them nearly exactly, in fewer
-bytes than the sets below it, which spend theirs on bits that say
-little. The last set alone, with a size that takes every pass or with no
-size at all, is then further from the image than an earlier one, and
-longer: of twenty such textures at half their raw size four came 0.5 to
-5.4 dB below what coding every set gives, and one of another sample
-gave 55.3 dB in 287,091 bytes for 67.5 dB in 171,278. The estimate's
-error is a model's, not the block's, and does not see it.
+each block's cut of least error, written as one set: a reversible
+block's last set, exact at plane 0, and an irreversible block's set and
+refinement passes that leave the least error, every set of the block
+coded to find it (`ht::Coder::code`, given `whole`). One tile is then
+coded as an encode with no size is, each block so, or under a quality
+cap as the last set its estimate has above the cap, where the cap ends
+its passes; the allocation says whether the size did take every pass,
+and where it did not the blocks are coded again, over every set. With no
+cap the codestream is then the one no size gives, or over several
+layers the one a last layer of every pass gives.
+
+An irreversible block's last set is not its cut of least error where the
+image was decoded from a JPEG 2000 codestream. Its coefficients lie
+where that codestream's last passes left them, in the middle of what a
+bit-plane leaves open, and a set that stops at that plane, or a
+refinement pass of one above it, decodes to them nearly exactly, in
+fewer bytes than the sets below it, which put every coefficient half a
+step from them. Written as its last set alone, every pass of such an
+image decoded up to 12.8 dB below the same encode in Part 1 code-blocks,
+one of them 55.3 dB in 287,091 bytes where the cut of least error gives
+67.5 dB in 171,278. Every pass of an HT block now ends where a Part 1
+block's does, at its hull's last point: over a quarter of the Second
+Life sample, every-pass encodes in the two block styles decode to the
+same PSNR on every texture. Coding every set to find the cut takes such
+an encode two to three times as long as coding the last set alone did.
 
 Over several layers (`alloc.rs`, `HtSets`), a block is written with one
 set, whole, in one layer, unless asked otherwise: the last layer is

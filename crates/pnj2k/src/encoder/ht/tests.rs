@@ -274,15 +274,50 @@ fn round_trip<M: Magnitude>(data: &[M], (w, h): (usize, usize), frac: u32, vcaus
     let (held, counted) = (decoder.buffers_held(), room.buffer_bytes());
     assert!(held <= counted, "held {held}, counted {counted}");
 
-    // Coded for every pass, the block is its last set alone.
+    // Coded for every pass, the block is one set alone, as one cut: a
+    // reversible block's last, and an irreversible one's of the cut that
+    // leaves the least error, which removes no less than any cut every set
+    // coded has. Its cleanup pass is that set's as every set has it.
     let (mut whole, mut all, mut one) = (Vec::new(), Vec::new(), Vec::new());
     coder.code(&job, true, EVERY, false, &mut whole, &mut all, &mut one);
-    let last = &sets[SET_VALUES * (planes as usize - 1)..];
-    assert_eq!(whole, out[3 + last[0] as usize..][..last[1] as usize]);
-    assert_eq!(all.len(), passes.len());
-    assert_eq!(all.last().unwrap().len, last[1]);
-    assert!(all[..all.len() - 1].iter().all(|p| p.gain == 0.0));
-    assert_eq!(one[one.len() - SET_VALUES..], [0, last[1], 0, 0, 0]);
+    let cut = all.len() - 1;
+    let set = cut as u32 / 3;
+    if reversible {
+        assert_eq!(set, planes - 1);
+    } else {
+        let total: f64 = passes.iter().map(|p| p.gain).sum();
+        let mut most = 0.0f64;
+        let mut sum = 0.0;
+        for pass in &passes {
+            sum += pass.gain;
+            most = most.max(sum);
+        }
+        let gain = all[cut].gain;
+        assert!(gain >= most - 1e-9 * total.max(1.0), "{gain} of {most}");
+    }
+    let v = &sets[SET_VALUES * set as usize..][..SET_VALUES];
+    let kept = &one[SET_VALUES * set as usize..][..SET_VALUES];
+    assert_eq!(
+        whole[..v[1] as usize],
+        out[3 + v[0] as usize..][..v[1] as usize]
+    );
+    assert_eq!((kept[0], kept[1]), (0, v[1]));
+    let len = match cut % 3 {
+        0 => kept[1],
+        1 => kept[1] + kept[2],
+        _ => kept[1] + kept[3],
+    };
+    assert_eq!(all[cut].len, len);
+    assert!(all[..cut].iter().all(|p| p.gain == 0.0));
+    for (s, values) in one.chunks(SET_VALUES).enumerate() {
+        if s as u32 != set {
+            assert_eq!(values, [0; SET_VALUES]);
+        }
+    }
+    if reversible {
+        assert_eq!(all.len(), passes.len());
+        assert_eq!(whole.len() as u32, v[1]);
+    }
 }
 
 #[test]
@@ -990,7 +1025,8 @@ fn the_quick_passes_code_what_the_others_code() {
 /// window of sets. A block of wide magnitudes makes quads of more than 56
 /// bits in the MagSgn bit-stream; a smooth one long runs of quads alike.
 /// A coder that measures no error codes the same bytes, every cut with a
-/// gain of 0 and no slope past.
+/// gain of 0 and no slope past; but where an irreversible block is coded
+/// whole, which takes the error to choose its set.
 #[test]
 fn random_blocks_are_coded_as_the_others_code_them() {
     let mut rng = Rng(0x5EED);
@@ -1106,7 +1142,7 @@ fn random_blocks_are_coded_as_the_others_code_them() {
                 assert!(near, "{at}: {} for {}", a.gain, b.gain);
             }
         }
-        for coder in &mut unmeasured {
+        for coder in unmeasured.iter_mut().filter(|_| !whole || job.reversible) {
             let at = format!(
                 "round {round}: {w}x{h} of {bits} bits and {frac} unmeasured at {:?}",
                 coder.level

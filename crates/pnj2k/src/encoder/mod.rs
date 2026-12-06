@@ -309,7 +309,9 @@ struct Working {
     crew: Crew,
     /// Whether the encode keeps every pass: its one layer has no target.
     keeps_all: bool,
-    /// Whether an HT block's last HT set is the only one a layer takes.
+    /// Whether an HT block's one HT set is the one a layer of every pass
+    /// takes: a reversible block's last, an irreversible one's where its
+    /// error is least.
     keeps_last: bool,
     /// How many encodes coded their HT blocks for a threshold the
     /// allocation did not come to, and then again ([`Skip::held`]); and
@@ -1042,7 +1044,7 @@ impl Working {
         let layers = targets.len() as u16;
         // Every pass is kept where the one layer takes every pass; and an
         // HT block written with one HT set takes the set the last layer
-        // leaves it, the last of them where any layer takes every pass,
+        // leaves it, the one a layer of every pass takes where any does,
         // which leaves every later layer nothing to add.
         self.keeps_all = targets == [Target::All];
         self.keeps_last = params.ht_sets == HtSets::Single && targets.contains(&Target::All);
@@ -1115,11 +1117,12 @@ impl Working {
                 break done;
             }
             // The estimate said the size takes every pass, and each HT
-            // block was coded as its last set alone, or it said where the
-            // threshold would come, and each was coded as the one set that
-            // chooses; and the allocation says otherwise. The blocks are
-            // coded again, every set of each: an estimate that far out is
-            // no guide to which of them a layer will take.
+            // block was coded as the one set a layer of every pass takes,
+            // or it said where the threshold would come, and each was coded
+            // as the one set that chooses; and the allocation says
+            // otherwise. The blocks are coded again, every set of each: an
+            // estimate that far out is no guide to which of them a layer
+            // will take.
             skip = Skip::new(&targets, params, true);
             skip.sets = false;
             self.coded.data.clear();
@@ -2171,9 +2174,9 @@ struct Skip {
     size: Option<u64>,
     image: bool,
     /// Whether a tile whose every HT set is estimated to fit the size may
-    /// be coded as though the size took every pass, each block as its
-    /// last set alone: where the encode can then see whether the size
-    /// did, and code the blocks again if not.
+    /// be coded as though the size took every pass, each block as the
+    /// one set a layer of every pass takes: where the encode can then see
+    /// whether the size did, and code the blocks again if not.
     may_fit: bool,
     /// Whether the tile was coded so.
     fits: bool,
@@ -2213,8 +2216,9 @@ impl Skip {
 
     /// Whether the last layer's `threshold`, as the allocation came to it,
     /// is what the tile's blocks were coded for: none, where each was coded
-    /// as its last set alone, and otherwise no further above the expected
-    /// one than [`TRUST_DRIFT`], where each was coded as one set on trust.
+    /// as the one set a layer of every pass takes, and otherwise no further
+    /// above the expected one than [`TRUST_DRIFT`], where each was coded as
+    /// one set on trust.
     fn held(&self, threshold: u16) -> bool {
         if self.fits {
             // A layer that takes every pass has a threshold of none.

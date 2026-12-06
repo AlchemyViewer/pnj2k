@@ -1364,9 +1364,13 @@ fn progression_changes_past_the_limits_are_cut_to_those_walked() {
 #[test]
 fn htj2k_input_passes_through() {
     use crate::jp2::Jp2;
+    // Reversible, so that each code-block is its last HT set and ends in
+    // its cleanup pass, whose damage a decode finds: an irreversible one's
+    // may end in refinement passes, raw bits that decode as any.
     let ht = |jp2: bool| {
         let mut b = EncodeParams::builder()
             .block_style(BlockStyle::HT)
+            .reversible(true)
             .layers(&[Layer::Bytes(500), Layer::All]);
         if jp2 {
             b = b.jp2(Jp2::new());

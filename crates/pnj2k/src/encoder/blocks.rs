@@ -593,9 +593,11 @@ impl Sweep<'_> {
         record.least = if let Some(within) = sets
             && ht
         {
-            // Where every pass is kept, the block's last HT set is the one
-            // written. An HT block keeps each set's place and lengths
-            // where another keeps its passes' lengths.
+            // Where every pass is kept, the block is coded as the one HT set
+            // that is written: a reversible block's last, an irreversible
+            // one's where its error is least (`ht::Coder::code`). An HT
+            // block keeps each set's place and lengths where another keeps
+            // its passes' lengths.
             let whole = (self.keeps_all || self.keeps_last || self.fits) && floor == 0;
             let layered = self.layers > 1;
             let sets = &mut run.lens;

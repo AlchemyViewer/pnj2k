@@ -102,7 +102,8 @@ fn lossy_ht_meets_byte_targets() {
         last = (bytes.len(), quality);
     }
     assert!(last.1 > 30.0, "{}", last.1);
-    // With no target, every block's last set: near the image.
+    // With no target, every pass of each block to where its error is
+    // least: near the image.
     let params = EncodeParams::builder()
         .block_style(BlockStyle::HT)
         .build()
@@ -110,6 +111,39 @@ fn lossy_ht_meets_byte_targets() {
     let bytes = Encoder::new(params).encode(&image).unwrap();
     let (out, ..) = decode_all(&bytes, 0);
     assert!(psnr(&out, &px) > 45.0, "{}", psnr(&out, &px));
+}
+
+/// A layer of every pass sends an irreversible HT block to the cut where
+/// its error is least, as it sends a Part 1 block, not to its last set: an
+/// image decoded from an encode at twice the step, whose coefficients sit
+/// near odd multiples of the step, decodes from HT code-blocks as well as
+/// from Part 1's, where the last set left every coefficient half a step
+/// out. Reversible HT blocks still send their last set, which is exact.
+#[test]
+fn every_pass_of_an_irreversible_ht_block_ends_where_its_error_is_least() {
+    let (w, h) = (192u32, 128u32);
+    let px = texture(w, h, 3, 9);
+    let image = ImageRef::new(&px, w, h, (w * 3) as usize, 3);
+    let at = |step: f64, style: BlockStyle| {
+        EncodeParams::builder()
+            .quantisation(Quantisation::new().step(step))
+            .block_style(style)
+            .build()
+            .unwrap()
+    };
+    let first = Encoder::new(at(8.0 / 256.0, BlockStyle::NONE))
+        .encode(&image)
+        .unwrap();
+    let (again, ..) = decode_all(&first, 0);
+    let image = ImageRef::new(&again, w, h, (w * 3) as usize, 3);
+    let decoded = |style: BlockStyle| {
+        let bytes = Encoder::new(at(4.0 / 256.0, style)).encode(&image).unwrap();
+        decode_all(&bytes, 0).0
+    };
+    let part1 = psnr(&decoded(BlockStyle::NONE), &again);
+    let ht = psnr(&decoded(BlockStyle::HT), &again);
+    // Both exact (infinite) passes too.
+    assert!(ht >= part1 - 0.1, "HT {ht:.2} dB, Part 1 {part1:.2} dB");
 }
 
 /// HT code-blocks beside Part 1's, a component of each kind, and every

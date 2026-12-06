@@ -4,6 +4,21 @@ Notable changes to the pnj2k crates. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- An HT encode that keeps every pass of an irreversible code-block (one
+  layer of every pass, a last layer of every pass, or a size the estimate
+  finds takes every pass) wrote the block's last HT set, which leaves
+  each coefficient at the middle of its step. Where an image was decoded
+  from an earlier encode, its coefficients lie nearer the middles of a
+  plane above, and the last set decoded up to 12.8 dB below the same
+  encode in Part 1 code-blocks, in more bytes. Such a block is now
+  written as its cut of least error, as a Part 1 block is; every set of
+  it is coded to find the cut, which takes such encodes two to three
+  times as long. Reversible blocks are unchanged.
+
 ## [0.3.0] - 2026-12-06
 
 ### Packaging
