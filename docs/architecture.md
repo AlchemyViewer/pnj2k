@@ -1265,7 +1265,12 @@ holds a run of them as one byte, and as many of a run's decisions as
 cannot renormalise are one step of the arithmetic encoder. MQ register
 snapshots after each pass determine the shortest byte prefix that
 decodes all passes through that point, including the decoder's
-synthetic 1 bits beyond the prefix.
+synthetic 1 bits beyond the prefix. Nearly every pass's prefix ends
+past the byte the encoder held. One that ends at or before it needs the
+interval to hold the one multiple of the last output byte's unit it can,
+which one pass in 64 or fewer finds, and the bytes below the byte held
+all but full, so the lengths there are only tried then, and only as far
+down as the bytes allow.
 
 An HT code-block (`ht.rs`, T.814 Annex F) is coded as an HT set for each
 bit-plane it could be cut at: the cleanup pass down to that plane, and the

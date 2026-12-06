@@ -355,8 +355,7 @@ pub(crate) fn pass_lengths(codeword: &[u8], snaps: &[Snapshot], lens: &mut Vec<u
             // take: from the one before the byte nine below it.
             let base = if s.started { n.saturating_sub(9) } else { 0 };
             let skipped = &codeword[at..base];
-            let ones: usize = skipped.iter().map(|&b| usize::from(b == 0xFF)).sum();
-            p += 8 * skipped.len() as u32 - ones as u32;
+            p += 8 * skipped.len() as u32 - ones(skipped);
             at = base;
             let mut pos = [0; WINDOW];
             let mut q = p;
@@ -372,6 +371,22 @@ pub(crate) fn pass_lengths(codeword: &[u8], snaps: &[Snapshot], lens: &mut Vec<u
         lens.push(len as u32);
         prev = len;
     }
+}
+
+/// The bytes of `bytes` that are 0xFF, eight at a time: in a word's
+/// complement, the bytes of 0 are those whose low seven bits do not carry
+/// into their top bit, and whose top bit is clear; a multiplication sums
+/// the flags, a bit in each byte, into the top byte.
+fn ones(bytes: &[u8]) -> u32 {
+    const LOW: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+    let (words, rest) = bytes.as_chunks::<8>();
+    let mut n = 0;
+    for &word in words {
+        let x = !u64::from_le_bytes(word);
+        let flags = !(((x & LOW) + LOW) | x | LOW) >> 7;
+        n += (flags.wrapping_mul(0x0101_0101_0101_0101) >> 56) as u32;
+    }
+    n + rest.iter().map(|&b| u32::from(b == 0xFF)).sum::<u32>()
 }
 
 /// The bytes whose bits [`first_fit`] takes: from nine below the byte in
@@ -425,7 +440,50 @@ fn first_fit(
     let z = pn + f;
     let top = (i128::from(s.b) << f) + i128::from(s.c) + i128::from(s.a);
     let width = i128::from(s.a);
-    if lo <= n.min(hi) {
+    if s.started && n > 0 && lo <= n.min(hi) && width < 1i128 << (z - bit(n - 1)) {
+        // The lengths up to the byte in hand, in units of the last output
+        // byte's least significant bit, U = 2^k, more than A. The room of
+        // a length is top - U (1 + G), G the sum over the bytes from it to
+        // the byte in hand of what each lacks of its largest value, 2^b - 1
+        // for b bits, times U's of its least significant bit: with the 1
+        // bits after them, those bytes reach one of the byte before's least
+        // significant bits less that, their largest values telescoping. A
+        // carry into a stuffed bit gives a byte more than its largest
+        // value, and a term below 0. The room is at least 0 and less than A
+        // where U (1 + G) lies in (top - A, top], which, shorter than U,
+        // holds one multiple of U at most: where top mod U is less than A,
+        // floor(top / U) U. So a length fits where G is floor(top / U) - 1.
+        // From the byte in hand down, each byte adds its term, and the
+        // terms of the bytes before byte i are multiples of U's of byte
+        // i - 1's least significant bit: where G differs from what a fit
+        // needs below that, no shorter length fits. A fit needs the bytes
+        // below the byte in hand all but full, so that most passes look no
+        // further than one byte, and most at none.
+        let k = z - bit(n - 1);
+        if top & ((1i128 << k) - 1) < width {
+            let want = (top >> k) - 1;
+            let (mut g, mut len, mut fit) = (0i128, n, None);
+            loop {
+                if g == want && len <= hi {
+                    fit = Some(len);
+                }
+                if len == lo {
+                    break;
+                }
+                len -= 1;
+                // A byte after 0xFF holds 7 bits.
+                let b = if len > 0 && cw[len - 1] == 0xFF { 7 } else { 8 };
+                let d = bit(n - 1) - bit(len);
+                g += ((1i128 << b) - 1 - i128::from(cw[len])) << d;
+                if (g - want) & ((1i128 << (d + b)) - 1) != 0 {
+                    break;
+                }
+            }
+            if fit.is_some() {
+                return fit;
+            }
+        }
+    } else if lo <= n.min(hi) {
         // The bytes from the length up to the one in hand, toward the top.
         let mut held: i128 = (lo..n).map(|i| i128::from(cw[i]) << (z - bit(i))).sum();
         for len in lo..=n.min(hi) {
@@ -439,7 +497,28 @@ fn first_fit(
             }
         }
     }
-    let from = lo.max(n + 1);
+    let mut from = lo.max(n + 1);
+    if s.started && from == n + 1 && from <= hi {
+        // The first two lengths past the byte in hand, where most passes
+        // fit, in units of 2^-z, of which the least significant bits of
+        // the byte in hand and the one after it are whole multiples: the
+        // byte in hand's is 2^f, and the next 2^(f - 7) or 2^(f - 8), f
+        // being 15 at least. Their terms are below 2^40.
+        let (top, width) = (top as i64, width as i64);
+        let unit = 1i64 << (z - bit(n));
+        let value = i64::from(cw[n]) * unit;
+        if (0..width).contains(&(top - value - unit)) {
+            return Some(n + 1);
+        }
+        if n + 2 <= hi {
+            let next = 1i64 << (z - bit(n + 1));
+            let value = value + i64::from(cw[n + 1]) * next;
+            if (0..width).contains(&(top - value - next)) {
+                return Some(n + 2);
+            }
+        }
+        from = n + 3;
+    }
     if from <= hi {
         let y = z.max(bit(hi - 1));
         let (top, width) = (top << (y - z), width << (y - z));
@@ -664,6 +743,7 @@ mod tests {
         );
         let mut lens = Vec::new();
         pass_lengths(&out, &snaps, &mut lens);
+        assert_eq!(lens, pass_lengths_plain(&out, &snaps));
         for (k, (&len, &end)) in lens.iter().zip(&ends).enumerate() {
             let len = len as usize;
             assert!(len == 0 || out[len - 1] != 0xFF, "pass {k} of {len} bytes");
@@ -691,6 +771,19 @@ mod tests {
     }
 
     proptest! {
+        /// The bytes of 0xFF counted eight at a time are those a plain
+        /// count finds, among bytes of 0xFF, 0x7F and 0xFE and any.
+        #[test]
+        fn ones_are_counted(
+            bytes in proptest::collection::vec(
+                prop_oneof![Just(0xFFu8), Just(0x7F), Just(0xFE), any::<u8>()],
+                0..80,
+            ),
+        ) {
+            let plain: usize = bytes.iter().map(|&b| usize::from(b == 0xFF)).sum();
+            prop_assert_eq!(ones(&bytes) as usize, plain);
+        }
+
         /// The lengths found from a window of bytes are those the plain
         /// search finds, for passes of every length and codewords with
         /// runs of 0xFF and 0x7F in them: some of the symbols are chosen to
