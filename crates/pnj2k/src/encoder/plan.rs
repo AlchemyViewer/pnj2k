@@ -38,7 +38,7 @@ pub(crate) struct CompPlan {
 }
 
 /// What every tile is coded with.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Plan {
     pub(crate) siz: Siz,
     pub(crate) comps: Vec<CompPlan>,

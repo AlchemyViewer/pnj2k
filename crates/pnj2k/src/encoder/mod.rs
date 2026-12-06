@@ -326,6 +326,8 @@ struct Working {
     /// The planes of the tile being coded.
     planes: Planes,
     coded: Coded,
+    /// What the last layout was laid out from ([`Laid`]).
+    laid: Laid,
     walk: Walk,
     /// For each component a region of interest applies to, the current
     /// tile's mask of the coefficients it needs.
@@ -362,6 +364,90 @@ struct Working {
     counted: (u64, u64),
 }
 
+/// What the last layout was laid out from, and what it made that an encode
+/// changes: an encode of the same plan, layers and weights, as a
+/// texture's of the size and channels of the last is, takes the tiles'
+/// layouts, packets and tile-parts as they are ([`Working::layout`]),
+/// which nothing after the layout changes, the bands as they were made
+/// (the guard bits and a region of interest's shift change them), and
+/// the blocks new. The bands' copy is what it adds to the layouts' memory,
+/// at most half a megabyte ([`LAID_BANDS`] bands), and an encode counts it
+/// with them while it is held ([`Working::count_threads`]): it is kept
+/// only where the layouts, the copy and what the encode's threads reserve
+/// fit what the image allows together, so that an encode taken without
+/// it is taken, a tight allowance leaving none.
+#[derive(Debug, Default)]
+struct Laid {
+    /// Whether it holds a layout and its bands' copy: none past one that
+    /// failed, one of more bands or one whose copy did not fit.
+    valid: bool,
+    plan: Option<Plan>,
+    layers: u16,
+    /// The most bytes the layouts were allowed.
+    most: u64,
+    weights: Weights,
+    bands: Vec<Band>,
+    blocks: usize,
+    /// The layouts' bytes, as counted.
+    bytes: u64,
+}
+
+/// What a layout reads of the parameters beyond the plan: the profile, the
+/// tile-parts and the weights of the bands, the floating point ones as
+/// their bits.
+type Weights = (
+    Profile,
+    TileParts,
+    Content,
+    Weighting,
+    u64,
+    u64,
+    Option<[u64; 5]>,
+);
+
+/// The most bands of a layout [`Laid`] keeps.
+const LAID_BANDS: usize = 1 << 12;
+
+impl Laid {
+    /// The bytes of the bands' copy it holds, as the layouts' are counted.
+    fn held(&self) -> u64 {
+        if self.valid {
+            items::<Band>(self.bands.len() as u64)
+        } else {
+            0
+        }
+    }
+
+    /// Holds no layout, and lets the bands' copy go.
+    fn forget(&mut self) {
+        self.valid = false;
+        self.bands = Vec::new();
+    }
+
+    /// What a layout reads of `params` beyond the plan.
+    fn weights(params: &EncodeParams) -> Weights {
+        (
+            params.profile,
+            params.tile_parts,
+            params.content,
+            params.weighting,
+            params.weighting_strength.to_bits(),
+            params.alpha_weight.to_bits(),
+            params.chroma_weights.map(|w| w.map(f64::to_bits)),
+        )
+    }
+
+    /// Whether it holds the layout of `plan` with `layers` layers, of at
+    /// most `most` bytes, under `weights`.
+    fn holds(&self, plan: &Plan, layers: u16, most: u64, weights: Weights) -> bool {
+        self.valid
+            && self.layers == layers
+            && self.most == most
+            && self.weights == weights
+            && self.plan.as_ref() == Some(plan)
+    }
+}
+
 /// The lists [`Working::set_guard_bits`] works in, kept from encode to
 /// encode as the bands they are worked out from are: each component's
 /// group, where each component's bands start in `most`, the most
@@ -396,6 +482,7 @@ impl Encoder {
                 no_trust: false,
                 planes: Planes::default(),
                 coded: Coded::default(),
+                laid: Laid::default(),
                 walk: Walk::default(),
                 roi_masks: Vec::new(),
                 roi_counts: Vec::new(),
@@ -1291,8 +1378,53 @@ impl Working {
 
     /// Lays out every tile as the decoder will, and every band and
     /// code-block in it with their steps and weights, and orders each
-    /// tile's packets and splits them into tile-parts.
+    /// tile's packets and splits them into tile-parts: as the last encode
+    /// did, where it was of the same plan, layers and weights
+    /// ([`Laid`]), by taking that layout as it is, its bands as they were
+    /// made and its blocks as new. Gives the layouts' bytes.
     fn layout(&mut self, params: &EncodeParams, plan: &Plan, layers: u16) -> Result<u64, Error> {
+        let (_, most) = self.laid_allowed(plan);
+        let weights = Laid::weights(params);
+        if self.laid.holds(plan, layers, most, weights) {
+            let coded = &mut self.coded;
+            coded.bands.clone_from(&self.laid.bands);
+            coded.blocks.clear();
+            coded.blocks.resize(self.laid.blocks, Block::default());
+            coded.hull.clear();
+            coded.data.clear();
+            coded.lens.clear();
+            coded.layers = layers;
+            return Ok(self.laid.bytes);
+        }
+        // The last copy goes before the tiles are laid out within what the
+        // image allows.
+        self.laid.forget();
+        let bytes = self.lay_out(params, plan, layers)?;
+        let bands = self.coded.bands.len();
+        // Kept where it fits beside the layouts, and the system gives it
+        // the memory; the threads' share is weighed when they are counted.
+        if bands <= LAID_BANDS
+            && bytes.saturating_add(items::<Band>(bands as u64)) <= most
+            && self.laid.bands.try_reserve_exact(bands).is_ok()
+        {
+            let laid = &mut self.laid;
+            laid.bands.extend_from_slice(&self.coded.bands);
+            match &mut laid.plan {
+                Some(p) => p.clone_from(plan),
+                None => laid.plan = Some(plan.clone()),
+            }
+            laid.layers = layers;
+            laid.most = most;
+            laid.weights = weights;
+            laid.blocks = self.coded.blocks.len();
+            laid.bytes = bytes;
+            laid.valid = true;
+        }
+        Ok(bytes)
+    }
+
+    /// [`layout`](Self::layout), laid out anew.
+    fn lay_out(&mut self, params: &EncodeParams, plan: &Plan, layers: u16) -> Result<u64, Error> {
         let tp = plan.tile_params(layers);
         let coded = &mut self.coded;
         // The last encode's tiles lend their storage to this one's, place
@@ -1512,7 +1644,9 @@ impl Working {
     /// each past the first that transforms a component, the transform's
     /// working memory ([`samples::working_bytes`]). The threads are those
     /// the tiles are given jobs for, the most any tile is, since a thread
-    /// keeps what it reserved from tile to tile.
+    /// keeps what it reserved from tile to tile. The layouts count the
+    /// bands' copy of the layout kept for the next encode ([`Laid`]) as
+    /// well, where it fits with the rest, and let it go where it does not.
     ///
     /// On one thread nothing is added to what the layouts count, so that
     /// an encode that was taken on one thread is taken on one thread.
@@ -1544,9 +1678,20 @@ impl Working {
                 .saturating_mul(blocks::magnitudes(largest, wide))
                 .saturating_add((transformers as u64 - 1).saturating_mul(each));
         }
+        let (samples, most) = self.laid_allowed(plan);
+        // The layout kept for the next encode ([`Laid`]) counts with the
+        // layouts while it is held. Where it would take them and the
+        // threads past what the image allows, it goes, and the encode
+        // counts what it did without it.
+        let copy = self.laid.held();
+        let laid = if copy > 0 && laid.saturating_add(copy).saturating_add(reserved) > most {
+            self.laid.forget();
+            laid
+        } else {
+            laid.saturating_add(copy)
+        };
         #[cfg(test)]
         self.note_counted(laid, reserved);
-        let (samples, most) = self.laid_allowed(plan);
         if reserved > 0 && laid.saturating_add(reserved) > most {
             return Err(Error::InvalidParameter(format!(
                 "{laid} bytes of tile layouts and {reserved} of working memory for {} threads, \

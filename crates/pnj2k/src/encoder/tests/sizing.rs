@@ -125,6 +125,130 @@ fn sizing_again_only_where_packets_change_changes_nothing() {
     assert!(reused > 0, "no packet was taken from what a sizing kept");
 }
 
+/// The bytes of `encoder`'s tiles' layouts as its last encode counted
+/// them, the kept layout's copy of the bands aside.
+fn layouts(encoder: &Encoder) -> u64 {
+    encoder
+        .working
+        .coded
+        .tiles
+        .iter()
+        .map(|t| t.layout.layout_bytes() + items::<Block>(t.layout.blocks.len() as u64))
+        .sum()
+}
+
+/// The layout kept for the next encode is counted with the layouts while
+/// it is held, and kept only where it fits with them, and with what the
+/// encode's threads reserve, in what the image allows. Under an allowance
+/// that holds the layouts and the threads' reserve but not the copy, the
+/// encode is taken as it was without one, keeps none and codes the bytes
+/// a new encoder does; with the allowance back, it keeps one again.
+#[test]
+fn a_kept_layout_is_counted_and_kept_where_it_fits() {
+    let params = EncodeParams::second_life();
+    let threads = crate::encode::ScopedThreads::new(16);
+    for (w, h, spread) in [(96u32, 64u32, false), (512, 512, true)] {
+        let px = texture(w, h, 3, 7);
+        let image = ImageRef::new(&px, w, h, (w * 3) as usize, 3);
+        let encode = |e: &mut Encoder| {
+            if spread {
+                e.on(&threads).encode(&image)
+            } else {
+                e.encode(&image)
+            }
+        };
+        let want = encode(&mut Encoder::new(params.clone())).unwrap();
+        let mut encoder = Encoder::new(params.clone());
+        for _ in 0..2 {
+            assert!(encode(&mut encoder).unwrap() == want, "{w}x{h}");
+            let copy = encoder.working.laid.held();
+            let bands = encoder.working.coded.bands.len() as u64;
+            assert_eq!(copy, items::<Band>(bands), "{w}x{h}");
+            assert!(copy > 0, "{w}x{h}");
+            assert_eq!(
+                encoder.working.counted.0,
+                layouts(&encoder) + copy,
+                "{w}x{h}"
+            );
+        }
+        let (bytes, reserved) = (layouts(&encoder), encoder.working.counted.1);
+        let copy = encoder.working.laid.held();
+        assert_eq!(reserved > 0, spread, "{w}x{h}");
+        // Room for the layouts, which take a few bytes more while they
+        // are laid out, and the threads' reserve, but a byte short of the
+        // copy as well.
+        encoder.working.most_laid = Some(bytes + reserved + copy - 1);
+        for _ in 0..2 {
+            assert!(encode(&mut encoder).unwrap() == want, "{w}x{h}, tight");
+            assert_eq!(encoder.working.laid.held(), 0, "{w}x{h}, tight");
+            assert!(!encoder.working.laid.valid, "{w}x{h}, tight");
+            assert_eq!(encoder.working.counted, (bytes, reserved), "{w}x{h}, tight");
+        }
+        encoder.working.most_laid = None;
+        assert!(encode(&mut encoder).unwrap() == want, "{w}x{h}");
+        assert!(encoder.working.laid.held() > 0, "{w}x{h}");
+    }
+}
+
+/// An encoder that takes images and parameters in turn, the layout of the
+/// last encode taken as it is where the plan, the layers and the weights
+/// are its, encodes each to the bytes a new encoder does: images of one
+/// size and others, parameters that differ in the weights, the
+/// tile-parts or the profile alone, lossless ones (whose guard bits
+/// change the bands' exponents) and a region of interest (whose shift
+/// changes the bands').
+#[test]
+fn a_reused_encoder_lays_out_as_a_new_one() {
+    let sl = || EncodeParams::second_life().into_builder();
+    let mut params: Vec<EncodeParams> = [
+        sl(),
+        sl().weighting_strength(0.5),
+        sl(),
+        sl().alpha_weight(1.0),
+        sl().tile_parts(TileParts::Resolutions),
+        sl().reversible(true),
+        sl().roi(Roi::new().rect(8, 8, 40, 24)),
+        sl(),
+        sl().block_style(BlockStyle::HT),
+        sl().profile(Profile::One),
+    ]
+    .into_iter()
+    .map(|b| b.build().unwrap())
+    .collect();
+    params[2].chroma_weights = Some([0.2, 0.4, 0.5, 0.6, 0.7]);
+    let images: Vec<(u32, u32, u8, Vec<u8>)> = [(96, 64, 3, 1), (96, 64, 4, 2), (64, 64, 3, 3)]
+        .into_iter()
+        .map(|(w, h, c, seed)| (w, h, c, texture(w, h, c, seed)))
+        .collect();
+    let mut reused = Encoder::new(params[0].clone());
+    let mut encodes = 0;
+    for round in 0..3 {
+        // An image under every set of parameters in turn, each twice in a
+        // row the first time; then some of them.
+        for (i, (w, h, c, px)) in images.iter().enumerate() {
+            for (k, p) in params.iter().enumerate() {
+                if (i + k + round) % 2 == 1 && round > 0 {
+                    continue;
+                }
+                let image = ImageRef::new(px, *w, *h, (*w * u32::from(*c)) as usize, *c);
+                let fresh = Encoder::new(p.clone()).encode(&image);
+                reused.set_params(p.clone());
+                for _ in 0..=usize::from(round == 0) {
+                    let again = reused.encode(&image);
+                    assert_eq!(
+                        again.as_ref().map(Vec::len),
+                        fresh.as_ref().map(Vec::len),
+                        "parameters {k}, image {i}, round {round}"
+                    );
+                    assert!(again == fresh, "parameters {k}, image {i}, round {round}");
+                    encodes += 1;
+                }
+            }
+        }
+    }
+    assert!(encodes > 50, "{encodes}");
+}
+
 /// A search that sizes its layer between the ends stops at a threshold
 /// whose layer fits its room, and where it leaves more of the room than
 /// its tolerance, at the lowest such threshold: the one below it was sized

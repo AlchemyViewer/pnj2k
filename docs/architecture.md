@@ -1167,7 +1167,13 @@ from the geometry before any tile is laid out; the bytes of the tile
 layouts, each tile laid out
 within what the tiles before it left, and with them what the threads of
 an encode spread over an executor will reserve; the fewest sizings its
-layers can take; and a region of interest's rectangles. A lossless normal map's
+layers can take; and a region of interest's rectangles. An encode of the
+same plan, layers and band weights as the last takes that encode's
+layout as it is, counted as it was (`Laid`): the tiles' layouts, packets
+and tile-parts, the bands as they were made, and its code-blocks new.
+The copy of the bands kept for that is counted with the layouts, and
+kept only where it fits with them and the threads' reserve.
+A lossless normal map's
 estimates follow it, on the tiles it laid out. The allocator then counts
 every sizing of a layer against the same allowance as it runs. A region's
 rectangles are marked through a table of how many cover each sample,

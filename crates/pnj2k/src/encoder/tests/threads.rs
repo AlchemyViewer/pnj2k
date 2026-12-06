@@ -532,8 +532,12 @@ fn what_the_threads_reserve_counts_against_what_the_image_allows() {
     let image = ImageRef::new(&px, w, h, (w * 3) as usize, 3);
     let mut encoder = Encoder::new(EncodeParams::second_life());
     let want = encoder.encode(&image).unwrap();
-    let (laid, alone) = encoder.working.counted;
-    assert!(laid > 0);
+    // The layouts' bytes, the copy of the bands kept for the next encode
+    // counted with them while it is held, and only where it fits.
+    let copy = |e: &Encoder| e.working.laid.held();
+    let (counted, alone) = encoder.working.counted;
+    let laid = counted - copy(&encoder);
+    assert!(laid > 0 && copy(&encoder) > 0);
     assert_eq!(alone, 0, "one thread counts its layouts alone");
 
     let eight = ScopedThreads::new(8);
@@ -550,7 +554,7 @@ fn what_the_threads_reserve_counts_against_what_the_image_allows() {
     let magnitudes = 64 * 64 * 4;
     let working = (82 * u64::from(w) + 8 * 432 + 2 * (u64::from(w) / 2 + 2)) * 4;
     let reserved = 7 * magnitudes + 2 * working;
-    assert_eq!(encoder.working.counted, (laid, reserved));
+    assert_eq!(encoder.working.counted, (laid + copy(&encoder), reserved));
     // Each thread holds what was counted for it, and the first as much.
     assert_eq!(encoder.working.crew.held(), vec![magnitudes; 8]);
     let held: Vec<u64> = encoder
@@ -581,7 +585,10 @@ fn what_the_threads_reserve_counts_against_what_the_image_allows() {
         encoder.on(&two).encode(&image).unwrap() == want,
         "on two threads"
     );
-    assert_eq!(encoder.working.counted, (laid, magnitudes + working));
+    assert_eq!(
+        encoder.working.counted,
+        (laid + copy(&encoder), magnitudes + working)
+    );
     // The two together.
     encoder.working.most_laid = Some(laid + reserved);
     assert!(
