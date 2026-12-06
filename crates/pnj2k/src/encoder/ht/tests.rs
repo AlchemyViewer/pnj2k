@@ -2435,13 +2435,14 @@ fn a_low_sets_gain_is_not_lost_against_a_high_one() {
     }
 }
 
-/// HT blocks coded at every instruction set level the host has, and at the
-/// scalar fallback a target without SIMD runs, fit in half the stack of a
-/// Windows program's main thread ([`crate::HALF_MAIN_STACK`]), measured and
-/// not. With the cleanup pass's helpers inlined in an unoptimised build, its
-/// kernel took 0.6 MB at SSE2 and SSE4.2, and the coder more than this
-/// allows; with its MagSgn bits inlined it took 0.44 MB at the fallback,
-/// whose vectors are arrays, and this test overflowed there.
+/// HT blocks coded and estimated at every instruction set level the host
+/// has, and at the scalar fallback a target without SIMD runs, fit in half
+/// the stack of a Windows program's main thread
+/// ([`crate::HALF_MAIN_STACK`]), measured and not. With the cleanup pass's
+/// helpers inlined in an unoptimised build, its kernel took 0.6 MB at SSE2
+/// and SSE4.2, and the coder more than this allows; with its MagSgn bits
+/// inlined it took 0.44 MB at the fallback, whose vectors are arrays, and
+/// this test overflowed there.
 #[test]
 fn blocks_coded_at_every_level_fit_a_main_threads_stack() {
     std::thread::Builder::new()
@@ -2470,6 +2471,7 @@ fn blocks_coded_at_every_level_fit_a_main_threads_stack() {
                         };
                         let (mut out, mut passes, mut sets) = (Vec::new(), Vec::new(), Vec::new());
                         coder.code(&job, true, EVERY, false, &mut out, &mut passes, &mut sets);
+                        super::sketch(level, &job, &mut passes);
                     }
                 }
             }
