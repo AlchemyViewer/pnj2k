@@ -1245,7 +1245,12 @@ the pass found it after. They are made bytes in a vector, and the bytes
 of the samples coded are closed up onto the list by a compress. Which
 samples a significance propagation pass makes significant is a fixed
 point over the word; a cleanup pass makes significant every sample it
-codes with its bit set. The encoder's contexts hold Qe beside their
+codes with its bit set. A significance propagation pass finds which
+samples have a significant neighbour four words of a stripe at a time,
+in a vector (two for blocks of one or two words a stripe), from the maps
+as they stand at the first: of the samples it makes significant after
+that, a word's neighbours are the word before's, which reach its first
+column alone. The encoder's contexts hold Qe beside their
 state as the decoder's do, and a decision is coded with no branch on the
 symbol, on the exchange of the sub-intervals or on renormalisation: the
 one branch is on whether the shift fills the byte in hand. Each kind of

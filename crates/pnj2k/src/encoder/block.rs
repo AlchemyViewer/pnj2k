@@ -63,7 +63,9 @@
 //! no fraction bits and reconstruct exactly at the last plane.
 
 use fearless_simd::prelude::*;
-use fearless_simd::{Level, dispatch, mask8x64, mask32x16, u8x16, u8x64, u32x16, u64x8};
+use fearless_simd::{
+    Level, dispatch, mask8x64, mask32x16, u8x16, u8x64, u32x16, u64x2, u64x4, u64x8,
+};
 
 use super::mq::{self, MqEncoder, RawEncoder, Snapshot};
 use crate::codestream::block_style;
@@ -447,6 +449,58 @@ impl Around {
         let (up, down) = ((flip & vm) | (!flip & vp), (flip & vp) | (!flip & vm));
         ([(h & !up & !down) | (!h & up), h & !up, h & up], flip)
     }
+}
+
+/// A vector's lanes of words of `map`, from word `k`.
+#[inline(always)]
+fn words<S: Simd, V: SimdInt<S, Element = u64>>(simd: S, map: &[u64; MAP], k: usize) -> V {
+    V::from_slice(simd, &map[k..k + V::LEN])
+}
+
+/// [`upright`] of a vector's words at once.
+#[inline(always)]
+fn uprights<S: Simd, V: SimdInt<S, Element = u64>>(m: V, up: V, down: V) -> V {
+    m | ((m << 1) & !TOP) | ((up >> 3) & TOP) | ((m >> 1) & !BOTTOM) | ((down << 3) & BOTTOM)
+}
+
+/// [`Near::neighbours`] of a vector's words of the map of significant
+/// samples `sig`, from word `k`: each word's own samples and those around
+/// it as `sig` has them, whose stripes are `pitch` words apart, with none
+/// below where `causal`, as [`Near::of`] takes them.
+#[inline(always)]
+fn neighbours<S: Simd, V: SimdInt<S, Element = u64>>(
+    simd: S,
+    sig: &[u64; MAP],
+    k: usize,
+    pitch: usize,
+    causal: bool,
+) -> V {
+    let own: V = words(simd, sig, k);
+    let up: V = words(simd, sig, k - pitch);
+    let (down, down_before, down_after) = if causal {
+        let none = V::simd_from(simd, 0);
+        (none, none, none)
+    } else {
+        (
+            words(simd, sig, k + pitch),
+            words(simd, sig, k + pitch - 1),
+            words(simd, sig, k + pitch + 1),
+        )
+    };
+    let north = ((own << 1) & !TOP) | ((up >> 3) & TOP);
+    let south = ((own >> 1) & !BOTTOM) | ((down << 3) & BOTTOM);
+    let here = own | north | south;
+    let before = uprights(
+        words(simd, sig, k - 1),
+        words(simd, sig, k - pitch - 1),
+        down_before,
+    );
+    let after = uprights(
+        words(simd, sig, k + 1),
+        words(simd, sig, k - pitch + 1),
+        down_after,
+    );
+    north | south | (here << 4) | (before >> 60) | (here >> 4) | (after << 60)
 }
 
 /// The signs of the four nearest neighbours of each sample of word `k` of
@@ -1521,72 +1575,92 @@ impl<M: Magnitude> Block<'_, M> {
         let (sig, visited, list) = (&mut *self.sig, &mut *self.visited, &mut *self.list);
         let (mut sig_n, mut sig_t) = (0u64, M::Wide::default());
         let mut n = 0;
+        // Words at a time by a vector of four, or of two for blocks of two
+        // words a stripe or one.
+        let lanes = if groups > 2 { 4 } else { 2 };
         for s in 0..stripes {
-            for g in 0..groups {
-                let k = at((s + 1) * pitch + g + 1);
-                let own = sig[k];
-                let free = inside[k] & !own;
-                if free == 0 {
-                    continue;
+            // The samples the pass made significant in the word before.
+            let mut was = 0;
+            for g0 in (0..groups).step_by(lanes) {
+                // The samples of the words with a significant neighbour as
+                // the pass reaches the first of them. Of the neighbours the
+                // pass has made significant since, those of a word are the
+                // word before's, which reach its first column alone.
+                let start = (s + 1) * pitch + g0 + 1;
+                let mut found = [0; 4];
+                if lanes == 4 {
+                    neighbours::<S, u64x4<S>>(simd, sig, start, pitch, vcausal)
+                        .store_slice(&mut found);
+                } else {
+                    neighbours::<S, u64x2<S>>(simd, sig, start, pitch, vcausal)
+                        .store_slice(&mut found[..2]);
                 }
-                let near = Near::of(sig, k, pitch, vcausal);
-                // The samples with a significant neighbour as the pass
-                // reaches the word.
-                let before = near.neighbours(own);
-                if free & before == 0 {
-                    continue;
-                }
-                // Of those with their bit set, those the pass makes
-                // significant: each with a significant neighbour before it.
-                let set = free & bits[k];
-                // Two steps before the loop, which ends after them in most
-                // words, so that the branch out of it is foretold.
-                let mut new = set & before;
-                new = set & (before | later(new));
-                new = set & (before | later(new));
-                loop {
-                    let more = set & (before | later(new));
-                    if more == new {
-                        break;
+                for (j, &found) in found.iter().enumerate().take(groups - g0) {
+                    let k = at(start + j);
+                    let own = sig[k];
+                    let free = inside[k] & !own;
+                    // The samples with a significant neighbour as the pass
+                    // reaches the word.
+                    let before = found | upright(was, 0, 0) >> 60;
+                    was = 0;
+                    if free & before == 0 {
+                        continue;
                     }
-                    new = more;
-                }
-                let coded = free & (before | later(new));
-                let seen = own | new;
-                let around = Around::of(seen, own, &near);
-                let zero = if RAW {
-                    bytes(simd, 0, [(bits[k], 1)])
-                } else {
-                    let z = around.zero_contexts(orient);
-                    bytes(
-                        simd,
-                        0,
-                        [(bits[k], 1), (z[0], 2), (z[1], 4), (z[2], 8), (z[3], 16)],
-                    )
-                };
-                if new == 0 {
-                    put(simd, list, &mut n, zero, coded);
-                } else {
-                    let sign = if RAW {
-                        bytes(simd, 0, [(neg[k], 1)])
+                    let near = Near::of(sig, k, pitch, vcausal);
+                    // Of those with their bit set, those the pass makes
+                    // significant: each with a significant neighbour before
+                    // it.
+                    let set = free & bits[k];
+                    // Two steps before the loop, which ends after them in
+                    // most words, so that the branch out of it is foretold.
+                    let mut new = set & before;
+                    new = set & (before | later(new));
+                    new = set & (before | later(new));
+                    loop {
+                        let more = set & (before | later(new));
+                        if more == new {
+                            break;
+                        }
+                        new = more;
+                    }
+                    let coded = free & (before | later(new));
+                    let seen = own | new;
+                    let around = Around::of(seen, own, &near);
+                    let zero = if RAW {
+                        bytes(simd, 0, [(bits[k], 1)])
                     } else {
-                        let (q, flip) = around.sign_contexts(signs(neg, k, pitch));
+                        let z = around.zero_contexts(orient);
                         bytes(
                             simd,
-                            (CTX_SIGN << 1) as u8,
-                            [(neg[k] ^ flip, 1), (q[0], 2), (q[1], 4), (q[2], 8)],
+                            0,
+                            [(bits[k], 1), (z[0], 2), (z[1], 4), (z[2], 8), (z[3], 16)],
                         )
                     };
-                    // A sample's sign follows its bit.
-                    let (first, last) = interleave(simd, coded, new);
-                    put(simd, list, &mut n, simd.zip_low_u8x64(zero, sign), first);
-                    put(simd, list, &mut n, simd.zip_high_u8x64(zero, sign), last);
-                    let i = s * groups + g;
-                    sig_n += u64::from(new.count_ones());
-                    sig_t += M::sums(simd, &scan[64 * i..64 * i + 64], shift, half, [new])[0];
-                    sig[k] = seen;
+                    if new == 0 {
+                        put(simd, list, &mut n, zero, coded);
+                    } else {
+                        let sign = if RAW {
+                            bytes(simd, 0, [(neg[k], 1)])
+                        } else {
+                            let (q, flip) = around.sign_contexts(signs(neg, k, pitch));
+                            bytes(
+                                simd,
+                                (CTX_SIGN << 1) as u8,
+                                [(neg[k] ^ flip, 1), (q[0], 2), (q[1], 4), (q[2], 8)],
+                            )
+                        };
+                        // A sample's sign follows its bit.
+                        let (first, last) = interleave(simd, coded, new);
+                        put(simd, list, &mut n, simd.zip_low_u8x64(zero, sign), first);
+                        put(simd, list, &mut n, simd.zip_high_u8x64(zero, sign), last);
+                        let i = s * groups + g0 + j;
+                        sig_n += u64::from(new.count_ones());
+                        sig_t += M::sums(simd, &scan[64 * i..64 * i + 64], shift, half, [new])[0];
+                        sig[k] = seen;
+                        was = new;
+                    }
+                    visited[k] = coded;
                 }
-                visited[k] = coded;
             }
         }
         self.acc.sig_n += sig_n;
