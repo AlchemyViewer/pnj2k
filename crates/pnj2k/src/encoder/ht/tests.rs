@@ -1841,8 +1841,9 @@ fn the_mel_coders_exponents_are_the_decoders() {
     assert_eq!(MEL_E, [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 4, 5]);
 }
 
-/// A run of zeros through the MEL coder is the bytes its symbols give one
-/// at a time, whatever was coded before it and however long it is.
+/// A run of zeros through the MEL coder, a word of 64 at a time, is the
+/// bytes its symbols give one at a time, whatever was coded before it and
+/// however long it is.
 #[test]
 fn a_run_of_mel_zeros_is_its_symbols() {
     let mut rng = Rng(77);
@@ -1858,7 +1859,9 @@ fn a_run_of_mel_zeros_is_its_symbols() {
                 2 => rng.below(70),
                 _ => rng.below(5000),
             } as u32;
-            run.zeros(n);
+            for word in (0..n).step_by(64) {
+                run.symbols(0, (n - word).min(64));
+            }
             for _ in 0..n {
                 each.symbol(false);
             }

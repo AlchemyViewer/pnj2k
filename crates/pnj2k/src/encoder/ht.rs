@@ -197,14 +197,63 @@ impl Mel {
         self.threshold = 1 << MEL_E[self.k];
     }
 
+    /// Codes the `n` symbols of `symbols`, 64 at most, the first its lowest
+    /// bit, as [`symbol`](Self::symbol) does one after another.
+    ///
+    /// The coder's state is held apart from its bytes while it codes them
+    /// ([`Held`]), and their bytes go onto its own after: a push onto its
+    /// `Vec`, which may grow it and so takes the coder's address, kept its
+    /// state in memory, read and written on every symbol. The bytes are an
+    /// array apart from the state too, which an index into them that
+    /// varies would otherwise keep in memory with them. Kept out of line,
+    /// where the scan for ones is no `tzcnt` that waits on its last result.
+    #[inline(never)]
+    fn symbols(&mut self, symbols: u64, n: u32) {
+        let mut bytes = [0; HELD_BYTES];
+        let mut held = Held {
+            tmp: self.tmp,
+            room: self.room,
+            k: self.k,
+            run: self.run,
+            threshold: self.threshold,
+            len: 0,
+        };
+        held.symbols(&mut bytes, symbols, n);
+        self.out.extend_from_slice(&bytes[..held.len]);
+        (self.tmp, self.room, self.k) = (held.tmp, held.room, held.k);
+        (self.run, self.threshold) = (held.run, held.threshold);
+    }
+}
+
+/// The most bytes [`Mel::symbols`] puts for a word of symbols: each of its
+/// 64 symbols takes six bits at most, a one a bit of zero and the run so
+/// far in five bits at most, and a zero one bit where it ends a run; 384
+/// bits, of which a byte takes seven at least.
+const HELD_BYTES: usize = 64;
+
+/// A MEL coder's state held apart from its bytes' `Vec` while it codes a
+/// word of symbols, with how many bytes it has put into an array of
+/// [`HELD_BYTES`].
+struct Held {
+    tmp: u32,
+    room: u32,
+    k: usize,
+    run: u32,
+    threshold: u32,
+    len: usize,
+}
+
+impl Held {
     /// The low `len` bits of `value`, fewer than 32, the highest first, as
-    /// [`bit`](Self::bit) takes them one after another: a byte at a time.
-    #[inline]
-    fn bits(&mut self, value: u32, mut len: u32) {
+    /// [`Mel::bit`] takes them one after another: a byte at a time, into
+    /// `bytes`.
+    #[inline(always)]
+    fn bits(&mut self, bytes: &mut [u8; HELD_BYTES], value: u32, mut len: u32) {
         while len >= self.room {
             len -= self.room;
             let byte = self.tmp << self.room | value >> len & ((1 << self.room) - 1);
-            self.out.push(byte as u8);
+            bytes[self.len] = byte as u8;
+            self.len += 1;
             self.room = if byte == 0xFF { 7 } else { 8 };
             self.tmp = 0;
         }
@@ -212,12 +261,13 @@ impl Mel {
         self.room -= len;
     }
 
-    /// Codes the `n` symbols of `symbols`, 64 at most, the first its lowest
-    /// bit, as [`symbol`](Self::symbol) does one after another.
-    fn symbols(&mut self, mut symbols: u64, mut n: u32) {
+    /// [`Mel::symbols`], into `bytes`.
+    #[inline(always)]
+    fn symbols(&mut self, bytes: &mut [u8; HELD_BYTES], mut symbols: u64, mut n: u32) {
+        debug_assert!(n <= 64, "{n} symbols");
         loop {
             let zeros = symbols.trailing_zeros().min(n);
-            self.zeros(zeros);
+            self.zeros(bytes, zeros);
             n -= zeros;
             if n == 0 {
                 return;
@@ -225,7 +275,7 @@ impl Mel {
             // A one: a bit of zero and the run so far, which is shorter
             // than its threshold, in the threshold's bits.
             let e = MEL_E[self.k];
-            self.bits(self.run, e + 1);
+            self.bits(bytes, self.run, e + 1);
             self.run = 0;
             self.k = self.k.saturating_sub(1);
             self.threshold = 1 << MEL_E[self.k];
@@ -234,11 +284,12 @@ impl Mel {
         }
     }
 
-    /// Codes `n` symbols of zero, as [`symbol`](Self::symbol) does one
-    /// after another: a run of them is a bit of one each time it fills,
-    /// and once the threshold is at its highest each time 32 more do.
-    #[inline]
-    fn zeros(&mut self, mut n: u32) {
+    /// Codes `n` symbols of zero, 64 at most, as [`Mel::symbol`] does one
+    /// after another, into `bytes`: a run of them is a bit of one each time
+    /// it fills, and once the threshold is at its highest each time 32 more
+    /// do.
+    #[inline(always)]
+    fn zeros(&mut self, bytes: &mut [u8; HELD_BYTES], mut n: u32) {
         loop {
             let room = self.threshold - self.run;
             if n < room {
@@ -248,16 +299,12 @@ impl Mel {
             n -= room;
             self.run = 0;
             if self.k == 12 {
-                let mut ones = 1 + n / 32;
+                let ones = 1 + n / 32;
                 self.run = n % 32;
-                while ones > 0 {
-                    let take = ones.min(24);
-                    self.bits((1 << take) - 1, take);
-                    ones -= take;
-                }
+                self.bits(bytes, (1 << ones) - 1, ones);
                 return;
             }
-            self.bit(1);
+            self.bits(bytes, 1, 1);
             self.k += 1;
             self.threshold = 1 << MEL_E[self.k];
         }

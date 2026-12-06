@@ -1378,7 +1378,10 @@ symbols go into a word that the MEL coder takes when the row is done,
 and a run of quads with nothing in or around them is so many symbols of
 zero, passed over without a branch on it. Last, the bits each sample has
 in the MagSgn bit-stream, and its value below them, are made sixteen
-samples at once and put a quad at a time.
+samples at once and put a quad at a time. The MEL coder codes a row's
+word with its state in locals and its bytes in an array of its own, put
+on its `Vec` when the word is done: a push onto the `Vec`, which may
+grow it, kept the state in memory, read and written for every symbol.
 
 The two refinement passes read no sample: significance, the plane's bits
 and the signs are words of bits a row. The significance propagation pass
