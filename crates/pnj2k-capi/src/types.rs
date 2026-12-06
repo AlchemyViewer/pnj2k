@@ -1820,13 +1820,159 @@ pub struct pnj2k_transcode_report {
     /// full quality is the input's.
     pub code_blocks_inexact: u64,
     /// The quality layers the input held whole: as many as it has, unless
-    /// it is a prefix.
+    /// it is a prefix; of a codestream whose tiles have layers of their
+    /// own, the most a tile has.
     pub layers_held: u32,
-    /// The quality layers written.
+    /// The quality layers written: of the most any tile has.
     pub layers: u32,
     /// The MAGB parameter B that the output's CAP marker segment gives
     /// (T.814 8.7.3): the least that holds every HT cleanup pass written.
     pub magnitude_bound: u32,
-    /// Written zero; reserved for a later field.
-    pub reserved: u32,
+    /// What the transcode repaired of what a lenient decode of the input
+    /// works around, so that the output conforms and decodes as the input
+    /// does, and what it carried into the output, which then decodes as the
+    /// input does in lenient mode alone: the `PNJ2K_TRANSCODE_*` flags,
+    /// or'd; 0 for neither.
+    ///
+    /// Each flag is a bit whose value stays as it is from release to
+    /// release; a library newer than the header may set a bit the header
+    /// names no flag for. The flags of `PNJ2K_TRANSCODE_CARRIED` are what
+    /// is carried rather than repaired. Before the field had flags it was
+    /// reserved, and written zero.
+    pub repairs: u32,
 }
+
+/// `pnj2k_transcode_report.repairs`: marker segments written again from
+/// what a lenient parse took of the input's, where the parse worked around
+/// damage to them.
+///
+/// SIZ, the coding parameters of the main header and of each tile whose own
+/// differ, comments and registration offsets go in segments that conform; a
+/// segment the parse skipped (misplaced, unknown, superseded or of a value
+/// it does not take) is left out, and a bit or value it reads as another is
+/// written as it reads it; each tile's tile-parts are written in the order
+/// a decode reads them, numbered and of lengths as they are written. Also
+/// where some tiles apply the main header's colour transform and others
+/// skip it, which a tile COD that names none then says (Ccap15 bit 11 set
+/// to match).
+pub const PNJ2K_TRANSCODE_HEADERS: u32 = 1;
+/// `pnj2k_transcode_report.repairs`: tiles the codestream holds no
+/// tile-part of, each written as a tile-part of no packets.
+///
+/// A lenient decode warns `PNJ2K_WARNING_MISSING_TILE` or
+/// `PNJ2K_WARNING_NO_TILE_PARTS` of them, and the tile-part written decodes
+/// as the missing tile does, to the middle of each component's range.
+pub const PNJ2K_TRANSCODE_MISSING_TILES: u32 = 1 << 1;
+/// `pnj2k_transcode_report.repairs`: packets written again from what a
+/// lenient read of them recovers.
+///
+/// A packet a damage leaves unread (`PNJ2K_WARNING_BAD_PACKET_HEADER`), and
+/// each the read passes over to take up again at a later tile-part's SOP
+/// marker segment, is written empty, as a decode gives it nothing, so that
+/// those read after it keep their places; bytes no packet takes
+/// (`PNJ2K_WARNING_TRAILING_PACKET_DATA`) are left out; an EPH marker the
+/// coding style promises (`PNJ2K_WARNING_MISSING_EPH`) is put in; and packed
+/// headers' marker segments are ended with whole headers
+/// (`PNJ2K_WARNING_PACKED_HEADER_SPLIT`).
+pub const PNJ2K_TRANSCODE_PACKETS: u32 = 1 << 2;
+/// `pnj2k_transcode_report.repairs`: code-blocks coded again from what a
+/// lenient decode recovers of them, conforming.
+///
+/// Data that holds a marker (`PNJ2K_WARNING_MARKER_IN_CODE_BLOCK`) or a raw
+/// segment that ends with 0xFF (`PNJ2K_WARNING_BAD_TERMINATION`) is read as
+/// the decode reads it; a block of more passes than its bit-planes allow
+/// (`PNJ2K_WARNING_TOO_MANY_PASSES`) or of a wrong segmentation symbol
+/// (`PNJ2K_WARNING_BAD_SEGMENTATION_SYMBOL`) is ended where the decode ends
+/// it, and one of no bit-plane left out; and background coefficients with
+/// bits from 2^Mb under a region-of-interest shift
+/// (`PNJ2K_WARNING_BACKGROUND_PAST_MB`) have those bits cut, as the decode
+/// cuts them (T.800 H.1).
+pub const PNJ2K_TRANSCODE_CODE_BLOCKS: u32 = 1 << 3;
+/// `pnj2k_transcode_report.repairs`: a colour transform that a decode of a
+/// tile skips (`PNJ2K_WARNING_COLOUR_TRANSFORM_SKIPPED`), written as none.
+///
+/// It is written so in the main header's COD where every tile that takes it
+/// skips it, and otherwise in a COD of the tile's own.
+pub const PNJ2K_TRANSCODE_COLOUR_TRANSFORM: u32 = 1 << 4;
+/// `pnj2k_transcode_report.repairs`, carried: a colour transform of
+/// components of other bit depths (`PNJ2K_WARNING_COLOUR_TRANSFORM_DEPTH`).
+///
+/// T.800 G.2 and G.3 do not allow it, and a lenient decode applies it all
+/// the same. No marker segment says what that decode does but the one the
+/// input has, which the output keeps: a lenient decode of the output
+/// applies it as one of the input does, and a strict decode refuses it.
+pub const PNJ2K_TRANSCODE_COLOUR_TRANSFORM_DEPTH: u32 = 1 << 5;
+/// `pnj2k_transcode_report.repairs`: a tile's packets in RPCL or PCRL order
+/// over a component whose samples are not a power of two apart, written in
+/// CPRL order.
+///
+/// T.800 B.12.1.3 and B.12.1.4 do not allow the order, which a decode reads
+/// as B.12's loops give it all the same, warning
+/// `PNJ2K_WARNING_PROGRESSION_SAMPLING`. The output's headers are made
+/// again, the tile given a progression of CPRL alone, which asks nothing of
+/// the sampling, and its packets written in that order in its first
+/// tile-part, each the read took as it was and the rest empty, as a decode
+/// gives them nothing.
+pub const PNJ2K_TRANSCODE_PROGRESSION_SAMPLING: u32 = 1 << 6;
+/// `pnj2k_transcode_report.repairs`: a tile whose progression changes give
+/// more volumes than the codestream's limits allow, cut to those walked.
+///
+/// A decode walks the first the limits allow, warning
+/// `PNJ2K_WARNING_TOO_MANY_VOLUMES`: the output's headers are made again
+/// with those alone, and the packets the decode read.
+pub const PNJ2K_TRANSCODE_PROGRESSION_VOLUMES: u32 = 1 << 7;
+/// `pnj2k_transcode_report.repairs`: JP2 boxes a lenient parse read past,
+/// the JPH file's boxes written afresh from what it read of the header box.
+///
+/// The parse warns `PNJ2K_WARNING_MISSING_BOX`,
+/// `PNJ2K_WARNING_MISPLACED_BOX` or `PNJ2K_WARNING_INVALID_BOX` of such a
+/// box; the boxes are written so too where the JP2 file writer refuses what
+/// a header box the parse read says. They say what a lenient decode uses of
+/// the header box, so that a decode into pixels gives what one of the input
+/// does: a palette the decode does not apply goes, and the channel
+/// definitions say the channels in the order the decode gives them.
+pub const PNJ2K_TRANSCODE_BOXES: u32 = 1 << 8;
+/// `pnj2k_transcode_report.repairs`, carried: the input is HTJ2K already,
+/// an HTJ2K codestream or a JPH file, and the output is the input as it is.
+///
+/// That is after a decode of it in the codestream's mode, whose warnings
+/// the transcoder keeps. It carries what the input has: a strict decode of
+/// it refuses what one of the input refuses.
+pub const PNJ2K_TRANSCODE_PASSED_THROUGH: u32 = 1 << 9;
+/// `pnj2k_transcode_report.repairs`, carried: what a JP2 file's header box
+/// says that a JPH file has no way to say, left out of the output's boxes.
+///
+/// That is channel definitions of a kind T.800 Table I.16 reserves, a
+/// second definition of one channel, opacity a JPH file cannot hold (T.814
+/// D.6.1: one channel at most, of the whole image), a colour specification
+/// the JP2 file writer cannot write (the colour space is then said to be
+/// unknown), and, where the writer refuses the rest, every channel
+/// definition and the palette. The codestream's samples are as they were; a
+/// decode into pixels may give them otherwise than one of the input.
+pub const PNJ2K_TRANSCODE_BOXES_LEFT_OUT: u32 = 1 << 10;
+/// `pnj2k_transcode_report.repairs`: a region-of-interest shift past T.814
+/// A.5's 37, which HTJ2K does not allow, lowered to 37 or less.
+///
+/// It is lowered to the least that still sets the region apart from the
+/// background, every subband's Mb (T.800 H.2), where that is 37 or less.
+/// The output takes the region's coefficients down by the difference before
+/// it codes them, which a decode under the lower shift gives back as one
+/// under the input's does, and its RGN marker segments say the lower shift.
+pub const PNJ2K_TRANSCODE_REGION_SHIFT: u32 = 1 << 11;
+/// `pnj2k_transcode_report.repairs`, carried: a region-of-interest shift
+/// past 37 where a subband's Mb passes 37 too, so that no shift HTJ2K
+/// allows sets the region apart.
+///
+/// The output keeps it, which a lenient decode reads as it reads the
+/// input's, warning of it (`PNJ2K_WARNING_HT_RESTRICTION`).
+pub const PNJ2K_TRANSCODE_REGION_SHIFT_PAST_37: u32 = 1 << 12;
+/// `pnj2k_transcode_report.repairs`: the flags of what is carried rather
+/// than repaired, which a strict decode of the output then refuses, or of
+/// an HTJ2K input passed through, which carries whatever it has.
+///
+/// `repairs & PNJ2K_TRANSCODE_CARRIED` is not zero where something was
+/// carried.
+pub const PNJ2K_TRANSCODE_CARRIED: u32 = PNJ2K_TRANSCODE_COLOUR_TRANSFORM_DEPTH
+    | PNJ2K_TRANSCODE_PASSED_THROUGH
+    | PNJ2K_TRANSCODE_BOXES_LEFT_OUT
+    | PNJ2K_TRANSCODE_REGION_SHIFT_PAST_37;

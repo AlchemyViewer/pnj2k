@@ -243,11 +243,7 @@ unsafe impl Plain for pnj2k_transcode_params {
     }
 }
 // SAFETY: integers.
-unsafe impl Plain for pnj2k_transcode_report {
-    fn reserved_zero(&self) -> bool {
-        self.reserved == 0
-    }
-}
+unsafe impl Plain for pnj2k_transcode_report {}
 
 /// The caller's `struct_size` for the struct at `ptr`, checked: a size some
 /// header declares, which is a multiple of the struct's alignment. One that

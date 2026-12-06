@@ -681,7 +681,7 @@ fn struct_layouts_are_the_abi() {
     layout!(pnj2k_transcode_report, size 64, min 64, {
         struct_size: 0, code_blocks: 8, passes_dropped: 16, code_blocks_dropping: 24,
         extra_ht_sets: 32, code_blocks_inexact: 40, layers_held: 48, layers: 52,
-        magnitude_bound: 56, reserved: 60,
+        magnitude_bound: 56, repairs: 60,
     });
 }
 
@@ -5536,7 +5536,7 @@ fn transcode_report() -> pnj2k_transcode_report {
         layers_held: 0,
         layers: 0,
         magnitude_bound: 0,
-        reserved: 0,
+        repairs: 0,
     }
 }
 
@@ -5612,12 +5612,12 @@ fn report_values(r: &pnj2k_transcode_report) -> [u64; 9] {
         r.layers_held.into(),
         r.layers.into(),
         r.magnitude_bound.into(),
-        r.reserved.into(),
+        r.repairs.into(),
     ]
 }
 
 /// The values of the Rust transcoder's report, as `report_values` orders
-/// them, with a reserved field of zero.
+/// them.
 fn rust_report_values(r: &pnj2k::transcode::TranscodeReport) -> [u64; 9] {
     [
         r.code_blocks,
@@ -5628,13 +5628,13 @@ fn rust_report_values(r: &pnj2k::transcode::TranscodeReport) -> [u64; 9] {
         r.layers_held.into(),
         r.layers.into(),
         r.magnitude_bound.into(),
-        0,
+        r.repairs.bits().into(),
     ]
 }
 
-/// A transcode through the C API gives the bytes and the report of the
-/// Rust transcoder's, with each form of layers and a magnitude bound or
-/// none, of a codestream of several layers and of a JP2 file, which
+/// A transcode through the C API gives the bytes, the report and the
+/// warnings of the Rust transcoder's, with each form of layers and a
+/// magnitude bound or none, of a codestream of several layers and of a JP2 file, which
 /// becomes a JPH file; NULL parameters are the defaults, one layer.
 #[test]
 #[cfg_attr(miri, ignore = "minutes under Miri")]
@@ -5662,6 +5662,7 @@ fn transcodes_give_the_rust_transcoders_bytes_and_report() {
             rust_transcoded(data, pnj2k::Mode::Lenient, TranscodeParams::new()).unwrap();
         assert!(bytes == want, "NULL parameters, a JP2 file {file}");
         assert_eq!(report_values(&report), rust_report_values(&r));
+        assert_warnings(&tr, &r.warnings, "NULL parameters");
         assert_eq!(report.layers, 1);
         assert!(report.layers_held > 2, "{} layers", report.layers_held);
         let out = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Strict).unwrap();
@@ -5682,6 +5683,7 @@ fn transcodes_give_the_rust_transcoders_bytes_and_report() {
                 let what = format!("{form:?}, a bound of {bound}, a JP2 file {file}");
                 assert!(bytes == want, "{what}");
                 assert_eq!(report_values(&report), rust_report_values(&r), "{what}");
+                assert_warnings(&tr, &r.warnings, &what);
                 if bound != 0 {
                     assert!(report.magnitude_bound <= bound, "{what}");
                 }
@@ -5785,7 +5787,7 @@ fn a_strict_codestream_is_transcoded_strictly() {
 /// field does not name or its type cannot hold, which are invalid
 /// arguments, and a bound the codec refuses, an invalid request; a newer
 /// header's structs are taken where their later fields are zero, and a
-/// report's are written zero. The codec's own refusals keep their
+/// report's later fields are written zero. The codec's own refusals keep their
 /// statuses: other data, a prefix that holds no layer whole. An HTJ2K
 /// codestream passes through as it is.
 #[test]
@@ -5875,8 +5877,8 @@ fn transcode_arguments_are_checked() {
     assert!(m.contains("does not have"), "{m}");
 
     // A report of a size no header gives is refused before the transcode,
-    // and a newer header's has its later fields and its reserved field
-    // written zero.
+    // and a newer header's has its later fields written zero, and its
+    // repairs those of an undamaged codestream, none.
     let mut buf = buffer();
     let mut report = transcode_report();
     report.struct_size = 8;
@@ -5905,7 +5907,7 @@ fn transcode_arguments_are_checked() {
         later: [!0, !0],
     };
     newer.report.struct_size = size_of::<NewerReport>();
-    newer.report.reserved = 0xAAAA;
+    newer.report.repairs = 0xAAAA;
     // SAFETY: as above, the report the whole struct's pointer.
     let s = unsafe {
         pnj2k_transcode(
@@ -5919,7 +5921,7 @@ fn transcode_arguments_are_checked() {
         )
     };
     assert_eq!(s, PNJ2K_OK, "{}", tr.error());
-    assert_eq!((newer.report.reserved, newer.later), (0, [0, 0]));
+    assert_eq!((newer.report.repairs, newer.later), (0, [0, 0]));
     assert_eq!(newer.report.struct_size, size_of::<NewerReport>());
     assert_eq!(newer.report.layers, 1);
     let ht = contents(&buf);
@@ -6155,4 +6157,262 @@ fn transcoder_panics_are_caught_at_the_boundary() {
         hook::disarm(),
         "an entry point that reads a field ran a guard"
     );
+}
+
+/// Checks that `tr`'s warnings, from its last transcode, are `want`, as the
+/// Rust transcoder's report gives them: each of the kind, marker code or
+/// box type, offset and tile a decode's warning of it has, and its message.
+fn assert_warnings(tr: &Tr, want: &[pnj2k::Warning], what: &str) {
+    // SAFETY: a live transcoder.
+    let count = unsafe { pnj2k_transcoder_warning_count(tr.0) };
+    assert_eq!(count, want.len(), "{what}");
+    for (i, w) in want.iter().enumerate() {
+        let mut got = warning();
+        // SAFETY: a live transcoder and a warning; the message is read
+        // before the next call.
+        let message = unsafe {
+            assert_eq!(pnj2k_transcoder_warning(tr.0, i, &raw mut got), PNJ2K_OK);
+            CStr::from_ptr(got.message).to_str().unwrap().to_owned()
+        };
+        let (kind, code, offset, tile) = crate::decoder::warning_fields(w);
+        assert_eq!(
+            (got.kind, got.code, got.offset, got.tile),
+            (kind as u32, code, offset, tile),
+            "{what}, warning {i}"
+        );
+        assert_eq!(message, w.to_string(), "{what}, warning {i}");
+    }
+}
+
+/// `data` without the tile-parts of tile `tile`: the main header, then the
+/// rest of its tile-parts, walked by their lengths, then what follows.
+fn without_tile(data: &[u8], tile: u16) -> Vec<u8> {
+    let at_u16 = |at: usize| u16::from_be_bytes([data[at], data[at + 1]]);
+    let mut at = 2;
+    while at_u16(at) != 0xFF90 {
+        at += 2 + usize::from(at_u16(at + 2));
+    }
+    let mut out = data[..at].to_vec();
+    while at_u16(at) == 0xFF90 {
+        let psot = u32::from_be_bytes(data[at + 6..at + 10].try_into().unwrap()) as usize;
+        if at_u16(at + 4) != tile {
+            out.extend_from_slice(&data[at..at + psot]);
+        }
+        at += psot;
+    }
+    out.extend_from_slice(&data[at..]);
+    out
+}
+
+/// `data` with its main header's COD naming the colour transform: SGcod's
+/// byte, after the marker, Lcod, Scod, the progression and the layers.
+fn with_colour_transform(mut data: Vec<u8>) -> Vec<u8> {
+    let cod = data
+        .windows(2)
+        .position(|m| m == [0xFF, 0x52])
+        .expect("a COD marker segment");
+    data[cod + 8] = 1;
+    data
+}
+
+/// What a transcode repaired, carried and warned of reaches C as the Rust
+/// transcoder's report gives it, in `repairs`, `PNJ2K_TRANSCODE_CARRIED`
+/// and the transcoder's warnings, each with the bytes of the Rust
+/// transcode: a colour transform named for one component, repaired; a
+/// missing tile, its headers made again; a colour transform over
+/// components of other bit depths, carried; an HTJ2K codestream, passed
+/// through as it is; a prefix, its truncation warned of; and an undamaged
+/// codestream, of none.
+#[test]
+#[cfg_attr(miri, ignore = "minutes under Miri")]
+fn repairs_and_warnings_reach_c_as_the_rust_transcoder_gives_them() {
+    use pnj2k::Warning as W;
+    use pnj2k::encode::{ComponentRef, Components};
+    use pnj2k::transcode::TranscodeParams;
+
+    let clean = encoded_gradient(64, 48);
+    // Four tiles, the third left out.
+    let px = gradient(64, 48, false);
+    let mut c = codestream_params();
+    c.fields = PNJ2K_CS_TILES;
+    (c.tile_width, c.tile_height) = (32, 24);
+    let mut p = encode_params();
+    p.preset = pnj2k_preset::PNJ2K_PRESET_PART1 as u32;
+    p.codestream = &raw const c;
+    let tiled = encoded(&source(&px, 64, 48, 3), &p).unwrap();
+    let missing = without_tile(&tiled, 2);
+    // Three components of 8, 8 and 6 bits, which the encoder writes with no
+    // colour transform, given one.
+    let plane = |k: usize| -> Vec<u8> { px.iter().skip(k).step_by(3).copied().collect() };
+    let low: Vec<u8> = plane(2).iter().map(|v| v >> 2).collect();
+    let (red, green) = (plane(0), plane(1));
+    let comps = [
+        ComponentRef::new(&*red, 64, 48, 64),
+        ComponentRef::new(&*green, 64, 48, 64),
+        ComponentRef::new(&*low, 64, 48, 64).precision(6, false),
+    ];
+    let depths = pnj2k::Encoder::new(
+        pnj2k::EncodeParams::builder()
+            .reversible(true)
+            .build()
+            .unwrap(),
+    )
+    .encode_components(&Components::new(64, 48, &comps))
+    .unwrap();
+    let depths = with_colour_transform(depths);
+    let one = with_colour_transform(sample(1));
+    let tr = Tr::new();
+    let dec = Dec::new();
+    let ht = {
+        let cs = Cs::parse(&dec, &clean);
+        transcoded(&tr, &cs, &clean, null()).unwrap().0
+    };
+    let prefix = sample(1)[..sample(1).len() - 2].to_vec();
+    let cases: [(&str, &[u8], u32, Option<W>); 6] = [
+        (
+            "a colour transform of one component",
+            &one,
+            PNJ2K_TRANSCODE_COLOUR_TRANSFORM,
+            Some(W::ColourTransformSkipped { tile: 0 }),
+        ),
+        (
+            "a missing tile",
+            &missing,
+            PNJ2K_TRANSCODE_MISSING_TILES | PNJ2K_TRANSCODE_HEADERS,
+            Some(W::MissingTile { tile: 2 }),
+        ),
+        (
+            "a colour transform over other depths",
+            &depths,
+            PNJ2K_TRANSCODE_COLOUR_TRANSFORM_DEPTH,
+            Some(W::ColourTransformDepth { tile: 0 }),
+        ),
+        (
+            "an HTJ2K codestream",
+            &ht,
+            PNJ2K_TRANSCODE_PASSED_THROUGH,
+            None,
+        ),
+        ("a prefix", &prefix, 0, Some(W::Truncated)),
+        ("an undamaged codestream", &clean, 0, None),
+    ];
+    for (what, data, flags, warned) in cases {
+        let cs = Cs::parse(&dec, data);
+        let (bytes, report) = transcoded(&tr, &cs, data, null()).unwrap();
+        let (want, r) = rust_transcoded(data, pnj2k::Mode::Lenient, TranscodeParams::new())
+            .unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(bytes == want, "{what}");
+        assert_eq!(report_values(&report), rust_report_values(&r), "{what}");
+        assert_eq!(
+            report.repairs & flags,
+            flags,
+            "{what}: {:#x}",
+            report.repairs
+        );
+        assert_eq!(
+            report.repairs & PNJ2K_TRANSCODE_CARRIED != 0,
+            r.repairs.carried(),
+            "{what}"
+        );
+        assert_warnings(&tr, &r.warnings, what);
+        if let Some(w) = &warned {
+            assert!(r.warnings.contains(w), "{what}: {:?}", r.warnings);
+        }
+        if flags & PNJ2K_TRANSCODE_PASSED_THROUGH != 0 {
+            assert!(bytes == data, "{what}");
+        }
+        if flags == 0 && warned.is_none() {
+            assert_eq!(report.repairs, 0, "{what}");
+        }
+    }
+}
+
+/// Every flag of `pnj2k::transcode::Repairs`, as `transcoder.rs` declares
+/// them, has a `PNJ2K_TRANSCODE_*` constant of its own, of the same bit;
+/// the flags are apart; and `PNJ2K_TRANSCODE_CARRIED` holds those
+/// `Repairs::carried` counts, and no others. A flag added to `Repairs`
+/// fails this until it is given a constant here and in `types.rs`.
+#[test]
+fn every_repair_has_a_flag_of_its_own() {
+    use pnj2k::transcode::Repairs as R;
+    let all = [
+        ("HEADERS", R::HEADERS, PNJ2K_TRANSCODE_HEADERS),
+        (
+            "MISSING_TILES",
+            R::MISSING_TILES,
+            PNJ2K_TRANSCODE_MISSING_TILES,
+        ),
+        ("PACKETS", R::PACKETS, PNJ2K_TRANSCODE_PACKETS),
+        ("CODE_BLOCKS", R::CODE_BLOCKS, PNJ2K_TRANSCODE_CODE_BLOCKS),
+        (
+            "COLOUR_TRANSFORM",
+            R::COLOUR_TRANSFORM,
+            PNJ2K_TRANSCODE_COLOUR_TRANSFORM,
+        ),
+        (
+            "COLOUR_TRANSFORM_DEPTH",
+            R::COLOUR_TRANSFORM_DEPTH,
+            PNJ2K_TRANSCODE_COLOUR_TRANSFORM_DEPTH,
+        ),
+        (
+            "PROGRESSION_SAMPLING",
+            R::PROGRESSION_SAMPLING,
+            PNJ2K_TRANSCODE_PROGRESSION_SAMPLING,
+        ),
+        (
+            "PROGRESSION_VOLUMES",
+            R::PROGRESSION_VOLUMES,
+            PNJ2K_TRANSCODE_PROGRESSION_VOLUMES,
+        ),
+        ("BOXES", R::BOXES, PNJ2K_TRANSCODE_BOXES),
+        (
+            "PASSED_THROUGH",
+            R::PASSED_THROUGH,
+            PNJ2K_TRANSCODE_PASSED_THROUGH,
+        ),
+        (
+            "BOXES_LEFT_OUT",
+            R::BOXES_LEFT_OUT,
+            PNJ2K_TRANSCODE_BOXES_LEFT_OUT,
+        ),
+        (
+            "REGION_SHIFT",
+            R::REGION_SHIFT,
+            PNJ2K_TRANSCODE_REGION_SHIFT,
+        ),
+        (
+            "REGION_SHIFT_PAST_37",
+            R::REGION_SHIFT_PAST_37,
+            PNJ2K_TRANSCODE_REGION_SHIFT_PAST_37,
+        ),
+    ];
+    let source = include_str!("../../pnj2k/src/transcoder.rs");
+    let body = source
+        .split_once("impl Repairs {")
+        .and_then(|(_, rest)| rest.split_once("\n}\n"))
+        .expect("transcoder.rs implements Repairs")
+        .0;
+    let mut declared: Vec<&str> = body
+        .lines()
+        .filter_map(|line| line.trim_start().strip_prefix("pub const "))
+        .filter_map(|rest| rest.split_once(':').map(|(name, _)| name))
+        .filter(|name| {
+            name.chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        })
+        .filter(|&name| name != "NONE")
+        .collect();
+    declared.sort_unstable();
+    let mut named: Vec<&str> = all.iter().map(|&(name, _, _)| name).collect();
+    named.sort_unstable();
+    assert_eq!(named, declared, "a Repairs flag without a C constant here");
+    let mut union = 0;
+    for (name, rust, c) in all {
+        assert_eq!(rust.bits(), c, "{name}");
+        assert_eq!(c.count_ones(), 1, "{name}");
+        assert_eq!(union & c, 0, "{name}");
+        union |= c;
+        assert_eq!(c & PNJ2K_TRANSCODE_CARRIED != 0, rust.carried(), "{name}");
+    }
+    assert_eq!(PNJ2K_TRANSCODE_CARRIED & !union, 0);
 }

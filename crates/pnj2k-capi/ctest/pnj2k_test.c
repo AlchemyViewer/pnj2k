@@ -458,7 +458,7 @@ static void test_layout(void) {
     LAYOUT_FIELD(pnj2k_transcode_report, layers_held, 48);
     LAYOUT_FIELD(pnj2k_transcode_report, layers, 52);
     LAYOUT_FIELD(pnj2k_transcode_report, magnitude_bound, 56);
-    LAYOUT_FIELD(pnj2k_transcode_report, reserved, 60);
+    LAYOUT_FIELD(pnj2k_transcode_report, repairs, 60);
     LAYOUT_END(pnj2k_transcode_report, 64);
 }
 
@@ -1117,8 +1117,9 @@ static int transcode_and_decode(pnj2k_transcoder *tr, pnj2k_decoder *dec,
 /* Transcodes a lossless Part 1 codestream of two layers to HTJ2K, with
  * each form of layers, on threads and a pool, and a JP2 file to a JPH
  * file, each decoding to the input's pixels, through a counting allocator;
- * refuses bad arguments; transcodes a codestream parsed strictly strictly;
- * and warns of a prefix's truncation. */
+ * refuses bad arguments; passes an HTJ2K codestream through; repairs a
+ * colour transform of one component and transcodes it strictly where it
+ * was parsed strictly; and warns of a prefix's truncation. */
 static void test_transcode(const unsigned char *tiny, size_t tiny_len) {
     enum { W = 40, H = 30 };
     unsigned char rgb[W * H * 3];
@@ -1138,6 +1139,7 @@ static void test_transcode(const unsigned char *tiny, size_t tiny_len) {
     pnj2k_layer layers[2];
     pnj2k_buffer part1, file, out, spread;
     pnj2k_codestream *cs = NULL;
+    pnj2k_codestream *ht = NULL;
     pnj2k_transcode_params tp;
     pnj2k_transcode_report report;
     pnj2k_warning w;
@@ -1217,7 +1219,7 @@ static void test_transcode(const unsigned char *tiny, size_t tiny_len) {
                                    after, sizeof after) == 0);
         CHECK(memcmp(after, before, sizeof before) == 0);
         CHECK(report.layers == 1 && report.layers_held == 2 && report.code_blocks > 0);
-        CHECK(report.passes_dropped == 0 && report.reserved == 0);
+        CHECK(report.passes_dropped == 0 && report.repairs == 0);
         CHECK(pnj2k_transcoder_last_error(tr)[0] == '\0');
         CHECK(pnj2k_transcoder_warning_count(tr) == 0);
         CHECK(counts.allocs == 1 && counts.live == out.capacity);
@@ -1243,6 +1245,18 @@ static void test_transcode(const unsigned char *tiny, size_t tiny_len) {
         /* A buffer still holding a transcode's bytes is refused. */
         CHECK_TRANSCODE(tr, pnj2k_transcode(tr, cs, part1.data, part1.len, NULL, &out, NULL),
                         PNJ2K_INVALID_ARGUMENT);
+
+        /* An HTJ2K codestream, the transcode's own, passes through as it
+         * is, which carries whatever it has. */
+        CHECK_STATUS(dec, pnj2k_codestream_parse(dec, out.data, out.len, NULL, &ht), PNJ2K_OK);
+        CHECK_TRANSCODE(tr, pnj2k_transcode(tr, ht, out.data, out.len, NULL, &spread, &report),
+                        PNJ2K_OK);
+        CHECK(spread.len == out.len && memcmp(spread.data, out.data, out.len) == 0);
+        CHECK(report.repairs == PNJ2K_TRANSCODE_PASSED_THROUGH);
+        CHECK((report.repairs & PNJ2K_TRANSCODE_CARRIED) != 0);
+        CHECK(pnj2k_transcoder_warning_count(tr) == 0);
+        pnj2k_buffer_free(&spread);
+        pnj2k_codestream_free(ht);
         pnj2k_buffer_free(&out);
 
         /* The input's layers, as T.814 8.8 keeps them and each decoding to
@@ -1313,8 +1327,9 @@ static void test_transcode(const unsigned char *tiny, size_t tiny_len) {
     pnj2k_buffer_free(&file);
 
     /* A colour transform named for one component, which a lenient
-     * transcode writes as none and a strict one refuses: SGcod's byte,
-     * eight on from the COD marker. */
+     * transcode writes as none, a repair it reports beside the warning a
+     * lenient decode gives, and a strict one refuses: SGcod's byte, eight
+     * on from the COD marker. */
     mixed = (unsigned char *)malloc(tiny_len);
     CHECK(mixed != NULL);
     if (mixed && tr) {
@@ -1324,7 +1339,15 @@ static void test_transcode(const unsigned char *tiny, size_t tiny_len) {
         }
         mixed[cod + 8] = 1;
         CHECK_STATUS(dec, pnj2k_codestream_parse(dec, mixed, tiny_len, NULL, &cs), PNJ2K_OK);
-        CHECK_TRANSCODE(tr, pnj2k_transcode(tr, cs, mixed, tiny_len, NULL, &out, NULL), PNJ2K_OK);
+        CHECK_TRANSCODE(tr, pnj2k_transcode(tr, cs, mixed, tiny_len, NULL, &out, &report),
+                        PNJ2K_OK);
+        CHECK(report.repairs == PNJ2K_TRANSCODE_COLOUR_TRANSFORM);
+        CHECK((report.repairs & PNJ2K_TRANSCODE_CARRIED) == 0);
+        CHECK(pnj2k_transcoder_warning_count(tr) == 1);
+        memset(&w, 0, sizeof w);
+        w.struct_size = sizeof w;
+        CHECK_TRANSCODE(tr, pnj2k_transcoder_warning(tr, 0, &w), PNJ2K_OK);
+        CHECK(w.kind == PNJ2K_WARNING_COLOUR_TRANSFORM_SKIPPED && w.tile == 0);
         pnj2k_buffer_free(&out);
         pnj2k_codestream_free(cs);
         cs = NULL;
@@ -1346,7 +1369,7 @@ static void test_transcode(const unsigned char *tiny, size_t tiny_len) {
         CHECK_STATUS(dec, pnj2k_codestream_parse(dec, tiny, tiny_len - 2, NULL, &cs), PNJ2K_OK);
         CHECK_TRANSCODE(tr, pnj2k_transcode(tr, cs, tiny, tiny_len - 2, NULL, &out, &report),
                         PNJ2K_OK);
-        CHECK(report.layers_held == 1);
+        CHECK(report.layers_held == 1 && report.repairs == 0);
         CHECK(pnj2k_transcoder_warning_count(tr) == 1);
         memset(&w, 0, sizeof w);
         w.struct_size = sizeof w;

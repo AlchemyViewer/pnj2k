@@ -185,7 +185,7 @@ fn report_out(r: &TranscodeReport) -> pnj2k_transcode_report {
         layers_held: r.layers_held.into(),
         layers: r.layers.into(),
         magnitude_bound: r.magnitude_bound.into(),
-        reserved: 0,
+        repairs: r.repairs.bits(),
     }
 }
 
@@ -197,13 +197,22 @@ fn report_out(r: &TranscodeReport) -> pnj2k_transcode_report {
 /// wavelet, quantisation, tiles, precincts and progression stay as they
 /// are, so the output decodes to the samples the input decodes to. A JP2
 /// file gives a JPH file of the same header. A prefix of a codestream
-/// gives the quality layers it holds whole.
+/// gives the quality layers it holds whole; one that holds none is
+/// `PNJ2K_INVALID_REQUEST`. An input that is HTJ2K already passes through
+/// as it is (`PNJ2K_TRANSCODE_PASSED_THROUGH`).
 ///
-/// The transcode keeps the codestream's mode: one parsed in strict mode is
-/// refused, `PNJ2K_STRICT`, whatever a strict decode refuses. `data` is the
-/// data the codestream was parsed from, or a longer prefix of it; the
-/// codestream's limits hold, its `max_decoded_bytes` bounding what the
-/// transcode writes too.
+/// The transcode keeps the codestream's mode. One parsed in strict mode is
+/// refused, `PNJ2K_STRICT`, whatever a strict decode refuses. One parsed in
+/// lenient mode is transcoded wherever a lenient decode of it succeeds,
+/// whatever that decode works around: the output decodes, at every
+/// resolution and every layer the transcode keeps, to the samples the
+/// decode gives there. A flaw with a pixel-free repair is repaired, and the
+/// output conforms; one with none is carried into the output, which a
+/// strict decode then refuses. `report->repairs` says which, and the
+/// transcoder keeps the decode's warnings. `data` is the data the
+/// codestream was parsed from, or a longer prefix of it; the codestream's
+/// limits hold, its `max_decoded_bytes` bounding what the transcode writes
+/// too.
 ///
 /// NULL `params` selects the defaults: one layer, on the caller's thread.
 /// The transcoder's allocator supplies the bytes, which `pnj2k_buffer_free`
@@ -279,9 +288,9 @@ pub unsafe extern "C" fn pnj2k_transcode(
                 // Its size was taken above, so the write does not fail.
                 write_out(report, &report_out(&r))?;
             }
-            // What the transcode took of the parse's warnings: all of them,
-            // a transcode refusing any but a prefix's truncation.
-            t.warnings = described(cs.warnings());
+            // What a lenient decode of the input warns of, in its order;
+            // none for a strict transcode.
+            t.warnings = described(&r.warnings);
             Ok(())
         })
     }
@@ -289,9 +298,15 @@ pub unsafe extern "C" fn pnj2k_transcode(
 
 /// How many warnings the last successful transcode on `tr` reported.
 ///
-/// They are what it worked around: the warnings of the codestream's parse
-/// it took, which are a prefix's truncation, as a transcode refuses what
-/// else a parse warns of. 0 after a call that failed, and for NULL.
+/// They are what a lenient decode of the input warns of, of the layers the
+/// transcode keeps, in the order the decode gives them: the parse's, then
+/// each tile's, each once and no more than 256; of what they say,
+/// `pnj2k_transcode_report.repairs` gives what the transcode repaired or
+/// carried. None for a codestream parsed in strict mode, whose transcode
+/// refuses whatever a strict decode would warn of. A tile's warnings of
+/// its code-blocks come in the order the tile lays the blocks out, which
+/// may take two kinds the other way round from a decode's. 0 after a call
+/// that failed, and for NULL.
 ///
 /// # Safety
 ///
