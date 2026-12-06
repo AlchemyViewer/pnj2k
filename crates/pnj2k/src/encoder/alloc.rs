@@ -247,6 +247,16 @@ pub(crate) struct Allocator {
     /// Each of those precincts' tile, resolution in it and index in its
     /// layout.
     places: Vec<(usize, u32, u32)>,
+    /// For each of those precincts, its packet as its last trial sizing
+    /// wrote it ([`Kept`]), the header in `kept_bits`, of which the latest
+    /// sizing of each takes `kept_live` bytes, with a list to make that
+    /// one again in; and for each block, the state that sizing would leave
+    /// it in.
+    kept: Vec<Kept>,
+    kept_bits: Vec<u8>,
+    kept_spare: Vec<u8>,
+    kept_live: usize,
+    trial_sent: Vec<Sent>,
     /// What each block of the packet being sized takes, in the order its
     /// header gives them.
     takes: Vec<(u8, u32)>,
@@ -1102,6 +1112,8 @@ impl Allocator {
             } else {
                 self.forced[i] = before;
                 self.sizes[at] = was;
+                // The trial state holds the trial's trees.
+                self.kept[at].ok = false;
             }
             tries += 1;
             // Each trial rebuilds packet headers. Bound that work even when
@@ -1133,6 +1145,14 @@ impl Allocator {
         self.sizes.clear();
         self.sizes.try_reserve_exact(packets as usize)?;
         self.sizes.resize(packets as usize, [Sized::default(); 2]);
+        self.kept.clear();
+        self.kept.try_reserve_exact(packets as usize)?;
+        self.kept.resize(packets as usize, Kept::default());
+        self.kept_bits.clear();
+        self.kept_live = 0;
+        self.trial_sent.clear();
+        self.trial_sent.try_reserve_exact(end - first.blocks)?;
+        self.trial_sent.resize(end - first.blocks, Sent::default());
         self.precinct_of.clear();
         self.precinct_of.try_reserve_exact(end - first.blocks)?;
         self.precinct_of.resize(end - first.blocks, 0);
@@ -1234,13 +1254,27 @@ impl Allocator {
     fn layer(&mut self, coded: &Coded, l: u16, t: u16, commit: bool) -> Result<usize, Error> {
         self.spend(self.sized)?;
         let mut bytes = 0;
+        #[cfg(test)]
+        let uncached = self.uncached;
+        #[cfg(not(test))]
+        let uncached = false;
         if commit {
             let mut st = std::mem::take(&mut self.committed);
-            for tile in &coded.tiles[self.span.clone()] {
-                for res in &tile.layout.resolutions {
-                    for p in res.precincts..res.precincts + res.pw * res.ph {
-                        bytes += self.packet(coded, tile, &mut st, res, p, l, t, true).0;
+            // A packet whose last trial sizing is the one its precinct
+            // keeps for this threshold is written as that sizing wrote it
+            // ([`Kept`]); the rest are sized again.
+            for at in 0..self.sizes.len() {
+                if !uncached && self.kept[at].ok && self.sizes[at][0].holds(self.era, l, t) {
+                    bytes += self.commit_kept(coded, &mut st, at, l);
+                    #[cfg(test)]
+                    {
+                        self.reused += 1;
                     }
+                } else {
+                    let (tile, r, p) = self.places[at];
+                    let tile = &coded.tiles[tile];
+                    let res = &tile.layout.resolutions[r as usize];
+                    bytes += self.packet(coded, tile, &mut st, res, p, l, t, true, at).0;
                 }
             }
             self.committed = st;
@@ -1248,10 +1282,6 @@ impl Allocator {
             self.era += 1;
             return Ok(bytes);
         }
-        #[cfg(test)]
-        let uncached = self.uncached;
-        #[cfg(not(test))]
-        let uncached = false;
         let mut st = std::mem::take(&mut self.trial);
         // The precincts in the order the tiles and their resolutions give
         // them, one list rather than three loops: a layer of many tiles
@@ -1267,6 +1297,8 @@ impl Allocator {
             } else if !uncached && earlier.holds(self.era, l, t) {
                 bytes += earlier.bytes;
                 self.sizes[at] = [earlier, later];
+                // The trial state holds the later sizing's trees.
+                self.kept[at].ok = false;
                 #[cfg(test)]
                 {
                     self.reused += 1;
@@ -1287,7 +1319,7 @@ impl Allocator {
         let tile = &coded.tiles[tile];
         let res = &tile.layout.resolutions[r as usize];
         self.restore(tile, st, res, p);
-        let (n, lo, hi) = self.packet(coded, tile, st, res, p, l, t, false);
+        let (n, lo, hi) = self.packet(coded, tile, st, res, p, l, t, false, at);
         let now = Sized {
             era: self.era,
             layer: l,
@@ -1296,7 +1328,25 @@ impl Allocator {
             bytes: n,
         };
         self.sizes[at] = [now, self.sizes[at][0]];
+        // The headers kept hold no more than twice those of the latest
+        // sizings, and a few kilobytes.
+        if self.kept_bits.len() > 2 * self.kept_live + 4096 {
+            self.compact_kept();
+        }
         n
+    }
+
+    /// Drops the headers kept of all but each precinct's latest sizing,
+    /// copying those into the spare list, which then takes their place.
+    fn compact_kept(&mut self) {
+        let spare = &mut self.kept_spare;
+        spare.clear();
+        for k in &mut self.kept {
+            let at = spare.len();
+            spare.extend_from_slice(&self.kept_bits[k.at..k.at + k.len as usize]);
+            k.at = at;
+        }
+        std::mem::swap(&mut self.kept_bits, spare);
     }
 
     /// The bytes of layer `l`'s packets at threshold `t`, as
@@ -1344,11 +1394,12 @@ impl Allocator {
     }
 
     /// Writes (or sizes) the packet of layer `l` of precinct `p` of
-    /// resolution `res` of `tile` at threshold `t`, giving its bytes and
-    /// the thresholds `lo..hi` over which its blocks take what they take
-    /// at `t`. Where `commit`, `st` is the committed state and moves on;
-    /// otherwise its trees are a copy, and the blocks' states are read from
-    /// the committed state and left as they are.
+    /// resolution `res` of `tile`, the allocation's precinct `at`, at
+    /// threshold `t`, giving its bytes and the thresholds `lo..hi` over
+    /// which its blocks take what they take at `t`. Where `commit`, `st`
+    /// is the committed state and moves on; otherwise its trees are a
+    /// copy, the blocks' states are read from the committed state and left
+    /// as they are, and what the packet would write is kept ([`Kept`]).
     #[expect(
         clippy::too_many_arguments,
         reason = "a packet's place (resolution, precinct, layer, tile) beside the allocation's state"
@@ -1363,6 +1414,7 @@ impl Allocator {
         l: u16,
         t: u16,
         commit: bool,
+        at: usize,
     ) -> (usize, u32, u32) {
         let lay = &tile.layout;
         let precinct = lay.precincts[p as usize];
@@ -1372,6 +1424,7 @@ impl Allocator {
         let bits = &mut self.bits;
         let spans = &mut self.spans;
         let pieces = &mut self.pieces;
+        let trial_sent = &mut self.trial_sent;
         bits.clear();
         spans.clear();
         // The precinct band's trees, and its band.
@@ -1427,7 +1480,15 @@ impl Allocator {
                         k => (points[k - 1].passes, points[k - 1].len),
                     };
                     takes.push(taken);
-                    let (passes, _) = taken;
+                    let (passes, len) = taken;
+                    if !commit {
+                        // Its Lblock once its header bits are written.
+                        trial_sent[i] = Sent {
+                            passes,
+                            len,
+                            lblock: self.committed.sent[i].lblock,
+                        };
+                    }
                     if passes > sent {
                         any = true;
                         if sent == 0 {
@@ -1475,6 +1536,8 @@ impl Allocator {
                 self.slots[slot] = (self.packets.len(), len32(n), len32(n));
                 self.packets.extend_from_slice(&bits.out);
                 self.packets.extend_from_slice(eph);
+            } else {
+                self.keep(at, 0);
             }
             return (n + sop - packed(self.markers, n), lo, hi);
         }
@@ -1566,6 +1629,8 @@ impl Allocator {
                             len,
                             lblock: lblock as u8,
                         };
+                    } else {
+                        trial_sent[i].lblock = lblock as u8;
                     }
                     body += bytes as usize;
                 }
@@ -1581,9 +1646,105 @@ impl Allocator {
             for &(a, b) in spans.iter() {
                 self.packets.extend_from_slice(&coded.data[a..b]);
             }
+        } else {
+            self.keep(at, body);
         }
         (n + sop - packed(self.markers, head), lo, hi)
     }
+
+    /// Keeps the header in `bits` of precinct `at`'s packet, just sized
+    /// for a trial, with its body's `body` bytes ([`Kept`]).
+    fn keep(&mut self, at: usize, body: usize) {
+        let k = &mut self.kept[at];
+        self.kept_live = self.kept_live - k.len as usize + self.bits.out.len();
+        *k = Kept {
+            ok: true,
+            at: self.kept_bits.len(),
+            len: self.bits.out.len() as u32,
+            body,
+        };
+        self.kept_bits.extend_from_slice(&self.bits.out);
+    }
+
+    /// Writes precinct `at`'s packet of layer `l` into the committed state
+    /// `st` as its last trial sizing wrote it ([`Kept`]), giving its bytes
+    /// as [`packet`](Self::packet) does. Its trees are the trial state's,
+    /// and each block's state is what that sizing took and coded; its
+    /// header is the one kept, and its body the codeword bytes from the
+    /// block's state to what it takes, as [`codeword_segments`] gives them.
+    fn commit_kept(&mut self, coded: &Coded, st: &mut State, at: usize, l: u16) -> usize {
+        let (ti, r, p) = self.places[at];
+        let tile = &coded.tiles[ti];
+        let lay = &tile.layout;
+        let res = &lay.resolutions[r as usize];
+        let precinct = lay.precincts[p as usize];
+        let first = tile.precinct_bands + precinct.bands as usize - self.tree_base;
+        let nodes = self.forest.span(first..first + usize::from(res.band_count));
+        st.inclusion[nodes.clone()].copy_from_slice(&self.trial.inclusion[nodes.clone()]);
+        st.zero_planes[nodes.clone()].copy_from_slice(&self.trial.zero_planes[nodes]);
+        let k = self.kept[at];
+        let eph: &[u8] = if self.markers.contains(Markers::EPH) {
+            &[0xFF, 0x92]
+        } else {
+            &[]
+        };
+        let head = k.len as usize + eph.len();
+        let slot = tile.slots + usize::from(l) * lay.precincts.len() + p as usize;
+        self.slots[slot] = (self.packets.len(), len32(head), len32(head + k.body));
+        self.packets
+            .extend_from_slice(&self.kept_bits[k.at..k.at + k.len as usize]);
+        self.packets.extend_from_slice(eph);
+        for b in 0..usize::from(res.band_count) {
+            let pb = lay.precinct_bands[precinct.bands as usize + b];
+            let band = &coded.bands[tile.bands + res.bands as usize + b];
+            for y in pb.by0..pb.by1 {
+                for x in pb.bx0..pb.bx1 {
+                    let g = block_index(band, x, y);
+                    let i = g - self.block_base;
+                    let (sent, now) = (st.sent[i], self.trial_sent[i]);
+                    if now.passes <= sent.passes {
+                        continue;
+                    }
+                    let block = &coded.blocks[g];
+                    let lens = if band.style & (HT | SEGMENTED) == 0 {
+                        &[]
+                    } else {
+                        &coded.lens[block.lens as usize..]
+                    };
+                    self.spans.clear();
+                    codeword_segments(
+                        band.style,
+                        self.placeholders,
+                        lens,
+                        (sent.passes, sent.len),
+                        (now.passes, now.len),
+                        &mut self.pieces,
+                        Some((&mut self.spans, block.data)),
+                    );
+                    for &(a, b) in &self.spans {
+                        self.packets.extend_from_slice(&coded.data[a..b]);
+                    }
+                    st.sent[i] = now;
+                }
+            }
+        }
+        self.sizes[at][0].bytes
+    }
+}
+
+/// A precinct's packet as its last trial sizing wrote it: whether that
+/// sizing is still the one its precinct keeps as the later of its two
+/// ([`Sized`]), so that the trial state holds its trees as it left them
+/// and each of its blocks' [`Allocator::trial_sent`] what it took; where
+/// its header lies in [`Allocator::kept_bits`], and how long it is; and
+/// its body's bytes. A layer's commit writes the packet so where that
+/// sizing's are the bytes it would size, rather than size it again.
+#[derive(Clone, Copy, Debug, Default)]
+struct Kept {
+    ok: bool,
+    at: usize,
+    len: u32,
+    body: usize,
 }
 
 /// The bytes the main header segments that hold `n` bytes of PLM or of PPM

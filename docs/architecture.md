@@ -1550,7 +1550,11 @@ last: a precinct is made the committed state's again by copying one run
 of nodes, and an encode of more bands than the last makes no tree.
 A sizing that reuses packets is counted against the allocation's steps
 as one that sizes every packet, so the bytes and every refusal are as
-they would be without the reuse.
+they would be without the reuse. With that reuse, the sizing that writes
+a layer's packets once its threshold is chosen was a third to a half of
+the packets an encode sized; it takes each packet whose last trial
+sizing is the one its precinct keeps for that threshold as that sizing
+wrote it (`Kept`): its header bits, its trees and its blocks' states.
 A quality cap, which a caller sets and no preset has, ends hulls at the
 slope corresponding to the image's unweighted error target, scaled for
 comparison with weighted slopes.
