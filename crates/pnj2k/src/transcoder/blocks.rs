@@ -184,7 +184,7 @@ impl Worker {
             t1: tier1::Decoder::new(level),
             // A transcode reads no error: it codes every pass a set has.
             coder: Coder::at(Some(level)).unmeasured(),
-            scratch: block::Scratch::default(),
+            scratch: block::Scratch::new(level),
             lists: Lists::default(),
             done: Vec::new(),
             tally: Tally::default(),

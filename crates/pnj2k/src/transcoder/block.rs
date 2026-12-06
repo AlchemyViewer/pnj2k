@@ -31,6 +31,9 @@
 
 use std::ops::Range;
 
+use fearless_simd::prelude::*;
+use fearless_simd::{Level, dispatch, u32x16};
+
 use super::Layers;
 use crate::encoder::block::{Job, PassOut};
 use crate::encoder::ht::{Coder, SET_VALUES, Sets};
@@ -147,8 +150,11 @@ fn set_bytes(samples: usize, planes: u32) -> usize {
 }
 
 /// A code-block's working memory, kept from block to block.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct Scratch {
+    /// The instruction set the magnitudes are taken from the decoder in
+    /// ([`halved`]).
+    level: Level,
     pub(super) contributions: Vec<Contribution>,
     /// Part 1's passes after each output layer, cumulative.
     pub(super) passes: Vec<u32>,
@@ -163,6 +169,28 @@ pub(super) struct Scratch {
     data64: Vec<u64>,
     passes_out: Vec<PassOut>,
     set_values: Vec<u32>,
+}
+
+impl Scratch {
+    /// Working memory, empty, for blocks taken from the decoder in the
+    /// instruction set `level`.
+    pub(super) fn new(level: Level) -> Self {
+        Self {
+            level,
+            contributions: Vec::new(),
+            passes: Vec::new(),
+            m: Vec::new(),
+            targets: Vec::new(),
+            sets: Vec::new(),
+            coded_sets: Vec::new(),
+            checks: Vec::new(),
+            check_arena: Vec::new(),
+            data32: Vec::new(),
+            data64: Vec::new(),
+            passes_out: Vec::new(),
+            set_values: Vec::new(),
+        }
+    }
 }
 
 /// What a code-block's transcode came to, for the report and the bound.
@@ -876,21 +904,15 @@ fn decode(
                 s.data64.push(q | u64::from(neg && q != 0) << 63);
             }
         }
+    } else if t1.fast_used() {
+        halved(s.level, t1.fast_rows(), &mut s.data32);
     } else {
         s.data32.clear();
-        if t1.fast_used() {
-            const NEG: u32 = 1 << 31;
-            s.data32.extend(t1.fast_rows().iter().map(|&v| {
-                let m = v & !NEG;
-                (m & m.wrapping_sub(1)) >> 1 | v & NEG
-            }));
-        } else {
-            for y in 0..h {
-                for x in 0..w {
-                    let (m, neg) = t1.coefficient(x, y);
-                    let q = (m & m.wrapping_sub(1)) >> 1;
-                    s.data32.push(q as u32 | u32::from(neg && q != 0) << 31);
-                }
+        for y in 0..h {
+            for x in 0..w {
+                let (m, neg) = t1.coefficient(x, y);
+                let q = (m & m.wrapping_sub(1)) >> 1;
+                s.data32.push(q as u32 | u32::from(neg && q != 0) << 31);
             }
         }
     }
@@ -914,6 +936,49 @@ fn decode(
         }
     }
     Ok(found)
+}
+
+/// The HT coder's input of the magnitudes the specialised decoder holds,
+/// `rows` (`tier1::Decoder::fast_rows`), into `data`, made as long: each
+/// sample's magnitude, held doubled with the half bit of its last plane
+/// decoded set, which `m & (m - 1)` clears, halved, and its sign in the top
+/// bit as the decoder holds it.
+fn halved(level: Level, rows: &[u32], data: &mut Vec<u32>) {
+    // Blocks are mostly of one size, so the data is mostly as long
+    // already, and written over as it is.
+    data.resize(rows.len(), 0);
+    dispatch!(level, simd => halved_at(simd, rows, data));
+}
+
+/// The sign bit of a magnitude the specialised decoder holds.
+const NEG: u32 = 1 << 31;
+
+/// A sample of [`halved`].
+#[inline(always)]
+fn halve(v: u32) -> u32 {
+    let m = v & !NEG;
+    (m & m.wrapping_sub(1)) >> 1 | v & NEG
+}
+
+/// [`halved`], sixteen samples at a time in `simd`'s vectors, onto `data`
+/// as long as `rows`.
+#[inline(always)]
+fn halved_at<S: Simd>(simd: S, rows: &[u32], data: &mut [u32]) {
+    let (neg, low, one) = (
+        u32x16::splat(simd, NEG),
+        u32x16::splat(simd, !NEG),
+        u32x16::splat(simd, 1),
+    );
+    let (whole, rest) = rows.as_chunks::<16>();
+    let (out, out_rest) = data.as_chunks_mut::<16>();
+    for (o, r) in out.iter_mut().zip(whole) {
+        let v = u32x16::from_slice(simd, r);
+        let m = v & low;
+        (((m & (m - one)) >> 1) | (v & neg)).store_slice(o);
+    }
+    for (o, &v) in out_rest.iter_mut().zip(rest) {
+        *o = halve(v);
+    }
 }
 
 /// The magnitude a coefficient of the region decoded under a shift of `s`
@@ -1014,4 +1079,75 @@ fn code_set(
         both: (at + v[1] + v[2], v[3]),
         magref: (at + v[1] + v[2] + v[3], v[4]),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    /// Every instruction set level this machine has, the best first.
+    fn levels() -> Vec<Level> {
+        let best = Level::new();
+        let mut all = vec![best];
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            all.extend(best.as_avx512().map(Level::Avx512));
+            all.extend(best.as_avx2().map(Level::Avx2));
+            all.extend(best.as_sse4_2().map(Level::Sse4_2));
+            all.extend(best.as_sse2().map(Level::Sse2));
+        };
+        all.push(Level::baseline());
+        all
+    }
+
+    /// A magnitude as the specialised decoder holds one, doubled with the
+    /// half bit of its last plane decoded set, or 0, with a sign, which a
+    /// sample of no magnitude may have too; or any word.
+    fn held() -> impl Strategy<Value = u32> {
+        prop_oneof![
+            Just(0u32),
+            Just(NEG),
+            (0u32..31, 0u32..31, any::<u32>(), any::<bool>()).prop_map(|(top, half, bits, neg)| {
+                let (top, half) = (top.max(half), top.min(half));
+                let m = (1 << top | bits & ((1 << top) - 1)) & !((1 << half) - 1) | 1 << half;
+                m | if neg { NEG } else { 0 }
+            }),
+            any::<u32>(),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        /// The magnitudes are halved alike at every level, of any number of
+        /// samples, into data that held a longer block or a shorter.
+        #[test]
+        fn halved_at_every_level_as_one_at_a_time(
+            rows in prop::collection::vec(held(), 0..300),
+            before in 0usize..400,
+        ) {
+            let want: Vec<u32> = rows.iter().map(|&v| halve(v)).collect();
+            for level in levels() {
+                let mut data = vec![0x5A5A_5A5A; before];
+                halved(level, &rows, &mut data);
+                prop_assert_eq!(&data, &want, "{:?}", level);
+            }
+        }
+    }
+
+    /// A sample as the transcoder took one before the vectors: the bits
+    /// above the half bit, halved, and the sign as it is held.
+    #[test]
+    fn halve_keeps_the_bits_above_the_half_bit() {
+        assert_eq!(halve(0), 0);
+        assert_eq!(halve(NEG), NEG);
+        // 3 decoded to plane 0, held as 7: 6 and its half bit.
+        assert_eq!(halve(0b111), 0b11);
+        assert_eq!(halve(NEG | 0b111), NEG | 0b11);
+        // 2 decoded to plane 1, held as 6: 4 and its half bit 2.
+        assert_eq!(halve(0b110), 0b10);
+        assert_eq!(halve(0x7FFF_FFFF), 0x3FFF_FFFF);
+    }
 }

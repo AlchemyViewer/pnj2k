@@ -1621,7 +1621,9 @@ reads the segment's last symbols before the cut from the 1 bits fed past
 its end (D.4.1), and where an encoder cut it short (D.4.3 leaves the
 length to it) decodes them otherwise than a decoder of every layer. Its
 magnitudes are held doubled, with the half bit of the last plane decoded
-set; `m & (m - 1)` clears that bit, and `>> 1` leaves the bits decoded.
+set; `m & (m - 1)` clears that bit, and `>> 1` leaves the bits decoded,
+sixteen samples at a time in a kernel dispatched to the transcoder's
+instruction set (`block::halved`) for a block of the specialised decoder.
 The encoder's HT coder then codes from them each set the output needs
 (`ht::Coder::code` with `Sets` naming one), with no fraction bits. Bypass,
 context reset, termination, predictable termination and segmentation
