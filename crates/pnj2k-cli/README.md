@@ -395,8 +395,8 @@ no layer whole is refused, and so, with `--strict`, are a
 region-of-interest shift past 37 bit-planes, which HTJ2K does not allow,
 and a JP2 file of more than one opacity channel, or of one of a single
 colour, which a JPH file cannot hold; without it, the shift is lowered
-where a shift HTJ2K allows still sets the region apart, and carried
-otherwise, and those channel definitions are left out.
+to the least that still sets the region apart, which HTJ2K always
+allows, and those channel definitions are left out.
 
 ## Image formats
 

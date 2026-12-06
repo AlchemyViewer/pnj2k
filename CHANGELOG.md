@@ -770,13 +770,12 @@ as written.
   A.5's 37 is refused by a strict transcode: one in a main header that
   every tile overrides with a shift within it among them. A lenient one
   lowers the shift to the least that still sets the region apart from
-  the background, every subband's Mb, where that is 37 or less, taking
+  the background, every subband's Mb, which is 37 at the most, taking
   the region's coefficients down by the difference
-  (`Repairs::REGION_SHIFT`), and carries it otherwise
-  (`Repairs::REGION_SHIFT_PAST_37`). Background bits from 2^Mb under a shift past Mb, which a decode
-  cuts (T.800 H.1, `Warning::BackgroundPastMb`), are cut before a
-  lenient transcode codes the block again; a strict transcode refuses
-  them.
+  (`Repairs::REGION_SHIFT`). Background bits from 2^Mb under a shift
+  past Mb, which a decode cuts (T.800 H.1, `Warning::BackgroundPastMb`),
+  are cut before a lenient transcode codes the block again; a strict
+  transcode refuses them.
 - An input's CAP marker segment, of Part 15's capabilities over Part 1's
   code-blocks, gives way to the output's own rather than being refused.
 - A lenient transcode of a JP2 file whose header the JP2 file writer

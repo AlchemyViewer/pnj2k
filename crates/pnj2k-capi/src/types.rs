@@ -1836,9 +1836,9 @@ pub struct pnj2k_transcode_report {
     ///
     /// Each flag is a bit whose value stays as it is from release to
     /// release; a library newer than the header may set a bit the header
-    /// names no flag for. The flags of `PNJ2K_TRANSCODE_CARRIED` are what
-    /// is carried rather than repaired. Before the field had flags it was
-    /// reserved, and written zero.
+    /// names no flag for. Bit 12 is reserved. The flags of
+    /// `PNJ2K_TRANSCODE_CARRIED` are what is carried rather than repaired.
+    /// Before the field had flags it was reserved, and written zero.
     pub repairs: u32,
 }
 
@@ -1954,18 +1954,12 @@ pub const PNJ2K_TRANSCODE_BOXES_LEFT_OUT: u32 = 1 << 10;
 /// A.5's 37, which HTJ2K does not allow, lowered to 37 or less.
 ///
 /// It is lowered to the least that still sets the region apart from the
-/// background, every subband's Mb (T.800 H.2), where that is 37 or less.
+/// background, every subband's Mb (T.800 H.2), which is 37 at the most.
 /// The output takes the region's coefficients down by the difference before
 /// it codes them, which a decode under the lower shift gives back as one
 /// under the input's does, and its RGN marker segments say the lower shift.
 pub const PNJ2K_TRANSCODE_REGION_SHIFT: u32 = 1 << 11;
-/// `pnj2k_transcode_report.repairs`, carried: a region-of-interest shift
-/// past 37 where a subband's Mb passes 37 too, so that no shift HTJ2K
-/// allows sets the region apart.
-///
-/// The output keeps it, which a lenient decode reads as it reads the
-/// input's, warning of it (`PNJ2K_WARNING_HT_RESTRICTION`).
-pub const PNJ2K_TRANSCODE_REGION_SHIFT_PAST_37: u32 = 1 << 12;
+// Bit 12 of `pnj2k_transcode_report.repairs` is reserved.
 /// `pnj2k_transcode_report.repairs`: the flags of what is carried rather
 /// than repaired, which a strict decode of the output then refuses, or of
 /// an HTJ2K input passed through, which carries whatever it has.
@@ -1974,5 +1968,4 @@ pub const PNJ2K_TRANSCODE_REGION_SHIFT_PAST_37: u32 = 1 << 12;
 /// carried.
 pub const PNJ2K_TRANSCODE_CARRIED: u32 = PNJ2K_TRANSCODE_COLOUR_TRANSFORM_DEPTH
     | PNJ2K_TRANSCODE_PASSED_THROUGH
-    | PNJ2K_TRANSCODE_BOXES_LEFT_OUT
-    | PNJ2K_TRANSCODE_REGION_SHIFT_PAST_37;
+    | PNJ2K_TRANSCODE_BOXES_LEFT_OUT;

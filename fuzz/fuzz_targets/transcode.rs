@@ -9,12 +9,11 @@
 //! keeps to the samples a lenient decode of the input gives there, bit for
 //! bit in floating point, unless passes were dropped to a magnitude bound;
 //! it conforms, parsing and decoding strictly with no warning, but where it
-//! carries a colour transform over components of other bit depths, or a
-//! region shift past 37 no lower shift can take, which a strict decode
-//! refuses with that flaw's warning alone; and on threads it writes the
-//! bytes it writes on one. Parsed strictly, it transcodes where a strict
-//! decode succeeds, to the bytes it transcodes to parsed leniently, and is
-//! refused where one fails.
+//! carries a colour transform over components of other bit depths, which
+//! a strict decode refuses with that flaw's warning alone; and on threads
+//! it writes the bytes it writes on one. Parsed strictly, it transcodes
+//! where a strict decode succeeds, to the bytes it transcodes to parsed
+//! leniently, and is refused where one fails.
 //!
 //! Decodes into pixels are not compared here: they go through the
 //! decoder's choice of fixed point, judged from the data a decode holds,

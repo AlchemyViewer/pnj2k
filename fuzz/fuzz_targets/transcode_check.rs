@@ -22,11 +22,9 @@
 //!    with no warning; so does it where only JP2 boxes a JPH file cannot
 //!    hold were left out.
 //! 4. Where a flaw was carried, a colour transform over components of
-//!    other bit depths ([`Warning::ColourTransformDepth`]) or a region
-//!    shift past 37 that no lower shift can take
-//!    ([`Warning::HtRestriction`]), the output decodes leniently with the
-//!    carried flaw's warnings alone, and a strict decode refuses it with
-//!    one of them.
+//!    other bit depths ([`Warning::ColourTransformDepth`]), the output
+//!    decodes leniently with the carried flaw's warnings alone, and a
+//!    strict decode refuses it with one of them.
 //! 5. The report's warnings are the lenient decode's, in its order, of the
 //!    layers transcoded; and it says the colour transform was carried
 //!    exactly where the decode warns of it, and the input passed through
@@ -467,7 +465,6 @@ fn lenient(data: &[u8], how: &How) -> Result<(Checked, Option<Transcoded>), Fail
     // The input's colour transform over other bit depths, which a
     // transcode carries rather than mends.
     let depth = |w: &Warning| matches!(w, Warning::ColourTransformDepth { .. });
-    let region = |w: &Warning| matches!(w, Warning::HtRestriction { .. });
     let depth_warned = full.warnings().iter().any(depth);
     let levels = cs.min_levels();
     // The input's lenient decodes, by discard, layers and what they give.
@@ -575,9 +572,8 @@ fn lenient(data: &[u8], how: &How) -> Result<(Checked, Option<Transcoded>), Fail
         // were left out: it parses and decodes strictly with no warning.
         // Where a flaw was carried, it decodes leniently with that flaw's
         // warnings alone, and a strict decode refuses it with one of them.
-        let region_carried = repairs.contains(Repairs::REGION_SHIFT_PAST_37);
-        let flaw = depth_carried || region_carried;
-        let allowed = |w: &Warning| depth_carried && depth(w) || region_carried && region(w);
+        let flaw = depth_carried;
+        let allowed = |w: &Warning| depth_carried && depth(w);
         let mode = if flaw { Mode::Lenient } else { Mode::Strict };
         let ht = match Codestream::parse_with_limits(&out, mode, how.limits) {
             Ok(ht) => ht,

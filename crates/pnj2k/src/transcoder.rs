@@ -190,7 +190,7 @@ pub struct TranscodeReport {
 /// lenient decode of its input works around ([`TranscodeReport::repairs`]).
 ///
 /// It is a set of flags, each a bit of [`bits`](Self::bits), which stay as
-/// they are from release to release.
+/// they are from release to release. Bit 12 is reserved.
 ///
 /// Each repair is pixel-free: the output decodes, at every resolution and
 /// every layer the transcode keeps, to the samples a lenient decode of the
@@ -300,23 +300,17 @@ impl Repairs {
     pub const BOXES_LEFT_OUT: Self = Self(1 << 10);
     /// A region-of-interest shift past T.814 A.5's 37, which HTJ2K does not
     /// allow, lowered to the least that still sets the region apart from
-    /// the background, every subband's Mb (T.800 H.2), where that is 37 or
-    /// less: the output takes the region's coefficients down by the
-    /// difference before it codes them, which a decode under the lower
-    /// shift gives back as one under the input's does, and its RGN marker
-    /// segments say the lower shift.
+    /// the background, every subband's Mb (T.800 H.2), which is 37 at the
+    /// most (7 guard bits and an exponent of 31, less one): the output
+    /// takes the region's coefficients down by the difference before it
+    /// codes them, which a decode under the lower shift gives back as one
+    /// under the input's does, and its RGN marker segments say the lower
+    /// shift.
     pub const REGION_SHIFT: Self = Self(1 << 11);
-    /// Carried: a region-of-interest shift past 37 where a subband's Mb
-    /// passes 37 too, so that no shift HTJ2K allows sets the region apart:
-    /// the output keeps it, which a lenient decode reads as it reads the
-    /// input's, warning of it ([`Warning::HtRestriction`]).
-    pub const REGION_SHIFT_PAST_37: Self = Self(1 << 12);
 
     /// What is carried rather than repaired.
-    const CARRIED: u32 = Self::COLOUR_TRANSFORM_DEPTH.0
-        | Self::PASSED_THROUGH.0
-        | Self::BOXES_LEFT_OUT.0
-        | Self::REGION_SHIFT_PAST_37.0;
+    const CARRIED: u32 =
+        Self::COLOUR_TRANSFORM_DEPTH.0 | Self::PASSED_THROUGH.0 | Self::BOXES_LEFT_OUT.0;
 
     /// The flags, each a bit.
     #[must_use]
@@ -647,8 +641,8 @@ fn off_powers_of_two(cs: &Codestream) -> bool {
 /// The region-of-interest shift the output gives a tile-component of
 /// parameters `cp`: its own, where it is at most T.814 A.5's 37; past it,
 /// the least that still sets the region apart from the background, the
-/// largest Mb of its subbands (T.800 H.2, E-2), where that is at most 37,
-/// and otherwise its own, which the output then carries.
+/// largest Mb of its subbands (T.800 H.2, E-2), which is at most 37: 7
+/// guard bits and an exponent of 31 at the most, less one (T.800 A.6.4).
 pub(super) fn region_shift(cp: &CompParams) -> u8 {
     let shift = cp.roi_shift;
     if shift <= 37 {
@@ -668,16 +662,13 @@ pub(super) fn region_shift(cp: &CompParams) -> u8 {
         })
         .max()
         .unwrap_or(0);
-    match u8::try_from(largest.max(0)) {
-        Ok(m) if m <= 37 && m < shift => m,
-        _ => shift,
-    }
+    debug_assert!(largest <= 37, "an Mb of {largest}");
+    u8::try_from(largest.clamp(0, 37)).unwrap_or(37)
 }
 
 /// Whether a tile-component of `cs` has a region-of-interest shift past
-/// T.814 A.5's 37, which the output lowers or carries in headers made
-/// again: one look at the main header's and at each tile's own
-/// parameters.
+/// T.814 A.5's 37, which the output lowers in headers made again: one
+/// look at the main header's and at each tile's own parameters.
 fn past_37(cs: &Codestream) -> bool {
     let past = |p: &TileParams| p.comps.iter().any(|c| c.roi_shift > 37);
     past(&cs.main_params)
@@ -969,9 +960,7 @@ impl Transcoder {
     /// decode refuses ([`Repairs::carried`]): a colour transform of three
     /// components of other bit depths, which G.2 and G.3 do not allow
     /// either and a lenient decode applies all the same
-    /// ([`Repairs::COLOUR_TRANSFORM_DEPTH`]), and a region-of-interest
-    /// shift past 37 where a subband's Mb passes 37 too
-    /// ([`Repairs::REGION_SHIFT_PAST_37`]). Packets in RPCL or PCRL order
+    /// ([`Repairs::COLOUR_TRANSFORM_DEPTH`]). Packets in RPCL or PCRL order
     /// over a component whose samples are not a power of two apart are
     /// written in CPRL order, which any sampling allows
     /// ([`Repairs::PROGRESSION_SAMPLING`]), and progression changes past
@@ -1242,18 +1231,12 @@ impl Transcoder {
             }
             // A shift past T.814 A.5's 37: a strict transcode refuses it; a
             // lenient one lowers it to the least that sets the region apart
-            // from the background, or carries it where that passes 37 too.
+            // from the background, which is 37 at the most.
             if p.comps.iter().any(|c| c.roi_shift > 37) {
                 if mode == Mode::Strict {
                     return Err(Error::Unsupported(ROI_PAST_37));
                 }
-                for c in p.comps.iter().filter(|c| c.roi_shift > 37) {
-                    repairs |= if region_shift(c) > 37 {
-                        Repairs::REGION_SHIFT_PAST_37
-                    } else {
-                        Repairs::REGION_SHIFT
-                    };
-                }
+                repairs |= Repairs::REGION_SHIFT;
             }
             let tile_held = p.layers.min(held);
             most = most.max(tile_held);

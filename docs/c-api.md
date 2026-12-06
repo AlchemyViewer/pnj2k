@@ -951,8 +951,9 @@ Rust API's `Repairs`:
 | `PNJ2K_TRANSCODE_BOXES` | a JP2 header box a lenient parse read past, or that the JP2 file writer refuses, written afresh as what a lenient decode uses of it |
 | `PNJ2K_TRANSCODE_PASSED_THROUGH` | carried: an input that is HTJ2K already, the output being the input, after a decode of it in the codestream's mode |
 | `PNJ2K_TRANSCODE_BOXES_LEFT_OUT` | carried: what a JP2 header says that a JPH file cannot, as a second opacity channel, left out; a decode into pixels may then give otherwise than one of the input |
-| `PNJ2K_TRANSCODE_REGION_SHIFT` | a region-of-interest shift past 37, which HTJ2K does not allow, lowered to the least that sets the region apart, where that is 37 or less |
-| `PNJ2K_TRANSCODE_REGION_SHIFT_PAST_37` | carried: a region-of-interest shift past 37 that no shift of 37 or less can replace |
+| `PNJ2K_TRANSCODE_REGION_SHIFT` | a region-of-interest shift past 37, which HTJ2K does not allow, lowered to the least that sets the region apart, which is 37 at the most |
+
+Bit 12 (`1 << 12`) is reserved.
 
 `repairs & PNJ2K_TRANSCODE_CARRIED` is not zero where something was
 carried, or an HTJ2K input passed through. Each flag keeps its bit from

@@ -913,12 +913,11 @@ output decodes, at every resolution and every layer the transcode keeps,
 to the samples the decode gives: its only failures are those a lenient
 decode fails with, the limits, and a prefix that holds no layer whole.
 A region shift past 37, which HTJ2K does not allow, is lowered to the
-least that sets the region apart where that is 37 or less, and carried
-otherwise. What a JPH file cannot
-say of a JP2 file's header, as two opacity channels, is left out and
-reported carried. An input that is HTJ2K already passes through as it
-is, once a decode of it succeeds. What has a pixel-free repair is repaired
-and the output conforms: damaged headers are made again from what the
+least that sets the region apart, every subband's Mb, which is 37 at the
+most. What a JPH file cannot say of a JP2 file's header, as two opacity
+channels, is left out and reported carried. An input that is HTJ2K
+already passes through as it is, once a decode of it succeeds. What has
+a pixel-free repair is repaired and the output conforms: damaged headers are made again from what the
 parse took, a missing tile written as a tile-part of no packets, damaged
 packets written as the lenient read recovers them, a damaged code-block
 coded again from its lenient decode, a colour transform a decode skips

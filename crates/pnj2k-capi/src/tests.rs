@@ -6380,11 +6380,6 @@ fn every_repair_has_a_flag_of_its_own() {
             R::REGION_SHIFT,
             PNJ2K_TRANSCODE_REGION_SHIFT,
         ),
-        (
-            "REGION_SHIFT_PAST_37",
-            R::REGION_SHIFT_PAST_37,
-            PNJ2K_TRANSCODE_REGION_SHIFT_PAST_37,
-        ),
     ];
     let source = include_str!("../../pnj2k/src/transcoder.rs");
     let body = source
