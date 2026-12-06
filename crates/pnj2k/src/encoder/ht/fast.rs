@@ -86,8 +86,52 @@ impl Block<'_> {
 
     /// The squared error of `sum`, squares of twice a distance with its
     /// fraction bits, in steps squared.
-    fn steps(&self, sum: i128) -> f64 {
+    pub(super) fn steps(&self, sum: i128) -> f64 {
         sum as f64 * 0.5f64.powi(2 * self.frac as i32 + 2)
+    }
+
+    /// What samples that had nothing decoded and are now known to have
+    /// bit-plane `plane` set and none above it remove, in squares of twice
+    /// a distance with fraction bits: of `count` samples whose magnitudes
+    /// sum to `magnitudes`. Every one decodes to the same value, twice
+    /// which is `decoded`. Of a sample twice whose value is v, the squares
+    /// differ by v * v - (v - decoded) * (v - decoded), which is decoded *
+    /// (2 * v - decoded): the samples' values summed say what they remove.
+    #[inline(always)]
+    fn found(&self, plane: u32, (magnitudes, count): (i128, i128)) -> i128 {
+        let values = 2 * magnitudes + count * i128::from(self.half());
+        let decoded = i128::from(2 + self.middle(plane)) << (self.frac + plane);
+        decoded * (2 * values - count * decoded)
+    }
+
+    /// What a magnitude refinement pass at bit-plane `plane` removes, in
+    /// squares of twice a distance with fraction bits: of the samples it
+    /// refines, the sum of their bits from the plane's down and how many
+    /// they are, `all`, and the same of those with the plane's bit, `ones`.
+    ///
+    /// A significant sample was known down to the plane above, and is now
+    /// known down to this one. Its bits above the plane's are in what it
+    /// decoded to and in what it decodes to: with twice the others and the
+    /// half step as e, and the plane's bit as b, in units of the plane it
+    /// lay e - 2 * over from the first and lies e - (2 * b + here) from
+    /// the second. The squares of the two differ by their difference times
+    /// their sum, (2 * b + here - 2 * over) * (2 * e - 2 * over - 2 * b -
+    /// here): for the samples of each b, their e summed say what the pass
+    /// removes.
+    #[inline(always)]
+    fn refined(&self, plane: u32, all: (i128, i128), ones: (i128, i128)) -> i128 {
+        let unit = 1i128 << (self.frac + plane);
+        let half = i128::from(self.half());
+        let (over, here) = (
+            2 * i128::from(self.middle(plane + 1)),
+            i128::from(self.middle(plane)),
+        );
+        let removed = |b: i128, (below, count): (i128, i128)| {
+            let e = 2 * below + count * half;
+            (2 * b + here - over) * unit * (2 * e - count * (over + 2 * b + here) * unit)
+        };
+        let zeros = (all.0 - ones.0, all.1 - ones.1);
+        removed(0, zeros) + removed(1, ones)
     }
 }
 
@@ -1264,14 +1308,9 @@ pub(super) fn significance<const MEASURED: bool>(
         return 0.0;
     }
     // A sample found had nothing decoded, and now has the plane's bit and
-    // nothing above it: every one decodes to the same value, twice which
-    // is `decoded`. Of a sample twice whose value is v, the squares differ
-    // by v * v - (v - decoded) * (v - decoded), which is decoded * (2 * v
-    // - decoded): the samples' values summed say what the pass removes.
-    let (magnitudes, count) = dispatch!(level, simd => sum(simd, data, w, found, !NEG));
-    let values = 2 * magnitudes + count * i128::from(block.half());
-    let decoded = i128::from(2 + block.middle(plane)) << shift;
-    block.steps(decoded * (2 * values - count * decoded))
+    // nothing above it.
+    let sums = dispatch!(level, simd => sum(simd, data, w, found, !NEG));
+    block.steps(block.found(plane, sums))
 }
 
 /// The samples of a row to code for what is significant before a stripe
@@ -1283,6 +1322,83 @@ fn near(over: u64, here: u64, under: u64, columns: u64) -> u64 {
     (any | any << 1 | any >> 1) & !here & columns
 }
 
+/// The samples the significance propagation pass codes in the stripe of
+/// four rows from row `y`, and those of them it finds, which have the
+/// plane's bit, `set` the stripe's of those: of a block of `h` rows and
+/// `columns`, whose samples the cleanup pass found significant are
+/// `significant`, and the samples the pass found in the rows above the
+/// stripe `found`.
+///
+/// Which samples it comes to code is worked out for the stripe's four
+/// rows as words, every column at once, over again until no more are
+/// found: each time over, what was found gives its neighbours that come
+/// after it.
+#[inline(always)]
+fn reach(
+    significant: &Rows,
+    found: &Rows,
+    set: &[u64; 4],
+    y: usize,
+    (h, columns): (usize, u64),
+    vcausal: bool,
+) -> ([u64; 4], [u64; 4]) {
+    let n = (h - y).min(4);
+    let before = stripe(significant, y, h);
+    // The row above, with what the pass found in it, and the row
+    // below, which vertically causal contexts leave out.
+    let above = if y > 0 {
+        significant[y - 1] | found[y - 1]
+    } else {
+        0
+    };
+    let below = if y + 4 < h && !vcausal {
+        significant[y + 4]
+    } else {
+        0
+    };
+    // The samples to code for what is significant before the stripe
+    // is, where the stripe has a row.
+    let mut first = [
+        near(above, before[0], before[1], columns),
+        near(before[0], before[1], before[2], columns),
+        near(before[1], before[2], before[3], columns),
+        near(before[2], before[3], below, columns),
+    ];
+    // The samples that may be coded: those of the block not yet
+    // significant.
+    let mut open = [0u64; 4];
+    for row in 0..4 {
+        if row < n {
+            open[row] = !before[row] & columns;
+        } else {
+            first[row] = 0;
+        }
+    }
+    // The samples coded and those of them found, which have the
+    // plane's bit. A sample found gives a neighbour to the one under
+    // it and to the three beside it in the next column.
+    let mut code = first;
+    let mut new = [0u64; 4];
+    for row in 0..4 {
+        new[row] = first[row] & set[row];
+    }
+    loop {
+        let mut more = 0;
+        for row in 0..4 {
+            let over = if row > 0 { new[row - 1] } else { 0 };
+            let under = if row < 3 { new[row + 1] } else { 0 };
+            code[row] = first[row] | open[row] & ((over | new[row] | under) << 1 | over);
+            let now = code[row] & set[row];
+            more |= now ^ new[row];
+            new[row] = now;
+        }
+        if more == 0 {
+            break;
+        }
+    }
+    (code, new)
+}
+
 /// The significance propagation pass's bits into `raw`, of which it gives
 /// how many there are, and the samples it finds into `found`: of a block
 /// of `size`, whose samples with the plane's bit are `set` and whose
@@ -1291,11 +1407,10 @@ fn near(over: u64, here: u64, under: u64, columns: u64) -> u64 {
 /// The pass goes down a stripe's columns one after another, and a sample
 /// it finds gives the one below it and the three of the next column
 /// beside it a neighbour. Which samples it comes to code is worked out
-/// for the stripe's four rows as words, every column at once, over again
-/// until no more are found: each time over, what was found gives its
-/// neighbours that come after it. The bits then go out a group of four
-/// columns at a time, the group's coded samples' and after them the signs
-/// of those found, with nothing more to wait for between groups.
+/// for the stripe's four rows as words, every column at once ([`reach`]).
+/// The bits then go out a group of four columns at a time, the group's
+/// coded samples' and after them the signs of those found, with nothing
+/// more to wait for between groups.
 #[inline(always)]
 #[expect(
     clippy::too_many_arguments,
@@ -1317,60 +1432,8 @@ fn significance_at<S: Simd>(
     let columns = u64::MAX >> (64 - w);
     for y in (0..h).step_by(4) {
         let n = (h - y).min(4);
-        let before = stripe(significant, y, h);
         let (set, negative) = (stripe(set, y, h), stripe(negative, y, h));
-        // The row above, with what the pass found in it, and the row
-        // below, which vertically causal contexts leave out.
-        let above = if y > 0 {
-            significant[y - 1] | found[y - 1]
-        } else {
-            0
-        };
-        let below = if y + 4 < h && !vcausal {
-            significant[y + 4]
-        } else {
-            0
-        };
-        // The samples to code for what is significant before the stripe
-        // is, where the stripe has a row.
-        let mut first = [
-            near(above, before[0], before[1], columns),
-            near(before[0], before[1], before[2], columns),
-            near(before[1], before[2], before[3], columns),
-            near(before[2], before[3], below, columns),
-        ];
-        // The samples that may be coded: those of the block not yet
-        // significant.
-        let mut open = [0u64; 4];
-        for row in 0..4 {
-            if row < n {
-                open[row] = !before[row] & columns;
-            } else {
-                first[row] = 0;
-            }
-        }
-        // The samples coded and those of them found, which have the
-        // plane's bit. A sample found gives a neighbour to the one under
-        // it and to the three beside it in the next column.
-        let mut code = first;
-        let mut new = [0u64; 4];
-        for row in 0..4 {
-            new[row] = first[row] & set[row];
-        }
-        loop {
-            let mut more = 0;
-            for row in 0..4 {
-                let over = if row > 0 { new[row - 1] } else { 0 };
-                let under = if row < 3 { new[row + 1] } else { 0 };
-                code[row] = first[row] | open[row] & ((over | new[row] | under) << 1 | over);
-                let now = code[row] & set[row];
-                more |= now ^ new[row];
-                new[row] = now;
-            }
-            if more == 0 {
-                break;
-            }
-        }
+        let (code, new) = reach(significant, found, &set, y, (h, columns), vcausal);
         found[y..y + n].copy_from_slice(&new[..n]);
         let any = code[0] | code[1] | code[2] | code[3];
         for at in (0..w).step_by(16) {
@@ -1484,25 +1547,159 @@ pub(super) fn refinement<const MEASURED: bool>(
     if !MEASURED {
         return 0.0;
     }
-    // A significant sample was known down to the plane above, and is now
-    // known down to this one. Its bits above the plane's are in what it
-    // decoded to and in what it decodes to: with twice the others and the
-    // half step as e, and the plane's bit as b, in units of the plane it
-    // lay e - 2 * over from the first and lies e - (2 * b + here) from
-    // the second. The squares of the two differ by their difference times
-    // their sum, (2 * b + here - 2 * over) * (2 * e - 2 * over - 2 * b -
-    // here): for the samples of each b, their e summed say what the pass
-    // removes.
-    let unit = 1i128 << shift;
-    let half = i128::from(block.half());
-    let (over, here) = (
-        2 * i128::from(block.middle(plane + 1)),
-        i128::from(block.middle(plane)),
-    );
-    let removed = |b: i128, (below, count): (i128, i128)| {
-        let e = 2 * below + count * half;
-        (2 * b + here - over) * unit * (2 * e - count * (over + 2 * b + here) * unit)
+    block.steps(block.refined(plane, all, ones))
+}
+
+/// The most HT sets a block these passes take has.
+pub(super) const MOST_SETS: usize = MAX_BITS as usize;
+
+/// What every HT set of a block of `planes` bit-planes removes, as the
+/// passes measure it when every set is coded, without coding one: for the
+/// set of each bit-plane from the highest, into `sums`, the error its
+/// cleanup pass leaves, and but for the last's the errors its significance
+/// propagation and magnitude refinement passes remove; and the error of
+/// the block with nothing decoded, which it gives. Each is the whole
+/// number the passes sum, squares of twice a distance with fraction bits.
+pub(super) fn gains(
+    level: Level,
+    block: &Block<'_>,
+    planes: u32,
+    vcausal: bool,
+    sums: &mut [[i128; 3]; MOST_SETS],
+) -> i128 {
+    dispatch!(level, simd => gains_at(simd, block, planes, vcausal, sums))
+}
+
+/// [`gains`], at a level.
+///
+/// The samples a cleanup pass finds significant are those of the set's
+/// plane or above; a significance propagation pass at the plane below
+/// finds some of those with that plane's bit, as [`reach`] works them
+/// out; and the cleanup pass at that plane then finds the rest of them.
+/// A sample found by either goes from nothing decoded to the middle of
+/// what the plane leaves, the same error removed ([`Block::found`]). So
+/// the error a cleanup pass leaves is the error the set above leaves after
+/// its refinement passes, less what the samples newly significant at its
+/// plane that the set above did not find remove; and the block's whole
+/// error before the first. Each plane takes a sweep over the rows that
+/// have a sample at it or above, which finds the samples with its bit and
+/// sums those newly significant and the bits a magnitude refinement pass
+/// at it reads; the samples found by a significance propagation pass are
+/// summed as it sums them.
+#[inline(always)]
+fn gains_at<S: Simd>(
+    simd: S,
+    block: &Block<'_>,
+    planes: u32,
+    vcausal: bool,
+    sums: &mut [[i128; 3]; MOST_SETS],
+) -> i128 {
+    let Block { data, w, h, .. } = *block;
+    let half = block.half();
+    let zero = u32x16::splat(simd, 0);
+    let low = u32x16::splat(simd, 0xFFFF);
+    let magnitude = u32x16::splat(simd, !NEG);
+    // The error of the block with nothing decoded, and each row's largest
+    // magnitude.
+    let mut squares = Squares::new(simd);
+    let mut tops = [0u32; SIDE];
+    for (row, top) in data[..w * h].chunks(w).zip(&mut tops) {
+        let mut most = zero;
+        for at in (0..w).step_by(16) {
+            let samples = sixteen(simd, &row[at..]);
+            squares.add(simd, samples, 31, half, 0);
+            most = most.max(samples & magnitude);
+        }
+        *top = simd.reduce_max_u32x16(most);
+    }
+    // A row's sixteens past its last sample are zeros, each of which is
+    // half a step from what it decodes to.
+    let past = (h * (16 * w.div_ceil(16) - w)) as u128 * u128::from(half);
+    let whole = (squares.total(simd) - past) as i128;
+    let columns = u64::MAX >> (64 - w);
+    // The samples significant after the cleanup pass of the set above, and
+    // those its significance propagation pass found.
+    let (mut significant, mut found) = ([0u64; SIDE], [0u64; SIDE]);
+    let mut left = whole;
+    // The sum of lower and upper halves apart, which 4096 samples of 30
+    // bits do not carry out of.
+    let total = |lower: u32x16<S>, upper: u32x16<S>| {
+        let sum = (u64::from(simd.reduce_sum_u32x16(upper)) << 16)
+            + u64::from(simd.reduce_sum_u32x16(lower));
+        i128::from(sum)
     };
-    let zeros = (all.0 - ones.0, all.1 - ones.1);
-    block.steps(removed(0, zeros) + removed(1, ones))
+    for set in 0..planes as usize {
+        let plane = planes - 1 - set as u32;
+        let shift = block.frac + plane;
+        let bit = u32x16::splat(simd, 1 << shift);
+        // The bits a magnitude refinement pass at the plane reads, from
+        // the plane's down.
+        let below = u32x16::splat(simd, (2 << shift) - 1);
+        // The samples with the plane's bit; the bits from the plane's down
+        // of those significant above it, and of those of them with the
+        // plane's bit; and the magnitudes of those newly significant.
+        let mut on = [0u64; SIDE];
+        let (mut all, mut all_upper) = (zero, zero);
+        let (mut ones, mut ones_upper) = (zero, zero);
+        let (mut new, mut new_upper) = (zero, zero);
+        for y in 0..h {
+            // A row with no sample at the plane or above has none with its
+            // bit and none significant.
+            if tops[y] >> shift == 0 {
+                continue;
+            }
+            let row = &data[y * w..][..w];
+            let was = significant[y];
+            let mut bits = 0;
+            for at in (0..w).step_by(16) {
+                let samples = sixteen(simd, &row[at..]) & magnitude;
+                let set = (samples & bit).simd_ne(zero);
+                let before = mask32x16::from_bitmask(simd, was >> at & 0xFFFF);
+                let kept = samples & below;
+                let refined = before.select(kept, zero);
+                all += refined & low;
+                all_upper += refined >> 16;
+                let one = (before & set).select(kept, zero);
+                ones += one & low;
+                ones_upper += one >> 16;
+                let newly = (set & !before).select(samples, zero);
+                new += newly & low;
+                new_upper += newly >> 16;
+                bits |= set.to_bitmask() << at;
+            }
+            on[y] = bits;
+        }
+        let (mut refined, mut refined_ones, mut newly) = (0, 0, 0);
+        for (&was, &on) in significant.iter().zip(&on).take(h) {
+            refined += i128::from(was.count_ones());
+            refined_ones += i128::from((was & on).count_ones());
+            newly += i128::from((on & !was).count_ones());
+        }
+        // Those the cleanup pass finds newly significant that the set
+        // above's significance propagation pass did not.
+        let mut missed = (total(new, new_upper), newly);
+        if set > 0 {
+            for y in (0..h).step_by(4) {
+                let n = (h - y).min(4);
+                let set = stripe(&on, y, h);
+                let (_, new) = reach(&significant, &found, &set, y, (h, columns), vcausal);
+                found[y..y + n].copy_from_slice(&new[..n]);
+            }
+            let sums_found = sum(simd, data, w, &found, !NEG);
+            missed = (missed.0 - sums_found.0, missed.1 - sums_found.1);
+            let removed = block.found(plane, sums_found);
+            let all = (total(all, all_upper), refined);
+            let ones = (total(ones, ones_upper), refined_ones);
+            let refined = block.refined(plane, all, ones);
+            sums[set - 1][1] = removed;
+            sums[set - 1][2] = refined;
+            left -= removed + refined;
+        }
+        left -= block.found(plane, missed);
+        sums[set][0] = left;
+        for (was, &on) in significant.iter_mut().zip(&on).take(h) {
+            *was |= on;
+        }
+    }
+    whole
 }

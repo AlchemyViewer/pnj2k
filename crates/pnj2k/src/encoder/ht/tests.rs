@@ -1162,6 +1162,204 @@ fn random_blocks_are_coded_as_the_others_code_them() {
     }
 }
 
+/// A block of `w` by `h` magnitudes as a decoded image's coefficients have
+/// them when it was encoded before at a coarser step: of `bits` bits above
+/// `frac` fraction bits, most near the middle of an interval of plane
+/// `coarse` and a few units off it, about one in `sparse` not zero.
+fn reencoded(
+    rng: &mut Rng,
+    (w, h): (usize, usize),
+    (bits, frac, coarse): (u32, u32, u32),
+    sparse: u64,
+) -> Vec<u32> {
+    (0..w * h)
+        .map(|_| {
+            if rng.below(sparse) != 0 {
+                return 0;
+            }
+            let top = bits.saturating_sub(coarse).max(1);
+            let width = rng.below(u64::from(top));
+            let k = rng.below(1 << width) as u32;
+            let middle = (2 * k + 1) << (frac + coarse) >> 1;
+            let off = rng.below(5) as u32;
+            let m = if rng.below(2) == 0 {
+                middle + off
+            } else {
+                middle.saturating_sub(off)
+            };
+            m.min((1 << (bits + frac)) - 1) | (rng.below(2) as u32) << 31
+        })
+        .collect()
+}
+
+/// The square of twice the distance, with its fraction bits, of a
+/// magnitude `m` from what it decodes to known down to bit `shift`, as the
+/// passes sum them; of `half` and `middle` twice the half step and twice
+/// the middle of what is left.
+fn plain_square(m: u64, shift: u32, half: u64, middle: u64) -> i128 {
+    let known = m.checked_shr(shift).unwrap_or(0);
+    let decoded = if known == 0 {
+        0
+    } else {
+        (2 * known + middle) << shift
+    };
+    let d = i128::from(2 * m + half) - i128::from(decoded);
+    d * d
+}
+
+/// The errors every set of a block leaves and removes, worked out without
+/// coding it, are the whole numbers its passes sum as they code each: for
+/// blocks of every shape, sparse and full, reversible and not, of either
+/// kind of context, and those whose magnitudes lie near the middles of a
+/// coarser plane, at every instruction set level.
+#[test]
+fn every_sets_gains_are_the_sums_its_passes_make() {
+    let mut rng = Rng(0x6A1D);
+    for level in levels() {
+        for round in 0..60 {
+            let (w, h) = match round % 4 {
+                0 => (64, 64),
+                1 => (1 + rng.below(64) as usize, 1 + rng.below(64) as usize),
+                2 => (1 + rng.below(16) as usize, 1 + rng.below(64) as usize),
+                _ => (16 + rng.below(49) as usize, 1 + rng.below(8) as usize),
+            };
+            let frac = [0, 3, 6][rng.below(3) as usize];
+            let bits = 1 + rng.below(u64::from(fast::MAX_BITS - frac)) as u32;
+            let sparse = 1 + rng.below(20);
+            let data = if round % 2 == 0 {
+                block(&mut rng, w, h, bits + frac, sparse)
+            } else {
+                let coarse = rng.below(u64::from(bits)) as u32;
+                reencoded(&mut rng, (w, h), (bits, frac, coarse), sparse % 4 + 1)
+            };
+            let mags: Vec<u64> = data.iter().map(|&m| u64::from(m & !NEG)).collect();
+            let or = mags.iter().fold(0, |a, &m| a | m);
+            let planes = (64 - or.leading_zeros()).saturating_sub(frac);
+            if planes == 0 {
+                continue;
+            }
+            let reversible = frac == 0 && rng.below(2) == 0;
+            let vcausal = rng.below(2) == 0;
+            let block = fast::Block {
+                data: &data,
+                w,
+                h,
+                frac,
+                reversible,
+            };
+            let (half, middle) = (u64::from(!reversible), |p: u32| {
+                u64::from(!(reversible && p == 0))
+            });
+            let mut sums = [[0i128; 3]; fast::MOST_SETS];
+            let whole = fast::gains(level, &block, planes, vcausal, &mut sums);
+            let at = format!("{level:?} round {round}: {w}x{h}, {bits} bits and {frac}");
+            let error = |shift: u32, middle: u64| -> i128 {
+                mags.iter()
+                    .map(|&m| plain_square(m, shift, half, middle))
+                    .sum()
+            };
+            assert_eq!(whole, error(64, 0), "{at}");
+            for (set, &[left, found, refined]) in sums.iter().take(planes as usize).enumerate() {
+                let plane = planes - 1 - set as u32;
+                let shift = frac + plane;
+                assert_eq!(left, error(shift, middle(plane)), "{at}, set {set}");
+                if plane == 0 {
+                    break;
+                }
+                // The refinement passes at the plane below, after this
+                // set's cleanup pass.
+                let by_sigprop = propagated(&mags, (w, h), shift, vcausal);
+                let (mut removed, mut sum) = (0, 0);
+                for (&m, by_sigprop) in mags.iter().zip(by_sigprop) {
+                    let now = plain_square(m, shift - 1, half, middle(plane - 1));
+                    if by_sigprop {
+                        removed += plain_square(m, 64, half, 0) - now;
+                    } else if m >> shift != 0 {
+                        sum += plain_square(m, shift, half, middle(plane)) - now;
+                    }
+                }
+                assert_eq!(found, removed, "{at}, set {set}");
+                assert_eq!(refined, sum, "{at}, set {set}");
+            }
+        }
+    }
+}
+
+/// An irreversible block kept whole is the one set and cut that coding
+/// every set chooses, chosen from its sets' errors alone: the same bytes,
+/// the same sets' values and the same cuts, to the last bit of each gain,
+/// over many blocks, random and as a decoded image's coefficients lie,
+/// whose cut of least error is often a plane or two above the last, at
+/// every instruction set level. And the cut is not always the last set's.
+#[test]
+fn a_block_kept_whole_is_cut_where_coding_every_set_cuts_it() {
+    let mut rng = Rng(0xC07);
+    let mut above = 0;
+    let mut blocks = 0;
+    for level in levels() {
+        let mut every = Coder::at(Some(level));
+        every.every_set = true;
+        let mut chosen = Coder::at(Some(level));
+        for round in 0..150 {
+            let (w, h) = match round % 4 {
+                0 => (64, 64),
+                1 => (1 + rng.below(64) as usize, 1 + rng.below(64) as usize),
+                2 => (32, 32),
+                _ => (16 + rng.below(49) as usize, 1 + rng.below(8) as usize),
+            };
+            let frac = [1, 3, 6, 6][rng.below(4) as usize];
+            let bits = 1 + rng.below(u64::from(fast::MAX_BITS - frac).min(16)) as u32;
+            let sparse = 1 + rng.below(20);
+            let data = if round % 3 == 0 {
+                block(&mut rng, w, h, bits + frac, sparse)
+            } else {
+                let coarse = 1 + rng.below(u64::from(bits.min(4))) as u32;
+                reencoded(&mut rng, (w, h), (bits, frac, coarse), sparse % 4 + 1)
+            };
+            let or = data.iter().fold(0, |a, &m| a | m & !NEG);
+            let planes = (32 - or.leading_zeros()).saturating_sub(frac);
+            if planes == 0 {
+                continue;
+            }
+            let style = block_style::HT
+                | if rng.below(2) == 0 {
+                    block_style::VCAUSAL
+                } else {
+                    0
+                };
+            let job = Job {
+                data: &data,
+                width: w,
+                height: h,
+                orient: Orient::Hl,
+                planes,
+                passes: 3 * planes - 2,
+                reversible: false,
+                frac,
+                stop: 0.0,
+                weight: 0.5,
+                style,
+            };
+            let layered = rng.below(2) == 0;
+            let [a, b] = [&mut every, &mut chosen].map(|coder| {
+                let (mut out, mut passes, mut sets) = (vec![7u8; 3], Vec::new(), vec![9u32]);
+                coder.code(&job, true, EVERY, layered, &mut out, &mut passes, &mut sets);
+                let passes: Vec<(u32, u64)> =
+                    passes.iter().map(|p| (p.len, p.gain.to_bits())).collect();
+                (out, passes, sets)
+            });
+            let at = format!("{level:?} round {round}: {w}x{h}, {bits} bits and {frac}");
+            assert_eq!(a, b, "{at}");
+            blocks += 1;
+            above += usize::from(a.1.len() < 3 * planes as usize - 2);
+        }
+    }
+    assert!(
+        above > blocks / 10,
+        "{above} of {blocks} cut above the last set"
+    );
+}
+
 /// A job that codes `data`, 32-bit magnitudes of `planes` bit-planes.
 fn job(data: &[u32], w: usize, h: usize, planes: u32) -> Job<'_> {
     Job {

@@ -1288,8 +1288,8 @@ its own set's bytes, and a cut that takes as many bytes as a later one is
 given no gain. The packet writer then writes the set the layer's
 threshold picks: the bit-planes above its cleanup pass as zero
 bit-planes, its cleanup segment and what the cut keeps of its refinement
-segment. An encode whose layers end in one of every pass codes the last
-set alone.
+segment. An encode whose layers end in one of every pass codes one set
+of each block alone (below).
 
 An encode made through `Encoder::on` spreads each tile over an executor's
 threads in three steps, each a set of jobs of its own, and gives the
@@ -1448,14 +1448,14 @@ Where the estimates say the size takes every pass of every block, there
 is no threshold to code near, and a layer that takes every pass takes
 each block's cut of least error, written as one set: a reversible
 block's last set, exact at plane 0, and an irreversible block's set and
-refinement passes that leave the least error, every set of the block
-coded to find it (`ht::Coder::code`, given `whole`). One tile is then
-coded as an encode with no size is, each block so, or under a quality
-cap as the last set its estimate has above the cap, where the cap ends
-its passes; the allocation says whether the size did take every pass,
-and where it did not the blocks are coded again, over every set. With no
-cap the codestream is then the one no size gives, or over several
-layers the one a last layer of every pass gives.
+refinement passes that leave the least error (`ht::Coder::code`, given
+`whole`). One tile is then coded as an encode with no size is, each
+block so, or under a quality cap as the last set its estimate has above
+the cap, where the cap ends its passes; the allocation says whether the
+size did take every pass, and where it did not the blocks are coded
+again, over every set. With no cap the codestream is then the one no
+size gives, or over several layers the one a last layer of every pass
+gives.
 
 An irreversible block's last set is not its cut of least error where the
 image was decoded from a JPEG 2000 codestream. Its coefficients lie
@@ -1469,8 +1469,28 @@ one of them 55.3 dB in 287,091 bytes where the cut of least error gives
 67.5 dB in 171,278. Every pass of an HT block now ends where a Part 1
 block's does, at its hull's last point: over a quarter of the Second
 Life sample, every-pass encodes in the two block styles decode to the
-same PSNR on every texture. Coding every set to find the cut takes such
-an encode two to three times as long as coding the last set alone did.
+same PSNR on every texture.
+
+The cut is found without coding the sets that are not written
+(`ht::fast::gains`). What each pass removes is a whole number summed
+over the samples it codes, and which those are follows from the
+magnitudes: a cleanup pass finds significant the samples at its plane or
+above; the significance propagation pass at the plane below finds some
+of those with that plane's bit, worked out on words of bits as the pass
+works them out; and the cleanup pass at that plane finds the rest, each
+removing what a sample the propagation pass found removes. So the error
+each cleanup pass leaves follows from the one before, and one sweep a
+plane, over the rows with a sample at it or above, gives the samples
+with the plane's bit and the sums of those newly significant and of
+what a refinement pass at the plane reads. Those are the numbers coding
+every set sums, made `f64` and added in its order, so the cut is the one
+coding every set chooses, ties and all, and only its set is coded, with
+no error measured. A block whose coding a slope may stop before its last
+set, which reads the sets' lengths, is still coded set by set.
+An every-pass HT lossy encode so takes 0.43 to 0.61 of the time coding
+every set took (one thread, AVX-512 and AVX2), about one and a half
+times what coding the last set alone took before the fix, and the
+preset's HT lossy encodes 0.66 to 0.84.
 
 Over several layers (`alloc.rs`, `HtSets`), a block is written with one
 set, whole, in one layer, unless asked otherwise: the last layer is

@@ -344,6 +344,10 @@ pub(crate) struct Coder {
     /// Each cut's bytes and the squared error it removes beyond the cut
     /// before.
     cuts: Vec<(u32, f64)>,
+    /// Whether an irreversible block kept whole is chosen by coding every
+    /// set, for a test to hold the two ways to each other.
+    #[cfg(test)]
+    every_set: bool,
 }
 
 impl Default for Coder {
@@ -495,6 +499,8 @@ impl Coder {
             patterns: Default::default(),
             state: Vec::new(),
             cuts: Vec::new(),
+            #[cfg(test)]
+            every_set: false,
         }
     }
 
@@ -514,7 +520,9 @@ impl Coder {
     /// Codes `job` onto the end of `out`: an HT set for each bit-plane,
     /// from the highest; or, where `whole` says every pass is kept, the
     /// one set that is written, as one cut: a reversible block's last, and
-    /// an irreversible one's of the cut that leaves the least error, every
+    /// an irreversible one's of the cut that leaves the least error, found
+    /// from the sets' errors alone where the passes of `fast` take the
+    /// block and no stop may end its coding early, and otherwise with every
     /// set coded to find it. Of the sets, only those `within` names are
     /// coded, the last of them without its refinement passes where it
     /// says so. Where
@@ -533,8 +541,11 @@ impl Coder {
     /// on past, infinity where there was none: with any `stop` up to it
     /// the block is coded the same, as
     /// [`block::Coder::code`](super::block::Coder::code) says of its own.
-    /// A coder made [`unmeasured`](Self::unmeasured) gives every cut a gain
-    /// of 0, and infinity.
+    /// An irreversible block kept whole whose set is chosen without coding
+    /// the others gives 0, a stop above which is not known to code it the
+    /// same: its sets' lengths are not known. A coder made
+    /// [`unmeasured`](Self::unmeasured) gives every cut a gain of 0, and
+    /// infinity.
     #[expect(
         clippy::too_many_arguments,
         reason = "a block, which of its sets to code, and the three lists they go onto"
@@ -549,6 +560,46 @@ impl Coder {
         passes: &mut Vec<PassOut>,
         sets: &mut Vec<u32>,
     ) -> f64 {
+        // An irreversible block kept whole is coded as the set of its cut
+        // of least error, which the sets' errors alone tell where the
+        // passes of `fast` take it and no stop may end its coding before
+        // the last set, as one that reads the sets' lengths would.
+        let (w, h) = (job.width, job.height);
+        #[cfg(test)]
+        let by_gains = !self.every_set;
+        #[cfg(not(test))]
+        let by_gains = true;
+        if self.measured
+            && whole
+            && !job.reversible
+            && job.stop <= 0.0
+            && by_gains
+            && job.planes > 0
+            && job.passes > 0
+            && w > 0
+            && h > 0
+            && w.max(h) <= fast::SIDE
+            && job.planes + job.frac <= fast::MAX_BITS
+            && let Some((level, data)) = self.level.zip(M::narrow(job.data))
+        {
+            let block = fast::Block {
+                data,
+                w,
+                h,
+                frac: job.frac,
+                reversible: false,
+            };
+            let vcausal = job.style & block_style::VCAUSAL != 0;
+            return self.least(
+                level,
+                &block,
+                job.planes,
+                (vcausal, layered),
+                out,
+                passes,
+                sets,
+            );
+        }
         // Each its own code, so that the encoder's keeps the sums it
         // needs and no test of whether to make them.
         if self.measured {
@@ -592,8 +643,9 @@ impl Coder {
         // the middle of its step, and coefficients on a grid coarser than
         // the step, as an image decoded from an earlier encode has them,
         // lie nearer the middles of a plane above, or of a refinement pass
-        // a plane or more above. Every set is coded to find it. A coder
-        // that measures no error cannot tell, and codes the last set.
+        // a plane or more above. Every set is coded to find it, but where
+        // `code` finds it from the sets' errors alone. A coder that
+        // measures no error cannot tell, and codes the last set.
         let choose = whole && !reversible && MEASURED;
         let (whole, within) = if choose {
             (false, Sets::EVERY)
@@ -755,6 +807,16 @@ impl Coder {
             sets[at..at + SET_VALUES].copy_from_slice(&values);
             sets[at] = 0;
         }
+        self.push_cuts(passes);
+        past
+    }
+
+    /// Puts a [`PassOut`] for each of the cuts onto `passes`: each cut
+    /// that a later one does not better in bytes, and for each that one
+    /// does, the bytes of the cut before and no gain, which the next
+    /// carries.
+    #[inline(always)]
+    fn push_cuts(&self, passes: &mut Vec<PassOut>) {
         // Each cut that a later one does not better in bytes.
         let mut least = u32::MAX;
         let mut keep = [false; 3 * 64];
@@ -778,7 +840,92 @@ impl Coder {
                 });
             }
         }
-        past
+    }
+
+    /// Codes onto `out` the one set of an irreversible `block` of `planes`
+    /// bit-planes kept whole that every set coded would choose: the set of
+    /// the cut that leaves the least error, with its refinement passes, as
+    /// one cut that removes all of it, of contexts `vcausal` and over
+    /// several layers where `layered` says, as [`code`](Self::code) does.
+    /// Its cuts, every one before it of no bytes and no gain, go onto
+    /// `passes`, and the values of the block's sets, none but its own, onto
+    /// `sets`. Gives 0 for the least slope past: its sets' slopes are not
+    /// known, and a stop above none is known to code it the same.
+    ///
+    /// The errors are those coding every set measures ([`fast::gains`]),
+    /// made `f64` and summed in its order, so the cut is the one it
+    /// chooses, ties and all. The set is then coded without measuring,
+    /// which codes the same bytes. Out of line, so that the coder of every
+    /// other block keeps its frame and registers.
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a block, how it is coded, and the three lists it goes onto"
+    )]
+    fn least(
+        &mut self,
+        level: Level,
+        block: &fast::Block<'_>,
+        planes: u32,
+        (vcausal, layered): (bool, bool),
+        out: &mut Vec<u8>,
+        passes: &mut Vec<PassOut>,
+        sets: &mut Vec<u32>,
+    ) -> f64 {
+        let start = out.len();
+        let first_set = sets.len();
+        sets.resize(first_set + SET_VALUES * planes as usize, 0);
+        let mut sums = [[0i128; 3]; fast::MOST_SETS];
+        let whole = block.steps(fast::gains(level, block, planes, vcausal, &mut sums));
+        // Each cut's gain, a difference of the errors left, as `code_as`
+        // has it; and the cut to which they sum the most.
+        let (mut best, mut removed, mut sum) = (0, f64::NEG_INFINITY, 0.0);
+        let mut cut = 0;
+        let mut take = |gain: f64| {
+            sum += gain;
+            if sum > removed {
+                (best, removed) = (cut, sum);
+            }
+            cut += 1;
+        };
+        let mut rest = None;
+        for (set, &[left, found, refined]) in sums.iter().take(planes as usize).enumerate() {
+            let left = block.steps(left);
+            take(rest.unwrap_or(whole) - left);
+            if set + 1 == planes as usize {
+                break;
+            }
+            let (found, refined) = (block.steps(found), block.steps(refined));
+            take(found);
+            take(refined);
+            rest = Some(left - found - refined);
+        }
+        let set = best / 3;
+        let plane = planes - 1 - set as u32;
+        fast::cleanup::<false>(self, level, block, plane, false);
+        self.finish_cleanup(out);
+        let cleanup = (out.len() - start) as u32;
+        let values = &mut sets[first_set + SET_VALUES * set..][..SET_VALUES];
+        values[1] = cleanup;
+        if plane > 0 {
+            fast::significance::<false>(self, level, block, plane - 1, vcausal);
+            values[2] = self.sigprop_alone(out, layered);
+            fast::refinement::<false>(self, level, block, plane - 1);
+            values[3] = self.both_refinements(out);
+            if layered {
+                values[4] = self.magref_alone(out);
+            }
+        }
+        let len = match best % 3 {
+            0 => cleanup,
+            1 => cleanup + values[2],
+            _ => cleanup + values[3],
+        };
+        self.cuts.clear();
+        self.cuts.resize(best + 1, (0, 0.0));
+        self.cuts[best] = (len, removed);
+        self.push_cuts(passes);
+        0.0
     }
 
     /// Codes the HT cleanup pass at bit-plane `plane` onto `out` (T.814
