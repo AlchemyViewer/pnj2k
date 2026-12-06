@@ -192,8 +192,15 @@ pub(crate) struct Allocator {
     ppm: Vec<u8>,
     ppm_heads: Vec<u32>,
     ppm_parts: Vec<u32>,
-    /// Each tile's packet lengths in the order they are written.
+    /// Each tile-part's packet lengths in the order they are written, its
+    /// packet headers' bytes and the headers themselves where they are
+    /// packed apart; the tile-parts' lengths ([`written`](Self::written));
+    /// and the order they are written in.
     lens: Vec<u32>,
+    heads: Vec<u32>,
+    packed: Vec<u8>,
+    psots: Vec<u32>,
+    order: Vec<(usize, usize)>,
     /// The codeword bytes a packet's body takes from each block it holds.
     spans: Vec<(usize, usize)>,
     /// For blocks whose passes end codeword segments of their own, the
@@ -296,10 +303,13 @@ impl Allocator {
         self.start(params);
         let tlm_at = write::main_header(out, header, coded, false);
         let main = out.len();
-        let order = write::tile_part_order(coded, false);
+        let mut order = std::mem::take(&mut self.order);
+        write::tile_part_order(coded, false, &mut order);
         let span = 0..coded.tiles.len();
-        let (mut done, psots) = self.run_span(coded, span, &order, targets, main, 2, out)?;
-        write::patch_tlm(out, &tlm_at, &psots);
+        let ran = self.run_span(coded, span, &order, targets, main, 2, out);
+        self.order = order;
+        let mut done = ran?;
+        write::patch_tlm(out, &tlm_at, &self.psots);
         let added = self.finish_main(out, main)?;
         out.extend_from_slice(&[0xFF, 0xD9]);
         for e in &mut done.ends {
@@ -326,7 +336,7 @@ impl Allocator {
 
     /// Allocates tile `t`'s passes to layers of `targets`, as though it
     /// were alone after `before` bytes, and writes its tile-parts onto
-    /// `out`, giving each tile-part's length.
+    /// `out`, each one's length then in [`written`](Self::written).
     pub(crate) fn run_tile(
         &mut self,
         coded: &Coded,
@@ -334,9 +344,19 @@ impl Allocator {
         targets: &[Target],
         before: usize,
         out: &mut Vec<u8>,
-    ) -> Result<(Done, Vec<u32>), Error> {
-        let order: Vec<(usize, usize)> = (0..coded.tiles[t].parts.len()).map(|k| (t, k)).collect();
-        self.run_span(coded, t..t + 1, &order, targets, before, 0, out)
+    ) -> Result<Done, Error> {
+        let mut order = std::mem::take(&mut self.order);
+        order.clear();
+        order.extend((0..coded.tiles[t].parts.len()).map(|k| (t, k)));
+        let ran = self.run_span(coded, t..t + 1, &order, targets, before, 0, out);
+        self.order = order;
+        ran
+    }
+
+    /// The lengths of the tile-parts the last allocation wrote, in the
+    /// order it wrote them.
+    pub(crate) fn written(&self) -> &[u32] {
+        &self.psots
     }
 
     /// Writes the PLM and PPM segments the tile-parts written so far need
@@ -421,9 +441,15 @@ impl Allocator {
         before: usize,
         eoc: usize,
         out: &mut Vec<u8>,
-    ) -> Result<(Done, Vec<u32>), Error> {
+    ) -> Result<Done, Error> {
         let m = self.markers;
-        let (mut lens, mut heads) = (std::mem::take(&mut self.lens), Vec::new());
+        // Lists kept from allocation to allocation; one that ends in an
+        // error leaves them to be made again.
+        let mut lens = std::mem::take(&mut self.lens);
+        let mut heads = std::mem::take(&mut self.heads);
+        let mut packed = std::mem::take(&mut self.packed);
+        let mut psots = std::mem::take(&mut self.psots);
+        psots.clear();
         let mut guess = self.out_of_band(coded, order, &mut lens, &mut heads, true);
         let tile_headers = order.len() * write::tile_header_len(None);
         let mut done;
@@ -437,8 +463,7 @@ impl Allocator {
             guess = actual;
         }
         let mut headers = 0;
-        let mut psots = Vec::with_capacity(order.len());
-        let mut packed = Vec::new();
+        psots.reserve(order.len());
         for (i, &(t, k)) in order.iter().enumerate() {
             let tile = &coded.tiles[t];
             self.part_lens(coded, t, k, &mut lens, &mut heads, false);
@@ -496,6 +521,9 @@ impl Allocator {
             }
         }
         self.lens = lens;
+        self.heads = heads;
+        self.packed = packed;
+        self.psots = psots;
         // The allocation counted the bytes it guessed, the main header's
         // PLM and PPM among them, which [`finish_main`] adds once written;
         // those it saved were left unused.
@@ -503,7 +531,7 @@ impl Allocator {
         for e in &mut done.ends {
             *e = (*e as i64 + shift) as u64;
         }
-        Ok((done, psots))
+        Ok(done)
     }
 
     /// The bytes of what describes the packets of the tile-parts `order`

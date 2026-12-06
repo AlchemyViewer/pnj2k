@@ -116,18 +116,20 @@ pub(crate) fn main_header(
     let plan = h.plan;
     let siz = &plan.siz;
     out.extend_from_slice(&[0xFF, 0x4F]);
-    let mut body = Vec::with_capacity(38 + 3 * siz.components.len());
-    body.extend_from_slice(&siz.rsiz.to_be_bytes());
-    for v in [
-        siz.x1, siz.y1, siz.x0, siz.y0, siz.tw, siz.th, siz.tx0, siz.ty0,
-    ] {
-        body.extend_from_slice(&v.to_be_bytes());
-    }
-    body.extend_from_slice(&(siz.components.len() as u16).to_be_bytes());
-    for c in &siz.components {
-        body.extend_from_slice(&[(c.precision - 1) | u8::from(c.signed) << 7, c.dx, c.dy]);
-    }
-    marker(out, 0xFF51, &body);
+    // Each segment's body is written in place, its length after it: an
+    // encode's header made no list of its own for any of them.
+    segment(out, 0xFF51, |body| {
+        body.extend_from_slice(&siz.rsiz.to_be_bytes());
+        for v in [
+            siz.x1, siz.y1, siz.x0, siz.y0, siz.tw, siz.th, siz.tx0, siz.ty0,
+        ] {
+            body.extend_from_slice(&v.to_be_bytes());
+        }
+        body.extend_from_slice(&(siz.components.len() as u16).to_be_bytes());
+        for c in &siz.components {
+            body.extend_from_slice(&[(c.precision - 1) | u8::from(c.signed) << 7, c.dx, c.dy]);
+        }
+    });
     if siz.rsiz & RSIZ_HT != 0 {
         marker(out, 0xFF50, &cap_body(ccap15(h, coded)));
         if let Some(num) = plan.cpf {
@@ -135,13 +137,13 @@ pub(crate) fn main_header(
         }
     }
     let first = &plan.comps[0];
-    body.clear();
-    body.push(u8::from(first.precincts) | u8::from(plan.sop) << 1 | u8::from(plan.eph) << 2);
-    body.push(progression_byte(plan.progression));
-    body.extend_from_slice(&h.layers.to_be_bytes());
-    body.push(u8::from(plan.mct));
-    spcod(&mut body, &first.style, first.precincts);
-    marker(out, 0xFF52, &body);
+    segment(out, 0xFF52, |body| {
+        body.push(u8::from(first.precincts) | u8::from(plan.sop) << 1 | u8::from(plan.eph) << 2);
+        body.push(progression_byte(plan.progression));
+        body.extend_from_slice(&h.layers.to_be_bytes());
+        body.push(u8::from(plan.mct));
+        spcod(body, &first.style, first.precincts);
+    });
     // Ccoc, Cqcc, Crgn and CSpoc take two bytes where Csiz passes 256
     // (Tables A.22, A.31, A.24 and A.32).
     let wide = siz.components.len() > 256;
@@ -154,90 +156,107 @@ pub(crate) fn main_header(
     };
     for (c, comp) in plan.comps.iter().enumerate().skip(1) {
         if comp.style != first.style || comp.precincts != first.precincts {
-            body.clear();
-            comp_bytes(&mut body, c);
-            body.push(u8::from(comp.precincts));
-            spcod(&mut body, &comp.style, comp.precincts);
-            marker(out, 0xFF53, &body);
+            segment(out, 0xFF53, |body| {
+                comp_bytes(body, c);
+                body.push(u8::from(comp.precincts));
+                spcod(body, &comp.style, comp.precincts);
+            });
         }
     }
-    let qcd = quantisation(coded, plan, 0);
-    marker(out, 0xFF5C, &qcd);
+    // QCD's body, against which each component's is held: a QCC is
+    // written where the component's differs, and taken back where not.
+    let qcd = out.len() + 4;
+    segment(out, 0xFF5C, |body| quantisation(coded, plan, 0, body));
+    let qcd = qcd..out.len();
     for c in 1..plan.comps.len() {
-        let q = quantisation(coded, plan, c);
-        if q != qcd {
-            body.clear();
-            comp_bytes(&mut body, c);
-            body.extend_from_slice(&q);
-            marker(out, 0xFF5D, &body);
+        let at = out.len();
+        let mut q = 0;
+        segment(out, 0xFF5D, |body| {
+            comp_bytes(body, c);
+            q = body.len();
+            quantisation(coded, plan, c, body);
+        });
+        if out[q..] == out[qcd.clone()] {
+            out.truncate(at);
         }
     }
     // A header holds one POC segment (A.6.6); the plan bounds the changes
     // to what its length allows.
     if !plan.pocs.is_empty() {
-        body.clear();
-        for p in &plan.pocs {
-            body.push(p.res_start);
-            comp_bytes(&mut body, usize::from(p.comp_start));
-            body.extend_from_slice(&p.layer_end.to_be_bytes());
-            body.push(p.res_end);
-            if wide {
-                body.extend_from_slice(&p.comp_end.to_be_bytes());
-            } else {
-                // An 8-bit CEpoc of 0 is 256.
-                body.push(p.comp_end.min(siz.components.len() as u16) as u8);
+        segment(out, 0xFF5F, |body| {
+            for p in &plan.pocs {
+                body.push(p.res_start);
+                comp_bytes(body, usize::from(p.comp_start));
+                body.extend_from_slice(&p.layer_end.to_be_bytes());
+                body.push(p.res_end);
+                if wide {
+                    body.extend_from_slice(&p.comp_end.to_be_bytes());
+                } else {
+                    // An 8-bit CEpoc of 0 is 256.
+                    body.push(p.comp_end.min(siz.components.len() as u16) as u8);
+                }
+                body.push(progression_byte(p.progression));
             }
-            body.push(progression_byte(p.progression));
-        }
-        marker(out, 0xFF5F, &body);
+        });
     }
     for (c, &shift) in coded.roi.iter().enumerate() {
         if shift > 0 {
             // Maxshift (Srgn 0) by `shift` bit-planes (A.6.3).
-            body.clear();
-            comp_bytes(&mut body, c);
-            body.extend_from_slice(&[0, shift]);
-            marker(out, 0xFF5E, &body);
+            segment(out, 0xFF5E, |body| {
+                comp_bytes(body, c);
+                body.extend_from_slice(&[0, shift]);
+            });
         }
     }
     if !plan.registration.is_empty() {
-        body.clear();
-        for &(x, y) in &plan.registration {
-            body.extend_from_slice(&x.to_be_bytes());
-            body.extend_from_slice(&y.to_be_bytes());
-        }
-        marker(out, 0xFF63, &body);
+        segment(out, 0xFF63, |body| {
+            for &(x, y) in &plan.registration {
+                body.extend_from_slice(&x.to_be_bytes());
+                body.extend_from_slice(&y.to_be_bytes());
+            }
+        });
     }
     let mut lengths = Vec::new();
     if h.tlm {
         let st = tlm_index_bytes(coded.tiles.len());
-        let tiles = tile_part_order(coded, by_tile);
+        let mut tiles = Vec::new();
+        tile_part_order(coded, by_tile, &mut tiles);
         for (z, chunk) in tiles.chunks(tlm_per_segment(st)).enumerate() {
-            body.clear();
-            body.push(z as u8);
-            // Stlm: ST, Ttlm's bytes, in bits 4 and 5, and SP set for a
-            // 32-bit Ptlm (Table A.34). Each Ptlm's position counts the
-            // marker and Ltlm that `marker` writes ahead of the body.
-            body.push((st as u8) << 4 | 1 << 6);
-            for &(t, _) in chunk {
-                if st == 2 {
-                    body.extend_from_slice(&(t as u16).to_be_bytes());
-                } else {
-                    body.push(t as u8);
+            segment(out, 0xFF55, |body| {
+                body.push(z as u8);
+                // Stlm: ST, Ttlm's bytes, in bits 4 and 5, and SP set for
+                // a 32-bit Ptlm (Table A.34).
+                body.push((st as u8) << 4 | 1 << 6);
+                for &(t, _) in chunk {
+                    if st == 2 {
+                        body.extend_from_slice(&(t as u16).to_be_bytes());
+                    } else {
+                        body.push(t as u8);
+                    }
+                    lengths.push(body.len());
+                    body.extend_from_slice(&[0; 4]);
                 }
-                lengths.push(out.len() + 4 + body.len());
-                body.extend_from_slice(&[0; 4]);
-            }
-            marker(out, 0xFF55, &body);
+            });
         }
     }
     for &(registration, text) in &h.comments {
-        let mut com = Vec::with_capacity(2 + text.len());
-        com.extend_from_slice(&registration.to_be_bytes());
-        com.extend_from_slice(text);
-        marker(out, 0xFF64, &com);
+        segment(out, 0xFF64, |body| {
+            body.extend_from_slice(&registration.to_be_bytes());
+            body.extend_from_slice(text);
+        });
     }
     lengths
+}
+
+/// Writes marker segment `code` onto `out`, its body written by `body`
+/// onto `out` after the segment's length, which is then filled in.
+fn segment(out: &mut Vec<u8>, code: u16, body: impl FnOnce(&mut Vec<u8>)) {
+    out.extend_from_slice(&code.to_be_bytes());
+    let at = out.len();
+    out.extend_from_slice(&[0, 0]);
+    body(out);
+    let len = (out.len() - at) as u16;
+    out[at..at + 2].copy_from_slice(&len.to_be_bytes());
 }
 
 /// Returns the TLM tile-index width: one byte for up to 255 tiles, two
@@ -283,30 +302,32 @@ fn plt_segments(lens: &[u32]) -> usize {
     segments
 }
 
-/// Returns tile and tile-part indices in write order. By default, all
-/// tiles' first parts precede all second parts, and so on, which meets
-/// Profile 0's rule that every tile's first part comes first, in tile
-/// order. With `by_tile`, each tile's parts are consecutive.
-pub(crate) fn tile_part_order(coded: &Coded, by_tile: bool) -> Vec<(usize, usize)> {
+/// Tile and tile-part indices in write order, into `order` in place of
+/// what it held. By default, all tiles' first parts precede all second
+/// parts, and so on, which meets Profile 0's rule that every tile's first
+/// part comes first, in tile order. With `by_tile`, each tile's parts are
+/// consecutive.
+pub(crate) fn tile_part_order(coded: &Coded, by_tile: bool, order: &mut Vec<(usize, usize)>) {
+    order.clear();
     if by_tile {
-        return coded
-            .tiles
-            .iter()
-            .enumerate()
-            .flat_map(|(i, t)| (0..t.parts.len()).map(move |k| (i, k)))
-            .collect();
-    }
-    let most = coded.tiles.iter().map(|t| t.parts.len()).max().unwrap_or(0);
-    (0..most)
-        .flat_map(|k| {
+        order.extend(
             coded
                 .tiles
                 .iter()
                 .enumerate()
-                .filter(move |(_, t)| k < t.parts.len())
-                .map(move |(i, _)| (i, k))
-        })
-        .collect()
+                .flat_map(|(i, t)| (0..t.parts.len()).map(move |k| (i, k))),
+        );
+        return;
+    }
+    let most = coded.tiles.iter().map(|t| t.parts.len()).max().unwrap_or(0);
+    order.extend((0..most).flat_map(|k| {
+        coded
+            .tiles
+            .iter()
+            .enumerate()
+            .filter(move |(_, t)| k < t.parts.len())
+            .map(move |(i, _)| (i, k))
+    }));
 }
 
 /// Writes tile-part lengths `lens` at `at`, where [`main_header`] left
@@ -330,12 +351,11 @@ fn progression_byte(p: crate::Progression) -> u8 {
 /// Component `c`'s Sqcd or Sqcc and its steps, in the order of T.800
 /// F.3.1: none for a reversible component; for an irreversible one an
 /// exponent and mantissa a subband (expounded), or its LL band's alone
-/// (derived). The steps are the first tile's: every tile's bands share
-/// them.
-fn quantisation(coded: &Coded, plan: &Plan, c: usize) -> Vec<u8> {
+/// (derived), onto `q`. The steps are the first tile's: every tile's bands
+/// share them.
+fn quantisation(coded: &Coded, plan: &Plan, c: usize, q: &mut Vec<u8>) {
     let guard = coded.guard_bits[c];
     let (_, bands) = coded.comp_bands(0, c);
-    let mut q = Vec::with_capacity(1 + 2 * bands.len());
     if plan.comps[c].style.reversible {
         q.push(guard << 5);
         for b in bands {
@@ -351,7 +371,6 @@ fn quantisation(coded: &Coded, plan: &Plan, c: usize) -> Vec<u8> {
             q.extend_from_slice(&(u16::from(b.eps) << 11 | b.mant).to_be_bytes());
         }
     }
-    q
 }
 
 /// The bytes SOT, PLT and SOD take, with PLT for `lens` where given.

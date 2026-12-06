@@ -1249,7 +1249,7 @@ impl Working {
                 executor,
             )?;
             let at = out.len() as u64;
-            let (done, parts) = self.alloc.run_tile(&self.coded, t, &tile_targets, 0, out)?;
+            let done = self.alloc.run_tile(&self.coded, t, &tile_targets, 0, out)?;
             if t == 0 {
                 header_bytes = at + done.header_bytes;
             }
@@ -1261,7 +1261,7 @@ impl Working {
                 thresholds[l] = thresholds[l].max(done.thresholds[l]);
             }
             plt_bytes += done.plt_bytes;
-            psots.extend(parts);
+            psots.extend_from_slice(self.alloc.written());
             // The tile is written: its codewords and hulls go.
             self.coded.data.clear();
             self.coded.hull.clear();
@@ -2378,12 +2378,44 @@ fn precinct_count(plan: &Plan, rect: Rect, tp: &TileParams) -> u64 {
 }
 
 /// Each tile-component's area, on its own grid, of a laid out tile.
-fn comp_rects(layout: &Tile) -> Vec<Rect> {
-    layout
+fn comp_rects(layout: &Tile) -> Rects {
+    let mut rects = layout
         .comps
         .iter()
-        .map(|tc| layout.resolutions[tc.res as usize + usize::from(tc.levels)].rect)
-        .collect()
+        .map(|tc| layout.resolutions[tc.res as usize + usize::from(tc.levels)].rect);
+    if layout.comps.len() <= INLINE_RECTS {
+        let mut few = [Rect::default(); INLINE_RECTS];
+        for (r, rect) in few.iter_mut().zip(&mut rects) {
+            *r = rect;
+        }
+        Rects::Few(few, layout.comps.len())
+    } else {
+        Rects::Many(rects.collect())
+    }
+}
+
+/// The components whose areas [`comp_rects`] gives without a list of
+/// their own: an interleaved image's four at most.
+const INLINE_RECTS: usize = 4;
+
+/// Each tile-component's area ([`comp_rects`]): a tile of up to
+/// [`INLINE_RECTS`] components holds them itself, and is made each tile
+/// with no call to the allocator, which a small texture's encode made a
+/// tile.
+enum Rects {
+    Few([Rect; INLINE_RECTS], usize),
+    Many(Vec<Rect>),
+}
+
+impl std::ops::Deref for Rects {
+    type Target = [Rect];
+
+    fn deref(&self) -> &[Rect] {
+        match self {
+            Rects::Few(few, n) => &few[..*n],
+            Rects::Many(many) => many,
+        }
+    }
 }
 
 /// The samples of each tile-component of a laid out tile, as
