@@ -1,7 +1,7 @@
 //! Transcodes of codestreams the encoder makes, each decoded against its
 //! input.
 
-use super::{Layers, TranscodeParams, TranscodeReport, Transcoder, blocks};
+use super::{Layers, Repairs, TranscodeParams, TranscodeReport, Transcoder, blocks};
 use crate::codestream::jp2;
 use crate::decode::Samples;
 use crate::encode::{
@@ -951,9 +951,10 @@ pub(super) fn irreversible_coc(a: &Apart, c: u8) -> Vec<u8> {
 /// it skips it and in a tile's own COD: the output conforms, and decodes
 /// strictly to the samples the input decodes to leniently. A transcode of
 /// the input parsed strictly refuses it, as a strict decode does. Where
-/// some tiles apply the main header's transform and others skip it, no
-/// COD the output has can say both, and a lenient transcode refuses it
-/// too.
+/// some tiles apply the main header's transform and others skip it, which
+/// no COD the input has says, the output's headers are made again: the
+/// main header's COD names the transform, and the tile that skips it has
+/// a COD of its own that names none, which Ccap15's bit 11 says.
 #[test]
 fn a_colour_transform_a_decode_skips_is_written_as_none() {
     let lossless = || EncodeParams::builder().reversible(true).levels(2);
@@ -1025,7 +1026,12 @@ fn a_colour_transform_a_decode_skips_is_written_as_none() {
             Some((1, vec![(1, 0)])),
             skipped(1),
         ),
-        ("a tile's own COC", &mixed, None, skipped(1)),
+        (
+            "a tile's own COC",
+            &mixed,
+            Some((1, vec![(1, 0)])),
+            skipped(1),
+        ),
     ];
     for (what, a, want, warning) in cases {
         let bytes = put_together(a);
@@ -1049,8 +1055,18 @@ fn a_colour_transform_a_decode_skips_is_written_as_none() {
                 assert_eq!(lenient.err(), refused, "{what}, {form:?}");
                 continue;
             };
-            let (ht, _) = transcode(&bytes, params).unwrap();
+            let (ht, report) = transcode(&bytes, params).unwrap();
             assert_eq!(colour_transforms(&ht), *want, "{what}, {form:?}");
+            let made_again = what == "a tile's own COC";
+            let repairs = if made_again {
+                Repairs::COLOUR_TRANSFORM | Repairs::HEADERS
+            } else {
+                Repairs::COLOUR_TRANSFORM
+            };
+            assert_eq!(report.repairs, repairs, "{what}, {form:?}");
+            if made_again {
+                assert_ne!(ccap15(&ht) & 1 << 11, 0, "{what}, {form:?}");
+            }
             let out = Codestream::parse(&ht, Mode::Strict).unwrap();
             assert!(out.warnings().is_empty(), "{what}, {form:?}");
             let req = DecodeRequest::new().float_planes(true);

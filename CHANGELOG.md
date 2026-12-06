@@ -724,24 +724,55 @@ as written.
   refuses: among it segments that end otherwise than the predictable
   termination their style declares, a code-block's bytes in a packet
   that end with 0xFF, and SOP marker segments numbered wrongly. One
-  parsed in lenient mode is refused what a lenient decode works around,
-  and has those written again conforming.
+  parsed in lenient mode is transcoded wherever a lenient decode of it
+  succeeds, whatever the decode works around, and decodes, at every
+  resolution and every layer the transcode keeps, to the samples that
+  decode gives: what has a pixel-free repair is repaired, so that the
+  output conforms, and what has none is carried and reported.
+  `TranscodeReport::warnings` gives what a lenient decode warns of, and
+  `TranscodeReport::repairs` (`Repairs`, a set of flags of fixed bits)
+  what the transcode repaired or carried.
+- A lenient transcode makes its headers again from what the parse took
+  where the parse worked around damage to them (`Repairs::HEADERS`):
+  segments it skipped (misplaced, unknown or superseded), reserved bits
+  and values, wrong lengths, TLM, PLM and PLT that do not describe the
+  codestream, tile-parts out of order, misnumbered, of wrong lengths, of
+  a tile the image lacks or past the 255 a tile may have; a tile with no
+  tile-part becomes one of no packets (`Repairs::MISSING_TILES`). It
+  writes damaged packets again as a lenient read recovers them, those
+  the read cannot read empty so that the packets after keep their
+  places (`Repairs::PACKETS`), and codes a damaged code-block again from
+  what a lenient decode recovers of it, ending it where the decode does
+  (`Repairs::CODE_BLOCKS`). Strict transcodes and transcodes of
+  undamaged codestreams are as they were, to the same bytes.
 - A colour transform that a decode skips, named for fewer than three
   components or for three that differ in separation or wavelet, which
   T.800 G.2 and G.3 do not allow, is written as none by a lenient
   transcode, in the main header's COD or a tile's own, so that the
   output conforms and decodes to the same samples; a strict transcode
   refuses it. A main header's transform that some tiles apply and others
-  skip is refused, and so, in either mode, is one over components of
-  other bit depths, which a lenient decode applies all the same
-  (`Warning::ColourTransformDepth`).
+  skip has the headers made again, a tile COD naming none in the tiles
+  that skip it. One over components of other bit depths, which a lenient
+  decode applies all the same (`Warning::ColourTransformDepth`), has no
+  pixel-free repair: a lenient transcode carries it
+  (`Repairs::COLOUR_TRANSFORM_DEPTH`), so that a lenient decode of the
+  output applies it too, and a strict transcode refuses it. So are
+  carried a progression over sampling B.12 does not allow and progression
+  changes past the limits.
 - A codestream with an RGN marker segment whose shift passes T.814
   A.5's 37 is refused, the output copying every RGN segment: one in a
   main header that every tile overrides with a shift within it among
-  them. A code-block that gives a coefficient of the background bits
-  from 2^Mb, under a shift past Mb, is refused in either mode
-  (`Warning::BackgroundPastMb`): a decode cuts them (T.800 H.1), and the
-  block coded again would carry them.
+  them. Background bits from 2^Mb under a shift past Mb, which a decode
+  cuts (T.800 H.1, `Warning::BackgroundPastMb`), are cut before a
+  lenient transcode codes the block again; a strict transcode refuses
+  them.
+- An input's CAP marker segment, of Part 15's capabilities over Part 1's
+  code-blocks, gives way to the output's own rather than being refused.
+- A lenient transcode of a JP2 file whose header the JP2 file writer
+  will not write as it stands leaves out what it refuses, as little as
+  takes (`Repairs::BOXES`); the codestream's samples are as they were.
+- `TranscodeReport::layers_held` and `layers` count the most layers a
+  tile has, whose own COD may give it more than the main header's.
 - `Transcoder::on` spreads a transcode over the threads of an `Executor`,
   which `transcode` names as `decode` and `encode` do, with
   `ScopedThreads`. It gives a `Threaded` transcoder with the

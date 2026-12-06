@@ -436,27 +436,71 @@ what a strict decode of it refuses: among it a code-block declaring
 predictable termination whose segments end otherwise (T.800 D.4.2), a
 code-block's bytes in a packet that end with 0xFF (B.10.7), and an SOP
 marker segment numbered otherwise than its packet (A.8.1), which a
-lenient decode does not look for. A leniently parsed one is refused what
-a lenient decode works around, and the output has those three written
-again conforming: the HT code-blocks are coded afresh, their style
-declares no termination, and SOP numbers the packets written.
+lenient decode does not look for. A leniently parsed one is transcoded
+wherever a lenient decode of it succeeds, and decodes, at every
+resolution and every layer the transcode keeps, to the samples that
+decode gives; the output has those three written again conforming: the
+HT code-blocks are coded afresh, their style declares no termination,
+and SOP numbers the packets written.
 `a_strict_codestream_transcodes_strictly` holds an input of each, in
 every form and on threads, to both.
+
+What a lenient decode works around, a lenient transcode repairs where a
+repair leaves the samples as they are, so that the output conforms, and
+carries otherwise, and `TranscodeReport` gives the decode's warnings and
+what it repaired or carried (`Repairs`). Where the parse worked around
+damage to the headers (segments misplaced, repeated, unknown or of a
+wrong length, bits and values T.800 reserves, TLM, PLM or PLT that do
+not describe the codestream, tile-parts out of order, misnumbered, of a
+wrong length or of a tile the image lacks), the output's headers are
+made again from what the parse took, which is what a decode reads: SIZ,
+each tile's coding parameters (the main header's, and a tile's own where
+they differ, in its first tile-part), comments and registration offsets,
+and each tile's tile-parts in the order a decode reads them, a tile's
+past the 255 Table A.5 numbers folded into its 255th; a tile the
+codestream holds no tile-part of, which B.11 does not allow and a decode
+gives as the middle of each component's range, becomes a tile-part of no
+packets, which decodes so too. Where the output is `Layers::Kept` or
+`Layers::Exact`, it is in CPF_N all the same: the input with its headers
+so mended is a conforming C1, whose 8.8 transcoding the output is; of an
+input that breaks the profile its Rsiz declares, CPF names none (Rsiz
+0's). Damaged packets are written again as Tier-2's lenient read
+recovers them, the read recording each packet the damage leaves unread,
+which the transcode writes empty, as no decode gives it anything, so
+that the packets after it keep their places. A damaged code-block is
+coded again from its lenient decode, ended where the decode ends it (a
+segmentation symbol, passes past the bit-planes). The JP2 header boxes
+of a JPH file are the JP2 file writer's, of the header the parse read;
+where the writer refuses that header, what it refuses is left out.
+`marker_segments_a_parse_works_around_are_written_again`,
+`tile_parts_out_of_place_are_written_in_the_order_a_decode_reads_them`,
+`a_missing_tile_is_written_as_one_of_no_packets`,
+`a_codestream_that_breaks_its_profile_names_none`,
+`damaged_packets_are_written_as_a_lenient_read_recovers_them` and the
+tests beside them in `transcoder/lenient_tests.rs` hold each kind of
+damage to an output that parses and decodes strictly, with no warning,
+to the input's lenient samples, at every resolution and, for
+`Layers::Exact`, every layer, alone and on threads. A codestream whose
+parse works around nothing has its headers copied as before, to the
+same bytes: every transcode of T.803's streams, OpenJPEG's conformance
+and nonregression files and a 532-texture corpus that parse with no
+warning is byte for byte what it was before these repairs.
 
 Under a region-of-interest shift past a subband's Mb, which T.800 H.2.2
 allows, a code-block's passes can give a coefficient of the background
 bits from 2^Mb, which no conforming encoder writes (E-2) and H.1
 discards: a decode cuts them and warns (`Warning::BackgroundPastMb`).
-The transcoder decodes and codes each code-block itself, and would carry
-such bits into the HT block, so it holds each block's decode of every
-contribution to the same compare, in either mode, and refuses a block
-that has one, with `Error::Strict(BackgroundPastMb)`. A transcode
-without such a shift pays one compare a code-block.
-`background_bits_past_mb_under_a_region_shift_are_refused` holds the
+The transcoder decodes and codes each code-block itself, and cuts such
+bits in each of its decodes of a block, as a decode does, before it
+codes the block again, which gives H.1's coefficients and a conforming
+block; a strict transcode refuses the block, with
+`Error::Strict(BackgroundPastMb)`, as a strict decode does. A transcode
+without such a shift pays one compare a code-block decode.
+`background_bits_past_mb_under_a_region_shift_are_cut` holds the
 reviewer's case, an 8 by 8 image whose RGN shift is raised from 4 by its
-Mb of 8, under the 5/3 and the 9/7, to the refusal in every form, parsed
-either way and on threads, and the same image, its shift raised to Mb or
-past it without reaching the background's bits, to an exact transcode.
+Mb of 8, under the 5/3 and the 9/7, to the cut in every form and on
+threads, and the same image, its shift raised to Mb or past it without
+reaching the background's bits, to an exact transcode.
 
 T.800 G.2 and G.3 give the colour transform three components of the
 same separation on the reference grid and the same bit depth, and the
@@ -472,18 +516,24 @@ OpenJPEG's nonregression `123.j2c`, of one component, now does. Where it
 writes `Layers::Kept` or `Layers::Exact`, the output is in CPF_N all the
 same: it is the T.814 8.8 transcoding of the input with that byte
 mended, a conforming codestream of the same profile that decodes to the
-same samples. A main header's transform that some tiles apply and others
-skip is refused: no one COD says both, and 8.8 lets a transcoding add no
-COD to a tile-part header. A transform of other bit depths, which a
-lenient decode applies, is refused in either mode, with
-`Error::Strict(ColourTransformDepth)`: an output that names it keeps the
-input's flaw, and one that names none decodes otherwise.
+same samples. Where some tiles apply the main header's transform and
+others skip it, the headers are made again, the tiles that skip it given
+a COD of their own that names none, which Ccap15's bit 11 says (T.814
+A.3.5): the input with those CODs is the conforming C1. A transform of
+other bit depths has no repair that keeps the samples: a lenient
+transcode carries it, the output's COD naming it, so that a lenient
+decode of the output applies it as one of the input does, and a strict
+decode refuses it; `Repairs::carried` says so. So does a lenient
+transcode carry packets in RPCL or PCRL order over a component sampled
+other than by powers of two (B.12.1.3, B.12.1.4), whose order no other
+progression gives, and progression changes past the codestream's
+limits.
 `a_colour_transform_a_decode_skips_is_written_as_none` holds one
 component, a component subsampled, tiles of their own COD and a tile's
 own COC to that, and `a_colour_transform_of_one_component_transcodes_to_none`,
 in `tests/transcode.rs`, holds `123.j2c` to it.
-`a_colour_transform_over_other_bit_depths_is_refused` holds three
-components of 8, 8 and 6 bits to the refusal, parsed either way.
+`a_colour_transform_over_other_bit_depths_is_carried` holds three
+components of 8, 8 and 6 bits to the carry, and the strict refusal.
 
 The output's Rsiz names no profile, as in T.803's BSETs (Rsiz 0x4000, CPF
 naming Profile 0 or 1): CPFnum is the profile the input's Rsiz names, or

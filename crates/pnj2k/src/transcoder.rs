@@ -10,6 +10,7 @@ mod blocks;
 mod lenient_tests;
 mod markers;
 mod packets;
+mod rewrite;
 #[cfg(test)]
 mod tests;
 
@@ -191,6 +192,25 @@ pub struct Repairs(u32);
 impl Repairs {
     /// Nothing repaired or carried.
     pub const NONE: Self = Self(0);
+    /// Marker segments written again from what a lenient parse took of the
+    /// input's, where the parse worked around damage to them: SIZ, the
+    /// coding parameters of the main header and of each tile whose own
+    /// differ, comments and registration offsets, in segments that conform;
+    /// a segment the parse skipped (misplaced, unknown, superseded or of a
+    /// value it does not take) left out, and a bit or value it reads as
+    /// another written as it reads it; each tile's tile-parts in the order
+    /// a decode reads them, numbered and of lengths as they are written.
+    /// Also where some tiles apply the main header's colour transform and
+    /// others skip it, which a tile COD that names none then says (Ccap15
+    /// bit 11 set to match). The pointer marker segments (TLM, PLM, PLT)
+    /// are written where the walk of the input's segments by their lengths
+    /// finds them.
+    pub const HEADERS: Self = Self(1);
+    /// Tiles the codestream holds no tile-part of
+    /// ([`Warning::MissingTile`], [`Warning::NoTileParts`]), each written as
+    /// a tile-part of no packets, which decodes as the missing tile does, to
+    /// the middle of each component's range.
+    pub const MISSING_TILES: Self = Self(1 << 1);
     /// A colour transform that a decode of a tile skips
     /// ([`Warning::ColourTransformSkipped`]), written as none: in the main
     /// header's COD where every tile that takes it skips it, and otherwise
@@ -225,8 +245,34 @@ impl Repairs {
     /// ([`Warning::PackedHeaderSplit`]).
     pub const PACKETS: Self = Self(1 << 2);
 
+    /// Carried: a tile's packets in RPCL or PCRL order over a component
+    /// whose samples are not a power of two apart
+    /// ([`Warning::ProgressionSampling`]), which T.800 B.12.1.3 and B.12.1.4
+    /// do not allow and a decode reads in the order B.12's loops give all
+    /// the same. The output's packets are the input's, in its order, which
+    /// no other progression gives.
+    pub const PROGRESSION_SAMPLING: Self = Self(1 << 6);
+    /// Carried: a tile whose progression changes give more volumes than the
+    /// codestream's limits allow ([`Warning::TooManyVolumes`]), of which a
+    /// decode reads the packets of those the limit takes. The output keeps
+    /// the input's progression changes and the packets the decode read,
+    /// which a decode of it under the same limits reads alike.
+    pub const PROGRESSION_VOLUMES: Self = Self(1 << 7);
+    /// JP2 boxes a lenient parse read past ([`Warning::MissingBox`],
+    /// [`Warning::MisplacedBox`], [`Warning::InvalidBox`]): the JPH file's
+    /// boxes are written afresh from what the parse read of the input's
+    /// header box. Where the JP2 file writer refuses what that header says,
+    /// what it refuses is left out, as little as takes: channel
+    /// definitions it does not take, then every channel definition, then
+    /// the palette and its mapping, then the colour specification, the
+    /// colour space then said to be unknown. The codestream's samples are
+    /// as they were; a decode into pixels, which reads those boxes, may then
+    /// give them otherwise than one of the input.
+    pub const BOXES: Self = Self(1 << 8);
+
     /// What is carried rather than repaired.
-    const CARRIED: u32 = Self::COLOUR_TRANSFORM_DEPTH.0;
+    const CARRIED: u32 =
+        Self::COLOUR_TRANSFORM_DEPTH.0 | Self::PROGRESSION_SAMPLING.0 | Self::PROGRESSION_VOLUMES.0;
 
     /// The flags, each a bit.
     #[must_use]
@@ -279,7 +325,60 @@ impl std::ops::BitOrAssign for Repairs {
 /// they matched. A JPH file has one opacity channel at most, of the whole
 /// image (T.814 D.6.1): a JP2 file of more, or of one of a single colour,
 /// is refused.
-fn jph_boxes(cs: &Codestream, h: &Jp2Header) -> Result<Vec<u8>, Error> {
+///
+/// Where `lenient` and the writer refuses what the header says, which a
+/// lenient parse reads as it stands, what it refuses is left out, as
+/// little as takes: the channel definitions it does not take, then every
+/// channel definition, then the palette and its mapping, then the colour
+/// specification, the image header then saying the colour space is
+/// unknown. Gives the boxes, and whether any was left out.
+fn jph_boxes(cs: &Codestream, h: &Jp2Header, lenient: bool) -> Result<(Vec<u8>, bool), Error> {
+    let first = written_boxes(cs, h);
+    let Err(Error::InvalidParameter(_)) = &first else {
+        return first.map(|b| (b, false));
+    };
+    if !lenient {
+        return first.map(|b| (b, false));
+    }
+    let mut h = h.clone();
+    let colours = crate::colour::colours(&h, cs.siz.components.len());
+    let channels = match &h.palette {
+        Some(_) => h.mapping.len(),
+        None => cs.siz.components.len(),
+    };
+    let mut seen = vec![false; channels];
+    h.channels.retain(|c| {
+        let channel = usize::from(c.channel);
+        channel < channels
+            && !std::mem::replace(&mut seen[channel], true)
+            && matches!(c.kind, 0..=2 | 65535)
+            && (matches!(c.association, 0 | 65535) || usize::from(c.association) <= colours)
+    });
+    let steps: [fn(&mut Jp2Header); 3] = [
+        |h| h.channels.clear(),
+        |h| {
+            h.palette = None;
+            h.mapping.clear();
+        },
+        |h| {
+            h.colour.clear();
+            h.colourspace_unknown = true;
+        },
+    ];
+    let mut last = written_boxes(cs, &h);
+    for step in steps {
+        if !matches!(last, Err(Error::InvalidParameter(_))) {
+            break;
+        }
+        step(&mut h);
+        last = written_boxes(cs, &h);
+    }
+    last.map(|b| (b, true))
+}
+
+/// The boxes [`jph_boxes`] writes for header `h`, as the JP2 file writer
+/// writes them.
+fn written_boxes(cs: &Codestream, h: &Jp2Header) -> Result<Vec<u8>, Error> {
     let opacity = [
         ChannelDefinition::OPACITY,
         ChannelDefinition::PREMULTIPLIED_OPACITY,
@@ -343,16 +442,49 @@ fn colour_transform(siz: &Siz, p: &TileParams, tile: u32) -> Option<Warning> {
         .then_some(Warning::ColourTransformDepth { tile })
 }
 
-/// Whether a lenient transcode takes a codestream whose parse warned of
-/// `w`, `truncated` saying whether the data is a prefix: what needs no
-/// repair, as the end of a prefix, a tile-part a prefix cuts short, and
-/// bytes after EOC, which the output does not hold.
-fn mended(w: &Warning, truncated: bool) -> bool {
+/// Whether a JP2 box's warning is `w`: the output's boxes are written
+/// afresh from what the parse read of the input's header box.
+fn is_box(w: &Warning) -> bool {
+    matches!(
+        w,
+        Warning::MissingBox { .. } | Warning::MisplacedBox { .. } | Warning::InvalidBox { .. }
+    )
+}
+
+/// Whether a lenient transcode of `cs` makes its headers again
+/// ([`rewrite`]) where its parse warned of `w`: of anything but the end of
+/// a prefix, a tile-part a prefix cuts short, bytes after EOC, which the
+/// output does not hold, and a JP2 box's warning.
+fn rewrites(w: &Warning, cs: &Codestream) -> bool {
     match w {
-        Warning::Truncated | Warning::TrailingData { .. } => true,
-        Warning::LengthPastEnd { .. } => truncated,
-        _ => false,
+        Warning::Truncated | Warning::TrailingData { .. } => false,
+        Warning::LengthPastEnd { .. } => !cs.truncated,
+        w => !is_box(w),
     }
+}
+
+/// Whether the main header's colour transform is applied in some tiles of
+/// `cs`, whose tile-parts `scan` finds, and skipped in others, which no
+/// COD the input has says: tiles without a COD of their own, of which a
+/// tile COC that changes a wavelet of the first three components leaves
+/// one skipping it.
+fn mixed_colour(cs: &Codestream, scan: &markers::Scan) -> bool {
+    let (mut skipped, mut applied) = (false, false);
+    for t in 0..cs.siz.tiles() {
+        let parts: Vec<usize> = (scan.parts.iter().enumerate())
+            .filter(|(_, p)| u32::from(p.tile) == t)
+            .map(|(i, _)| i)
+            .collect();
+        if parts.is_empty() || markers::has_own_cod(scan, &parts) {
+            continue;
+        }
+        let p = cs.tile_params(t);
+        match colour_transform(&cs.siz, p, t) {
+            Some(Warning::ColourTransformSkipped { .. }) => skipped = true,
+            _ => applied |= p.mct,
+        }
+    }
+    skipped && applied
 }
 
 /// What a lenient transcode repairs of a tile whose packets a lenient read
@@ -363,7 +495,8 @@ fn mended(w: &Warning, truncated: bool) -> bool {
 /// marker the coding style promises, ends each packed header's marker
 /// segment with a whole header, and writes a packet damage leaves unread,
 /// and each the read passes over to take up again after it, empty
-/// ([`tier2::LOST`]).
+/// ([`tier2::LOST`]). A progression the read takes as it is, though T.800
+/// does not allow it or the limits stop it, is carried.
 fn read_through(w: &Warning) -> Option<Repairs> {
     match w {
         Warning::TooManyPasses { .. } => Some(Repairs::CODE_BLOCKS),
@@ -371,6 +504,8 @@ fn read_through(w: &Warning) -> Option<Repairs> {
         | Warning::TrailingPacketData { .. }
         | Warning::MissingEph { .. }
         | Warning::PackedHeaderSplit { .. } => Some(Repairs::PACKETS),
+        Warning::ProgressionSampling { .. } => Some(Repairs::PROGRESSION_SAMPLING),
+        Warning::TooManyVolumes { .. } => Some(Repairs::PROGRESSION_VOLUMES),
         _ => None,
     }
 }
@@ -398,6 +533,11 @@ pub struct Transcoder {
     scan: markers::Scan,
     parts: Vec<markers::PartOut>,
     marks: markers::Scratch,
+    /// The headers made again for an input whose parse worked around damage
+    /// to them ([`rewrite`]), which `scan` then points into, and the walk of
+    /// the input's own that finds its pointer marker segments.
+    rewritten: Vec<u8>,
+    raw: markers::Scan,
     /// What a tile's packet headers are read with, kept from tile to tile:
     /// each packet read, the input's tile-parts by tile, and those of the
     /// tile read and its components' resolutions and code-block styles.
@@ -423,6 +563,8 @@ impl Transcoder {
             scan: markers::Scan::default(),
             parts: Vec::new(),
             marks: markers::Scratch::default(),
+            rewritten: Vec::new(),
+            raw: markers::Scan::default(),
             record: Vec::new(),
             by_tile: Vec::new(),
             at: Vec::new(),
@@ -506,10 +648,11 @@ impl Transcoder {
     ///
     /// The transcode keeps the codestream's [`mode`](Codestream::mode). A
     /// codestream parsed in [`Mode::Strict`] is refused what a strict
-    /// decode refuses. One parsed in [`Mode::Lenient`] is refused what a
-    /// lenient decode works around, but for these, which the output has
-    /// mended, so that it conforms and decodes to the samples the input
-    /// decodes to:
+    /// decode refuses. One parsed in [`Mode::Lenient`] is transcoded
+    /// wherever a lenient decode of it succeeds, whatever that decode works
+    /// around, and the output decodes, at every resolution and every layer
+    /// the transcode keeps, to the samples the decode gives there. Where a
+    /// flaw has a pixel-free repair, the output is repaired, and conforms:
     ///
     /// - What a lenient decode does not look for: codeword segments that
     ///   end otherwise than the predictable termination their style
@@ -517,12 +660,22 @@ impl Transcoder {
     ///   with 0xFF (B.10.7), and SOP marker segments numbered otherwise than
     ///   their packets (A.8.1). The output's code-blocks are coded afresh,
     ///   and SOP numbers the packets written.
+    /// - Damaged marker segments and tile-parts, which a lenient parse
+    ///   works around ([`Repairs::HEADERS`]): the output's headers are made
+    ///   again from what the parse took, which is what the decode reads, and
+    ///   its tile-parts written in the order the decode reads them; a tile
+    ///   the codestream holds no tile-part of becomes a tile-part of no
+    ///   packets ([`Repairs::MISSING_TILES`]). An undamaged codestream's
+    ///   headers are copied but for what a transcode changes.
     /// - A colour transform that a lenient decode of a tile skips
     ///   ([`Warning::ColourTransformSkipped`]): one named for fewer than
     ///   three components, or for three that differ in their separation on
     ///   the reference grid or in their wavelets, which T.800 G.2 and G.3 do
     ///   not allow. The output's COD names none: the main header's, where
-    ///   every tile that takes it skips it, and a tile's own.
+    ///   every tile that takes it skips it, and a tile's own; and where some
+    ///   tiles take the main header's and apply it and others skip it, the
+    ///   headers are made again, a COD of the tile's own naming none in each
+    ///   that skips it.
     /// - Damaged packets, written again from what a lenient read of them
     ///   recovers ([`Repairs::PACKETS`]): one damage leaves unread, and each
     ///   the read passes over to take up again at a later tile-part's SOP
@@ -539,16 +692,20 @@ impl Transcoder {
     ///   coefficients with bits from 2^Mb under a region-of-interest shift
     ///   past Mb, those bits cut as the decode cuts them (T.800 H.1).
     ///
-    /// A colour transform of three components of other bit depths, which G.2
-    /// and G.3 do not allow either and a lenient decode applies all the same
-    /// ([`Warning::ColourTransformDepth`]), has no repair that keeps the
-    /// samples: a lenient transcode carries it, the output's COD naming it
-    /// as the input's does ([`Repairs::COLOUR_TRANSFORM_DEPTH`]), so that a
-    /// lenient decode of the output applies it as one of the input does, and
-    /// a strict decode refuses it. A strict transcode refuses it.
+    /// A flaw with no pixel-free repair is carried into the output, which a
+    /// lenient decode then reads as one of the input does, and a strict
+    /// decode refuses ([`Repairs::carried`]): a colour transform of three
+    /// components of other bit depths, which G.2 and G.3 do not allow
+    /// either and a lenient decode applies all the same
+    /// ([`Repairs::COLOUR_TRANSFORM_DEPTH`]); packets in RPCL or PCRL order
+    /// over a component whose samples are not a power of two apart
+    /// ([`Repairs::PROGRESSION_SAMPLING`]); and progression changes past
+    /// the codestream's limits ([`Repairs::PROGRESSION_VOLUMES`]).
     ///
     /// The [`TranscodeReport`] gives what a lenient decode of the input
-    /// warns of and what the transcode repaired or carried.
+    /// warns of and what the transcode repaired or carried. A transcode of
+    /// an undamaged codestream does nothing it did not do before, and
+    /// writes the same bytes.
     ///
     /// A JP2 file, or a prefix of one, gives a JPH file (T.814 Annex D):
     /// its codestream transcoded, after the boxes the JP2 file writer
@@ -558,15 +715,17 @@ impl Transcoder {
     /// component mapping, channel definition and resolution boxes, which
     /// say what the input's do. Of several colour specifications the first
     /// is kept, the one a JP2 reader uses (T.800 I.5.3.3). Boxes outside
-    /// the header box, as XML, UUID and IPR boxes, are not carried.
+    /// the header box, as XML, UUID and IPR boxes, are not carried. Where
+    /// the writer refuses what a leniently parsed file's header says, a
+    /// lenient transcode leaves out what it refuses ([`Repairs::BOXES`]).
     ///
     /// # Errors
     ///
     /// - [`Error::DataMismatch`] where `data` is not what `cs` was parsed
     ///   from.
-    /// - [`Error::Unsupported`] for an HTJ2K codestream or a JPH file, one
-    ///   with a CAP marker segment, an RGN marker segment whose
-    ///   region-of-interest shift passes T.814 A.5's 37, one that tiles of
+    /// - [`Error::Unsupported`] for an HTJ2K codestream or a JPH file, an
+    ///   RGN marker segment whose region-of-interest shift passes T.814
+    ///   A.5's 37, one that tiles of
     ///   their own override among them, a code-block of more bit-planes
     ///   than the decoder holds, a PLM marker segment the transcoded
     ///   packets' lengths outgrow, and a JP2 file of more than one opacity
@@ -574,22 +733,20 @@ impl Transcoder {
     ///   hold (T.814 D.6.1); and for an output its marker segments cannot
     ///   say: a tile of more than 4 GiB of code-block bytes, a tile-part
     ///   longer than Psot can say, a packet header longer than a marker
-    ///   segment holds, and packet headers, packet lengths or tile-part
-    ///   lengths past the 256 segments their index numbers.
-    /// - [`Error::Strict`], with the warning a decode gives, for anything a
-    ///   decode in the codestream's mode would fail at, or work around and
-    ///   the transcode does not mend (above): a transcode copies only what
-    ///   it can read whole. Among it, in a lenient transcode, a colour
-    ///   transform in the main header that some tiles apply and others
-    ///   skip: no one COD says both, and the transcoder adds no COD to a
-    ///   tile-part header, which T.814 8.8 does not let a transcoding
-    ///   introduce.
+    ///   segment holds, packet headers, packet lengths or tile-part
+    ///   lengths past the 256 segments their index numbers, and, of headers
+    ///   made again, progression changes, comments or registration offsets
+    ///   longer than their marker segment holds.
+    /// - [`Error::Strict`], with the warning a strict decode gives, for
+    ///   anything a strict decode would fail at, in a transcode of a
+    ///   codestream parsed strictly.
     /// - [`Error::InvalidRequest`] for a prefix that holds no layer whole,
     ///   and on an executor that does not run every job it is given.
     /// - [`Error::InvalidParameter`] for a magnitude bound outside 8 to 74,
     ///   and for a JP2 file whose header the JP2 file writer does not
     ///   write, as [`EncodeParamsBuilder::jp2`] says, the message saying
-    ///   why.
+    ///   why: in a lenient transcode, one it does not write even with what
+    ///   it refuses left out.
     /// - [`Error::LimitExceeded`] as a decode gives it, and where what the
     ///   transcode writes passes the codestream's
     ///   [`max_decoded_bytes`](crate::Limits::max_decoded_bytes): the HT
@@ -621,6 +778,7 @@ impl Transcoder {
         executor: Option<&dyn Executor>,
     ) -> Result<TranscodeReport, Error> {
         cs.check_data(data)?;
+        let mut boxes_left_out = false;
         // A JP2 file's codestream is its first codestream box's contents,
         // which the codestream's offsets point into, and it becomes a JPH
         // file of the same header (T.814 Annex D), whose boxes are made
@@ -633,7 +791,12 @@ impl Transcoder {
                     "a JPH file, whose codestream is an HTJ2K one",
                 ));
             }
-            Some(h) => (jp2::find_codestream_box(data)?.0, Some(jph_boxes(cs, h)?)),
+            Some(h) => {
+                let lenient = cs.mode() == Mode::Lenient;
+                let (boxes, left_out) = jph_boxes(cs, h, lenient)?;
+                boxes_left_out = left_out;
+                (jp2::find_codestream_box(data)?.0, Some(boxes))
+            }
         };
         // A codestream parsed strictly is transcoded strictly: what a strict
         // decode of it refuses, the transcode refuses. One parsed leniently
@@ -643,10 +806,10 @@ impl Transcoder {
         let mode = cs.mode();
         let mut warned = Warnings::new(Mode::Lenient);
         let mut repairs = Repairs::NONE;
-        if let Some(w) = cs.warnings().iter().find(|w| !mended(w, cs.truncated)) {
-            return Err(Error::Strict(w.clone()));
-        }
         warned.extend_from(cs.warnings());
+        if boxes_left_out || cs.warnings().iter().any(is_box) {
+            repairs |= Repairs::BOXES;
+        }
         let bound = match self.params.magnitude_bound {
             None => None,
             Some(b @ 8..=74) => Some(
@@ -663,17 +826,52 @@ impl Transcoder {
                 )));
             }
         };
-        markers::scan(&data[..code.end], code.start, &mut self.scan)?;
-        let scan = &self.scan;
-        if markers::has_cap(scan) {
-            return Err(Error::Unsupported(
-                "a CAP marker segment: capabilities of other parts",
-            ));
+        // The output's headers are the input's, copied but for what a
+        // transcode changes; or, where a lenient parse worked around damage
+        // to them, or a colour transform of the main header's is skipped in
+        // some tiles and applied in others, which no COD the input has says,
+        // made again from what the parse took ([`rewrite`]).
+        let codestream = &data[..code.end];
+        let mut rewrite = mode == Mode::Lenient && cs.warnings().iter().any(|w| rewrites(w, cs));
+        if !rewrite {
+            markers::scan(codestream, code.start, &mut self.scan)?;
+            rewrite = mode == Mode::Lenient && mixed_colour(cs, &self.scan);
         }
+        if rewrite {
+            let siz = &cs.siz;
+            let applied = |p: &TileParams, t| {
+                p.mct
+                    && !matches!(
+                        colour_transform(siz, p, t),
+                        Some(Warning::ColourTransformSkipped { .. })
+                    )
+            };
+            let mct: Vec<bool> = (0..siz.tiles())
+                .map(|t| applied(cs.tile_params(t), t))
+                .collect();
+            let main_mct = applied(&cs.main_params, 0);
+            let pointers = rewrite::pointers(codestream, code.start, &mut self.raw);
+            let missing = rewrite::lay_out(
+                cs,
+                &mct,
+                main_mct,
+                &pointers,
+                &mut self.rewritten,
+                &mut self.scan,
+                &mut self.by_tile,
+            )?;
+            repairs |= Repairs::HEADERS;
+            if missing {
+                repairs |= Repairs::MISSING_TILES;
+            }
+        }
+        // What the output's headers are written from.
+        let head = if rewrite { &*self.rewritten } else { data };
+        let scan = &self.scan;
         // Every RGN segment is copied, so each is held to T.814 A.5's 37,
         // one a tile's own overrides among them; a tile's shift is checked
         // again below, as the codestream gives it.
-        if markers::widest_rgn(data, scan) > 37 {
+        if markers::widest_rgn(head, scan) > 37 {
             return Err(Error::Unsupported(ROI_PAST_37));
         }
         let held = if cs.truncated {
@@ -703,11 +901,14 @@ impl Transcoder {
                 part,
                 ..markers::PartOut::default()
             }));
-        // The tile-parts of each tile, the tiles in order.
-        self.by_tile.clear();
-        self.by_tile
-            .extend(scan.parts.iter().enumerate().map(|(i, p)| (p.tile, i)));
-        self.by_tile.sort_unstable();
+        // The tile-parts of each tile, the tiles in order, each tile's in
+        // the order a decode reads them (as [`rewrite::lay_out`] gives them).
+        if !rewrite {
+            self.by_tile.clear();
+            self.by_tile
+                .extend(scan.parts.iter().enumerate().map(|(i, p)| (p.tile, i)));
+            self.by_tile.sort_unstable();
+        }
         let mut report = TranscodeReport::default();
         // The most layers a tile has, of those held: a tile's own COD may
         // give it more or fewer than the main header's.
@@ -719,9 +920,8 @@ impl Transcoder {
         let mut tally = blocks::Tally::default();
         let mut irreversible = false;
         // Of the tiles that take the main header's colour transform, the
-        // first whose decode skips it, and whether any applies it.
+        // first whose decode skips it.
         let mut main_skipped = None;
-        let mut main_applied = false;
         // What the transcode writes, the packets of the tiles done and the
         // HT bytes of the tile being transcoded, and then the output, held
         // to the limit on decoded bytes.
@@ -752,35 +952,43 @@ impl Transcoder {
             if p.comps.iter().any(|c| c.roi_shift > 37) {
                 return Err(Error::Unsupported(ROI_PAST_37));
             }
+            let tile_held = p.layers.min(held);
+            most = most.max(tile_held);
+            irreversible |= p.comps.iter().any(|c| !c.style.reversible);
+            // A tile the codestream holds no tile-part of is written as one
+            // of no packets, which decodes as the missing tile does.
+            if cs.tiles[t as usize]
+                .as_deref()
+                .is_none_or(|ct| ct.parts.is_empty())
+            {
+                continue;
+            }
             // A colour transform that a decode of the tile skips, which
             // T.800 G.2 and G.3 do not allow, is written as none, which
             // decodes alike and conforms: in the tile's own COD where it has
             // one, and otherwise in the main header's, where every tile that
-            // takes it skips it. A strict transcode refuses it, as a strict
-            // decode does. One applied to components of other bit depths,
-            // which a lenient decode works around by applying it all the
-            // same, is refused in either mode: an output that copied it
-            // would keep the flaw, and no COD the output could have says
-            // what the decode does.
-            let own = markers::has_own_cod(&self.scan, &self.at);
+            // takes it skips it (headers made again say so already). A
+            // strict transcode refuses it, as a strict decode does. One
+            // applied to components of other bit depths, which a lenient
+            // decode works around by applying it all the same, is carried:
+            // the output keeps the COD that names it, of which a lenient
+            // decode applies it as one of the input does.
             let colour = colour_transform(&cs.siz, p, t);
             match &colour {
                 Some(w) if mode == Mode::Strict => return Err(Error::Strict(w.clone())),
-                // Carried: the output keeps the COD that names it, of which a
-                // lenient decode applies it as one of the input does.
                 Some(Warning::ColourTransformDepth { .. }) => {
                     repairs |= Repairs::COLOUR_TRANSFORM_DEPTH;
-                    main_applied |= !own;
                 }
-                Some(Warning::ColourTransformSkipped { .. }) if own => {
-                    for &i in &self.at {
-                        self.parts[i].mct_off = true;
+                Some(Warning::ColourTransformSkipped { .. }) if !rewrite => {
+                    if markers::has_own_cod(&self.scan, &self.at) {
+                        for &i in &self.at {
+                            self.parts[i].mct_off = true;
+                        }
+                    } else {
+                        main_skipped = main_skipped.or(Some(t));
                     }
                 }
-                Some(Warning::ColourTransformSkipped { .. }) => {
-                    main_skipped = main_skipped.or(Some(t));
-                }
-                _ => main_applied |= p.mct && !own,
+                _ => {}
             }
             if matches!(colour, Some(Warning::ColourTransformSkipped { .. })) {
                 repairs |= Repairs::COLOUR_TRANSFORM;
@@ -796,11 +1004,8 @@ impl Transcoder {
             if let Some(w) = colour_first {
                 warned.push(w)?;
             }
-            irreversible |= p.comps.iter().any(|c| !c.style.reversible);
             let rect = cs.siz.tile_rect(t);
             self.tile.layout(cs, rect, p)?;
-            let tile_held = p.layers.min(held);
-            most = most.max(tile_held);
             self.resolutions.clear();
             self.resolutions
                 .extend(self.tile.comps.iter().map(|tc| Some(tc.levels)));
@@ -938,14 +1143,6 @@ impl Transcoder {
             limits::check(blocks::WRITTEN, written.saturating_add(ht_bytes), limit)?;
         }
 
-        // A main header's colour transform that some tiles apply and others
-        // skip: no one COD says both, and a tile-part header given a COD of
-        // its own would be a marker segment the input does not have (T.814
-        // 8.8), so it is refused, as a lenient decode works around it.
-        if let (Some(tile), true) = (main_skipped, main_applied) {
-            return Err(Error::Strict(Warning::ColourTransformSkipped { tile }));
-        }
-
         // CAP's Ccap15 (T.814 Table A.2): every code-block HT (bits 15
         // and 14 clear), more than one set to a block, an RGN marker
         // segment, functional marker segments in tile-part headers, the
@@ -989,12 +1186,24 @@ impl Transcoder {
             ccap15 |= 1 << 5;
         }
         // CPF names the input's profile where the output is its T.814 8.8
-        // transcoding, packet for packet; one layer is not.
+        // transcoding, packet for packet; one layer is not. Of an input that
+        // breaks the profile it declares, none: Rsiz 0's, of Part 1 alone.
+        let profile = if rewrite {
+            let breaks = cs
+                .warnings()
+                .iter()
+                .any(|w| matches!(w, Warning::ProfileRestriction { .. }));
+            match u32::from(cs.siz.rsiz & 0x0FFF) {
+                _ if breaks => 0,
+                4095 => cs.info().profile_number.unwrap_or(4095),
+                n => n,
+            }
+        } else {
+            markers::corresponding_profile(data, scan, cs.siz.rsiz)
+        };
         let cpf = match layers {
             Layers::One => None,
-            _ => u16::try_from(markers::corresponding_profile(data, scan, cs.siz.rsiz))
-                .ok()
-                .filter(|&n| n < u16::MAX),
+            _ => u16::try_from(profile).ok().filter(|&n| n < u16::MAX),
         };
         let header = markers::Header {
             ccap15,
@@ -1006,12 +1215,12 @@ impl Transcoder {
         };
         // The output, beside the packets it is made of; and a JPH file's
         // boxes, then its codestream box, before the codestream.
-        let len = markers::prepare(data, scan, &self.parts, &header, &mut self.marks)?;
+        let len = markers::prepare(head, scan, &self.parts, &header, &mut self.marks)?;
         let size = len + boxes.as_ref().map_or(0, |b| b.len() + 16);
         limits::check(blocks::WRITTEN, written.saturating_add(size as u64), limit)?;
         out.try_reserve(size)?;
         let start = out.len();
-        markers::put(data, scan, &self.parts, &self.marks, out);
+        markers::put(head, scan, &self.parts, &self.marks, out);
         if let Some(mut boxes) = boxes {
             encoder::jp2::codestream_box(&mut boxes, len as u64);
             out.splice(start..start, boxes);

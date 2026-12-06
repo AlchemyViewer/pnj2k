@@ -9,7 +9,9 @@ use super::tests::{
 };
 use super::{Layers, Repairs, TranscodeParams, TranscodeReport, Transcoder};
 use crate::decode::Samples;
-use crate::encode::{BlockStyle, ComponentRef, Components, Layer, Markers, TileParts, Tiles};
+use crate::encode::{
+    BlockStyle, ComponentRef, Components, Layer, Markers, ProgressionChange, TileParts, Tiles,
+};
 use crate::executor::ScopedThreads;
 use crate::{Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, Error, Mode, Warning};
 
@@ -93,7 +95,14 @@ fn assert_repaired(data: &[u8], what: &str, repairs: Repairs) -> Vec<Warning> {
                 if carried {
                     let carried: Vec<Warning> = decoded
                         .iter()
-                        .filter(|w| matches!(w, Warning::ColourTransformDepth { .. }))
+                        .filter(|w| {
+                            matches!(
+                                w,
+                                Warning::ColourTransformDepth { .. }
+                                    | Warning::ProgressionSampling { .. }
+                                    | Warning::TooManyVolumes { .. }
+                            )
+                        })
                         .cloned()
                         .collect();
                     assert_eq!(said, carried, "{what}, {form:?}: what is carried");
@@ -681,5 +690,556 @@ fn packed_headers_split_across_marker_segments_are_written_whole() {
         assert!(!warned.is_empty(), "{what}");
         assert!(matches!(strict_refusal(&data, what), Error::Strict(_)));
         assert_eq!(assert_repaired(&data, what, Repairs::PACKETS), warned);
+    }
+}
+
+/// The repairs a lenient transcode makes of what a decode warns of, as the
+/// tests here damage codestreams: the parse's warnings of the codestream's
+/// headers have them made again, and a missing tile written.
+fn expected(warned: &[Warning]) -> Repairs {
+    let mut repairs = Repairs::NONE;
+    for w in warned {
+        repairs |= match w {
+            Warning::MissingTile { .. } | Warning::NoTileParts => {
+                Repairs::HEADERS | Repairs::MISSING_TILES
+            }
+            Warning::UnknownMarker { .. }
+            | Warning::MisplacedMarker { .. }
+            | Warning::DuplicateSegment { .. }
+            | Warning::BadSegmentLength { .. }
+            | Warning::InvalidSegment { .. }
+            | Warning::SegmentOverrun { .. }
+            | Warning::LengthMismatch { .. }
+            | Warning::TilePartOrder { .. }
+            | Warning::BadTileIndex { .. }
+            | Warning::ProfileRestriction { .. } => Repairs::HEADERS,
+            w => repairs_of(std::slice::from_ref(w)),
+        };
+    }
+    repairs
+}
+
+/// A marker segment of `marker` and `body`.
+fn segment_of(marker: u16, body: &[u8]) -> Vec<u8> {
+    let mut s = marker.to_be_bytes().to_vec();
+    s.extend_from_slice(&(body.len() as u16 + 2).to_be_bytes());
+    s.extend_from_slice(body);
+    s
+}
+
+/// A codestream of 64 by 48 samples of three components in four tiles of
+/// 32 by 24, two decomposition levels and three layers, a tile-part a
+/// layer, with TLM: the damaged headers below are made of it.
+fn four_tiles() -> Apart {
+    let params = EncodeParams::builder()
+        .tiles(Tiles::new(32, 24))
+        .levels(2)
+        .layers(&[Layer::Bytes(600), Layer::Bytes(1800), Layer::All])
+        .tile_parts(TileParts::Layers)
+        .markers(Markers::TLM | Markers::PLT)
+        .build()
+        .unwrap();
+    take_apart(&encode(params, 64, 48, 3, 41))
+}
+
+/// Puts `a` together and checks that a lenient decode warns of a warning
+/// of the kind of `kind`, then that a strict decode or parse refuses it and
+/// that a lenient transcode of it repairs it ([`assert_repaired`]), its
+/// headers made again.
+fn assert_headers_repaired(a: &Apart, what: &str, kind: &Warning) -> Vec<u8> {
+    let data = put_together(a);
+    assert_bytes_repaired(&data, what, kind);
+    data
+}
+
+/// [`assert_headers_repaired`] of a codestream's bytes.
+fn assert_bytes_repaired(data: &[u8], what: &str, kind: &Warning) {
+    let (_, warned) = decode(data, Mode::Lenient, 0, u16::MAX);
+    let of_kind = |w: &Warning| std::mem::discriminant(w) == std::mem::discriminant(kind);
+    assert!(warned.iter().any(of_kind), "{what}: {warned:?}");
+    assert!(
+        matches!(strict_refusal(data, what), Error::Strict(_)),
+        "{what}"
+    );
+    let repairs = expected(&warned);
+    assert!(repairs.contains(Repairs::HEADERS), "{what}");
+    assert_eq!(assert_repaired(data, what, repairs), warned, "{what}");
+}
+
+/// Damage to marker segments that a lenient parse works around, each made
+/// to a codestream of four tiles: a lenient transcode writes the headers
+/// again from what the parse took, to a conforming codestream that decodes
+/// as the input does at every resolution and layer.
+#[test]
+fn marker_segments_a_parse_works_around_are_written_again() {
+    let base = four_tiles();
+    let cod = |a: &Apart| a.main.iter().position(|s| marker_of(s) == 0xFF52).unwrap();
+    let mut cases: Vec<(&str, Apart, Warning)> = Vec::new();
+    // A second COD in the main header, which takes precedence: the first
+    // made of four levels, which the second overrides.
+    let mut a = take_apart(&put_together(&base));
+    let mut first = a.main[cod(&a)].clone();
+    first[9] = 4;
+    a.main.insert(cod(&a), first);
+    cases.push((
+        "a second COD",
+        a,
+        Warning::DuplicateSegment { code: 0, offset: 0 },
+    ));
+    // A QCD in a tile's second tile-part, which A.6.4 does not allow there.
+    let mut a = take_apart(&put_together(&base));
+    let qcd = a
+        .main
+        .iter()
+        .find(|s| marker_of(s) == 0xFF5C)
+        .unwrap()
+        .clone();
+    let second = (0..a.parts.len())
+        .filter(|&i| a.parts[i].tile == 0)
+        .nth(1)
+        .unwrap();
+    let mut misplaced = qcd.clone();
+    misplaced[4] ^= 0x40;
+    a.parts[second].header.insert(0, misplaced);
+    cases.push((
+        "a QCD out of place",
+        a,
+        Warning::MisplacedMarker { code: 0, offset: 0 },
+    ));
+    // Marker segments Part 1 does not define, in the main header and in a
+    // tile-part header, skipped by their lengths.
+    let mut a = take_apart(&put_together(&base));
+    a.main.insert(2, segment_of(0xFF7A, &[1, 2, 3, 4]));
+    a.parts[1].header.insert(0, segment_of(0xFF7B, &[9; 5]));
+    cases.push((
+        "unknown segments",
+        a,
+        Warning::UnknownMarker {
+            code: 0,
+            offset: 0,
+            defined_by: None,
+        },
+    ));
+    // A bit A.1.3 marks "x" set in COD's code-block width byte, and a
+    // comment of a registration Table A.44 reserves.
+    let mut a = take_apart(&put_together(&base));
+    let at = cod(&a);
+    a.main[at][10] |= 0x40;
+    a.main.push(segment_of(0xFF64, &[0, 7, b'h', b'i']));
+    cases.push((
+        "reserved bits and values",
+        a,
+        Warning::InvalidSegment { code: 0, offset: 0 },
+    ));
+    // Rsiz of a reserved bit.
+    let mut a = take_apart(&put_together(&base));
+    a.main[1][4] |= 0x10;
+    cases.push((
+        "a reserved Rsiz",
+        a,
+        Warning::InvalidSegment { code: 0, offset: 0 },
+    ));
+    // TLM giving a tile-part another length.
+    let mut a = take_apart(&put_together(&base));
+    let tlm = a.main.iter_mut().find(|s| marker_of(s) == 0xFF55).unwrap();
+    let last = tlm.len() - 1;
+    tlm[last] ^= 1;
+    cases.push((
+        "a wrong TLM",
+        a,
+        Warning::InvalidSegment { code: 0, offset: 0 },
+    ));
+    // A comment's length below the least.
+    let mut a = take_apart(&put_together(&base));
+    a.main.push(vec![0xFF, 0x64, 0, 3, 0]);
+    cases.push((
+        "a short COM",
+        a,
+        Warning::BadSegmentLength { code: 0, offset: 0 },
+    ));
+    // Packet headers in PPT, which the output holds too, so that Ccap15
+    // says it is not homogeneous (T.814 A.3.5), and an unknown segment.
+    let mut a = take_apart(&marked(TileParts::Layers, Markers::PPT));
+    a.main.insert(2, segment_of(0xFF7A, &[1, 2, 3, 4]));
+    cases.push((
+        "PPT",
+        a,
+        Warning::UnknownMarker {
+            code: 0,
+            offset: 0,
+            defined_by: None,
+        },
+    ));
+    for (what, a, kind) in &cases {
+        let data = assert_headers_repaired(a, what, kind);
+        if *what == "reserved bits and values" {
+            for form in FORMS {
+                let (ht, _) = transcode(&data, TranscodeParams::new().layers(form)).unwrap();
+                let out = take_apart(&ht);
+                let cod = out.main.iter().find(|s| marker_of(s) == 0xFF52).unwrap();
+                assert_eq!(cod[10] & 0xF0, 0, "{form:?}");
+                let com = out.main.iter().find(|s| marker_of(s) == 0xFF64).unwrap();
+                assert_eq!(com[4..], [0, 0, b'h', b'i'], "{form:?}");
+            }
+        }
+    }
+}
+
+/// Tile-parts a lenient parse reads otherwise than as they come: a tile's
+/// shuffled whole, their indices kept, which a decode reads in the order
+/// of their indices; a tile-part whose length does not end on a marker,
+/// which a decode ends at the next; one naming a tile the image lacks,
+/// skipped; a tile's first POC in its second tile-part's header, read all
+/// the same; and a tile of more tile-parts than Table A.5 numbers. A
+/// lenient transcode writes each tile's tile-parts in the order a decode
+/// reads them, numbered and of lengths as they are written.
+#[test]
+fn tile_parts_out_of_place_are_written_in_the_order_a_decode_reads_them() {
+    let base = four_tiles();
+    let mut cases: Vec<(&str, Apart, Warning)> = Vec::new();
+    // Tile 1's first two tile-parts swapped, their indices kept.
+    let mut shuffled = take_apart(&put_together(&base));
+    let ones: Vec<usize> = (0..shuffled.parts.len())
+        .filter(|&i| shuffled.parts[i].tile == 1)
+        .collect();
+    shuffled.parts.swap(ones[0], ones[1]);
+    let mut data = put_together(&shuffled);
+    // put_together numbers them as they come: give each its own back.
+    let sots: Vec<usize> = (0..data.len() - 3)
+        .filter(|&i| data[i..i + 4] == [0xFF, 0x90, 0, 10])
+        .collect();
+    let of_one: Vec<usize> = sots
+        .iter()
+        .copied()
+        .filter(|&s| data[s + 4..s + 6] == [0, 1])
+        .collect();
+    data[of_one[0] + 10] = 1;
+    data[of_one[1] + 10] = 0;
+    assert_bytes_repaired(&data, "shuffled", &Warning::TilePartOrder { offset: 0 });
+    // A POC in tile 2's second tile-part's header only.
+    let mut poc = take_apart(&put_together(&base));
+    let second = (0..poc.parts.len())
+        .filter(|&i| poc.parts[i].tile == 2)
+        .nth(1)
+        .unwrap();
+    // RSpoc 0, CSpoc 0, LYEpoc 3, REpoc 3, CEpoc 3, LRCP: the order the
+    // packets come in.
+    poc.parts[second]
+        .header
+        .push(segment_of(0xFF5F, &[0, 0, 0, 3, 3, 3, 0]));
+    cases.push((
+        "a POC out of place",
+        poc,
+        Warning::MisplacedMarker { code: 0, offset: 0 },
+    ));
+    for (what, a, kind) in &cases {
+        assert_headers_repaired(a, what, kind);
+    }
+
+    // A tile-part's length that ends on no marker, and one that names a
+    // tile the image lacks: put together by hand.
+    let mut bytes = put_together(&base);
+    let sots: Vec<usize> = (0..bytes.len() - 3)
+        .filter(|&i| bytes[i..i + 4] == [0xFF, 0x90, 0, 10])
+        .collect();
+    let psot = sots[2] + 6;
+    let len = u32::from_be_bytes(bytes[psot..psot + 4].try_into().unwrap());
+    bytes[psot..psot + 4].copy_from_slice(&(len - 3).to_be_bytes());
+    bytes[sots[5] + 5] = 9;
+    for (what, kind) in [
+        ("a wrong length", Warning::LengthMismatch { offset: 0 }),
+        (
+            "a tile the image lacks",
+            Warning::BadTileIndex { offset: 0 },
+        ),
+    ] {
+        let (_, warned) = decode(&bytes, Mode::Lenient, 0, u16::MAX);
+        let of_kind = |w: &Warning| std::mem::discriminant(w) == std::mem::discriminant(&kind);
+        assert!(warned.iter().any(of_kind), "{what}: {warned:?}");
+    }
+    let (_, warned) = decode(&bytes, Mode::Lenient, 0, u16::MAX);
+    assert!(matches!(
+        strict_refusal(&bytes, "lengths"),
+        Error::Strict(_)
+    ));
+    assert_repaired(&bytes, "a wrong length and tile", expected(&warned));
+
+    // A tile of 300 tile-parts, most of them empty.
+    let mut many = take_apart(&put_together(&base));
+    let at = many.parts.iter().position(|p| p.tile == 3).unwrap();
+    let empty = super::tests::PartBytes {
+        tile: 3,
+        header: Vec::new(),
+        body: Vec::new(),
+    };
+    for _ in 0..300 {
+        many.parts.insert(at + 1, empty.clone());
+    }
+    let data = put_together(&many);
+    let (_, warned) = decode(&data, Mode::Lenient, 0, u16::MAX);
+    assert!(
+        warned
+            .iter()
+            .any(|w| matches!(w, Warning::TilePartOrder { .. })),
+        "{warned:?}"
+    );
+    assert_repaired(&data, "300 tile-parts", expected(&warned));
+}
+
+/// A tile the codestream holds no tile-part of, which a decode gives as
+/// the middle of each component's range, and a codestream of no tile-part
+/// at all: a lenient transcode writes each missing tile as a tile-part of
+/// no packets, which decodes alike.
+#[test]
+fn a_missing_tile_is_written_as_one_of_no_packets() {
+    let base = four_tiles();
+    let mut a = take_apart(&put_together(&base));
+    a.parts.retain(|p| p.tile != 2);
+    assert_headers_repaired(&a, "tile 2 missing", &Warning::MissingTile { tile: 2 });
+    let none = Apart {
+        main: base.main.clone(),
+        parts: Vec::new(),
+    };
+    let data = put_together(&none);
+    let (_, warned) = decode(&data, Mode::Lenient, 0, u16::MAX);
+    assert!(warned.contains(&Warning::NoTileParts), "{warned:?}");
+    assert_repaired(&data, "no tile-part", expected(&warned));
+}
+
+/// A codestream that breaks a restriction of the profile its Rsiz declares,
+/// here Profile 1's code-blocks of at most 64 by 64 samples: its output's
+/// CPF, which names the profile of the codestream it is the transcoding of,
+/// names none (Rsiz 0's), and its Rsiz none either.
+#[test]
+fn a_codestream_that_breaks_its_profile_names_none() {
+    let params = EncodeParams::builder()
+        .code_blocks(128, 32)
+        .layers(&[Layer::Bytes(800), Layer::All])
+        .build()
+        .unwrap();
+    let mut a = take_apart(&encode(params, 64, 64, 1, 43));
+    a.main[1][5] = 2;
+    let data = put_together(&a);
+    assert_headers_repaired(
+        &a,
+        "Profile 1",
+        &Warning::ProfileRestriction {
+            profile: 1,
+            restriction: "",
+        },
+    );
+    for form in [Layers::Kept, Layers::Exact] {
+        let (ht, _) = transcode(&data, TranscodeParams::new().layers(form)).unwrap();
+        let out = take_apart(&ht);
+        let cpf = out.main.iter().find(|s| marker_of(s) == 0xFF59).unwrap();
+        // Lcpf 4 and Pcpf 1: CPFnum + 1.
+        assert_eq!(cpf[2..], [0, 4, 0, 1], "{form:?}");
+    }
+}
+
+/// An input with a CAP marker segment of Part 15's capabilities whose
+/// code-blocks are all Part 1's (bit 15 of Ccap15 alone: HTDECLARED, which
+/// allows them), which a decode reads with no warning: the output's CAP
+/// takes its place.
+#[test]
+fn an_input_cap_is_replaced_by_the_outputs_own() {
+    let mut a = take_apart(&encode(EncodeParams::new(), 32, 32, 1, 44));
+    // Rsiz bit 14; CAP after SIZ: Pcap of Part 15, Ccap15 bit 15.
+    a.main[1][4] |= 0x40;
+    a.main.insert(2, segment_of(0xFF50, &[0, 2, 0, 0, 0x80, 0]));
+    let data = put_together(&a);
+    let (_, warned) = decode(&data, Mode::Lenient, 0, u16::MAX);
+    assert_eq!(warned, [], "a lenient decode");
+    assert_eq!(assert_repaired(&data, "an input CAP", Repairs::NONE), []);
+    for form in FORMS {
+        let (ht, _) = transcode(&data, TranscodeParams::new().layers(form)).unwrap();
+        let out = take_apart(&ht);
+        let caps = out.main.iter().filter(|s| marker_of(s) == 0xFF50).count();
+        assert_eq!(caps, 1, "{form:?}");
+    }
+}
+
+/// `file` without the box of type `kind` in its header box, whose length
+/// is mended.
+fn without_header_box(file: &[u8], kind: &[u8; 4]) -> Vec<u8> {
+    let jp2h = file.windows(4).position(|w| w == b"jp2h").unwrap() - 4;
+    let len = u32::from_be_bytes(file[jp2h..jp2h + 4].try_into().unwrap()) as usize;
+    let mut at = jp2h + 8;
+    while at < jp2h + len {
+        let n = u32::from_be_bytes(file[at..at + 4].try_into().unwrap()) as usize;
+        if &file[at + 4..at + 8] == kind {
+            let mut out = file[..at].to_vec();
+            out.extend_from_slice(&file[at + n..]);
+            out[jp2h..jp2h + 4].copy_from_slice(&((len - n) as u32).to_be_bytes());
+            return out;
+        }
+        at += n;
+    }
+    panic!("no {kind:?} box");
+}
+
+/// A JP2 file whose header box the JP2 file writer will not write again
+/// as it stands, which a lenient parse reads past: a channel definition of
+/// a channel the image lacks, which a decode ignores, and a palette without
+/// a component mapping, which a decode ignores with it. A lenient transcode
+/// leaves out what the writer refuses, as little as takes, to a conforming
+/// JPH file whose codestream decodes as the input's does.
+#[test]
+fn a_jp2_header_the_writer_refuses_is_written_without_what_it_refuses() {
+    use crate::jp2::{ChannelDefinition, ComponentMapping, Jp2, Palette};
+
+    // Colours in another order than the components', which a channel
+    // definition box is written for.
+    let defs = [
+        ChannelDefinition::new(0, ChannelDefinition::COLOUR, 3),
+        ChannelDefinition::new(1, ChannelDefinition::COLOUR, 2),
+        ChannelDefinition::new(2, ChannelDefinition::COLOUR, 1),
+    ];
+    let params = EncodeParams::builder()
+        .layers(&[Layer::Bytes(900), Layer::All])
+        .jp2(Jp2::new().channels(&defs))
+        .build()
+        .unwrap();
+    let mut channel = encode(params, 48, 32, 3, 45);
+    let cdef = channel.windows(4).position(|w| w == b"cdef").unwrap() + 4;
+    // N, then the first definition's channel.
+    channel[cdef + 2..cdef + 4].copy_from_slice(&9u16.to_be_bytes());
+    let idx: Vec<u8> = (0..32 * 24).map(|i| (i * 5 % 8) as u8).collect();
+    let values: Vec<i64> = (0..8).flat_map(|e| [e * 30, 255 - e * 20, e * 7]).collect();
+    let palette = Palette::new(&[(8, false); 3], values);
+    let mapping = [0, 1, 2].map(|k| ComponentMapping::palette(0, k));
+    let indexed = Encoder::new(
+        EncodeParams::builder()
+            .reversible(true)
+            .jp2(Jp2::new().palette(palette, &mapping))
+            .build()
+            .unwrap(),
+    )
+    .encode_components(&Components::new(
+        32,
+        24,
+        &[ComponentRef::new(&*idx, 32, 24, 32).precision(3, false)],
+    ))
+    .unwrap();
+    let no_mapping = without_header_box(&indexed, b"cmap");
+    for (what, file) in [
+        ("a channel the image lacks", channel),
+        ("no mapping", no_mapping),
+    ] {
+        let cs = Codestream::parse(&file, Mode::Lenient).unwrap();
+        assert!(
+            cs.warnings().iter().any(super::is_box),
+            "{what}: {:?}",
+            cs.warnings()
+        );
+        assert!(
+            matches!(strict_refusal(&file, what), Error::Strict(_)),
+            "{what}"
+        );
+        assert_repaired(&file, what, Repairs::BOXES);
+        for form in FORMS {
+            let (jph, _) = transcode(&file, TranscodeParams::new().layers(form)).unwrap();
+            let out = Codestream::parse(&jph, Mode::Strict).unwrap();
+            assert!(out.jp2_header().unwrap().jph, "{what}, {form:?}");
+        }
+    }
+}
+
+/// A tile whose packets follow RPCL over a component sampled three apart,
+/// which T.800 B.12.1.3 does not allow and a decode reads in the order its
+/// loops give all the same: no other progression gives the packets in the
+/// order the input has them, so a lenient transcode carries it, and a
+/// lenient decode of the output reads them alike and warns as one of the
+/// input does. (The encoder refuses RPCL there, so the input is CPRL's of
+/// one resolution and one precinct a component, whose packets RPCL's loops
+/// give in the same order, its COD naming RPCL.)
+#[test]
+fn a_progression_over_other_sampling_is_carried() {
+    let (w, h) = (48u32, 36u32);
+    let px = texture(w, h, 3, 46);
+    let plane = |c: usize, step: u32| -> Vec<u8> {
+        let (pw, ph) = (w.div_ceil(step), h.div_ceil(step));
+        (0..ph)
+            .flat_map(|y| (0..pw).map(move |x| (x, y)))
+            .map(|(x, y)| px[3 * (y * step * w + x * step) as usize + c])
+            .collect()
+    };
+    let planes_of = [plane(0, 1), plane(1, 3), plane(2, 1)];
+    let comps = [
+        ComponentRef::new(&*planes_of[0], w, h, w as usize),
+        ComponentRef::new(&*planes_of[1], w / 3, h / 3, (w / 3) as usize).subsampling(3, 3),
+        ComponentRef::new(&*planes_of[2], w, h, w as usize),
+    ];
+    let params = EncodeParams::builder()
+        .reversible(true)
+        .levels(0)
+        .progression(crate::Progression::Cprl)
+        .layers(&[Layer::Bytes(500), Layer::All])
+        .build()
+        .unwrap();
+    let mut data = Encoder::new(params)
+        .encode_components(&Components::new(w, h, &comps))
+        .unwrap();
+    let cod = data.windows(2).position(|w| w == [0xFF, 0x52]).unwrap();
+    assert_eq!(data[cod + 5], 4, "CPRL");
+    data[cod + 5] = 2;
+    let (_, warned) = decode(&data, Mode::Lenient, 0, u16::MAX);
+    assert_eq!(warned, [Warning::ProgressionSampling { tile: 0 }]);
+    let refused = strict_refusal(&data, "RPCL");
+    assert_eq!(refused, Error::Strict(warned[0].clone()));
+    let got = assert_repaired(&data, "RPCL", Repairs::PROGRESSION_SAMPLING);
+    assert_eq!(got, warned);
+}
+
+/// Progression changes whose volumes pass the codestream's limits, of which
+/// a decode reads the packets of the volumes the limit takes and warns: a
+/// lenient transcode keeps the input's progression changes and the
+/// packets the read took, which a decode of the output under the same
+/// limits reads alike, and carries the flaw.
+#[test]
+fn progression_changes_past_the_limits_are_carried() {
+    let params = EncodeParams::builder()
+        .levels(2)
+        .layers(&[Layer::Bytes(600), Layer::Bytes(1500), Layer::All])
+        .progression_changes(&[
+            ProgressionChange::new(crate::Progression::Lrcp, 0..1, 0..3, 3),
+            ProgressionChange::new(crate::Progression::Rlcp, 1..2, 0..3, 3),
+            ProgressionChange::new(crate::Progression::Cprl, 2..3, 0..3, 3),
+        ])
+        .build()
+        .unwrap();
+    let data = encode(params, 64, 48, 3, 47);
+    let limits = crate::Limits::default().max_progression_volumes(2);
+    let parse = |bytes: &[u8]| Codestream::parse_with_limits(bytes, Mode::Lenient, limits);
+    let samples = |cs: &Codestream, bytes: &[u8]| {
+        let req = DecodeRequest::new().float_planes(true);
+        let planes = Decoder::new().decode_planes(cs, bytes, &req).unwrap();
+        let warnings = planes.warnings().to_vec();
+        let values: Vec<Vec<u32>> = planes
+            .planes()
+            .iter()
+            .map(|p| match p.samples() {
+                Samples::F32(v) => v.iter().map(|x| x.to_bits()).collect(),
+                _ => Vec::new(),
+            })
+            .collect();
+        (values, warnings)
+    };
+    let cs = parse(&data).unwrap();
+    let (want, warned) = samples(&cs, &data);
+    let past = Warning::TooManyVolumes { tile: 0 };
+    assert_eq!(warned, std::slice::from_ref(&past));
+    for form in FORMS {
+        let mut ht = Vec::new();
+        let report = Transcoder::new(TranscodeParams::new().layers(form))
+            .transcode_into(&cs, &data, &mut ht)
+            .unwrap();
+        assert_eq!(report.warnings, warned, "{form:?}");
+        assert_eq!(report.repairs, Repairs::PROGRESSION_VOLUMES, "{form:?}");
+        assert!(report.repairs.carried(), "{form:?}");
+        let out = parse(&ht).unwrap();
+        let (got, said) = samples(&out, &ht);
+        assert!(got == want, "{form:?}");
+        assert_eq!(said, std::slice::from_ref(&past), "{form:?}");
     }
 }

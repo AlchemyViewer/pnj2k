@@ -511,8 +511,10 @@ pub(super) fn prepare(
             // CPF is written. (A.5.3's range of Rsiz without PRF, 0x0000 to
             // 0x0FFE, does not reach the output's 0x4000.) A CPF the input
             // carried would be a second (T.814 A.6 allows one) and need not
-            // name the output.
-            TLM | PLM | PPM | PRF | CPF => {}
+            // name the output. A CAP the input carried, of Part 15 alone (a
+            // parse refuses any other part's), is the output's own, written
+            // after SIZ, whose Ccap15 says what its HT code-blocks need.
+            TLM | PLM | PPM | PRF | CPF | CAP => {}
             _ => out.extend_from_slice(bytes),
         }
     }
@@ -662,12 +664,6 @@ pub(super) fn widest_rgn(d: &[u8], scan: &Scan) -> u8 {
         .map(|s| d[s.at.end - 1])
         .max()
         .unwrap_or(0)
-}
-
-/// Whether the main header holds a CAP marker segment: the input declares
-/// capabilities of other parts, which a transcode does not merge.
-pub(super) fn has_cap(scan: &Scan) -> bool {
-    scan.main_has(CAP)
 }
 
 #[cfg(test)]

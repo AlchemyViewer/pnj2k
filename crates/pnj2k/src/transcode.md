@@ -19,7 +19,10 @@ block coder of ITU-T T.814 | ISO/IEC 15444-15. Nothing else changes:
     [`Layers::Kept`] and [`Layers::Exact`], which names the input's
     profile (A.6, 8.8);
   - COD's colour transform where a decode skips it, which a lenient
-    transcode writes as none (below).
+    transcode writes as none (below);
+  - in a lenient transcode of a codestream whose parse worked around
+    damage to its headers, every header, made again from what the parse
+    took (below).
 
 A decoder reconstructs the same samples from the output as from the
 input, and decodes HT code-blocks several times as fast.
@@ -55,22 +58,37 @@ gives the layers it holds whole.
 A transcode keeps the mode the codestream was parsed in. A codestream
 parsed in strict mode is transcoded strictly: what a strict decode of it
 refuses, the transcode refuses, with the same warning. One parsed in
-lenient mode is refused what a lenient decode works around, but for what
-the output mends so that it conforms and decodes to the same samples:
-what a lenient decode does not look for, as codeword segments that end
-otherwise than the predictable termination their style declares, is
-written again conforming; a colour transform that a decode skips, as one
-named for a single component, is written as none; damaged packets are
-written again as a lenient read recovers them, those it cannot read
-written empty so that the packets after them keep their places; and a
-damaged code-block is coded again from what a lenient decode recovers of
-it, its
-background bits past Mb under a region-of-interest shift cut as the
-decode cuts them. A colour transform of components of other bit depths,
-which a lenient decode applies all the same and no other marker segment
-says, is carried into the output, which a strict decode then refuses.
-The [`TranscodeReport`] says what a lenient decode of the input warns of,
-and what the transcode repaired or carried.
+lenient mode, as a cache of textures from anywhere parses them, is
+transcoded wherever a lenient decode of it succeeds, and the output
+decodes, at every resolution and every layer the transcode keeps, to the
+samples that decode gives. What has a pixel-free repair is repaired, so
+that the output conforms:
+
+- what a lenient decode does not look for, as codeword segments that end
+  otherwise than the predictable termination their style declares, is
+  written again conforming;
+- damaged headers, which the parse works around, are made again from
+  what it took, each tile's tile-parts in the order a decode reads them,
+  and a missing tile becomes a tile-part of no packets;
+- a colour transform that a decode skips, as one named for a single
+  component, is written as none;
+- damaged packets are written again as a lenient read recovers them,
+  those it cannot read written empty so that the packets after them keep
+  their places;
+- a damaged code-block is coded again from what a lenient decode
+  recovers of it, ended where the decode ends it, and its background
+  bits past Mb under a region-of-interest shift cut as the decode cuts
+  them.
+
+What has none is carried into the output, which a lenient decode then
+reads as one of the input, and a strict decode refuses: a colour
+transform of components of other bit depths, which a lenient decode
+applies all the same; packets in an order T.800 does not allow over the
+components' sampling; progression changes past the codestream's limits.
+The [`TranscodeReport`] says what a lenient decode of the input warns of
+([`TranscodeReport::warnings`]), and what the transcode repaired or
+carried ([`Repairs`]). A transcode of an undamaged codestream does what
+it did before, to the same bytes: the repairs belong to the damaged.
 
 A JP2 file gives a JPH file (T.814 Annex D): its codestream transcoded,
 in a file of the JPH brand whose header box says what the input's does,
@@ -78,7 +96,9 @@ written by the JP2 file writer ([`Jp2`](crate::jp2::Jp2)). Its first
 colour specification, the one a JP2 reader uses, is kept; boxes outside
 the header box, as XML and UUID boxes, are not. A JPH file has one
 opacity channel at most, of the whole image (T.814 D.6.1): a JP2 file of
-more is refused.
+more is refused. Where the writer refuses what a leniently parsed file's
+header says, a lenient transcode leaves out what it refuses, as little as
+takes.
 
 A transcode runs on the caller's thread, or spread over the threads of
 an [`Executor`] the caller gives it ([`Transcoder::on`]): each code-block

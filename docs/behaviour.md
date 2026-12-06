@@ -904,6 +904,28 @@ In lenient mode:
   bits set above its column's, which I.5.3.4 pads with zeros, is read
   from its columns' bits. Each is `Warning::InvalidBox`.
 
+### Transcodes
+
+A transcode to HTJ2K (`Transcoder`) keeps the mode its codestream was
+parsed in. In lenient mode it succeeds wherever a lenient decode of the
+codestream succeeds, whatever the decode works around above, and the
+output decodes, at every resolution and every layer the transcode keeps,
+to the samples the decode gives: its only failures are those a lenient
+decode fails with, the limits, a prefix that holds no layer whole, and
+what HTJ2K or a JPH file cannot hold (an HTJ2K input, a region shift
+past 37, two opacity channels). What has a pixel-free repair is repaired
+and the output conforms: damaged headers are made again from what the
+parse took, a missing tile written as a tile-part of no packets, damaged
+packets written as the lenient read recovers them, a damaged code-block
+coded again from its lenient decode, a colour transform a decode skips
+written as none. What has none is carried, so that a lenient decode of
+the output reads it as one of the input does and a strict one refuses
+it: a colour transform over components of other bit depths, RPCL or PCRL
+over sampling other than by powers of two, progression changes past the
+limits. `TranscodeReport::warnings` gives the lenient decode's warnings,
+and `TranscodeReport::repairs` what was repaired or carried. A strict
+transcode refuses what a strict decode refuses.
+
 ## Refused in either mode
 
 - **Not JPEG 2000.** Data that is neither a codestream nor a JP2 file
