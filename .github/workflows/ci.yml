@@ -40,6 +40,11 @@ jobs:
       - run: cargo doc --workspace --no-deps --locked
         env:
           RUSTDOCFLAGS: -D warnings
+      # The crates published on crates.io package and build from their
+      # packages alone: a manifest crates.io would refuse, or code that
+      # reads a file from outside its crate's directory, fails here and not
+      # at a release.
+      - run: cargo package --locked -p pnj2k -p pnj2k-capi -p pnj2k-cli
 
   test:
     name: Test (${{ matrix.os }})

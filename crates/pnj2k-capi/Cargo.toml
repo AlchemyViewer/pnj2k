@@ -5,13 +5,18 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
 readme = "README.md"
 keywords = ["jpeg2000", "j2k", "jp2", "ffi", "codec"]
 categories = ["multimedia::images"]
 # The C test program is built and run from the repository, by
 # `cargo xtask c-test`.
 exclude = ["ctest/"]
+
+# As CI's docs.rs job builds the docs.
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [lib]
 crate-type = ["lib", "staticlib", "cdylib"]

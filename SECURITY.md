@@ -18,9 +18,9 @@ issue. Include, if you can:
 
 | Version | Fixes |
 |---|---|
-| 0.2.x | Yes |
+| 0.3.x | Yes |
 
-Fixes go into the latest 0.2 release.
+Fixes go into the latest 0.3 release.
 
 ## Scope
 

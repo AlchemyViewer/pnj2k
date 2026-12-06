@@ -99,8 +99,8 @@ a constant, an enumeration value or a status does not, and neither does a
 field added at the end of a struct or in its `reserved` bytes, which
 `struct_size` tells apart (below).
 
-`pnj2k_version()` returns the library's own version, such as `0.2.0`, and
-`pnj2k_version_string()` its name with it, such as `ParanoidJ2K 0.2.0`,
+`pnj2k_version()` returns the library's own version, such as `0.3.0`, and
+`pnj2k_version_string()` its name with it, such as `ParanoidJ2K 0.3.0`,
 for a program's log or about box. Neither is the ABI: compare
 `pnj2k_abi_version()`.
 

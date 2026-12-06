@@ -53,9 +53,10 @@ Other jobs check the minimum supported Rust version, build the fuzz
 targets and run each for 45 seconds, those that read codestreams over
 seeds from the test data (`cargo xtask seed`) first, and build `pnj2k`
 and `pnj2k-capi` docs as docs.rs does, using
-nightly, `--cfg docsrs` and every feature. Linux runs Miri and
-AddressSanitizer checks for the C API, described under
-[Unsafe code](#unsafe-code).
+nightly, `--cfg docsrs` and every feature. The checks job packages the
+three crates published on crates.io and builds each from its package
+(`cargo package`). Linux runs Miri and AddressSanitizer checks for the
+C API, described under [Unsafe code](#unsafe-code).
 
 Linux also runs tests that require only the public test data.
 `cargo xtask testdata` fetches it. The cache key hashes the task's source,
@@ -449,6 +450,29 @@ run `cargo xtask header` and commit the header with the change.
   (see [Unsafe code](#unsafe-code)). `cargo nextest run -p pnj2k-capi
   --features mimalloc` and `cargo xtask c-test --mimalloc` run the unit
   tests and the programs on a library whose memory comes from mimalloc.
+
+## Releasing
+
+`pnj2k`, `pnj2k-capi` and `pnj2k-cli` are published on crates.io, all at
+the workspace's version; `pnj2k-oracle` and `xtask` are not. A version
+starts with a commit of its own that raises `version` in `Cargo.toml`,
+and `pnj2k`'s in `[workspace.dependencies]`, with the three lock files
+(the workspace's and the two fuzz targets'), the versions that the
+READMEs, `crates/pnj2k/src/lib.md`, `SECURITY.md` and `docs/c-api.md`
+name, and a CHANGELOG section headed `## [X.Y.Z] - Unreleased`. To
+release it:
+
+1. Date the CHANGELOG section, add its link,
+   `[X.Y.Z]: https://github.com/AlchemyViewer/pnj2k/releases/tag/vX.Y.Z`,
+   at the end of the file, and commit.
+2. Once CI has passed on that commit, tag it `vX.Y.Z`, an annotated tag,
+   and push the tag.
+3. From a clean checkout of the tag,
+   `cargo publish --dry-run --locked -p pnj2k -p pnj2k-capi -p pnj2k-cli`
+   and then the same without `--dry-run` publish the three crates, `pnj2k`
+   first.
+4. Make the GitHub release from the tag, its notes a summary of the
+   CHANGELOG section with a link to it.
 
 [cargo-fuzz]: https://github.com/rust-fuzz/cargo-fuzz
 [fearless_simd]: https://crates.io/crates/fearless_simd

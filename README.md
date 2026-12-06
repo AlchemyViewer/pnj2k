@@ -11,24 +11,21 @@ layouts: one tile, 8-bit samples and a few components. These textures are
 often decoded at reduced resolution from a file prefix. General decoder
 paths support other Part 1 image layouts.
 
-Version 0.2.0 is a beta. The Rust API may change in 0.3. The C API has a
-separate ABI version, currently 6. pnj2k is not yet published on crates.io;
-its repository is <https://github.com/AlchemyViewer/pnj2k>.
+Version 0.3.0 is a beta. The Rust API may change in 0.4. The C API has a
+separate ABI version, currently 6. pnj2k is published on crates.io as the
+`pnj2k`, `pnj2k-capi` and `pnj2k-cli` crates; its repository is
+<https://github.com/AlchemyViewer/pnj2k>.
 
 ## Quick start
 
 ### Rust
 
-Depend on the `pnj2k` crate from its repository at a release's tag (Rust
-1.89 or later):
+Depend on the `pnj2k` crate (Rust 1.89 or later):
 
 ```toml
 [dependencies]
-pnj2k = { git = "https://github.com/AlchemyViewer/pnj2k", tag = "v0.2.0" }
+pnj2k = "0.3"
 ```
-
-or from a checkout, with `path = "path/to/pnj2k/crates/pnj2k"` in place of
-`git` and `tag`.
 
 This example decodes a texture at half size, then encodes RGBA pixels twice:
 a lossless codestream with two quality layers, and a codestream using
@@ -117,7 +114,7 @@ transcoder.
 
 ### Command line
 
-    cargo install --path crates/pnj2k-cli
+    cargo install pnj2k-cli
 
 installs `pnj2k`, which describes JPEG 2000 files (`pnj2k info`), decodes
 them to PNG or Netpbm images (`pnj2k decode`), encodes PNG, Netpbm or

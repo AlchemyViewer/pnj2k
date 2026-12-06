@@ -4,6 +4,16 @@ Notable changes to the pnj2k crates. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - Unreleased
+
+### Packaging
+
+- `pnj2k`, `pnj2k-capi` and `pnj2k-cli` are published on crates.io, each
+  with the licence texts and the repository's address.
+  `cargo install pnj2k-cli` installs the command-line tool, and the
+  READMEs name the crates.io releases where they named a checkout or a
+  tag.
+
 ## [0.2.0] - 2026-12-06
 
 The first release.

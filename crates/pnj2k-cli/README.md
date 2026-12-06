@@ -9,7 +9,11 @@ without decoding to pixels.
 
 ## Installing
 
-From the repository:
+From crates.io:
+
+    cargo install pnj2k-cli
+
+or from a checkout of the repository:
 
     cargo install --path crates/pnj2k-cli
 

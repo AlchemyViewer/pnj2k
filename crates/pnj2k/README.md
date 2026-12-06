@@ -6,21 +6,15 @@ codestreams and JPH files, defined by ISO/IEC 15444-15 and
 [ITU-T T.814]. The encoder includes a preset for Second Life's texture
 upload profile.
 
-Version 0.2.0 is a beta. The API may change in 0.3. See the
+Version 0.3.0 is a beta. The API may change in 0.4. See the
 [known limits](#known-limits).
 
 ## Installing
 
-pnj2k is not published on crates.io yet. Depend on it from its
-[repository](https://github.com/AlchemyViewer/pnj2k) at a release's tag:
-
 ```toml
 [dependencies]
-pnj2k = { git = "https://github.com/AlchemyViewer/pnj2k", tag = "v0.2.0" }
+pnj2k = "0.3"
 ```
-
-or from a checkout, with `path = "path/to/pnj2k/crates/pnj2k"` in place of
-`git` and `tag`.
 
 The crate root holds what a decode or an encode begins with: `Decoder`
 and `DecodeRequest`, `Encoder`, `EncodeParams` and `ImageRef`,
