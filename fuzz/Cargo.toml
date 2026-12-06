@@ -10,7 +10,7 @@ publish = false
 cargo-fuzz = true
 
 [dependencies]
-libfuzzer-sys = "0.4.12"
+libfuzzer-sys = "0.4.13"
 # `markers` for the parse target's Codestream::markers.
 pnj2k = { path = "../crates/pnj2k", features = ["unstable-measure", "markers"] }
 # The command-line tool's PNG reader, which the cli_read target compiles.

@@ -10,7 +10,7 @@ publish = false
 cargo-fuzz = true
 
 [dependencies]
-libfuzzer-sys = "0.4.12"
+libfuzzer-sys = "0.4.13"
 # `parallel`: decodes and encodes of more than one thread go to rayon's
 # executors, which no other target reaches.
 pnj2k-capi = { path = "../../crates/pnj2k-capi", features = ["parallel"] }
