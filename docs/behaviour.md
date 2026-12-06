@@ -912,8 +912,9 @@ codestream succeeds, whatever the decode works around above, and the
 output decodes, at every resolution and every layer the transcode keeps,
 to the samples the decode gives: its only failures are those a lenient
 decode fails with, the limits, a prefix that holds no layer whole, and
-what HTJ2K or a JPH file cannot hold (an HTJ2K input, a region shift
-past 37, two opacity channels). What has a pixel-free repair is repaired
+what HTJ2K or a JPH file cannot hold (a region shift past 37, two
+opacity channels). An input that is HTJ2K already passes through as it
+is, once a decode of it succeeds. What has a pixel-free repair is repaired
 and the output conforms: damaged headers are made again from what the
 parse took, a missing tile written as a tile-part of no packets, damaged
 packets written as the lenient read recovers them, a damaged code-block

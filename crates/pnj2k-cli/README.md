@@ -390,10 +390,10 @@ Options:
   many as the machine runs at once, and no more than the code-blocks have
   work for; the output is the same on any number.
 
-An HTJ2K input or JPH file, a region-of-interest shift past 37
-bit-planes, which HTJ2K does not allow, a JP2 file of more than one
-opacity channel, or of one of a single colour, which a JPH file cannot
-hold, and a prefix that holds no layer whole are refused.
+An HTJ2K input or JPH file passes through as it is. A region-of-interest
+shift past 37 bit-planes, which HTJ2K does not allow, a JP2 file of more
+than one opacity channel, or of one of a single colour, which a JPH file
+cannot hold, and a prefix that holds no layer whole are refused.
 
 ## Image formats
 

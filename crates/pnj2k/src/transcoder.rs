@@ -270,10 +270,18 @@ impl Repairs {
     /// as they were; a decode into pixels, which reads those boxes, may then
     /// give them otherwise than one of the input.
     pub const BOXES: Self = Self(1 << 8);
+    /// The input is HTJ2K already, an HTJ2K codestream or a JPH file (of a
+    /// tile-component of HT code-blocks), and the output is the input as
+    /// it is, after a decode in the codestream's mode, whose warnings the
+    /// report gives. It carries what the input has: a strict decode of it
+    /// refuses what one of the input refuses.
+    pub const PASSED_THROUGH: Self = Self(1 << 9);
 
     /// What is carried rather than repaired.
-    const CARRIED: u32 =
-        Self::COLOUR_TRANSFORM_DEPTH.0 | Self::PROGRESSION_SAMPLING.0 | Self::PROGRESSION_VOLUMES.0;
+    const CARRIED: u32 = Self::COLOUR_TRANSFORM_DEPTH.0
+        | Self::PROGRESSION_SAMPLING.0
+        | Self::PROGRESSION_VOLUMES.0
+        | Self::PASSED_THROUGH.0;
 
     /// The flags, each a bit.
     #[must_use]
@@ -294,7 +302,8 @@ impl Repairs {
     }
 
     /// Whether a flaw was carried into the output, which a strict decode
-    /// then refuses.
+    /// then refuses; or an HTJ2K input passed through, which carries
+    /// whatever it has.
     #[must_use]
     pub const fn carried(self) -> bool {
         self.0 & Self::CARRIED != 0
@@ -441,6 +450,50 @@ fn colour_transform(siz: &Siz, p: &TileParams, tile: u32) -> Option<Warning> {
     (1..3)
         .any(|c| component(c).precision != component(0).precision)
         .then_some(Warning::ColourTransformDepth { tile })
+}
+
+/// Whether `cs` is HTJ2K already: a JPH file, or a codestream with a
+/// tile-component of HT code-blocks, which T.814 A.2 has Rsiz's bit 14 say
+/// and of which a parse warns where it does not ([`Warning::HtNotDeclared`]):
+/// a Part 1 codestream of neither pays one compare.
+fn is_htj2k(cs: &Codestream) -> bool {
+    if cs.jp2_header().is_some_and(|h| h.jph) {
+        return true;
+    }
+    let declared = cs.siz.rsiz & RSIZ_HT != 0
+        || cs
+            .warnings()
+            .iter()
+            .any(|w| matches!(w, Warning::HtNotDeclared));
+    let ht = |p: &TileParams| {
+        p.comps
+            .iter()
+            .any(|c| c.style.block_style & block_style::HT != 0)
+    };
+    declared && (0..cs.siz.tiles()).any(|t| ht(cs.tile_params(t)))
+}
+
+/// Passes an HTJ2K input through ([`Repairs::PASSED_THROUGH`]): `data` onto
+/// the end of `out` as it is, once a decode of every component, layer and
+/// resolution in the codestream's mode has succeeded, which refuses what a
+/// strict decode refuses of a strictly parsed codestream, and whose
+/// warnings the report gives.
+fn pass_through(cs: &Codestream, data: &[u8], out: &mut Vec<u8>) -> Result<TranscodeReport, Error> {
+    let decoded = crate::Decoder::new().decode_planes(cs, data, &crate::DecodeRequest::new())?;
+    out.try_reserve(data.len())?;
+    out.extend_from_slice(data);
+    let layers = (0..cs.siz.tiles())
+        .map(|t| cs.tile_params(t).layers)
+        .max()
+        .unwrap_or(cs.main_params.layers);
+    Ok(TranscodeReport {
+        layers_held: layers,
+        layers,
+        magnitude_bound: cs.magnitude_bound.unwrap_or(0),
+        warnings: decoded.warnings().to_vec(),
+        repairs: Repairs::PASSED_THROUGH,
+        ..TranscodeReport::default()
+    })
 }
 
 /// Whether a JP2 box's warning is `w`: the output's boxes are written
@@ -721,6 +774,12 @@ impl Transcoder {
     /// an undamaged codestream does nothing it did not do before, and
     /// writes the same bytes.
     ///
+    /// An input that is HTJ2K already, an HTJ2K codestream or a JPH file,
+    /// passes through as it is ([`Repairs::PASSED_THROUGH`]), once a decode
+    /// of it in its codestream's mode succeeds: a strict transcode refuses
+    /// what a strict decode refuses, and the report gives a lenient decode's
+    /// warnings.
+    ///
     /// A JP2 file, or a prefix of one, gives a JPH file (T.814 Annex D):
     /// its codestream transcoded, after the boxes the JP2 file writer
     /// ([`Jp2`](crate::jp2::Jp2)) writes for the header the input's header
@@ -737,9 +796,8 @@ impl Transcoder {
     ///
     /// - [`Error::DataMismatch`] where `data` is not what `cs` was parsed
     ///   from.
-    /// - [`Error::Unsupported`] for an HTJ2K codestream or a JPH file, an
-    ///   RGN marker segment whose region-of-interest shift passes T.814
-    ///   A.5's 37, one that tiles of
+    /// - [`Error::Unsupported`] for an RGN marker segment whose
+    ///   region-of-interest shift passes T.814 A.5's 37, one that tiles of
     ///   their own override among them, a code-block of more bit-planes
     ///   than the decoder holds, a PLM marker segment the transcoded
     ///   packets' lengths outgrow, and a JP2 file of more than one opacity
@@ -792,6 +850,9 @@ impl Transcoder {
         executor: Option<&dyn Executor>,
     ) -> Result<TranscodeReport, Error> {
         cs.check_data(data)?;
+        if is_htj2k(cs) {
+            return pass_through(cs, data, out);
+        }
         let mut boxes_left_out = false;
         // A JP2 file's codestream is its first codestream box's contents,
         // which the codestream's offsets point into, and it becomes a JPH
@@ -800,11 +861,6 @@ impl Transcoder {
         // is refused first.
         let (code, boxes) = match cs.jp2_header() {
             None => (0..data.len(), None),
-            Some(h) if h.jph => {
-                return Err(Error::Unsupported(
-                    "a JPH file, whose codestream is an HTJ2K one",
-                ));
-            }
             Some(h) => {
                 let lenient = cs.mode() == Mode::Lenient;
                 let (boxes, left_out) = jph_boxes(cs, h, lenient)?;

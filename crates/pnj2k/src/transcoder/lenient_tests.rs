@@ -1245,3 +1245,51 @@ fn progression_changes_past_the_limits_are_carried() {
         assert_eq!(said, std::slice::from_ref(&past), "{form:?}");
     }
 }
+
+/// An input that is HTJ2K already, a codestream of HT code-blocks or a
+/// JPH file, passes through as it is: a lenient transcode gives its bytes,
+/// the report saying so and giving a lenient decode's warnings, also of an
+/// HT code-block damaged, which a strict transcode of the input parsed
+/// strictly refuses, as a strict decode does, while it passes a clean one
+/// through.
+#[test]
+fn htj2k_input_passes_through() {
+    use crate::jp2::Jp2;
+    let ht = |jp2: bool| {
+        let mut b = EncodeParams::builder()
+            .block_style(BlockStyle::HT)
+            .layers(&[Layer::Bytes(500), Layer::All]);
+        if jp2 {
+            b = b.jp2(Jp2::new());
+        }
+        encode(b.build().unwrap(), 48, 32, 3, 48)
+    };
+    let clean = ht(false);
+    let jph = ht(true);
+    // The last bytes of the codestream, an HT code-block's, damaged.
+    let mut damaged = clean.clone();
+    let n = damaged.len();
+    for b in &mut damaged[n - 12..n - 4] {
+        *b ^= 0x5A;
+    }
+    for (what, data) in [("HTJ2K", &clean), ("JPH", &jph), ("damaged", &damaged)] {
+        let (_, warned) = decode(data, Mode::Lenient, 0, u16::MAX);
+        for form in FORMS {
+            let (out, report) = transcode(data, TranscodeParams::new().layers(form)).unwrap();
+            assert!(out == *data, "{what}, {form:?}");
+            assert_eq!(report.repairs, Repairs::PASSED_THROUGH, "{what}, {form:?}");
+            assert!(report.repairs.carried(), "{what}, {form:?}");
+            assert_eq!(report.warnings, warned, "{what}, {form:?}");
+        }
+        let strict = Codestream::parse(data, Mode::Strict).unwrap();
+        let decoded = Decoder::new().decode_planes(&strict, data, &DecodeRequest::new());
+        let transcoded = Transcoder::new(TranscodeParams::new()).transcode(&strict, data);
+        match decoded {
+            Ok(_) => assert!(transcoded.unwrap() == *data, "{what}"),
+            Err(e) => assert_eq!(transcoded.err(), Some(e), "{what}"),
+        }
+        if what == "damaged" {
+            assert!(!warned.is_empty(), "{what}");
+        }
+    }
+}

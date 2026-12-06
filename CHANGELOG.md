@@ -715,7 +715,10 @@ as written.
   JPH brand, its first colour specification kept, then the codestream.
   Boxes outside the header box are not carried. A JP2 file of more than
   one opacity channel, or of one of a single colour, is refused, as a
-  JPH file cannot hold it (D.6.1), and so is a JPH file.
+  JPH file cannot hold it (D.6.1). An input that is HTJ2K already, an
+  HTJ2K codestream or a JPH file, passes through as it is once a decode
+  of it succeeds in its mode (`Repairs::PASSED_THROUGH`), rather than
+  being refused.
 - A prefix of a codestream gives the layers it holds whole; one that
   holds none whole is refused as an `Error::InvalidRequest`, which says
   so.

@@ -1116,15 +1116,6 @@ pub(super) fn region_over_a_flat_background(reversible: bool) -> (Vec<u8>, usize
 
 #[test]
 fn what_cannot_be_transcoded_is_refused() {
-    let ht = EncodeParams::builder()
-        .block_style(BlockStyle::HT)
-        .build()
-        .unwrap();
-    let bytes = encode(ht, 32, 32, 1, 1);
-    assert!(matches!(
-        transcode(&bytes, TranscodeParams::new()),
-        Err(Error::Unsupported(_))
-    ));
     // Data other than what the codestream was parsed from.
     let part1 = encode(EncodeParams::new(), 32, 32, 1, 2);
     let other = encode(EncodeParams::new(), 32, 32, 1, 3);
@@ -1774,7 +1765,7 @@ fn a_jp2_file_transcodes_to_a_jph_file() {
              single colour (T.814 D.6.1)"
         ))
     );
-    // A JPH file holds an HTJ2K codestream already.
+    // A JPH file holds an HTJ2K codestream already, and passes through.
     let ht = EncodeParams::builder()
         .block_style(BlockStyle::HT)
         .jp2(Jp2::new())
@@ -1783,10 +1774,9 @@ fn a_jp2_file_transcodes_to_a_jph_file() {
     let bytes = encode(ht, 32, 32, 3, 1);
     let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
     assert!(cs.jp2_header().unwrap().jph);
-    assert!(matches!(
-        transcode(&bytes, TranscodeParams::new()),
-        Err(Error::Unsupported(_))
-    ));
+    let (out, report) = transcode(&bytes, TranscodeParams::new()).unwrap();
+    assert!(out == bytes);
+    assert_eq!(report.repairs, Repairs::PASSED_THROUGH);
 }
 
 /// A report counts the layers of tiles whose own COD gives them more than

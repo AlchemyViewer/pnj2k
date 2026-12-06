@@ -5786,8 +5786,8 @@ fn a_strict_codestream_is_transcoded_strictly() {
 /// arguments, and a bound the codec refuses, an invalid request; a newer
 /// header's structs are taken where their later fields are zero, and a
 /// report's are written zero. The codec's own refusals keep their
-/// statuses: other data, a prefix that holds no layer whole, an HTJ2K
-/// codestream.
+/// statuses: other data, a prefix that holds no layer whole. An HTJ2K
+/// codestream passes through as it is.
 #[test]
 #[expect(
     clippy::items_after_statements,
@@ -5952,19 +5952,10 @@ fn transcode_arguments_are_checked() {
     let short = Cs::parse(&dec, cut);
     let (s, m) = transcoded(&tr, &short, cut, null()).unwrap_err();
     assert_eq!(s, PNJ2K_INVALID_REQUEST, "{m}");
-    // An HTJ2K codestream, which the message names as the Rust error does,
-    // without the status's description.
+    // An HTJ2K codestream, which passes through as it is.
     let parsed = Cs::parse(&dec, &ht);
-    let (s, m) = transcoded(&tr, &parsed, &ht, null()).unwrap_err();
-    assert_eq!(s, PNJ2K_UNSUPPORTED);
-    let Err(pnj2k::Error::Unsupported(why)) = rust_transcoded(
-        &ht,
-        pnj2k::Mode::Lenient,
-        pnj2k::transcode::TranscodeParams::new(),
-    ) else {
-        panic!("the Rust transcoder takes an HTJ2K codestream");
-    };
-    assert_eq!(m, why);
+    let (bytes, _) = transcoded(&tr, &parsed, &ht, null()).unwrap();
+    assert!(bytes == ht);
 }
 
 /// A transcode's bytes come from the transcoder's allocator, and

@@ -206,6 +206,10 @@ fn repairs(r: Repairs) -> (Vec<&'static str>, Vec<&'static str>) {
             Repairs::PROGRESSION_VOLUMES,
             "progression changes past the limits",
         ),
+        (
+            Repairs::PASSED_THROUGH,
+            "an HTJ2K input passed through as it is",
+        ),
     ];
     let named = |list: &[(Repairs, &'static str)]| {
         list.iter()
