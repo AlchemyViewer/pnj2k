@@ -1536,8 +1536,11 @@ times it was sized, each with the thresholds over which none of its
 blocks takes otherwise, and a trial sizing within those takes the bytes
 kept and sizes nothing of that precinct. Of the blocks a trial sizing
 goes through, a fifth to a third are in precincts sized again. A fill's
-trial sizes its block's precinct again, and puts back what was kept
-where the point is not kept. An HT code-block's sets are chosen by their
+trial sizes its block's precinct again, and that alone, the layer's
+other packets coming to what they came to at its threshold, and puts
+back what was kept where the point is not kept. A sizing goes through
+one list of the precincts of the tiles allocated, not tile by tile.
+An HT code-block's sets are chosen by their
 error as well as their slope, so its choice holds over the thresholds
 both leave (`choose_over`), which bound what a precinct of HT code-blocks
 keeps. A trial sizing works on a copy of its precinct bands' tag trees,

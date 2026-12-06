@@ -237,6 +237,9 @@ pub(crate) struct Allocator {
     sizes: Vec<[Sized; 2]>,
     precinct_of: Vec<u32>,
     era: u64,
+    /// Each of those precincts' tile, resolution in it and index in its
+    /// layout.
+    places: Vec<(usize, u32, u32)>,
     /// What each block of the packet being sized takes, in the order its
     /// header gives them.
     takes: Vec<(u8, u32)>,
@@ -1051,11 +1054,15 @@ impl Allocator {
             // kept, its packet is what it was.
             let at = self.precinct_of[i] as usize;
             let was = self.sizes[at];
+            // Every packet was sized at this threshold for `used`, and each
+            // since kept as it was or as its trial made it.
+            debug_assert!(was[0].holds(self.era, l, t), "a packet of the fill's layer");
             self.sizes[at] = [Sized::default(); 2];
             // Adding passes can also grow packet headers. Measure the whole
             // layer before keeping a candidate that passed the payload-only
-            // size check.
-            let size = match self.layer(coded, l, t, false) {
+            // size check: what it came to, but for this precinct's packet,
+            // which is sized again.
+            let size = match self.layer_but(coded, l, t, at, used as usize - was[0].bytes) {
                 Ok(size) => size as i64,
                 Err(e) => {
                     tried = Err(e);
@@ -1127,12 +1134,18 @@ impl Allocator {
         }
         forest.fill(&mut st.inclusion, UNKNOWN)?;
         forest.fill(&mut st.zero_planes, UNKNOWN)?;
-        for tile in tiles {
+        self.places.clear();
+        self.places.try_reserve_exact(packets as usize)?;
+        for (t, tile) in tiles.iter().enumerate() {
             let lay = &tile.layout;
-            for res in &lay.resolutions {
-                for p in &lay.precincts
-                    [res.precincts as usize..(res.precincts + res.pw * res.ph) as usize]
+            for (r, res) in lay.resolutions.iter().enumerate() {
+                let p0 = res.precincts as usize;
+                for (j, p) in lay.precincts[p0..p0 + (res.pw * res.ph) as usize]
+                    .iter()
+                    .enumerate()
                 {
+                    self.places
+                        .push((self.span.start + t, r as u32, (p0 + j) as u32));
                     for b in 0..usize::from(res.band_count) {
                         let pb = lay.precinct_bands[p.bands as usize + b];
                         let band = &coded.bands[tile.bands + res.bands as usize + b];
@@ -1212,43 +1225,80 @@ impl Allocator {
         #[cfg(not(test))]
         let uncached = false;
         let mut st = std::mem::take(&mut self.trial);
-        let mut at = 0;
-        for tile in &coded.tiles[self.span.clone()] {
-            for res in &tile.layout.resolutions {
-                for p in res.precincts..res.precincts + res.pw * res.ph {
-                    let [later, earlier] = self.sizes[at];
-                    if !uncached && later.holds(self.era, l, t) {
-                        bytes += later.bytes;
-                        #[cfg(test)]
-                        {
-                            self.reused += 1;
-                        }
-                    } else if !uncached && earlier.holds(self.era, l, t) {
-                        bytes += earlier.bytes;
-                        self.sizes[at] = [earlier, later];
-                        #[cfg(test)]
-                        {
-                            self.reused += 1;
-                        }
-                    } else {
-                        self.restore(tile, &mut st, res, p);
-                        let (n, lo, hi) = self.packet(coded, tile, &mut st, res, p, l, t, false);
-                        let now = Sized {
-                            era: self.era,
-                            layer: l,
-                            lo,
-                            hi,
-                            bytes: n,
-                        };
-                        self.sizes[at] = [now, later];
-                        bytes += n;
-                    }
-                    at += 1;
+        // The precincts in the order the tiles and their resolutions give
+        // them, one list rather than three loops: a layer of many tiles
+        // has a precinct or so a resolution.
+        for at in 0..self.sizes.len() {
+            let [later, earlier] = self.sizes[at];
+            if !uncached && later.holds(self.era, l, t) {
+                bytes += later.bytes;
+                #[cfg(test)]
+                {
+                    self.reused += 1;
                 }
+            } else if !uncached && earlier.holds(self.era, l, t) {
+                bytes += earlier.bytes;
+                self.sizes[at] = [earlier, later];
+                #[cfg(test)]
+                {
+                    self.reused += 1;
+                }
+            } else {
+                bytes += self.size(coded, &mut st, at, l, t);
             }
         }
         self.trial = st;
         Ok(bytes)
+    }
+
+    /// Sizes precinct `at`'s packet of layer `l` at threshold `t` in the
+    /// trial state `st`, from the committed state, and keeps what it came
+    /// to as the later of the two its precinct keeps. Gives its bytes.
+    fn size(&mut self, coded: &Coded, st: &mut State, at: usize, l: u16, t: u16) -> usize {
+        let (tile, r, p) = self.places[at];
+        let tile = &coded.tiles[tile];
+        let res = &tile.layout.resolutions[r as usize];
+        self.restore(tile, st, res, p);
+        let (n, lo, hi) = self.packet(coded, tile, st, res, p, l, t, false);
+        let now = Sized {
+            era: self.era,
+            layer: l,
+            lo,
+            hi,
+            bytes: n,
+        };
+        self.sizes[at] = [now, self.sizes[at][0]];
+        n
+    }
+
+    /// The bytes of layer `l`'s packets at threshold `t`, as
+    /// [`layer`](Self::layer) sizes them, where every packet but precinct
+    /// `at`'s holds from when it was last sized and those come to `others`
+    /// bytes: so that one packet alone is sized. A fill's trial changes
+    /// what one block takes, every other packet having been sized at its
+    /// threshold already, and a layer of many precincts went through every
+    /// one of them for each.
+    fn layer_but(
+        &mut self,
+        coded: &Coded,
+        l: u16,
+        t: u16,
+        at: usize,
+        others: usize,
+    ) -> Result<usize, Error> {
+        #[cfg(test)]
+        if self.uncached {
+            return self.layer(coded, l, t, false);
+        }
+        self.spend(self.sized)?;
+        debug_assert!(
+            !self.sizes[at][0].holds(self.era, l, t),
+            "the packet to size again holds"
+        );
+        let mut st = std::mem::take(&mut self.trial);
+        let n = self.size(coded, &mut st, at, l, t);
+        self.trial = st;
+        Ok(others + n)
     }
 
     /// Makes precinct `p` of resolution `res` of `tile` in `st` what it is
