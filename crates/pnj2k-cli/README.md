@@ -345,9 +345,19 @@ than the input makes (`.jhc`, `.j2c` or `.j2k` for a JP2 file's, `.jph`
 or `.jp2` for a codestream's) is a usage error.
 
 A prefix of a codestream, as a viewer holds of a texture still arriving,
-is transcoded to the quality layers it holds whole. What the input's
-parse worked around goes to standard error as a warning, as `decode`
-prints it: a prefix's end among it.
+is transcoded to the quality layers it holds whole. What a lenient
+decode of the input works around goes to standard error as a warning,
+as `decode` prints it: a prefix's end among it. The transcode repairs it
+where the samples stay as they are, so that the output conforms, and
+carries it into the output otherwise; a line on standard output says
+what was repaired, and one what was carried, which a strict decode of
+the output refuses:
+
+    $ pnj2k transcode damaged.j2c -o damaged.jhc --check
+    warning: damaged.j2c: the tile-part at byte 86 has a length that does not end on a marker
+    16253 bytes to 21685 (133.4%), 1 layer, magnitude bound 11 (T.814 8.7.3), in 11.6 ms
+    repaired: marker segments
+    check: the output decodes to the input's samples
 
 Options:
 
@@ -368,27 +378,22 @@ Options:
   close to the input, and says how many passes went.
 - `--check` decodes the input and the output and fails if they differ in
   their count of components or in any sample, unless passes were
-  dropped. The output is parsed and decoded in strict mode.
+  dropped. The output is parsed and decoded in strict mode, which checks
+  that it conforms too, or, where the transcode carried a flaw into it,
+  in lenient mode, as the input is.
 - `--strict` parses the input in strict mode, and so transcodes it
   strictly: what a strict decode refuses fails the transcode, before
   anything is written. Without it, the input is parsed in lenient mode,
-  and the transcode refuses what a lenient decode works around but for
-  what the output writes again conforming: codeword segments that end
-  otherwise than the predictable termination their style declares, a
-  code-block's bytes in a packet that end with 0xFF, SOP marker segments
-  numbered wrongly, and a colour transform a decode skips, which the
-  output names as none.
+  and the transcode succeeds wherever a lenient decode of it does,
+  repairing or carrying what the decode works around.
 - `--threads N` transcodes on N threads. By default a transcode takes as
   many as the machine runs at once, and no more than the code-blocks have
   work for; the output is the same on any number.
 
-An HTJ2K input or JPH file, damaged data, a region-of-interest shift
-past 37 bit-planes, which HTJ2K does not allow, and a JP2 file of more
-than one opacity channel, or of one of a single colour, which a JPH file
-cannot hold, are refused. So, with or without `--strict`, are a colour
-transform over components of different bit depths, and a code-block that
-gives the background bits past Mb under a region-of-interest shift: a
-decode works around both, and the output would keep them.
+An HTJ2K input or JPH file, a region-of-interest shift past 37
+bit-planes, which HTJ2K does not allow, a JP2 file of more than one
+opacity channel, or of one of a single colour, which a JPH file cannot
+hold, and a prefix that holds no layer whole are refused.
 
 ## Image formats
 

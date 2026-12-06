@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use pnj2k::decode::{Planes, Samples};
-use pnj2k::transcode::{Layers, ScopedThreads, TranscodeParams, Transcoder};
+use pnj2k::transcode::{Layers, Repairs, ScopedThreads, TranscodeParams, Transcoder};
 use pnj2k::{Codestream, DecodeRequest, Decoder, Mode};
 
 use crate::failure::{Failure, not_an_input, print_warnings, println, read_file, write_file};
@@ -46,11 +46,13 @@ pub(crate) struct TranscodeArgs {
     #[arg(long, value_name = "B")]
     magnitude_bound: Option<u8>,
     /// Decode the input and the output, and check that they give the same
-    /// components and samples.
+    /// components and samples: the output strictly, so that it is checked
+    /// to conform too, or, where the transcode carried a flaw of the input
+    /// into it, leniently, as the input is.
     #[arg(long)]
     check: bool,
     /// Fail at the first departure from the standard, rather than working
-    /// around it, or writing it again conforming, and reporting a warning:
+    /// around it and repairing it, or carrying it, and reporting a warning:
     /// the input is parsed in strict mode, and the transcode refuses what a
     /// strict decode refuses.
     #[arg(long)]
@@ -76,7 +78,8 @@ pub(crate) fn run(args: &TranscodeArgs) -> Result<(), Failure> {
         .map_err(|e| Failure::codec(&args.input, "cannot parse", &e))?;
     // What the parse worked around, as a decode prints it: a prefix's end
     // among it, of which the transcoder keeps the layers held whole, and
-    // anything else, which it refuses. A strict parse works around nothing.
+    // anything else, which it repairs or carries. A strict parse works
+    // around nothing.
     print_warnings(&args.input, cs.warnings());
     check_extension(&args.output, cs.jp2_header().is_some())?;
     let layers = match args.layers {
@@ -101,6 +104,10 @@ pub(crate) fn run(args: &TranscodeArgs) -> Result<(), Failure> {
         .transcode_into(&cs, &data, &mut out)
         .map_err(|e| Failure::codec(&args.input, "cannot transcode", &e))?;
     let elapsed = start.elapsed();
+    // What a decode works around beyond the parse: the tiles' packets,
+    // colour transforms and code-blocks.
+    let parsed = cs.warnings().len().min(report.warnings.len());
+    print_warnings(&args.input, &report.warnings[parsed..]);
     write_file(&args.output, &out)?;
     let declared = cs.info().layers;
     let held = if report.layers_held < declared {
@@ -128,6 +135,16 @@ pub(crate) fn run(args: &TranscodeArgs) -> Result<(), Failure> {
             report.passes_dropped, report.code_blocks_dropping
         ))?;
     }
+    let (repaired, carried) = repairs(report.repairs);
+    if !repaired.is_empty() {
+        println(format!("repaired: {}", repaired.join(", ")))?;
+    }
+    if !carried.is_empty() {
+        println(format!(
+            "carried: {}, which a strict decode of the output refuses",
+            carried.join(", ")
+        ))?;
+    }
     if report.code_blocks_inexact > 0 {
         println(format!(
             "{} code-blocks decode otherwise than the input's in a layer before the last, \
@@ -139,7 +156,12 @@ pub(crate) fn run(args: &TranscodeArgs) -> Result<(), Failure> {
     if args.check {
         let before = planes(&cs, &data, report.layers_held)
             .map_err(|e| Failure::codec(&args.input, "cannot decode", &e))?;
-        let ht = Codestream::parse(&out, Mode::Strict)
+        let mode = if report.repairs.carried() {
+            Mode::Lenient
+        } else {
+            Mode::Strict
+        };
+        let ht = Codestream::parse(&out, mode)
             .map_err(|e| Failure::codec(&args.output, "cannot parse", &e))?;
         let after = planes(&ht, &out, report.layers)
             .map_err(|e| Failure::codec(&args.output, "cannot decode", &e))?;
@@ -156,6 +178,42 @@ pub(crate) fn run(args: &TranscodeArgs) -> Result<(), Failure> {
         }
     }
     Ok(())
+}
+
+/// What a transcode repaired, and what it carried, by name.
+fn repairs(r: Repairs) -> (Vec<&'static str>, Vec<&'static str>) {
+    let repaired = [
+        (Repairs::HEADERS, "marker segments"),
+        (Repairs::MISSING_TILES, "missing tiles"),
+        (Repairs::PACKETS, "packets"),
+        (Repairs::CODE_BLOCKS, "code-blocks"),
+        (
+            Repairs::COLOUR_TRANSFORM,
+            "a colour transform a decode skips",
+        ),
+        (Repairs::BOXES, "JP2 boxes"),
+    ];
+    let carried = [
+        (
+            Repairs::COLOUR_TRANSFORM_DEPTH,
+            "a colour transform over other bit depths",
+        ),
+        (
+            Repairs::PROGRESSION_SAMPLING,
+            "a progression over sampling it does not allow",
+        ),
+        (
+            Repairs::PROGRESSION_VOLUMES,
+            "progression changes past the limits",
+        ),
+    ];
+    let named = |list: &[(Repairs, &'static str)]| {
+        list.iter()
+            .filter(|(f, _)| r.contains(*f))
+            .map(|&(_, name)| name)
+            .collect()
+    };
+    (named(&repaired), named(&carried))
 }
 
 /// Fails where the output's extension names another kind of file than the

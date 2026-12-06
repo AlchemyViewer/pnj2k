@@ -897,9 +897,11 @@ as written.
   `--check`, which decodes both and compares their components and
   samples, `--strict`, which parses the input in strict mode and so
   transcodes it strictly, and `--threads`, every core by default. It prints the
-  warnings of the input's parse, as `decode` does, the passes the bound
-  drops, and the code-blocks of which a layer of `exact` decodes
-  otherwise than the input's.
+  warnings of the input's lenient decode, as `decode` does, what the
+  transcode repaired or carried, the passes the bound drops, and the
+  code-blocks of which a layer of `exact` decodes otherwise than the
+  input's. `--check` decodes the output strictly, or leniently where the
+  transcode carried a flaw into it.
 
 - `pnj2k encode` codes HT code-blocks with `--block-style ht`, or for an
   output named `.jhc` (an HTJ2K codestream) or `.jph` (a JPH file), over

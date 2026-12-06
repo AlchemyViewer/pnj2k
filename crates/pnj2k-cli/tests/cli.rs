@@ -712,6 +712,47 @@ fn a_colour_transform_a_decode_skips_transcodes_to_none() {
     }
 }
 
+/// A lenient transcode repairs what a lenient decode works around and says
+/// so: here a bit T.800 A.1.3 marks "x" set in COD's code-block width
+/// byte, which the parse warns of and the output's headers, made again,
+/// leave clear. `--check` decodes the output strictly and finds the
+/// input's samples.
+#[test]
+fn a_damaged_header_transcodes_repaired() {
+    let dir = scratch("transcode-repaired");
+    let (input, j2c) = (dir.join("in.pgm"), dir.join("a.j2c"));
+    write_pnm(&input, 64, 48, 1, &gradient(64, 48, 1));
+    assert_exit(
+        &pnj2k(["encode", path_str(&input), "-o", path_str(&j2c)]),
+        0,
+    );
+    let mut bytes = std::fs::read(&j2c).unwrap();
+    let cod = bytes.windows(2).position(|w| w == [0xFF, 0x52]).unwrap();
+    bytes[cod + 10] |= 0x40;
+    std::fs::write(&j2c, &bytes).unwrap();
+    for form in ["one", "kept", "exact"] {
+        let output = dir.join(format!("{form}.jhc"));
+        let out = pnj2k([
+            "transcode",
+            path_str(&j2c),
+            "-o",
+            path_str(&output),
+            "--layers",
+            form,
+            "--check",
+        ]);
+        assert_exit(&out, 0);
+        assert!(
+            stderr(&out).contains("warning: "),
+            "{form}: {}",
+            stderr(&out)
+        );
+        let said = stdout(&out);
+        assert!(said.contains("repaired: marker segments"), "{form}: {said}");
+        assert!(said.contains("check: the output decodes"), "{form}: {said}");
+    }
+}
+
 /// `--strict` parses the input in strict mode, and so transcodes it
 /// strictly, as `decode --strict` decodes it: a file with nothing to work
 /// around transcodes to the bytes it does without it, and `--check` finds
