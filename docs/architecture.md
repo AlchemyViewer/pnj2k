@@ -1556,6 +1556,10 @@ a layer's packets once its threshold is chosen was a third to a half of
 the packets an encode sized; it takes each packet whose last trial
 sizing is the one its precinct keeps for that threshold as that sizing
 wrote it (`Kept`): its header bits, its trees and its blocks' states.
+An empty packet is the same in every layer and changes nothing, so a
+precinct whose packet in a layer was empty keeps what it knows of its
+empty packets for the next layer, whose search first sizes the layer
+at the threshold the last came to, where every packet is empty.
 A quality cap, which a caller sets and no preset has, ends hulls at the
 slope corresponding to the image's unweighted error target, scaled for
 comparison with weighted slopes.

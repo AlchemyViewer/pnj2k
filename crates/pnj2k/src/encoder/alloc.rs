@@ -135,6 +135,9 @@ struct Sized {
     lo: u32,
     hi: u32,
     bytes: usize,
+    /// Whether the packet took nothing new of any block: its header says
+    /// it is empty, in any layer, and it changes no state.
+    empty: bool,
 }
 
 impl Sized {
@@ -1267,23 +1270,42 @@ impl Allocator {
             // A packet whose last trial sizing is the one its precinct
             // keeps for this threshold is written as that sizing wrote it
             // ([`Kept`]); the rest are sized again.
+            let era = self.era + 1;
             for at in 0..self.sizes.len() {
-                if !uncached && self.kept[at].ok && self.sizes[at][0].holds(self.era, l, t) {
+                let kept = !uncached && self.kept[at].ok && self.sizes[at][0].holds(self.era, l, t);
+                #[cfg(test)]
+                if kept {
+                    self.reused += 1;
+                }
+                let empty = if kept {
                     bytes += self.commit_kept(coded, &mut st, at, l);
-                    #[cfg(test)]
-                    {
-                        self.reused += 1;
-                    }
+                    self.sizes[at][0].empty
                 } else {
                     let (tile, r, p) = self.places[at];
                     let tile = &coded.tiles[tile];
                     let res = &tile.layout.resolutions[r as usize];
-                    bytes += self.packet(coded, tile, &mut st, res, p, l, t, true, at).0;
+                    let (n, _, _, empty) =
+                        self.packet(coded, tile, &mut st, res, p, l, t, true, at);
+                    bytes += n;
+                    empty
+                };
+                // A precinct whose packet changed nothing keeps what it
+                // knows of its empty packets for the next layer, whose
+                // packets are of the state this one leaves: an empty
+                // packet is the same in every layer.
+                if empty {
+                    for s in &mut self.sizes[at] {
+                        if s.empty && s.era == self.era && s.layer == l {
+                            s.era = era;
+                            s.layer = l.wrapping_add(1);
+                        }
+                    }
                 }
             }
             self.committed = st;
-            // What the trial sizings kept is of the state before.
-            self.era += 1;
+            // What the trial sizings kept is of the state before, but for
+            // those empty packets.
+            self.era = era;
             return Ok(bytes);
         }
         let mut st = std::mem::take(&mut self.trial);
@@ -1323,13 +1345,14 @@ impl Allocator {
         let tile = &coded.tiles[tile];
         let res = &tile.layout.resolutions[r as usize];
         self.restore(tile, st, res, p);
-        let (n, lo, hi) = self.packet(coded, tile, st, res, p, l, t, false, at);
+        let (n, lo, hi, empty) = self.packet(coded, tile, st, res, p, l, t, false, at);
         let now = Sized {
             era: self.era,
             layer: l,
             lo,
             hi,
             bytes: n,
+            empty,
         };
         self.sizes[at] = [now, self.sizes[at][0]];
         // The headers kept hold no more than twice those of the latest
@@ -1419,7 +1442,7 @@ impl Allocator {
         t: u16,
         commit: bool,
         at: usize,
-    ) -> (usize, u32, u32) {
+    ) -> (usize, u32, u32, bool) {
         let lay = &tile.layout;
         let precinct = lay.precincts[p as usize];
         let last = self.bound.then_some((&*self.last, &*self.flips));
@@ -1543,7 +1566,7 @@ impl Allocator {
             } else {
                 self.keep(at, 0);
             }
-            return (n + sop - packed(self.markers, n), lo, hi);
+            return (n + sop - packed(self.markers, n), lo, hi, true);
         }
         bits.put(1);
         let mut body = 0usize;
@@ -1653,7 +1676,7 @@ impl Allocator {
         } else {
             self.keep(at, body);
         }
-        (n + sop - packed(self.markers, head), lo, hi)
+        (n + sop - packed(self.markers, head), lo, hi, false)
     }
 
     /// Keeps the header in `bits` of precinct `at`'s packet, just sized
