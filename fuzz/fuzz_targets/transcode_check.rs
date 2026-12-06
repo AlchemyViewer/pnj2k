@@ -25,13 +25,21 @@
 //!    other bit depths ([`Warning::ColourTransformDepth`]), the output
 //!    decodes leniently with the carried flaw's warnings alone, and a
 //!    strict decode refuses it with one of them.
-//! 5. The report's warnings are the lenient decode's, in its order, of the
-//!    layers transcoded; and it says the colour transform was carried
-//!    exactly where the decode warns of it, and the input passed through
-//!    exactly where it is HTJ2K.
+//! 5. The report's warnings are a lenient decode's at full resolution of
+//!    the layers transcoded, in its order: of every layer, or of the
+//!    layers a prefix holds whole where it holds fewer, whose decode of
+//!    every layer reads the next one's partial packets too. A decode's
+//!    order hangs on what it is asked (a discard of levels can change it),
+//!    so it is held at full resolution alone. And the report says the
+//!    colour transform was carried exactly where the decode warns of it,
+//!    and the input passed through exactly where it is HTJ2K.
 //! 6. Parsed strictly, the input transcodes where a strict decode succeeds
 //!    and is refused where one fails, and transcodes to the bytes and the
-//!    report it transcodes to parsed leniently.
+//!    report it transcodes to parsed leniently. The one refusal a strict
+//!    decode does not share is by design: a strict transcode drops no
+//!    data, so a JP2 file whose header a JPH file cannot hold is refused
+//!    (`Unsupported`, naming what it cannot hold), where the lenient
+//!    transcode leaves those boxes out and says so.
 //!
 //! It gives what it found as a value, so that a test can list every input
 //! that fails with its reason; the fuzz target panics on any failure.
@@ -524,8 +532,10 @@ fn lenient(data: &[u8], how: &How) -> Result<(Checked, Option<Transcoded>), Fail
         let repairs = report.repairs;
         all_repairs |= repairs;
 
-        // What the report says: the decode's warnings, in its order, those
-        // of a decode of the layers transcoded among them; the colour
+        // What the report says: the warnings of a decode at full
+        // resolution of the layers transcoded, in its order, which are
+        // every layer's where the input holds them all and the layers
+        // held's where it is a prefix that holds fewer; the colour
         // transform carried where the decode warns of it; and the input
         // passed through where it is HTJ2K.
         let held =
@@ -537,11 +547,17 @@ fn lenient(data: &[u8], how: &How) -> Result<(Checked, Option<Transcoded>), Fail
                 .map(|p| p.warnings().to_vec()),
         };
         let warnings = &report.warnings;
-        let short = of_held.is_some_and(|h| h.iter().any(|w| !warnings.contains(w)));
-        if short || !subsequence(warnings, full.warnings()) {
+        let wrong = match &of_held {
+            Some(decoded) => warnings != decoded,
+            // Where a decode of the layers held fails, among every
+            // layer's, in their order.
+            None => !subsequence(warnings, full.warnings()),
+        };
+        if wrong {
             let detail = format!(
-                "the report's warnings {warnings:?}, the decode's {:?}",
-                full.warnings()
+                "the report's warnings {warnings:?}, the decode's of {} {:?}",
+                held.map_or("every layer".to_owned(), |l| format!("{l} layers")),
+                of_held.as_deref().unwrap_or(full.warnings())
             );
             return Err(Failure::new(Kind::Report, f, detail));
         }
@@ -748,6 +764,13 @@ fn strict(data: &[u8], how: &How, first: Option<&Transcoded>) -> Result<bool, Fa
                     return Err(Failure::new(Kind::Strict, f, detail));
                 }
             }
+            // A JP2 header a JPH file cannot hold, which the lenient
+            // transcode left out: a strict transcode drops no data.
+            (Ok(_), Err(Error::Unsupported(m)))
+                if m.contains("a JPH file cannot hold")
+                    && first.is_some_and(|(_, _, lenient)| {
+                        lenient.repairs.contains(Repairs::BOXES_LEFT_OUT)
+                    }) => {}
             (Ok(_), Err(error)) => {
                 let detail = format!("{error}");
                 return Err(Failure::new(Kind::StrictRefused(error), f, detail));
