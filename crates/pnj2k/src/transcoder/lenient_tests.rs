@@ -1085,8 +1085,9 @@ fn without_header_box(file: &[u8], kind: &[u8; 4]) -> Vec<u8> {
 /// as it stands, which a lenient parse reads past: a channel definition of
 /// a channel the image lacks, which a decode ignores, and a palette without
 /// a component mapping, which a decode ignores with it. A lenient transcode
-/// leaves out what the writer refuses, as little as takes, to a conforming
-/// JPH file whose codestream decodes as the input's does.
+/// writes the boxes a decode uses, to a conforming JPH file whose
+/// codestream decodes as the input's does, and whose pixels are the input's
+/// where nothing a JPH file cannot say was left out.
 #[test]
 fn a_jp2_header_the_writer_refuses_is_written_without_what_it_refuses() {
     use crate::jp2::{ChannelDefinition, ComponentMapping, Jp2, Palette};
@@ -1125,9 +1126,16 @@ fn a_jp2_header_the_writer_refuses_is_written_without_what_it_refuses() {
     ))
     .unwrap();
     let no_mapping = without_header_box(&indexed, b"cmap");
-    for (what, file) in [
-        ("a channel the image lacks", channel),
-        ("no mapping", no_mapping),
+    // The palette left without its mapping leaves sRGB over one channel,
+    // which a JPH file has no way to say: its colour specification is left
+    // out too.
+    for (what, file, repairs) in [
+        ("a channel the image lacks", channel, Repairs::BOXES),
+        (
+            "no mapping",
+            no_mapping,
+            Repairs::BOXES | Repairs::BOXES_LEFT_OUT,
+        ),
     ] {
         let cs = Codestream::parse(&file, Mode::Lenient).unwrap();
         assert!(
@@ -1139,11 +1147,27 @@ fn a_jp2_header_the_writer_refuses_is_written_without_what_it_refuses() {
             matches!(strict_refusal(&file, what), Error::Strict(_)),
             "{what}"
         );
-        assert_repaired(&file, what, Repairs::BOXES);
+        assert_repaired(&file, what, repairs);
+        // A decode into pixels, which reads the boxes, gives what one of
+        // the input does, where nothing was left out.
+        let pixels = |bytes: &[u8], mode| {
+            let cs = Codestream::parse(bytes, mode).unwrap();
+            let image = Decoder::new()
+                .decode(&cs, bytes, &DecodeRequest::new())
+                .unwrap();
+            image.pixels().clone()
+        };
+        let want = pixels(&file, Mode::Lenient);
         for form in FORMS {
             let (jph, _) = transcode(&file, TranscodeParams::new().layers(form)).unwrap();
             let out = Codestream::parse(&jph, Mode::Strict).unwrap();
             assert!(out.jp2_header().unwrap().jph, "{what}, {form:?}");
+            if !repairs.carried() {
+                assert!(
+                    pixels(&jph, Mode::Strict) == want,
+                    "{what}, {form:?}: pixels"
+                );
+            }
         }
     }
 }

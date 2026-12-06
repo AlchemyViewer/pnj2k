@@ -1753,13 +1753,30 @@ fn a_jp2_file_transcodes_to_a_jph_file() {
     );
 
     // Opacity of one colour, which a JP2 file may hold and a JPH file may
-    // not (T.814 D.6.1). The refusal's message reads as one sentence.
+    // not (T.814 D.6.1): a strict transcode refuses it, the refusal's
+    // message one sentence, and a lenient one leaves the definition out and
+    // says so.
     let mut one = defs;
     one[3] = ChannelDefinition::new(3, ChannelDefinition::OPACITY, 1);
     let bytes = rgba(Jp2::new().channels(&one));
-    Codestream::parse(&bytes, Mode::Strict).unwrap();
+    let strict = Codestream::parse(&bytes, Mode::Strict).unwrap();
+    let (jph, report) = transcode(&bytes, TranscodeParams::new()).unwrap();
+    assert_eq!(report.repairs, Repairs::BOXES_LEFT_OUT);
+    assert!(report.repairs.carried());
+    let out = Codestream::parse(&jph, Mode::Strict).unwrap();
+    let kinds: Vec<u16> = out
+        .jp2_header()
+        .unwrap()
+        .channels
+        .iter()
+        .map(|c| c.kind)
+        .collect();
+    assert!(!kinds.contains(&ChannelDefinition::OPACITY), "{kinds:?}");
+    assert_eq!(planes(&jph, 1), planes(&bytes, 3));
     assert_eq!(
-        transcode(&bytes, TranscodeParams::new()).err(),
+        Transcoder::new(TranscodeParams::new())
+            .transcode(&strict, &bytes)
+            .err(),
         Some(Error::Unsupported(
             "a JP2 file of opacity channels a JPH file cannot hold: more than one, or one of a \
              single colour (T.814 D.6.1)"

@@ -471,7 +471,10 @@ that the packets after it keep their places. A damaged code-block is
 coded again from its lenient decode, ended where the decode ends it (a
 segmentation symbol, passes past the bit-planes). The JP2 header boxes
 of a JPH file are the JP2 file writer's, of the header the parse read;
-where the writer refuses that header, what it refuses is left out.
+where the writer refuses that header, they say what a lenient decode uses
+of it (a palette it applies, its channels in the order it gives them), so
+that a decode into pixels gives what one of the input does, and what a
+JPH file has no way to say is left out and reported carried.
 `marker_segments_a_parse_works_around_are_written_again`,
 `tile_parts_out_of_place_are_written_in_the_order_a_decode_reads_them`,
 `a_missing_tile_is_written_as_one_of_no_packets`,
@@ -667,7 +670,9 @@ with the same colour specification, palette and channels. The
 committee's files say UnkC 1 where the JP2 files say 0; pnj2k keeps the
 input's. Boxes outside the header box (the XML boxes of two of the
 files, which the committee's keep) are not carried, and T.814 D.6.1's
-single opacity channel of the whole image refuses a JP2 file of more.
+single opacity channel of the whole image refuses a JP2 file of more in
+a strict transcode; a lenient one leaves the definitions out and says
+so.
 
 Readers of the output, beside pnj2k: the `j2k` crate (0.14) decodes the
 subbands of every transcode of the Profile 0 and 1 streams to the

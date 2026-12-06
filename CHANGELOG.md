@@ -713,9 +713,9 @@ as written.
 - A JP2 file transcodes to a JPH file (T.814 Annex D): the JP2 file
   writer's boxes for the header the input's header box gives, under the
   JPH brand, its first colour specification kept, then the codestream.
-  Boxes outside the header box are not carried. A JP2 file of more than
-  one opacity channel, or of one of a single colour, is refused, as a
-  JPH file cannot hold it (D.6.1). An input that is HTJ2K already, an
+  Boxes outside the header box are not carried. A strict transcode
+  refuses a JP2 file of more than one opacity channel, or of one of a
+  single colour, as a JPH file cannot hold it (D.6.1). An input that is HTJ2K already, an
   HTJ2K codestream or a JPH file, passes through as it is once a decode
   of it succeeds in its mode (`Repairs::PASSED_THROUGH`), rather than
   being refused.
@@ -773,8 +773,11 @@ as written.
 - An input's CAP marker segment, of Part 15's capabilities over Part 1's
   code-blocks, gives way to the output's own rather than being refused.
 - A lenient transcode of a JP2 file whose header the JP2 file writer
-  will not write as it stands leaves out what it refuses, as little as
-  takes (`Repairs::BOXES`); the codestream's samples are as they were.
+  will not write as it stands writes what a lenient decode uses of it,
+  its channels in the order the decode gives them, so that a decode into
+  pixels gives what one of the input does (`Repairs::BOXES`), and leaves
+  out what a JPH file has no way to say, as opacity it cannot hold or
+  CIELab, reporting it carried (`Repairs::BOXES_LEFT_OUT`).
 - `TranscodeReport::layers_held` and `layers` count the most layers a
   tile has, whose own COD may give it more than the main header's.
 - `Transcoder::on` spreads a transcode over the threads of an `Executor`,

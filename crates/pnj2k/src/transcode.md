@@ -101,10 +101,15 @@ in a file of the JPH brand whose header box says what the input's does,
 written by the JP2 file writer ([`Jp2`](crate::jp2::Jp2)). Its first
 colour specification, the one a JP2 reader uses, is kept; boxes outside
 the header box, as XML and UUID boxes, are not. A JPH file has one
-opacity channel at most, of the whole image (T.814 D.6.1): a JP2 file of
-more is refused. Where the writer refuses what a leniently parsed file's
-header says, a lenient transcode leaves out what it refuses, as little as
-takes.
+opacity channel at most, of the whole image (T.814 D.6.1): a strict
+transcode refuses a JP2 file of more. Where the writer refuses what a
+leniently parsed file's header says, a lenient transcode writes what a
+lenient decode uses of it, as its channels in the order the decode gives
+them, so that a decode into pixels gives what one of the input does, and
+leaves out what a JPH file has no way to say (opacity it cannot hold,
+CIELab and other spaces past sRGB, greyscale and sYCC, an ICC profile
+that cannot be read, a channel kind Table I.16 reserves), which the
+report says it carried.
 
 A transcode runs on the caller's thread, or spread over the threads of
 an [`Executor`] the caller gives it ([`Transcoder::on`]): each code-block

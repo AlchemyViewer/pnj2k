@@ -210,6 +210,10 @@ fn repairs(r: Repairs) -> (Vec<&'static str>, Vec<&'static str>) {
             Repairs::PASSED_THROUGH,
             "an HTJ2K input passed through as it is",
         ),
+        (
+            Repairs::BOXES_LEFT_OUT,
+            "what a JPH file cannot say of the JP2 header",
+        ),
     ];
     let named = |list: &[(Repairs, &'static str)]| {
         list.iter()

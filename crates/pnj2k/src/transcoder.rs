@@ -264,13 +264,12 @@ impl Repairs {
     /// JP2 boxes a lenient parse read past ([`Warning::MissingBox`],
     /// [`Warning::MisplacedBox`], [`Warning::InvalidBox`]): the JPH file's
     /// boxes are written afresh from what the parse read of the input's
-    /// header box. Where the JP2 file writer refuses what that header says,
-    /// what it refuses is left out, as little as takes: channel
-    /// definitions it does not take, then every channel definition, then
-    /// the palette and its mapping, then the colour specification, the
-    /// colour space then said to be unknown. The codestream's samples are
-    /// as they were; a decode into pixels, which reads those boxes, may then
-    /// give them otherwise than one of the input.
+    /// header box, and say what a lenient decode uses of it, so that a
+    /// decode into pixels gives what one of the input does: a palette the
+    /// decode does not apply (without a component mapping, or of one that
+    /// names what the file lacks) goes, and the channel definitions say the
+    /// channels in the order the decode gives them, which leaves out a
+    /// definition of a channel the image lacks.
     pub const BOXES: Self = Self(1 << 8);
     /// The input is HTJ2K already, an HTJ2K codestream or a JPH file (of a
     /// tile-component of HT code-blocks), and the output is the input as
@@ -278,9 +277,22 @@ impl Repairs {
     /// report gives. It carries what the input has: a strict decode of it
     /// refuses what one of the input refuses.
     pub const PASSED_THROUGH: Self = Self(1 << 9);
+    /// Carried: what a JP2 file's header box says that a JPH file has no
+    /// way to say, left out of the output's boxes: channel definitions of a
+    /// kind Table I.16 reserves, a second definition of one channel, opacity
+    /// a JPH file cannot hold (T.814 D.6.1: one channel at most, of the
+    /// whole image), a colour specification the JP2 file writer cannot
+    /// write (an enumerated space other than sRGB, greyscale and sYCC, an
+    /// ICC profile that cannot be read: the colour space is then said to be
+    /// unknown), and, where the writer refuses the rest, every channel
+    /// definition and the palette. The codestream's samples are as they
+    /// were; a decode into pixels may give them otherwise than one of the
+    /// input.
+    pub const BOXES_LEFT_OUT: Self = Self(1 << 10);
 
     /// What is carried rather than repaired.
-    const CARRIED: u32 = Self::COLOUR_TRANSFORM_DEPTH.0 | Self::PASSED_THROUGH.0;
+    const CARRIED: u32 =
+        Self::COLOUR_TRANSFORM_DEPTH.0 | Self::PASSED_THROUGH.0 | Self::BOXES_LEFT_OUT.0;
 
     /// The flags, each a bit.
     #[must_use]
@@ -332,58 +344,137 @@ impl std::ops::BitOrAssign for Repairs {
 /// definitions, its resolutions and whether its colour space is unknown;
 /// the image header and bits per component box follow from SIZ, which
 /// they matched. A JPH file has one opacity channel at most, of the whole
-/// image (T.814 D.6.1): a JP2 file of more, or of one of a single colour,
-/// is refused.
+/// image (T.814 D.6.1): a strict transcode refuses a JP2 file of more, or
+/// of one of a single colour.
 ///
 /// Where `lenient` and the writer refuses what the header says, which a
-/// lenient parse reads as it stands, what it refuses is left out, as
-/// little as takes: the channel definitions it does not take, then every
-/// channel definition, then the palette and its mapping, then the colour
-/// specification, the image header then saying the colour space is
-/// unknown. Gives the boxes, and whether any was left out.
-fn jph_boxes(cs: &Codestream, h: &Jp2Header, lenient: bool) -> Result<(Vec<u8>, bool), Error> {
+/// lenient parse reads as it stands, the boxes say what a lenient decode
+/// uses of it, so that a decode of the output into pixels gives what one of
+/// the input does ([`Repairs::BOXES`]): a palette the decode does not
+/// apply, without a component mapping or of one that names what the file
+/// lacks, goes, and the channel definitions say the channels in the order
+/// the decode gives them, which leaves out a definition of a channel the
+/// image lacks and gives a colour no channel defines the one the decode
+/// takes for it. What a JPH file has no way to say is
+/// left out, and said to be ([`Repairs::BOXES_LEFT_OUT`]): channel
+/// definitions of a kind Table I.16 reserves, a second of one channel, and
+/// opacity a JPH file cannot hold (T.814 D.6.1: one channel at most, of the
+/// whole image), then a colour specification the writer cannot write (an
+/// enumerated space other than sRGB, greyscale and sYCC, an ICC profile
+/// that cannot be read), the image header then saying the colour space is
+/// unknown, and last, where the writer still refuses, every channel
+/// definition and the palette. Gives the boxes, and what was repaired or
+/// left out.
+fn jph_boxes(cs: &Codestream, h: &Jp2Header, lenient: bool) -> Result<(Vec<u8>, Repairs), Error> {
+    let refused = |r: &Result<Vec<u8>, Error>| {
+        matches!(
+            r,
+            Err(Error::InvalidParameter(_) | Error::Unsupported(OPACITY_JPH_CANNOT_HOLD))
+        )
+    };
     let first = written_boxes(cs, h);
-    let Err(Error::InvalidParameter(_)) = &first else {
-        return first.map(|b| (b, false));
-    };
-    if !lenient {
-        return first.map(|b| (b, false));
+    if !lenient || !refused(&first) {
+        return first.map(|b| (b, Repairs::NONE));
     }
+    let n = cs.siz.components.len();
     let mut h = h.clone();
-    let colours = crate::colour::colours(&h, cs.siz.components.len());
-    let channels = match &h.palette {
-        Some(_) => h.mapping.len(),
-        None => cs.siz.components.len(),
-    };
-    let mut seen = vec![false; channels];
-    h.channels.retain(|c| {
-        let channel = usize::from(c.channel);
-        channel < channels
-            && !std::mem::replace(&mut seen[channel], true)
-            && matches!(c.kind, 0..=2 | 65535)
-            && (matches!(c.association, 0 | 65535) || usize::from(c.association) <= colours)
-    });
-    let steps: [fn(&mut Jp2Header); 3] = [
-        |h| h.channels.clear(),
-        |h| {
+    let mut repairs = Repairs::NONE;
+    // What a decode does not apply: a palette without a mapping, or of one
+    // that names a component or a column the file lacks (a decode into
+    // pixels refuses it), and definitions of channels the image lacks.
+    if let Some(palette) = &h.palette {
+        let columns = palette.columns.len();
+        let lacks = |m: &crate::jp2::ComponentMapping| {
+            usize::from(m.component) >= n
+                || m.palette_column.is_some_and(|k| usize::from(k) >= columns)
+        };
+        if h.mapping.is_empty() || h.mapping.iter().any(lacks) {
             h.palette = None;
             h.mapping.clear();
+            repairs |= Repairs::BOXES;
+        }
+    }
+    let channels = if h.palette.is_some() {
+        h.mapping.len()
+    } else {
+        n
+    };
+    // The channels in the order a decode into pixels gives them (colours by
+    // association, then the rest by number: `output::channel_order`), said
+    // so: each of the first as many as the colour space has colours that
+    // colour, the rest as their own definitions say, or unspecified.
+    if !h.channels.is_empty() {
+        let order = crate::output::channel_order(&h.channels, channels, false)?;
+        let colours = crate::colour::colours(&h, n);
+        let defs: Vec<ChannelDefinition> = (0u16..)
+            .zip(&order)
+            .map(|(at, &c)| {
+                let channel = c as u16;
+                if usize::from(at) < colours {
+                    return ChannelDefinition::new(channel, ChannelDefinition::COLOUR, at + 1);
+                }
+                h.channels
+                    .iter()
+                    .find(|d| d.channel == channel)
+                    .copied()
+                    .unwrap_or(ChannelDefinition::new(
+                        channel,
+                        ChannelDefinition::UNSPECIFIED,
+                        ChannelDefinition::NO_ASSOCIATION,
+                    ))
+            })
+            .collect();
+        // The same definitions in another order say the same.
+        let sorted = |d: &[ChannelDefinition]| {
+            let mut d = d.to_vec();
+            d.sort_by_key(|c| (c.channel, c.kind, c.association));
+            d
+        };
+        if sorted(&defs) != sorted(&h.channels) {
+            h.channels = defs;
+            repairs |= Repairs::BOXES;
+        }
+    }
+    let mut last = written_boxes(cs, &h);
+    // What a JPH file has no way to say, each left out in turn while the
+    // writer refuses.
+    let colours = crate::colour::colours(&h, n);
+    let steps: [&dyn Fn(&mut Jp2Header); 4] = [
+        &|h| {
+            let mut seen = vec![false; channels];
+            let mut opacity = false;
+            h.channels.retain(|c| {
+                let whole = c.association == ChannelDefinition::WHOLE_IMAGE;
+                !std::mem::replace(&mut seen[usize::from(c.channel)], true)
+                    && matches!(c.kind, 0..=2 | 65535)
+                    && (matches!(c.association, 0 | 65535) || usize::from(c.association) <= colours)
+                    && (!matches!(c.kind, 1 | 2) || whole && !std::mem::replace(&mut opacity, true))
+            });
         },
-        |h| {
+        &|h| {
             h.colour.clear();
             h.colourspace_unknown = true;
         },
+        &|h| h.channels.clear(),
+        &|h| {
+            h.palette = None;
+            h.mapping.clear();
+        },
     ];
-    let mut last = written_boxes(cs, &h);
     for step in steps {
-        if !matches!(last, Err(Error::InvalidParameter(_))) {
+        if !refused(&last) {
             break;
         }
         step(&mut h);
+        repairs |= Repairs::BOXES_LEFT_OUT;
         last = written_boxes(cs, &h);
     }
-    last.map(|b| (b, true))
+    last.map(|b| (b, repairs))
 }
+
+/// Why a JP2 file whose opacity channels a JPH file cannot hold is refused.
+const OPACITY_JPH_CANNOT_HOLD: &str = "a JP2 file of opacity channels a JPH file cannot hold: \
+     more than one, or one of a single colour (T.814 D.6.1)";
 
 /// The boxes [`jph_boxes`] writes for header `h`, as the JP2 file writer
 /// writes them.
@@ -397,10 +488,7 @@ fn written_boxes(cs: &Codestream, h: &Jp2Header) -> Result<Vec<u8>, Error> {
     if first.is_some_and(|c| c.association != ChannelDefinition::WHOLE_IMAGE)
         || opacities.next().is_some()
     {
-        return Err(Error::Unsupported(
-            "a JP2 file of opacity channels a JPH file cannot hold: more than one, or one of a \
-             single colour (T.814 D.6.1)",
-        ));
+        return Err(Error::Unsupported(OPACITY_JPH_CANNOT_HOLD));
     }
     let mut file = Jp2::new()
         .channels(&h.channels)
@@ -834,7 +922,11 @@ impl Transcoder {
     /// is kept, the one a JP2 reader uses (T.800 I.5.3.3). Boxes outside
     /// the header box, as XML, UUID and IPR boxes, are not carried. Where
     /// the writer refuses what a leniently parsed file's header says, a
-    /// lenient transcode leaves out what it refuses ([`Repairs::BOXES`]).
+    /// lenient transcode writes what a lenient decode uses of it, so that a
+    /// decode into pixels gives what one of the input does
+    /// ([`Repairs::BOXES`]), and leaves out what a JPH file has no way to
+    /// say, as two opacity channels, and says so
+    /// ([`Repairs::BOXES_LEFT_OUT`]).
     ///
     /// # Errors
     ///
@@ -844,9 +936,9 @@ impl Transcoder {
     ///   region-of-interest shift passes T.814 A.5's 37, one that tiles of
     ///   their own override among them, a code-block of more bit-planes
     ///   than the decoder holds, a PLM marker segment the transcoded
-    ///   packets' lengths outgrow, and a JP2 file of more than one opacity
-    ///   channel or of one of a single colour, which a JPH file cannot
-    ///   hold (T.814 D.6.1); and for an output its marker segments cannot
+    ///   packets' lengths outgrow, and, in a strict transcode, a JP2 file
+    ///   of more than one opacity channel or of one of a single colour,
+    ///   which a JPH file cannot hold (T.814 D.6.1); and for an output its marker segments cannot
     ///   say: a tile of more than 4 GiB of code-block bytes, a tile-part
     ///   longer than Psot can say, a packet header longer than a marker
     ///   segment holds, packet headers, packet lengths or tile-part
@@ -897,7 +989,7 @@ impl Transcoder {
         if is_htj2k(cs) {
             return pass_through(cs, data, out);
         }
-        let mut boxes_left_out = false;
+        let mut box_repairs = Repairs::NONE;
         // A JP2 file's codestream is its first codestream box's contents,
         // which the codestream's offsets point into, and it becomes a JPH
         // file of the same header (T.814 Annex D), whose boxes are made
@@ -907,8 +999,8 @@ impl Transcoder {
             None => (0..data.len(), None),
             Some(h) => {
                 let lenient = cs.mode() == Mode::Lenient;
-                let (boxes, left_out) = jph_boxes(cs, h, lenient)?;
-                boxes_left_out = left_out;
+                let (boxes, repaired) = jph_boxes(cs, h, lenient)?;
+                box_repairs = repaired;
                 (jp2::find_codestream_box(data)?.0, Some(boxes))
             }
         };
@@ -921,7 +1013,8 @@ impl Transcoder {
         let mut warned = Warnings::new(Mode::Lenient);
         let mut repairs = Repairs::NONE;
         warned.extend_from(cs.warnings());
-        if boxes_left_out || cs.warnings().iter().any(is_box) {
+        repairs |= box_repairs;
+        if cs.warnings().iter().any(is_box) {
             repairs |= Repairs::BOXES;
         }
         let bound = match self.params.magnitude_bound {
