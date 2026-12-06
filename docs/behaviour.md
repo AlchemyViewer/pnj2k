@@ -911,8 +911,10 @@ parsed in. In lenient mode it succeeds wherever a lenient decode of the
 codestream succeeds, whatever the decode works around above, and the
 output decodes, at every resolution and every layer the transcode keeps,
 to the samples the decode gives: its only failures are those a lenient
-decode fails with, the limits, a prefix that holds no layer whole, and
-what HTJ2K cannot hold (a region shift past 37). What a JPH file cannot
+decode fails with, the limits, and a prefix that holds no layer whole.
+A region shift past 37, which HTJ2K does not allow, is lowered to the
+least that sets the region apart where that is 37 or less, and carried
+otherwise. What a JPH file cannot
 say of a JP2 file's header, as two opacity channels, is left out and
 reported carried. An input that is HTJ2K already passes through as it
 is, once a decode of it succeeds. What has a pixel-free repair is repaired

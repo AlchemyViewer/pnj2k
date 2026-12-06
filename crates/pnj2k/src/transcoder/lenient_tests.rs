@@ -18,7 +18,12 @@ use crate::{Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, Error, Mo
 /// Each component's samples, unrounded, of a decode of `data` parsed in
 /// `mode` at `reduce` levels discarded and `layers` layers, and what the
 /// decode warns of.
-fn decode(data: &[u8], mode: Mode, reduce: u8, layers: u16) -> (Vec<Vec<u64>>, Vec<Warning>) {
+pub(super) fn decode(
+    data: &[u8],
+    mode: Mode,
+    reduce: u8,
+    layers: u16,
+) -> (Vec<Vec<u64>>, Vec<Warning>) {
     let cs = Codestream::parse(data, mode).unwrap();
     let req = DecodeRequest::new()
         .reduce(reduce)
@@ -49,7 +54,7 @@ fn decode(data: &[u8], mode: Mode, reduce: u8, layers: u16) -> (Vec<Vec<u64>>, V
 /// down to the fewest levels any tile-component has, to the input's lenient
 /// decode, at full quality and, for [`Layers::Exact`], at every layer.
 /// Gives the warnings.
-fn assert_repaired(data: &[u8], what: &str, repairs: Repairs) -> Vec<Warning> {
+pub(super) fn assert_repaired(data: &[u8], what: &str, repairs: Repairs) -> Vec<Warning> {
     let cs = Codestream::parse(data, Mode::Lenient).unwrap();
     let levels = cs.min_levels();
     let threads = ScopedThreads::new(3);
@@ -696,7 +701,7 @@ fn packed_headers_split_across_marker_segments_are_written_whole() {
 /// The repairs a lenient transcode makes of what a decode warns of, as the
 /// tests here damage codestreams: the parse's warnings of the codestream's
 /// headers have them made again, and a missing tile written.
-fn expected(warned: &[Warning]) -> Repairs {
+pub(super) fn expected(warned: &[Warning]) -> Repairs {
     let mut repairs = Repairs::NONE;
     for w in warned {
         repairs |= match w {

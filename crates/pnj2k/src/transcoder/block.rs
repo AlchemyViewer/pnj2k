@@ -36,6 +36,7 @@ use crate::tile::{Contribution, Orient};
 use crate::{Error, Warning};
 
 /// A code-block to transcode.
+#[derive(Clone)]
 pub(super) struct BlockIn {
     pub(super) width: u32,
     pub(super) height: u32,
@@ -47,6 +48,9 @@ pub(super) struct BlockIn {
     pub(super) zero_planes: u32,
     /// Its tile-component's region-of-interest shift.
     pub(super) roi_shift: u32,
+    /// How far the output lowers that shift, to the least that still sets
+    /// the region apart from the background ([`lowered`]), or 0.
+    pub(super) shift_down: u32,
     pub(super) reversible: bool,
     /// Its tile, for what a fault is reported against.
     pub(super) tile: u32,
@@ -339,9 +343,19 @@ pub(super) fn transcode(
         total = end_at(&mut s.passes, max);
     }
     let all = s.contributions.len();
-    faults |= decode(blk, data, t1, s, all, true)?;
+    // The block the output codes: of a region-of-interest shift lowered,
+    // with fewer bit-planes, and its passes after each layer counted again.
+    let ob = lowered(blk);
+    let wide = ob.planes > 31;
+    faults |= decode(blk, data, t1, s, all, true, wide)?;
     if faults & SEGMENTATION != 0 {
         total = end_at(&mut s.passes, t1.segmented_passes());
+    }
+    if blk.shift_down > 0 {
+        for n in &mut s.passes {
+            *n = lowered_passes(*n, blk, &ob);
+        }
+        total = s.passes.last().copied().unwrap_or(0);
     }
     let empty = Out {
         faults,
@@ -356,8 +370,8 @@ pub(super) fn transcode(
     let mut keep = total;
     if let Some(bits) = bound {
         let last = (total - 1) / 3;
-        if blk.zero_planes + last + 1 > bits {
-            keep = match bits.checked_sub(blk.zero_planes + 1) {
+        if ob.zero_planes + last + 1 > bits {
+            keep = match bits.checked_sub(ob.zero_planes + 1) {
                 Some(k) => total.min(3 * k + 3),
                 None => 0,
             };
@@ -368,7 +382,7 @@ pub(super) fn transcode(
         return Ok((empty, stats));
     }
     let last_set = (keep - 1) / 3;
-    stats.cleanup_planes = blk.zero_planes + last_set + 1;
+    stats.cleanup_planes = ob.zero_planes + last_set + 1;
     stats.cleanup_bits = last_set + 1;
 
     // What a decode of the layers up to each holds of the block: its HT
@@ -453,12 +467,12 @@ pub(super) fn transcode(
                 continue;
             }
             if set.upto != decoded {
-                decode(blk, data, t1, s, set.upto, false)?;
+                decode(blk, data, t1, s, set.upto, false, wide)?;
                 decoded = set.upto;
             }
             let refined = set.refined > 0;
-            coded.arena.try_reserve(set_bytes(samples, blk.planes))?;
-            let bytes = code_set(blk, coder, s, &mut coded.arena, set.k, refined, set.split)?;
+            coded.arena.try_reserve(set_bytes(samples, ob.planes))?;
+            let bytes = code_set(&ob, coder, s, &mut coded.arena, set.k, refined, set.split)?;
             s.coded_sets.push((set.k, bytes));
         }
     }
@@ -468,14 +482,14 @@ pub(super) fn transcode(
         let check = s.checks[i];
         let set = s.sets[check.set];
         if check.upto != decoded {
-            decode(blk, data, t1, s, check.upto, false)?;
+            decode(blk, data, t1, s, check.upto, false, wide)?;
             decoded = check.upto;
         }
         let refined = check.refined > 0;
         let mut arena = std::mem::take(&mut s.check_arena);
         arena.clear();
-        arena.try_reserve(set_bytes(samples, blk.planes))?;
-        let own = code_set(blk, coder, s, &mut arena, set.k, refined, set.split);
+        arena.try_reserve(set_bytes(samples, ob.planes))?;
+        let own = code_set(&ob, coder, s, &mut arena, set.k, refined, set.split);
         s.check_arena = arena;
         let own = own?;
         let taken = s
@@ -571,7 +585,7 @@ pub(super) fn transcode(
     }
     Ok((
         Out {
-            zero_planes: blk.zero_planes + base,
+            zero_planes: ob.zero_planes + base,
             first: out_first,
             list: 0,
             contribs: contribs_start..coded.contribs.len() as u32,
@@ -581,6 +595,73 @@ pub(super) fn transcode(
         },
         stats,
     ))
+}
+
+/// The block the output codes of `blk`: `blk` itself, but under a
+/// region-of-interest shift the output lowers by `blk.shift_down`, from s
+/// to the least that still sets the region apart from the background, m
+/// (T.800 H.2: at least every subband's Mb). A coefficient of the region
+/// holds bits from 2^s up alone, and one of the background below 2^m
+/// (bits from 2^Mb a decode cuts), so the bit-planes from m to s hold
+/// none: the output takes the region's down by s - m and leaves the
+/// background's as they are, a lossless map of the coefficients that a
+/// decode under m gives back as one under s does ([`decode`] maps them).
+/// The block's highest bit-plane goes with them, its zero bit-planes then
+/// counted from Mb + m.
+pub(super) fn lowered(blk: &BlockIn) -> BlockIn {
+    let d = blk.shift_down;
+    if d == 0 {
+        return blk.clone();
+    }
+    let (s, m) = (blk.roi_shift, blk.roi_shift - d);
+    let top = blk.planes - 1;
+    let top = if top >= s {
+        top - d
+    } else if top >= m {
+        m.saturating_sub(1)
+    } else {
+        top
+    };
+    let mb = blk.planes + blk.zero_planes - s;
+    let planes = top + 1;
+    BlockIn {
+        planes,
+        zero_planes: mb + m - planes,
+        roi_shift: m,
+        shift_down: 0,
+        ..blk.clone()
+    }
+}
+
+/// The output's passes of block `ob`, lowered from `blk` ([`lowered`]), that
+/// decode what the first `n` of `blk`'s Part 1 passes decode: a pass at a
+/// bit-plane of the region keeps its place, counted from the block's
+/// highest; one of the background, below the new shift, keeps its plane;
+/// one between, of no bit, is gone, the output's then ending with the
+/// region's planes.
+fn lowered_passes(n: u32, blk: &BlockIn, ob: &BlockIn) -> u32 {
+    if n == 0 {
+        return 0;
+    }
+    let (s, m) = (blk.roi_shift, ob.roi_shift);
+    let top = ob.planes - 1;
+    let i = n - 1;
+    let plane = (blk.planes - 1).saturating_sub(i.div_ceil(3));
+    let plane = if plane >= s {
+        plane - blk.shift_down
+    } else if plane >= m {
+        // Of the planes between: the output's passes down to the region's
+        // last plane, m's cleanup pass.
+        return if top >= m { 3 * (top - m) + 1 } else { 0 };
+    } else {
+        plane
+    };
+    let before = match i % 3 {
+        1 => 2,
+        2 => 1,
+        _ => 0,
+    };
+    3 * (top - plane) - before + 1
 }
 
 /// Ends a block whose Part 1 passes after each output layer `passes`
@@ -644,6 +725,7 @@ fn decode(
     s: &mut Scratch,
     upto: usize,
     check: bool,
+    wide: bool,
 ) -> Result<u8, Error> {
     let (w, h) = (blk.width as usize, blk.height as usize);
     let contributions = &s.contributions[..upto];
@@ -690,7 +772,16 @@ fn decode(
             "a code-block of more bit-planes than the decoder holds",
         ));
     }
-    if blk.planes <= 31 {
+    if wide {
+        s.data64.clear();
+        for y in 0..h {
+            for x in 0..w {
+                let (m, neg) = t1.coefficient(x, y);
+                let q = (m & m.wrapping_sub(1)) >> 1;
+                s.data64.push(q | u64::from(neg && q != 0) << 63);
+            }
+        }
+    } else {
         s.data32.clear();
         if t1.fast_used() {
             const NEG: u32 = 1 << 31;
@@ -707,17 +798,46 @@ fn decode(
                 }
             }
         }
-    } else {
-        s.data64.clear();
+    }
+    // A region-of-interest shift the output lowers takes the region's
+    // coefficients, those of bits from 2^s up, down ([`lowered`]).
+    if blk.shift_down > 0 && blk.roi_shift < 63 {
+        let mut i = 0;
         for y in 0..h {
             for x in 0..w {
                 let (m, neg) = t1.coefficient(x, y);
-                let q = (m & m.wrapping_sub(1)) >> 1;
-                s.data64.push(q | u64::from(neg && q != 0) << 63);
+                if m >> (blk.roi_shift + 1) != 0 {
+                    let q = region_lowered(m, blk.roi_shift, blk.shift_down);
+                    if wide {
+                        s.data64[i] = q | u64::from(neg) << 63;
+                    } else {
+                        s.data32[i] = q as u32 | u32::from(neg) << 31;
+                    }
+                }
+                i += 1;
             }
         }
     }
     Ok(found)
+}
+
+/// The magnitude a coefficient of the region decoded under a shift of `s`
+/// takes under one lowered by `d` ([`lowered`]), `m` its magnitude doubled
+/// with the half bit of the last plane decoded set, at least 2^(s + 1): as a
+/// decode brings it down (T.800 H.1; `pipeline::coefficient`), the decode of
+/// the output brings this down to the same. Decoded to a plane at or above
+/// s, it holds no bit below it, and comes down whole. Decoded below s, a
+/// decode gives it the bits from 2^s up and the middle of the interval the
+/// rest leave, bit 0 (`region_down`), whatever bits it has below s, which
+/// a conforming encoder leaves none: so the bits from 2^s up of `m` with
+/// bit 0 set, which brought down by the lower shift give the same.
+fn region_lowered(m: u64, s: u32, d: u32) -> u64 {
+    if m.trailing_zeros() >= s {
+        let q = (m & m.wrapping_sub(1)) >> 1;
+        q >> d
+    } else {
+        ((m >> s | 1) >> 1) << (s - d)
+    }
 }
 
 /// Codes HT set `k` of the block onto `arena`, with its refinement passes

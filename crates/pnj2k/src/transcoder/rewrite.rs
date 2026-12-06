@@ -316,9 +316,10 @@ fn own<'a>(
         || mct != main_mct
         || (0..n).any(|c| p.comps[c].style != main.comps[c].style);
     let quant = (0..n).any(|c| p.comps[c].quant != main.comps[c].quant);
+    let shift = |p: &TileParams, c: usize| super::region_shift(&p.comps[c]);
     let rgn = (0..n)
-        .filter(|&c| p.comps[c].roi_shift != main.comps[c].roi_shift)
-        .map(|c| (c as u16, p.comps[c].roi_shift))
+        .filter(|&c| shift(p, c) != shift(main, c))
+        .map(|c| (c as u16, shift(p, c)))
         .collect();
     // Of each, the progressions a decode walks, as the limits let it.
     let walked = |pocs: &'a [Poc]| &pocs[..pocs.len().min(volumes)];
@@ -382,7 +383,7 @@ fn coding(
     }
     if own.is_none() {
         for c in 0..n {
-            let shift = p.comps[c].roi_shift;
+            let shift = super::region_shift(&p.comps[c]);
             if shift > 0 {
                 let mut body = Vec::new();
                 component(c as u16, wide, &mut body);

@@ -764,9 +764,13 @@ as written.
   in CPRL order, and progression changes past the limits are cut to
   those a decode walks.
 - A codestream with an RGN marker segment whose shift passes T.814
-  A.5's 37 is refused, the output copying every RGN segment: one in a
-  main header that every tile overrides with a shift within it among
-  them. Background bits from 2^Mb under a shift past Mb, which a decode
+  A.5's 37 is refused by a strict transcode: one in a main header that
+  every tile overrides with a shift within it among them. A lenient one
+  lowers the shift to the least that still sets the region apart from
+  the background, every subband's Mb, where that is 37 or less, taking
+  the region's coefficients down by the difference
+  (`Repairs::REGION_SHIFT`), and carries it otherwise
+  (`Repairs::REGION_SHIFT_PAST_37`). Background bits from 2^Mb under a shift past Mb, which a decode
   cuts (T.800 H.1, `Warning::BackgroundPastMb`), are cut before a
   lenient transcode codes the block again; a strict transcode refuses
   them.

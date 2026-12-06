@@ -192,6 +192,7 @@ fn repairs(r: Repairs) -> (Vec<&'static str>, Vec<&'static str>) {
             "a colour transform a decode skips",
         ),
         (Repairs::BOXES, "JP2 boxes"),
+        (Repairs::REGION_SHIFT, "a region shift past 37"),
         (
             Repairs::PROGRESSION_SAMPLING,
             "a progression over sampling it does not allow",
@@ -213,6 +214,10 @@ fn repairs(r: Repairs) -> (Vec<&'static str>, Vec<&'static str>) {
         (
             Repairs::BOXES_LEFT_OUT,
             "what a JPH file cannot say of the JP2 header",
+        ),
+        (
+            Repairs::REGION_SHIFT_PAST_37,
+            "a region shift past 37 that no lower shift can take",
         ),
     ];
     let named = |list: &[(Repairs, &'static str)]| {

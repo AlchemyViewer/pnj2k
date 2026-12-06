@@ -48,6 +48,8 @@ pub(super) struct Lane {
     pub(super) style: u8,
     pub(super) reversible: bool,
     pub(super) roi_shift: u8,
+    /// How far the output lowers that shift ([`block::lowered`]).
+    pub(super) shift_down: u8,
     /// Its decomposition level.
     pub(super) level: u32,
 }
@@ -502,17 +504,18 @@ impl Sweep<'_> {
             planes,
             zero_planes: u32::from(cb.zero_planes),
             roi_shift: u32::from(lane.roi_shift),
+            shift_down: u32::from(lane.shift_down),
             reversible: lane.reversible,
             tile: self.t,
             strict: self.strict,
         };
+        let zero_planes = block::lowered(&blk).zero_planes;
         // T.803's count of the bit-planes from Mb, and the bits 8.7.3
         // allows a magnitude, which lies within the planes below the zero
         // bit-planes.
         let bits = self.bound.map(|b| {
             let (b, rev, level) = (u32::from(b), lane.reversible, lane.level);
-            block::bound_planes(b, rev, level)
-                .min(blk.zero_planes + block::bound_bits(b, rev, level))
+            block::bound_planes(b, rev, level).min(zero_planes + block::bound_bits(b, rev, level))
         });
         let (o, stats) = block::transcode(
             &blk,
@@ -605,6 +608,7 @@ mod tests {
             style: 0,
             reversible: true,
             roi_shift: 0,
+            shift_down: 0,
             level: 1,
         }
     }

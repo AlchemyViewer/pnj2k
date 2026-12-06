@@ -23,7 +23,7 @@ use crate::error::Warnings;
 use crate::executor::Executor;
 use crate::jp2::{ChannelDefinition, Jp2Header};
 use crate::tier2::{self, Keep};
-use crate::tile::{Tile, TileParams};
+use crate::tile::{CompParams, Tile, TileParams};
 use crate::{Error, Mode, Warning, limits};
 
 /// Which quality layers a transcode writes, and how a code-block's passes
@@ -289,10 +289,25 @@ impl Repairs {
     /// were; a decode into pixels may give them otherwise than one of the
     /// input.
     pub const BOXES_LEFT_OUT: Self = Self(1 << 10);
+    /// A region-of-interest shift past T.814 A.5's 37, which HTJ2K does not
+    /// allow, lowered to the least that still sets the region apart from
+    /// the background, every subband's Mb (T.800 H.2), where that is 37 or
+    /// less: the output takes the region's coefficients down by the
+    /// difference before it codes them, which a decode under the lower
+    /// shift gives back as one under the input's does, and its RGN marker
+    /// segments say the lower shift.
+    pub const REGION_SHIFT: Self = Self(1 << 11);
+    /// Carried: a region-of-interest shift past 37 where a subband's Mb
+    /// passes 37 too, so that no shift HTJ2K allows sets the region apart:
+    /// the output keeps it, which a lenient decode reads as it reads the
+    /// input's, warning of it ([`Warning::HtRestriction`]).
+    pub const REGION_SHIFT_PAST_37: Self = Self(1 << 12);
 
     /// What is carried rather than repaired.
-    const CARRIED: u32 =
-        Self::COLOUR_TRANSFORM_DEPTH.0 | Self::PASSED_THROUGH.0 | Self::BOXES_LEFT_OUT.0;
+    const CARRIED: u32 = Self::COLOUR_TRANSFORM_DEPTH.0
+        | Self::PASSED_THROUGH.0
+        | Self::BOXES_LEFT_OUT.0
+        | Self::REGION_SHIFT_PAST_37.0;
 
     /// The flags, each a bit.
     #[must_use]
@@ -620,6 +635,50 @@ fn off_powers_of_two(cs: &Codestream) -> bool {
     cs.siz.components.iter().any(off)
 }
 
+/// The region-of-interest shift the output gives a tile-component of
+/// parameters `cp`: its own, where it is at most T.814 A.5's 37; past it,
+/// the least that still sets the region apart from the background, the
+/// largest Mb of its subbands (T.800 H.2, E-2), where that is at most 37,
+/// and otherwise its own, which the output then carries.
+pub(super) fn region_shift(cp: &CompParams) -> u8 {
+    let shift = cp.roi_shift;
+    if shift <= 37 {
+        return shift;
+    }
+    let levels = cp.style.levels;
+    let largest = (0..=3 * usize::from(levels))
+        .filter_map(|b| {
+            let level = if b == 0 {
+                levels
+            } else {
+                levels - ((b - 1) / 3) as u8
+            };
+            cp.quant
+                .step(b, level, levels)
+                .map(|(eps, _)| cp.quant.mb(eps))
+        })
+        .max()
+        .unwrap_or(0);
+    match u8::try_from(largest.max(0)) {
+        Ok(m) if m <= 37 && m < shift => m,
+        _ => shift,
+    }
+}
+
+/// Whether a tile-component of `cs` has a region-of-interest shift past
+/// T.814 A.5's 37, which the output lowers or carries in headers made
+/// again: one look at the main header's and at each tile's own
+/// parameters.
+fn past_37(cs: &Codestream) -> bool {
+    let past = |p: &TileParams| p.comps.iter().any(|c| c.roi_shift > 37);
+    past(&cs.main_params)
+        || cs
+            .tiles
+            .iter()
+            .flatten()
+            .any(|t| t.own.as_ref().is_some_and(past))
+}
+
 /// Whether a JP2 box's warning is `w`: the output's boxes are written
 /// afresh from what the parse read of the input's header box.
 fn is_box(w: &Warning) -> bool {
@@ -880,6 +939,12 @@ impl Transcoder {
     ///   that those read after them keep their places; bytes no packet
     ///   takes left out; a missing EPH marker put in; and packed headers in
     ///   marker segments that each end with a whole header.
+    /// - A region-of-interest shift past T.814 A.5's 37, which HTJ2K does
+    ///   not allow, lowered to the least that still sets the region apart
+    ///   from the background, every subband's Mb, where that is 37 or less
+    ///   ([`Repairs::REGION_SHIFT`]): the region's coefficients are taken
+    ///   down by the difference, as a decode under the lower shift gives
+    ///   them back.
     /// - Damaged code-blocks, which are coded again from what a lenient
     ///   decode recovers of them ([`Repairs::CODE_BLOCKS`]): data that
     ///   holds a marker or a raw segment that ends with 0xFF, read as the
@@ -894,7 +959,9 @@ impl Transcoder {
     /// decode refuses ([`Repairs::carried`]): a colour transform of three
     /// components of other bit depths, which G.2 and G.3 do not allow
     /// either and a lenient decode applies all the same
-    /// ([`Repairs::COLOUR_TRANSFORM_DEPTH`]). Packets in RPCL or PCRL order
+    /// ([`Repairs::COLOUR_TRANSFORM_DEPTH`]), and a region-of-interest
+    /// shift past 37 where a subband's Mb passes 37 too
+    /// ([`Repairs::REGION_SHIFT_PAST_37`]). Packets in RPCL or PCRL order
     /// over a component whose samples are not a power of two apart are
     /// written in CPRL order, which any sampling allows
     /// ([`Repairs::PROGRESSION_SAMPLING`]), and progression changes past
@@ -932,13 +999,14 @@ impl Transcoder {
     ///
     /// - [`Error::DataMismatch`] where `data` is not what `cs` was parsed
     ///   from.
-    /// - [`Error::Unsupported`] for an RGN marker segment whose
-    ///   region-of-interest shift passes T.814 A.5's 37, one that tiles of
-    ///   their own override among them, a code-block of more bit-planes
-    ///   than the decoder holds, a PLM marker segment the transcoded
-    ///   packets' lengths outgrow, and, in a strict transcode, a JP2 file
-    ///   of more than one opacity channel or of one of a single colour,
-    ///   which a JPH file cannot hold (T.814 D.6.1); and for an output its marker segments cannot
+    /// - [`Error::Unsupported`] for a code-block of more bit-planes than
+    ///   the decoder holds, a PLM marker segment the transcoded packets'
+    ///   lengths outgrow, and, in a strict transcode, an RGN marker segment
+    ///   whose region-of-interest shift passes T.814 A.5's 37, one that
+    ///   tiles of their own override among them, and a JP2 file of more
+    ///   than one opacity channel or of one of a single colour, which a JPH
+    ///   file cannot hold (T.814 D.6.1); and for an output its marker
+    ///   segments cannot
     ///   say: a tile of more than 4 GiB of code-block bytes, a tile-part
     ///   longer than Psot can say, a packet header longer than a marker
     ///   segment holds, packet headers, packet lengths or tile-part
@@ -1042,6 +1110,7 @@ impl Transcoder {
         let mut rewrite = mode == Mode::Lenient
             && (cs.warnings().iter().any(|w| rewrites(w, cs))
                 || past_volumes(cs)
+                || past_37(cs)
                 || (off_powers_of_two(cs) && (0..cs.siz.tiles()).any(|t| resampled(cs, t))));
         if !rewrite {
             markers::scan(codestream, code.start, &mut self.scan)?;
@@ -1083,7 +1152,7 @@ impl Transcoder {
         // Every RGN segment is copied, so each is held to T.814 A.5's 37,
         // one a tile's own overrides among them; a tile's shift is checked
         // again below, as the codestream gives it.
-        if markers::widest_rgn(head, scan) > 37 {
+        if mode == Mode::Strict && markers::widest_rgn(head, scan) > 37 {
             return Err(Error::Unsupported(ROI_PAST_37));
         }
         let held = if cs.truncated {
@@ -1161,8 +1230,20 @@ impl Transcoder {
             {
                 return Err(Error::Unsupported("an HTJ2K codestream"));
             }
+            // A shift past T.814 A.5's 37: a strict transcode refuses it; a
+            // lenient one lowers it to the least that sets the region apart
+            // from the background, or carries it where that passes 37 too.
             if p.comps.iter().any(|c| c.roi_shift > 37) {
-                return Err(Error::Unsupported(ROI_PAST_37));
+                if mode == Mode::Strict {
+                    return Err(Error::Unsupported(ROI_PAST_37));
+                }
+                for c in p.comps.iter().filter(|c| c.roi_shift > 37) {
+                    repairs |= if region_shift(c) > 37 {
+                        Repairs::REGION_SHIFT_PAST_37
+                    } else {
+                        Repairs::REGION_SHIFT
+                    };
+                }
             }
             let tile_held = p.layers.min(held);
             most = most.max(tile_held);
@@ -1331,6 +1412,7 @@ impl Transcoder {
                             style: cp.style.block_style,
                             reversible: cp.style.reversible,
                             roi_shift: cp.roi_shift,
+                            shift_down: cp.roi_shift - region_shift(cp),
                             level,
                         });
                         first += count;

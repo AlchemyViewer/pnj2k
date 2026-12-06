@@ -639,14 +639,19 @@ fn a_region_of_interest_transcodes_exactly() {
     assert_ne!(ccap15(&ht) & 1 << 12, 0, "Ccap15 says RGN");
 }
 
-/// T.814 A.5 holds every RGN marker segment to a shift of 37, and the
-/// output copies each: a main header's past it is refused though every
-/// tile overrides it with a shift of its own within it.
+/// T.814 A.5 holds every RGN marker segment to a shift of 37: a strict
+/// transcode refuses a main header's past it, though every tile overrides
+/// it with a shift of its own within it, and a tile-part's past it. A
+/// lenient one lowers each to the least that still sets the region apart
+/// from the background, every subband's Mb, its headers made again, to an
+/// output that conforms and decodes as the input does.
 #[test]
-fn an_rgn_past_37_is_refused_where_tiles_override_it() {
+fn an_rgn_past_37_is_lowered_or_refused() {
+    use super::lenient_tests::{assert_repaired, decode, expected};
     let params = EncodeParams::builder()
         .roi(Roi::new().rect(10, 12, 30, 20))
         .tiles(Tiles::new(48, 40))
+        .layers(&[Layer::Bytes(1500), Layer::All])
         .build()
         .unwrap();
     let bytes = encode(params, 80, 72, 3, 3);
@@ -678,14 +683,10 @@ fn an_rgn_past_37_is_refused_where_tiles_override_it() {
     let cs = Codestream::parse(&overridden, Mode::Strict).unwrap();
     assert!(cs.warnings().is_empty(), "{:?}", cs.warnings());
     assert!(
-        planes(&overridden, 1) == planes(&bytes, 1),
+        planes(&overridden, 2) == planes(&bytes, 2),
         "the tiles' shifts decode as the main header's did"
     );
-    for form in FORMS {
-        let e = transcode(&overridden, TranscodeParams::new().layers(form)).unwrap_err();
-        assert!(matches!(e, Error::Unsupported(_)), "{form:?}: {e:?}");
-    }
-    // A tile-part's segment past 37 is refused as well.
+    // A tile-part's segment past 37.
     let mut a = take_apart(&bytes);
     a.parts[0].header.splice(0..0, rgns.iter().cloned());
     for s in &mut a.parts[0].header {
@@ -694,11 +695,38 @@ fn an_rgn_past_37_is_refused_where_tiles_override_it() {
         }
     }
     let past = put_together(&a);
-    Codestream::parse(&past, Mode::Strict).unwrap();
-    assert!(matches!(
-        transcode(&past, TranscodeParams::new()),
-        Err(Error::Unsupported(_))
-    ));
+    for (what, data, used) in [
+        ("overridden", &overridden, false),
+        ("a tile's", &past, true),
+    ] {
+        let cs = Codestream::parse(data, Mode::Strict).unwrap();
+        for form in FORMS {
+            let e = Transcoder::new(TranscodeParams::new().layers(form))
+                .transcode(&cs, data)
+                .unwrap_err();
+            assert!(
+                matches!(e, Error::Unsupported(_)),
+                "{what}, {form:?}: {e:?}"
+            );
+        }
+        let (_, warned) = decode(data, Mode::Lenient, 0, u16::MAX);
+        let mut repairs = expected(&warned) | Repairs::HEADERS;
+        if used {
+            repairs |= Repairs::REGION_SHIFT;
+        }
+        assert_repaired(data, what, repairs);
+        let (ht, _) = transcode(data, TranscodeParams::new()).unwrap();
+        let out = take_apart(&ht);
+        let parts = out.parts.iter().flat_map(|p| &p.header);
+        let shifts: Vec<u8> = out
+            .main
+            .iter()
+            .chain(parts)
+            .filter(|s| marker_of(s) == 0xFF5E)
+            .map(|s| s[s.len() - 1])
+            .collect();
+        assert!(shifts.iter().all(|&s| s <= 37), "{what}: {shifts:?}");
+    }
 }
 
 /// Twelve-bit samples take more bit-planes than a bound of 8 allows: the
