@@ -83,19 +83,25 @@ struct Own<'a> {
 /// index; then one of no packets for each tile the codestream holds no
 /// tile-part of. `mct` says, for each tile, whether the output's colour
 /// transform joins its components, and `main_mct` whether the main
-/// header's does. Gives in `by_tile` each output tile-part's tile and
-/// index, and whether a tile the codestream holds no tile-part of was
-/// written.
+/// header's does; `cprl`, for each tile, whether it takes CPRL alone, its
+/// progression one its sampling does not allow. Gives in `by_tile` each
+/// output tile-part's tile and index, and whether a tile the codestream
+/// holds no tile-part of was written.
 ///
 /// # Errors
 ///
 /// [`Error::Unsupported`] for a tile of more progressions than a POC marker
 /// segment holds, and for comments or registration offsets longer than one
 /// holds; [`Error::OutOfMemory`] where the system refuses the room.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the codestream, what the output changes of it, and the buffers it fills"
+)]
 pub(super) fn lay_out(
     cs: &Codestream,
     mct: &[bool],
     main_mct: bool,
+    cprl: &[bool],
     pointers: &Pointers,
     buf: &mut Vec<u8>,
     scan: &mut Scan,
@@ -121,8 +127,10 @@ pub(super) fn lay_out(
     for (marker, body) in coding(main, None, main_mct, wide)? {
         seg(buf, &mut scan.main, marker, &body);
     }
+    let volumes = usize::try_from(cs.limits.max_progression_volumes).unwrap_or(usize::MAX);
+    let walked = |pocs: &'_ [Poc]| -> usize { pocs.len().min(volumes) };
     if !main.pocs.is_empty()
-        && let Some(body) = poc_body(&main.pocs, siz, wide)?
+        && let Some(body) = poc_body(&main.pocs[..walked(&main.pocs)], siz, wide)?
     {
         seg(buf, &mut scan.main, POC, &body);
     }
@@ -223,7 +231,7 @@ pub(super) fn lay_out(
         let tile = cs.tiles[usize::from(t)].as_deref();
         if k == 0 {
             let p = cs.tile_params(u32::from(t));
-            let own = own(p, main, mct[usize::from(t)], main_mct);
+            let own = own(p, main, mct[usize::from(t)], main_mct, volumes);
             if own.coding || own.quant {
                 for (marker, body) in coding(p, Some(&own), mct[usize::from(t)], wide)? {
                     seg(buf, &mut part.header, marker, &body);
@@ -237,7 +245,24 @@ pub(super) fn lay_out(
                     seg(buf, &mut part.header, RGN, &body);
                 }
             }
-            if let Some(pocs) = own.pocs
+            // A tile whose progression its sampling does not allow takes
+            // CPRL alone, which allows any (B.12.1.5): one volume of every
+            // packet, which sets the main header's progressions aside.
+            let all = [Poc {
+                res_start: 0,
+                comp_start: 0,
+                layer_end: p.layers,
+                res_end: 33,
+                comp_end: siz.components.len() as u16,
+                progression: Progression::Cprl,
+                part: 0,
+            }];
+            let pocs = if cprl[usize::from(t)] {
+                Some(&all[..])
+            } else {
+                own.pocs
+            };
+            if let Some(pocs) = pocs
                 && let Some(body) = poc_body(pocs, siz, wide)?
             {
                 seg(buf, &mut part.header, POC, &body);
@@ -272,8 +297,17 @@ const MOST_PARTS: usize = 255;
 /// give the tile's COD over every main header COC), QCD and QCC where a
 /// quantisation does (likewise), an RGN for each component whose shift
 /// does, and the progressions where they do, which replace the main
-/// header's for the tile.
-fn own<'a>(p: &'a TileParams, main: &TileParams, mct: bool, main_mct: bool) -> Own<'a> {
+/// header's for the tile: of each, those a decode walks, the first
+/// `volumes` the codestream's limits allow
+/// ([`Limits::max_progression_volumes`](crate::Limits::max_progression_volumes)),
+/// so that a decode of the output walks the same with no warning.
+fn own<'a>(
+    p: &'a TileParams,
+    main: &TileParams,
+    mct: bool,
+    main_mct: bool,
+    volumes: usize,
+) -> Own<'a> {
     let n = p.comps.len();
     let coding = p.progression != main.progression
         || p.layers != main.layers
@@ -286,7 +320,10 @@ fn own<'a>(p: &'a TileParams, main: &TileParams, mct: bool, main_mct: bool) -> O
         .filter(|&c| p.comps[c].roi_shift != main.comps[c].roi_shift)
         .map(|c| (c as u16, p.comps[c].roi_shift))
         .collect();
-    let pocs = (*p.pocs != *main.pocs).then_some(&*p.pocs);
+    // Of each, the progressions a decode walks, as the limits let it.
+    let walked = |pocs: &'a [Poc]| &pocs[..pocs.len().min(volumes)];
+    let (mine, theirs) = (walked(&p.pocs), &main.pocs[..main.pocs.len().min(volumes)]);
+    let pocs = (mine != theirs).then_some(mine);
     Own {
         coding,
         quant,

@@ -921,9 +921,10 @@ packets written as the lenient read recovers them, a damaged code-block
 coded again from its lenient decode, a colour transform a decode skips
 written as none. What has none is carried, so that a lenient decode of
 the output reads it as one of the input does and a strict one refuses
-it: a colour transform over components of other bit depths, RPCL or PCRL
-over sampling other than by powers of two, progression changes past the
-limits. `TranscodeReport::warnings` gives the lenient decode's warnings,
+it: a colour transform over components of other bit depths. RPCL or
+PCRL over sampling other than by powers of two is repaired by writing the
+packets in CPRL order, and progression changes past the limits by
+cutting them to those a decode walks. `TranscodeReport::warnings` gives the lenient decode's warnings,
 and `TranscodeReport::repairs` what was repaired or carried. A strict
 transcode refuses what a strict decode refuses.
 

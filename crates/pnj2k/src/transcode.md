@@ -83,8 +83,10 @@ that the output conforms:
 What has none is carried into the output, which a lenient decode then
 reads as one of the input, and a strict decode refuses: a colour
 transform of components of other bit depths, which a lenient decode
-applies all the same; packets in an order T.800 does not allow over the
-components' sampling; progression changes past the codestream's limits.
+applies all the same. (Packets in an order T.800 does not allow over the
+components' sampling are written in CPRL order, which allows any, and
+progression changes past the codestream's limits cut to those a decode
+walks.)
 The [`TranscodeReport`] says what a lenient decode of the input warns of
 ([`TranscodeReport::warnings`]), and what the transcode repaired or
 carried ([`Repairs`]). A transcode of an undamaged codestream does what

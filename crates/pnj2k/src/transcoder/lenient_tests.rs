@@ -713,6 +713,7 @@ fn expected(warned: &[Warning]) -> Repairs {
             | Warning::TilePartOrder { .. }
             | Warning::BadTileIndex { .. }
             | Warning::ProfileRestriction { .. } => Repairs::HEADERS,
+            Warning::ProgressionSampling { .. } => Repairs::HEADERS | Repairs::PROGRESSION_SAMPLING,
             w => repairs_of(std::slice::from_ref(w)),
         };
     }
@@ -1149,14 +1150,13 @@ fn a_jp2_header_the_writer_refuses_is_written_without_what_it_refuses() {
 
 /// A tile whose packets follow RPCL over a component sampled three apart,
 /// which T.800 B.12.1.3 does not allow and a decode reads in the order its
-/// loops give all the same: no other progression gives the packets in the
-/// order the input has them, so a lenient transcode carries it, and a
-/// lenient decode of the output reads them alike and warns as one of the
-/// input does. (The encoder refuses RPCL there, so the input is CPRL's of
+/// loops give all the same: a lenient transcode writes the packets in CPRL
+/// order, which B.12.1.5 allows over any sampling, under a POC of that one
+/// volume, to an output that conforms and decodes alike. (The encoder refuses RPCL there, so the input is CPRL's of
 /// one resolution and one precinct a component, whose packets RPCL's loops
 /// give in the same order, its COD naming RPCL.)
 #[test]
-fn a_progression_over_other_sampling_is_carried() {
+fn a_progression_over_other_sampling_is_written_in_cprl() {
     let (w, h) = (48u32, 36u32);
     let px = texture(w, h, 3, 46);
     let plane = |c: usize, step: u32| -> Vec<u8> {
@@ -1172,34 +1172,50 @@ fn a_progression_over_other_sampling_is_carried() {
         ComponentRef::new(&*planes_of[1], w / 3, h / 3, (w / 3) as usize).subsampling(3, 3),
         ComponentRef::new(&*planes_of[2], w, h, w as usize),
     ];
-    let params = EncodeParams::builder()
-        .reversible(true)
-        .levels(0)
-        .progression(crate::Progression::Cprl)
-        .layers(&[Layer::Bytes(500), Layer::All])
-        .build()
-        .unwrap();
-    let mut data = Encoder::new(params)
-        .encode_components(&Components::new(w, h, &comps))
-        .unwrap();
-    let cod = data.windows(2).position(|w| w == [0xFF, 0x52]).unwrap();
-    assert_eq!(data[cod + 5], 4, "CPRL");
-    data[cod + 5] = 2;
+    let renamed = |levels: u8| {
+        let params = EncodeParams::builder()
+            .reversible(true)
+            .levels(levels)
+            .progression(crate::Progression::Cprl)
+            .layers(&[Layer::Bytes(500), Layer::All])
+            .build()
+            .unwrap();
+        let mut data = Encoder::new(params)
+            .encode_components(&Components::new(w, h, &comps))
+            .unwrap();
+        let cod = data.windows(2).position(|w| w == [0xFF, 0x52]).unwrap();
+        assert_eq!(data[cod + 5], 4, "CPRL");
+        data[cod + 5] = 2;
+        data
+    };
+    let data = renamed(0);
     let (_, warned) = decode(&data, Mode::Lenient, 0, u16::MAX);
     assert_eq!(warned, [Warning::ProgressionSampling { tile: 0 }]);
     let refused = strict_refusal(&data, "RPCL");
     assert_eq!(refused, Error::Strict(warned[0].clone()));
-    let got = assert_repaired(&data, "RPCL", Repairs::PROGRESSION_SAMPLING);
+    let repairs = Repairs::PROGRESSION_SAMPLING | Repairs::HEADERS;
+    let got = assert_repaired(&data, "RPCL", repairs);
     assert_eq!(got, warned);
+    // Of two levels, whose CPRL packets RPCL's loops read in another order:
+    // what the read takes of them, whatever it is, the output gives in
+    // CPRL's order, which its decode reads alike.
+    let data = renamed(2);
+    let (_, warned) = decode(&data, Mode::Lenient, 0, u16::MAX);
+    assert!(
+        warned.contains(&Warning::ProgressionSampling { tile: 0 }),
+        "{warned:?}"
+    );
+    assert_repaired(&data, "RPCL of two levels", expected(&warned));
 }
 
 /// Progression changes whose volumes pass the codestream's limits, of which
-/// a decode reads the packets of the volumes the limit takes and warns: a
-/// lenient transcode keeps the input's progression changes and the
-/// packets the read took, which a decode of the output under the same
-/// limits reads alike, and carries the flaw.
+/// a decode walks the first the limits allow and warns: a lenient transcode
+/// makes the headers again with those volumes alone, and the packets the
+/// read took, so that a decode of the output under the same limits reads
+/// them alike with no warning, and so does one under the default limits,
+/// strictly: the output conforms.
 #[test]
-fn progression_changes_past_the_limits_are_carried() {
+fn progression_changes_past_the_limits_are_cut_to_those_walked() {
     let params = EncodeParams::builder()
         .levels(2)
         .layers(&[Layer::Bytes(600), Layer::Bytes(1500), Layer::All])
@@ -1237,12 +1253,19 @@ fn progression_changes_past_the_limits_are_carried() {
             .transcode_into(&cs, &data, &mut ht)
             .unwrap();
         assert_eq!(report.warnings, warned, "{form:?}");
-        assert_eq!(report.repairs, Repairs::PROGRESSION_VOLUMES, "{form:?}");
-        assert!(report.repairs.carried(), "{form:?}");
+        let repairs = Repairs::PROGRESSION_VOLUMES | Repairs::HEADERS;
+        assert_eq!(report.repairs, repairs, "{form:?}");
+        assert!(!report.repairs.carried(), "{form:?}");
         let out = parse(&ht).unwrap();
         let (got, said) = samples(&out, &ht);
         assert!(got == want, "{form:?}");
-        assert_eq!(said, std::slice::from_ref(&past), "{form:?}");
+        assert_eq!(said, [], "{form:?}");
+        let strict = Codestream::parse(&ht, Mode::Strict).unwrap();
+        let req = DecodeRequest::new().float_planes(true);
+        let decoded = Decoder::new().decode_planes(&strict, &ht, &req).unwrap();
+        assert_eq!(decoded.warnings(), [], "{form:?}");
+        let (strict, _) = samples(&strict, &ht);
+        assert!(strict == want, "{form:?}");
     }
 }
 

@@ -192,12 +192,6 @@ fn repairs(r: Repairs) -> (Vec<&'static str>, Vec<&'static str>) {
             "a colour transform a decode skips",
         ),
         (Repairs::BOXES, "JP2 boxes"),
-    ];
-    let carried = [
-        (
-            Repairs::COLOUR_TRANSFORM_DEPTH,
-            "a colour transform over other bit depths",
-        ),
         (
             Repairs::PROGRESSION_SAMPLING,
             "a progression over sampling it does not allow",
@@ -205,6 +199,12 @@ fn repairs(r: Repairs) -> (Vec<&'static str>, Vec<&'static str>) {
         (
             Repairs::PROGRESSION_VOLUMES,
             "progression changes past the limits",
+        ),
+    ];
+    let carried = [
+        (
+            Repairs::COLOUR_TRANSFORM_DEPTH,
+            "a colour transform over other bit depths",
         ),
         (
             Repairs::PASSED_THROUGH,

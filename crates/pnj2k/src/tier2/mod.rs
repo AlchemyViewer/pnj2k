@@ -54,7 +54,7 @@ use crate::error::Warnings;
 use crate::tile::{CodeBlock, Contribution, Kind, NONE, Precinct, Tile, TileParams, items};
 use crate::{Error, Mode, Warning, limits};
 use bits::Bad;
-pub(crate) use progression::{Order, Packet, Walk};
+pub(crate) use progression::{Order, Packet, Walk, position_order_off_powers_of_two};
 use tagtree::Node;
 
 /// What a transcode's record of a tile's packets ([`Scratch::record`]) sets
@@ -3612,8 +3612,8 @@ mod tests {
     /// RPCL orders ("must"), and B.12.1.4 for PCRL ("shall"): a tile whose
     /// packets follow either over a component sampled otherwise is warned
     /// of, which fails strict mode and a strict transcode, and read all the
-    /// same; a lenient transcode carries it, as no other order gives the
-    /// packets as they come.
+    /// same; a lenient transcode writes the packets in CPRL order, which
+    /// allows any sampling.
     /// The order is COD's where no POC gives volumes, and otherwise each
     /// volume's over its components. CPRL (B.12.1.5) has no such rule.
     #[test]
@@ -3651,23 +3651,24 @@ mod tests {
             let lenient = decode(Mode::Lenient).unwrap();
             let strict = decode(Mode::Strict);
             // A strict transcode refuses what strict mode refuses; a lenient
-            // one carries it.
+            // one repairs it.
             let transcode = |mode| {
                 let cs = Codestream::parse(&b, mode).unwrap();
                 Transcoder::new(TranscodeParams::new()).transcode_into(&cs, &b, &mut Vec::new())
             };
-            let carried = transcode(Mode::Lenient).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let repaired = transcode(Mode::Lenient).unwrap_or_else(|e| panic!("{what}: {e}"));
             let refused = transcode(Mode::Strict);
             if warns {
                 assert_eq!(lenient.warnings(), std::slice::from_ref(&warned), "{what}");
                 assert_eq!(strict.err(), Some(Error::Strict(warned.clone())), "{what}");
                 assert_eq!(refused.err(), Some(Error::Strict(warned.clone())), "{what}");
-                assert_eq!(carried.repairs, Repairs::PROGRESSION_SAMPLING, "{what}");
+                let repairs = Repairs::PROGRESSION_SAMPLING | Repairs::HEADERS;
+                assert_eq!(repaired.repairs, repairs, "{what}");
             } else {
                 assert_eq!(lenient.warnings(), [], "{what}");
                 assert_eq!(strict.unwrap().warnings(), [], "{what}");
                 refused.unwrap_or_else(|e| panic!("{what}: {e}"));
-                assert_eq!(carried.repairs, Repairs::NONE, "{what}");
+                assert_eq!(repaired.repairs, Repairs::NONE, "{what}");
             }
         }
     }

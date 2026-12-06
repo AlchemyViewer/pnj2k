@@ -759,9 +759,10 @@ as written.
   decode applies all the same (`Warning::ColourTransformDepth`), has no
   pixel-free repair: a lenient transcode carries it
   (`Repairs::COLOUR_TRANSFORM_DEPTH`), so that a lenient decode of the
-  output applies it too, and a strict transcode refuses it. So are
-  carried a progression over sampling B.12 does not allow and progression
-  changes past the limits.
+  output applies it too, and a strict transcode refuses it. A
+  progression over sampling B.12 does not allow has the packets written
+  in CPRL order, and progression changes past the limits are cut to
+  those a decode walks.
 - A codestream with an RGN marker segment whose shift passes T.814
   A.5's 37 is refused, the output copying every RGN segment: one in a
   main header that every tile overrides with a shift within it among

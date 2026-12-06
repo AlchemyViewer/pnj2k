@@ -246,18 +246,20 @@ impl Repairs {
     /// ([`Warning::PackedHeaderSplit`]).
     pub const PACKETS: Self = Self(1 << 2);
 
-    /// Carried: a tile's packets in RPCL or PCRL order over a component
-    /// whose samples are not a power of two apart
+    /// A tile's packets in RPCL or PCRL order over a component whose
+    /// samples are not a power of two apart
     /// ([`Warning::ProgressionSampling`]), which T.800 B.12.1.3 and B.12.1.4
     /// do not allow and a decode reads in the order B.12's loops give all
-    /// the same. The output's packets are the input's, in its order, which
-    /// no other progression gives.
+    /// the same: the output's headers are made again, the tile given a
+    /// progression of CPRL alone (a POC of one volume, B.12.1.5 asking
+    /// nothing of the sampling), and its packets written in that order in
+    /// its first tile-part, each the read took as it was and the rest
+    /// empty, as a decode gives them nothing.
     pub const PROGRESSION_SAMPLING: Self = Self(1 << 6);
-    /// Carried: a tile whose progression changes give more volumes than the
+    /// A tile whose progression changes give more volumes than the
     /// codestream's limits allow ([`Warning::TooManyVolumes`]), of which a
-    /// decode reads the packets of those the limit takes. The output keeps
-    /// the input's progression changes and the packets the decode read,
-    /// which a decode of it under the same limits reads alike.
+    /// decode walks the first the limits allow: the output's headers are
+    /// made again with those alone, and the packets the decode read.
     pub const PROGRESSION_VOLUMES: Self = Self(1 << 7);
     /// JP2 boxes a lenient parse read past ([`Warning::MissingBox`],
     /// [`Warning::MisplacedBox`], [`Warning::InvalidBox`]): the JPH file's
@@ -278,10 +280,7 @@ impl Repairs {
     pub const PASSED_THROUGH: Self = Self(1 << 9);
 
     /// What is carried rather than repaired.
-    const CARRIED: u32 = Self::COLOUR_TRANSFORM_DEPTH.0
-        | Self::PROGRESSION_SAMPLING.0
-        | Self::PROGRESSION_VOLUMES.0
-        | Self::PASSED_THROUGH.0;
+    const CARRIED: u32 = Self::COLOUR_TRANSFORM_DEPTH.0 | Self::PASSED_THROUGH.0;
 
     /// The flags, each a bit.
     #[must_use]
@@ -496,6 +495,43 @@ fn pass_through(cs: &Codestream, data: &[u8], out: &mut Vec<u8>) -> Result<Trans
     })
 }
 
+/// Whether a tile of `cs` has more progression volumes than the
+/// codestream's limits let a decode walk
+/// ([`Limits::max_progression_volumes`](crate::Limits::max_progression_volumes)),
+/// which a decode warns of as it reads the tile ([`Warning::TooManyVolumes`]):
+/// headers made again keep those it walks. One look at the main header's
+/// and at each tile's own parameters.
+fn past_volumes(cs: &Codestream) -> bool {
+    let most = usize::try_from(cs.limits.max_progression_volumes).unwrap_or(usize::MAX);
+    cs.main_params.pocs.len() > most
+        || cs
+            .tiles
+            .iter()
+            .flatten()
+            .any(|t| t.own.as_ref().is_some_and(|p| p.pocs.len() > most))
+}
+
+/// Whether tile `t` of `cs` follows RPCL or PCRL over a component whose
+/// samples are not a power of two apart, which T.800 B.12.1.3 and B.12.1.4
+/// do not allow and a decode warns of ([`Warning::ProgressionSampling`]):
+/// one look at the components, which are powers of two apart in nearly
+/// every codestream.
+fn resampled(cs: &Codestream, t: u32) -> bool {
+    if !off_powers_of_two(cs) {
+        return false;
+    }
+    let p = cs.tile_params(t);
+    let most = usize::try_from(cs.limits.max_progression_volumes).unwrap_or(usize::MAX);
+    tier2::position_order_off_powers_of_two(&cs.siz.components, p.progression, &p.pocs, most)
+}
+
+/// Whether a component of `cs` has samples that are not a power of two
+/// apart on either axis (XRsiz, YRsiz), which RPCL and PCRL do not allow.
+fn off_powers_of_two(cs: &Codestream) -> bool {
+    let off = |c: &crate::Component| !c.dx.is_power_of_two() || !c.dy.is_power_of_two();
+    cs.siz.components.iter().any(off)
+}
+
 /// Whether a JP2 box's warning is `w`: the output's boxes are written
 /// afresh from what the parse read of the input's header box.
 fn is_box(w: &Warning) -> bool {
@@ -605,6 +641,10 @@ pub struct Transcoder {
     /// the input's own that finds its pointer marker segments.
     rewritten: Vec<u8>,
     raw: markers::Scan,
+    /// A walk of a tile's packets in CPRL order, for a tile whose
+    /// progression its sampling does not allow ([`resampled`]).
+    walk: tier2::Walk,
+    walked: Vec<tier2::Packet>,
     /// What a tile's packet headers are read with, kept from tile to tile:
     /// each packet read, the input's tile-parts by tile, and those of the
     /// tile read and its components' resolutions and code-block styles.
@@ -632,6 +672,8 @@ impl Transcoder {
             marks: markers::Scratch::default(),
             rewritten: Vec::new(),
             raw: markers::Scan::default(),
+            walk: tier2::Walk::default(),
+            walked: Vec::new(),
             record: Vec::new(),
             by_tile: Vec::new(),
             at: Vec::new(),
@@ -764,10 +806,12 @@ impl Transcoder {
     /// decode refuses ([`Repairs::carried`]): a colour transform of three
     /// components of other bit depths, which G.2 and G.3 do not allow
     /// either and a lenient decode applies all the same
-    /// ([`Repairs::COLOUR_TRANSFORM_DEPTH`]); packets in RPCL or PCRL order
-    /// over a component whose samples are not a power of two apart
-    /// ([`Repairs::PROGRESSION_SAMPLING`]); and progression changes past
-    /// the codestream's limits ([`Repairs::PROGRESSION_VOLUMES`]).
+    /// ([`Repairs::COLOUR_TRANSFORM_DEPTH`]). Packets in RPCL or PCRL order
+    /// over a component whose samples are not a power of two apart are
+    /// written in CPRL order, which any sampling allows
+    /// ([`Repairs::PROGRESSION_SAMPLING`]), and progression changes past
+    /// the codestream's limits cut to those a decode walks
+    /// ([`Repairs::PROGRESSION_VOLUMES`]), each in headers made again.
     ///
     /// The [`TranscodeReport`] gives what a lenient decode of the input
     /// warns of and what the transcode repaired or carried. A transcode of
@@ -902,7 +946,10 @@ impl Transcoder {
         // some tiles and applied in others, which no COD the input has says,
         // made again from what the parse took ([`rewrite`]).
         let codestream = &data[..code.end];
-        let mut rewrite = mode == Mode::Lenient && cs.warnings().iter().any(|w| rewrites(w, cs));
+        let mut rewrite = mode == Mode::Lenient
+            && (cs.warnings().iter().any(|w| rewrites(w, cs))
+                || past_volumes(cs)
+                || (off_powers_of_two(cs) && (0..cs.siz.tiles()).any(|t| resampled(cs, t))));
         if !rewrite {
             markers::scan(codestream, code.start, &mut self.scan)?;
             rewrite = mode == Mode::Lenient && mixed_colour(cs, &self.scan);
@@ -920,11 +967,13 @@ impl Transcoder {
                 .map(|t| applied(cs.tile_params(t), t))
                 .collect();
             let main_mct = applied(&cs.main_params, 0);
+            let cprl: Vec<bool> = (0..siz.tiles()).map(|t| resampled(cs, t)).collect();
             let pointers = rewrite::pointers(codestream, code.start, &mut self.raw);
             let missing = rewrite::lay_out(
                 cs,
                 &mct,
                 main_mct,
+                &cprl,
                 &pointers,
                 &mut self.rewritten,
                 &mut self.scan,
@@ -1127,6 +1176,48 @@ impl Transcoder {
                 Layers::One => 1,
                 _ => tile_held,
             };
+            // A tile whose progression its sampling does not allow has its
+            // packets written in CPRL order, which any sampling allows, and
+            // which the headers made again give it: each the read took, the
+            // rest empty, all in its first tile-part.
+            if rewrite && resampled(cs, t) {
+                self.walked.clear();
+                let saved: Vec<u16> = self.tile.precincts.iter().map(|p| p.visited).collect();
+                for p in &mut self.tile.precincts {
+                    p.visited = 0;
+                }
+                let walked = &mut self.walked;
+                let _ = tier2::Order::new(
+                    rect,
+                    out_layers,
+                    crate::Progression::Cprl,
+                    &[],
+                    usize::MAX,
+                    &mut self.walk,
+                )
+                .visit(&mut self.tile, |_, pkt| {
+                    walked.push(pkt);
+                    std::ops::ControlFlow::Continue(())
+                });
+                for (p, v) in self.tile.precincts.iter_mut().zip(saved) {
+                    p.visited = v;
+                }
+                let read: std::collections::HashSet<(u32, u16)> = self
+                    .record
+                    .iter()
+                    .filter(|(_, part)| part & tier2::LOST == 0)
+                    .map(|(pkt, _)| (pkt.index, pkt.layer))
+                    .collect();
+                self.record.clear();
+                self.record.extend(self.walked.iter().map(|&pkt| {
+                    let lost = if read.contains(&(pkt.index, pkt.layer)) {
+                        0
+                    } else {
+                        tier2::LOST
+                    };
+                    (pkt, lost)
+                }));
+            }
             let tile = &self.tile;
             self.lanes.clear();
             let mut first = 0;

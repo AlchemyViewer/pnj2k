@@ -523,11 +523,13 @@ A.3.5): the input with those CODs is the conforming C1. A transform of
 other bit depths has no repair that keeps the samples: a lenient
 transcode carries it, the output's COD naming it, so that a lenient
 decode of the output applies it as one of the input does, and a strict
-decode refuses it; `Repairs::carried` says so. So does a lenient
-transcode carry packets in RPCL or PCRL order over a component sampled
-other than by powers of two (B.12.1.3, B.12.1.4), whose order no other
-progression gives, and progression changes past the codestream's
-limits.
+decode refuses it; `Repairs::carried` says so. Packets in RPCL or
+PCRL order over a component sampled other than by powers of two
+(B.12.1.3, B.12.1.4) are written in CPRL order, which B.12.1.5 allows
+over any sampling, under a tile POC of that one volume, each the read
+took as it was and the rest empty, in the tile's first tile-part; and
+progression changes past the codestream's limits are cut to those a
+decode walks. Both outputs conform.
 `a_colour_transform_a_decode_skips_is_written_as_none` holds one
 component, a component subsampled, tiles of their own COD and a tile's
 own COC to that, and `a_colour_transform_of_one_component_transcodes_to_none`,
