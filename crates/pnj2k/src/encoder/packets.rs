@@ -19,6 +19,34 @@ struct Node {
     known: bool,
 }
 
+impl Node {
+    /// Codes this node from the bound `low` its parent left it to
+    /// `threshold`, as the decoder reads it (B.10.2): from the greater of
+    /// that bound and its own, a 0 bit for each value below its own and a
+    /// 1 at it, which makes it known, or 0 bits to the threshold where its
+    /// value is not below that. Gives the bound it leaves its children.
+    /// The 0 bits go at once, where they once went a bit at a time.
+    #[inline]
+    fn code(&mut self, bits: &mut BitWriter, low: u32, threshold: u32) -> u32 {
+        let low = low.max(self.low);
+        if low >= threshold || self.known {
+            self.low = low;
+            return low;
+        }
+        // Counting up from the bound never meets a value below it.
+        if (low..threshold).contains(&self.value) {
+            bits.zeros(self.value - low);
+            bits.put(1);
+            self.known = true;
+            self.low = self.value;
+        } else {
+            bits.zeros(threshold - low);
+            self.low = threshold;
+        }
+        self.low
+    }
+}
+
 /// One tag tree (B.10.2) over a precinct band's code-blocks.
 #[derive(Debug, Default)]
 pub(crate) struct TagTree {
@@ -93,21 +121,7 @@ impl TagTree {
         for (level, &(w, start)) in self.levels.iter().enumerate().rev() {
             let i = (start + (y >> level) * w + (x >> level)) as usize;
             let node = &mut self.nodes[i];
-            if low > node.low {
-                node.low = low;
-            } else {
-                low = node.low;
-            }
-            while low < threshold && !node.known {
-                if node.value == low {
-                    bits.put(1);
-                    node.known = true;
-                } else {
-                    bits.put(0);
-                    low += 1;
-                }
-            }
-            node.low = low;
+            low = node.code(bits, low, threshold);
             // A node not known by the threshold has said all the path
             // below it says: its children's bounds reach the threshold as
             // they are passed through, each time from the root, and their
@@ -160,21 +174,7 @@ impl TagTree {
             let (w, start) = self.levels[level];
             let i = (start + (y >> level) * w + (x >> level)) as usize;
             let node = &mut self.nodes[i];
-            if low > node.low {
-                node.low = low;
-            } else {
-                low = node.low;
-            }
-            while low < threshold && !node.known {
-                if node.value == low {
-                    bits.put(1);
-                    node.known = true;
-                } else {
-                    bits.put(0);
-                    low += 1;
-                }
-            }
-            node.low = low;
+            low = node.code(bits, low, threshold);
             path.lows[level] = low;
             if !node.known {
                 path.stop = level + 1;
@@ -248,6 +248,23 @@ impl BitWriter {
         }
     }
 
+    /// `n` 0 bits, as [`put`](Self::put) puts them one by one.
+    #[inline]
+    pub(crate) fn zeros(&mut self, mut n: u32) {
+        while n > 0 {
+            let k = (self.cap - self.n).min(n);
+            n -= k;
+            self.cur <<= k;
+            self.n += k;
+            if self.n == self.cap {
+                self.out.push(self.cur as u8);
+                self.cap = if self.cur == 0xFF { 7 } else { 8 };
+                self.cur = 0;
+                self.n = 0;
+            }
+        }
+    }
+
     /// The number of coding passes (Table B.4).
     pub(crate) fn passes(&mut self, n: u32) {
         match n {
@@ -283,6 +300,34 @@ mod tests {
     use super::*;
     use crate::tier2::{Bits, TagTrees};
     use proptest::prelude::*;
+
+    /// [`TagTree::encode`] as it was written first, a bit at a time: the
+    /// reference the trees' coding is held to.
+    fn bit_by_bit(tree: &mut TagTree, bits: &mut BitWriter, x: u32, y: u32, threshold: u32) {
+        let mut low = 0;
+        for (level, &(w, start)) in tree.levels.iter().enumerate().rev() {
+            let i = (start + (y >> level) * w + (x >> level)) as usize;
+            let node = &mut tree.nodes[i];
+            if low > node.low {
+                node.low = low;
+            } else {
+                low = node.low;
+            }
+            while low < threshold && !node.known {
+                if node.value == low {
+                    bits.put(1);
+                    node.known = true;
+                } else {
+                    bits.put(0);
+                    low += 1;
+                }
+            }
+            node.low = low;
+            if !node.known {
+                return;
+            }
+        }
+    }
 
     proptest! {
         /// What the encoder writes, the decoder's tag trees read back, at
@@ -366,6 +411,64 @@ mod tests {
             prop_assert_eq!(a.out, b.out);
         }
 
+        /// Leaves coded with each node's bits at once, from the root and in
+        /// turn, are coded as with a bit at a time: with leaves lowered
+        /// between thresholds, below bounds already sent too, and at
+        /// thresholds that rise, fall and stay.
+        #[test]
+        fn nodes_code_as_a_bit_at_a_time(
+            (w, h, rounds) in (1u32..20, 1u32..12).prop_flat_map(|(w, h)| {
+                let n = (w * h) as usize;
+                let round = (
+                    proptest::collection::vec(0u32..12, n),
+                    proptest::collection::vec(any::<bool>(), n),
+                    0u32..14,
+                );
+                (Just(w), Just(h), proptest::collection::vec(round, 1..6))
+            }),
+        ) {
+            let mut trees = [
+                TagTree::new(w, h, UNKNOWN),
+                TagTree::new(w, h, UNKNOWN),
+                TagTree::new(w, h, UNKNOWN),
+            ];
+            let mut out = [
+                BitWriter::default(),
+                BitWriter::default(),
+                BitWriter::default(),
+            ];
+            for o in &mut out {
+                o.clear();
+            }
+            let mut path = TreePath::default();
+            for (lowered, coded, threshold) in &rounds {
+                for tree in &mut trees {
+                    for y in 0..h {
+                        for x in 0..w {
+                            tree.lower(x, y, lowered[(y * w + x) as usize]);
+                        }
+                    }
+                }
+                path.clear();
+                for y in 0..h {
+                    for x in 0..w {
+                        if coded[(y * w + x) as usize] {
+                            let [a, b, c] = &mut trees;
+                            let [oa, ob, oc] = &mut out;
+                            bit_by_bit(a, oa, x, y, *threshold);
+                            b.encode(ob, x, y, *threshold);
+                            c.encode_next(oc, x, y, *threshold, &mut path);
+                        }
+                    }
+                }
+            }
+            for o in &mut out {
+                o.finish();
+            }
+            prop_assert_eq!(&out[1].out, &out[0].out);
+            prop_assert_eq!(&out[2].out, &out[0].out);
+        }
+
         /// A tree made again in the buffers of another is the tree made
         /// anew.
         #[test]
@@ -385,18 +488,23 @@ mod tests {
             }
         }
 
-        /// Bits put many at a time are the bits put one by one.
+        /// Bits put many at a time are the bits put one by one, and so are
+        /// runs of 0 bits.
         #[test]
         fn bits_at_once_are_bits_one_by_one(
-            runs in proptest::collection::vec((any::<u32>(), 0u32..=32), 0..40),
+            runs in proptest::collection::vec((any::<u32>(), 0u32..=32, 0u32..80), 0..40),
         ) {
             let (mut at_once, mut one_by_one) = (BitWriter::default(), BitWriter::default());
             at_once.clear();
             one_by_one.clear();
-            for &(v, n) in &runs {
+            for &(v, n, zeros) in &runs {
                 at_once.bits(v, n);
+                at_once.zeros(zeros);
                 for i in (0..n).rev() {
                     one_by_one.put(v >> i & 1);
+                }
+                for _ in 0..zeros {
+                    one_by_one.put(0);
                 }
             }
             at_once.finish();
