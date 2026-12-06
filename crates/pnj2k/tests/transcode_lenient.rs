@@ -30,7 +30,7 @@ use pnj2k::encode::{
 };
 use pnj2k::jp2::Jp2;
 use pnj2k::{
-    Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, ImageRef, Mode, Progression,
+    Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, ImageRef, Limits, Mode, Progression,
 };
 use transcode_check::{Checked, Failure, How, Kind, check, warning_kind};
 
@@ -859,6 +859,27 @@ fn colour_inputs() -> Vec<Input> {
         together(&mixed),
         &["ColourTransformSkipped"],
     ));
+    // RPCL over a component three samples apart, which B.12.1.3 does not
+    // allow: an encode of one layer and one precinct a resolution, whose
+    // packets lie in the same order under LRCP and RPCL, named RPCL.
+    let (w, h) = (36u32, 30u32);
+    let full = texture(w, h, 1, 54);
+    let third: Vec<u8> = texture(w / 3, h / 3, 1, 55);
+    let comps = [
+        ComponentRef::new(&*full, w, h, w as usize),
+        ComponentRef::new(&*third, w / 3, h / 3, (w / 3) as usize).subsampling(3, 3),
+    ];
+    let lrcp = Encoder::new(lossless().build().unwrap())
+        .encode_components(&Components::new(w, h, &comps))
+        .unwrap();
+    let mut rpcl = apart(&lrcp);
+    // Lcod, Scod, then SGcod's progression.
+    seg_mut(&mut rpcl.main, 0xFF52)[5] = 2;
+    out.push(Input::new(
+        "RPCL over a component three samples apart",
+        together(&rpcl),
+        &["ProgressionSampling"],
+    ));
     // Profile 0 declared over tiles it does not allow.
     let mut profile = apart(&tiled_image(Markers::NONE, 53));
     seg_mut(&mut profile.main, 0xFF51)[4..6].copy_from_slice(&[0, 1]);
@@ -1012,6 +1033,28 @@ fn mutant_inputs(count: usize) -> Vec<Input> {
     out
 }
 
+/// An input whose POC marker segment gives two progression volumes, and
+/// the limit of one volume a lenient decode reads it under
+/// ([`pnj2k::Warning::TooManyVolumes`]).
+fn volumes_input() -> (Input, Limits) {
+    let bytes = encode(
+        layered().progression_changes(&[
+            ProgressionChange::new(Progression::Rlcp, 0..2, 0..3, 3),
+            ProgressionChange::new(Progression::Lrcp, 2..3, 0..3, 3),
+        ]),
+        48,
+        40,
+        3,
+        56,
+    );
+    let input = Input::new(
+        "two progression volumes under a limit of one",
+        bytes,
+        &["TooManyVolumes"],
+    );
+    (input, Limits::default().max_progression_volumes(1))
+}
+
 /// Every input built here.
 fn built_inputs() -> Vec<Input> {
     let mut all = clean_inputs();
@@ -1028,9 +1071,9 @@ fn built_inputs() -> Vec<Input> {
 // Running the check.
 
 /// The kinds of warning a lenient parse and a lenient decode of `bytes`
-/// give.
-fn warned(bytes: &[u8]) -> Vec<String> {
-    let Ok(cs) = Codestream::parse(bytes, Mode::Lenient) else {
+/// give, under `limits`.
+fn warned(bytes: &[u8], limits: Limits) -> Vec<String> {
+    let Ok(cs) = Codestream::parse_with_limits(bytes, Mode::Lenient, limits) else {
         return Vec::new();
     };
     let mut kinds: Vec<String> = cs.warnings().iter().map(warning_kind).collect();
@@ -1062,6 +1105,21 @@ struct Found {
 }
 
 impl Found {
+    /// `more` added to what was found.
+    fn add(&mut self, more: Found) {
+        self.held += more.held;
+        self.not_asked += more.not_asked;
+        self.forms += more.forms;
+        self.limited += more.limited;
+        self.cells += more.cells;
+        self.carried += more.carried;
+        self.strict += more.strict;
+        self.failures.extend(more.failures);
+        self.panics.extend(more.panics);
+        self.failures.sort_by(|a, b| a.0.cmp(&b.0));
+        self.panics.sort();
+    }
+
     /// Whether a failure fails the tests: every one where [`NEVER_FAIL`],
     /// and otherwise all but refusals.
     fn fatal(failure: &Failure) -> bool {
@@ -1203,8 +1261,10 @@ fn write_seeds(inputs: &[Input]) {
 #[test]
 fn each_built_input_gives_the_warnings_it_is_built_to_give() {
     let mut missing = Vec::new();
-    for input in built_inputs() {
-        let kinds = warned(&input.bytes);
+    let (volumes, limits) = volumes_input();
+    let inputs = built_inputs().into_iter().map(|i| (i, Limits::default()));
+    for (input, limits) in inputs.chain([(volumes, limits)]) {
+        let kinds = warned(&input.bytes, limits);
         for want in &input.expect {
             if !kinds.iter().any(|k| k.starts_with(want)) {
                 missing.push(format!("{}: no {want} in {kinds:?}", input.name));
@@ -1226,7 +1286,13 @@ fn each_built_input_gives_the_warnings_it_is_built_to_give() {
 fn lenient_transcodes_of_built_inputs_decode_as_the_input_does() {
     let inputs = built_inputs();
     write_seeds(&inputs);
-    let found = run(&inputs, &How::default(), 4);
+    let mut found = run(&inputs, &How::default(), 4);
+    let (volumes, limits) = volumes_input();
+    let how = How {
+        limits,
+        ..How::default()
+    };
+    found.add(run(&[volumes], &how, 1));
     found.assert();
 }
 
@@ -1305,17 +1371,7 @@ fn lenient_transcodes_of_the_data_sets_decode_as_the_input_does() {
         .and_then(|t| t.parse().ok())
         .unwrap_or(4);
     let mut found = Found::default();
-    let mut add = |more: Found| {
-        found.held += more.held;
-        found.not_asked += more.not_asked;
-        found.forms += more.forms;
-        found.limited += more.limited;
-        found.cells += more.cells;
-        found.carried += more.carried;
-        found.strict += more.strict;
-        found.failures.extend(more.failures);
-        found.panics.extend(more.panics);
-    };
+    let mut add = |more: Found| found.add(more);
     let mut any = false;
     if let Some(dir) = std::env::var_os("PNJ2K_CONFORMANCE").map(PathBuf::from) {
         any = true;
