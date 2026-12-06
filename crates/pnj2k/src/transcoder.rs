@@ -16,6 +16,7 @@ mod tests;
 
 use std::sync::atomic::AtomicU64;
 
+use crate::codestream::markers::COD;
 use crate::codestream::{Codestream, MAGNITUDE_BOUNDS, RSIZ_HT, Siz, block_style, jp2};
 use crate::encoder::{self, Jp2};
 use crate::error::Warnings;
@@ -469,13 +470,26 @@ fn rewrites(w: &Warning, cs: &Codestream) -> bool {
 /// tile COC that changes a wavelet of the first three components leaves
 /// one skipping it.
 fn mixed_colour(cs: &Codestream, scan: &markers::Scan) -> bool {
+    // Of each tile: whether the data holds a tile-part of it, and whether
+    // one holds a COD of its own.
+    const HELD: u8 = 1;
+    const OWN: u8 = 2;
+    // Tiles take the main header's transform only where it names one.
+    if !cs.main_params.mct {
+        return false;
+    }
+    let mut tiles = vec![0u8; cs.siz.tiles() as usize];
+    for part in &scan.parts {
+        if let Some(t) = tiles.get_mut(usize::from(part.tile)) {
+            *t |= HELD;
+            if part.header.iter().any(|s| s.marker == COD) {
+                *t |= OWN;
+            }
+        }
+    }
     let (mut skipped, mut applied) = (false, false);
-    for t in 0..cs.siz.tiles() {
-        let parts: Vec<usize> = (scan.parts.iter().enumerate())
-            .filter(|(_, p)| u32::from(p.tile) == t)
-            .map(|(i, _)| i)
-            .collect();
-        if parts.is_empty() || markers::has_own_cod(scan, &parts) {
+    for (t, &flags) in (0..).zip(&tiles) {
+        if flags != HELD {
             continue;
         }
         let p = cs.tile_params(t);
