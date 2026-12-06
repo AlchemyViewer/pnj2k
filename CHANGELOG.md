@@ -890,8 +890,12 @@ as written.
   layers, `pnj2k_transcode_layers`, one, kept or exact; the magnitude
   bound; threads and a pool, to the same bytes) and a
   `pnj2k_transcode_report` of what it did, the bytes and report those of
-  the Rust transcoder. Its warnings are `pnj2k_warning`s, as a decoder's
-  are. Adding them leaves the ABI at 6.
+  the Rust transcoder: its `repairs` the `PNJ2K_TRANSCODE_*` flags of what
+  a lenient transcode repaired or carried, one for each of `Repairs`, of
+  the same bit, and `PNJ2K_TRANSCODE_CARRIED` the mask of those carried.
+  The transcoder keeps what a lenient decode of the input warns of, as
+  `pnj2k_warning`s, as a decoder keeps its own. Adding them leaves the ABI
+  at 6.
 - The message a decoder or an encoder keeps no longer opens with its
   status, which a program printing it after `pnj2k_status_message`'s
   description has just read: a request the C API or the codec refuses

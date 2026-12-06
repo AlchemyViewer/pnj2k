@@ -645,8 +645,9 @@ Each warning the library gives has a kind of its own. A library newer
 than the header may give a kind past the last the header names, which a
 program reads as `PNJ2K_WARNING_OTHER`: the message describes it.
 Messages last until the next parse, extend, reach, image info or decode on
-the decoder, or its free. A transcoder keeps what its last successful
-transcode worked around alike ([Transcoding](#transcoding)).
+the decoder, or its free. A transcoder keeps what a lenient decode of
+its last successful transcode's input warns of alike
+([Transcoding](#transcoding)).
 
 ## Cancellation
 
@@ -871,11 +872,12 @@ wavelet, quantisation, tiles, precincts and progression stay as they are,
 so the output decodes to the samples the input decodes to, and decodes
 several times as fast. The transcode takes a codestream that
 `pnj2k_codestream_parse` made, with the data it was parsed from or a
-longer prefix of it; a prefix gives the quality layers it holds whole. A
-transcoder, like an encoder, keeps its working memory from one transcode
-to the next of the same parameters, and is used by one thread at a time.
-The bytes come from its allocator and carry their release function, so
-freeing them needs no transcoder:
+longer prefix of it; a prefix gives the quality layers it holds whole.
+An input that is HTJ2K already, an HTJ2K codestream or a JPH file,
+passes through as it is. A transcoder, like an encoder, keeps its
+working memory from one transcode to the next of the same parameters,
+and is used by one thread at a time. The bytes come from its allocator
+and carry their release function, so freeing them needs no transcoder:
 
 ```c
 pnj2k_transcoder *tr = pnj2k_transcoder_new(NULL);
@@ -920,29 +922,65 @@ dropped and the code-blocks that lost one, the HT sets written beyond one
 a code-block, the code-blocks of which a layer of
 `PNJ2K_TRANSCODE_LAYERS_EXACT` decodes otherwise than the input's, and
 the bound B that the output's CAP marker segment gives, the least that
-holds every cleanup pass written. Its `struct_size` is checked before the
+holds every cleanup pass written; and `repairs`, what the transcode
+repaired or carried (below). Its `struct_size` is checked before the
 transcode begins.
 
 The transcode keeps the codestream's mode. One parsed in strict mode is
 refused, `PNJ2K_STRICT`, whatever a strict decode of it refuses, the
-message naming the warning; one parsed in lenient mode is transcoded as
-the Rust API's `Transcoder::transcode_into` describes. The codestream's
-limits hold, and its `max_decoded_bytes` bounds what the transcode
-writes as well. `PNJ2K_UNSUPPORTED` refuses, among what the Rust API
-lists, an HTJ2K codestream or a JPH file, a codestream with a CAP marker
-segment, and a region-of-interest shift past 37; `PNJ2K_INVALID_REQUEST`
-a prefix that holds no layer whole and a bound outside 8 to 74, but for
-one past 255, past the field's range, which is `PNJ2K_INVALID_ARGUMENT`.
-A transcode cannot be cancelled.
+message naming the warning. One parsed in lenient mode is transcoded
+wherever a lenient decode of it succeeds, whatever that decode works
+around, and the output decodes, at every resolution and every layer the
+transcode keeps, to the samples the decode gives there. A flaw with a
+pixel-free repair is repaired, and the output conforms: a strict decode
+reads it with no warning. A flaw with none is carried into the output,
+which a lenient decode then reads as one of the input does and a strict
+decode refuses. `repairs` says which, each a flag of its own bit, the
+Rust API's `Repairs`:
+
+| Flag | Repaired or carried |
+|---|---|
+| `PNJ2K_TRANSCODE_HEADERS` | marker segments and tile-parts a lenient parse worked around damage to, written again from what it took; a main header's colour transform that some tiles apply and others skip, a COD of their own naming none in those that skip it |
+| `PNJ2K_TRANSCODE_MISSING_TILES` | a tile the codestream holds no tile-part of, written as a tile-part of no packets, which decodes to the middle of each component's range as the missing tile does |
+| `PNJ2K_TRANSCODE_PACKETS` | damaged packets written as a lenient read recovers them: those it leaves unread empty, bytes no packet takes left out, a missing EPH marker put in, packed headers ended whole in each marker segment |
+| `PNJ2K_TRANSCODE_CODE_BLOCKS` | damaged code-blocks coded again from what a lenient decode recovers of them, and background bits from 2^Mb under a region of interest cut as the decode cuts them |
+| `PNJ2K_TRANSCODE_COLOUR_TRANSFORM` | a colour transform a decode of a tile skips, written as none |
+| `PNJ2K_TRANSCODE_COLOUR_TRANSFORM_DEPTH` | carried: a colour transform over components of other bit depths, which a lenient decode applies all the same |
+| `PNJ2K_TRANSCODE_PROGRESSION_SAMPLING` | packets in RPCL or PCRL order over samples not a power of two apart, written in CPRL order |
+| `PNJ2K_TRANSCODE_PROGRESSION_VOLUMES` | progression changes past the codestream's limits, cut to those a decode walks |
+| `PNJ2K_TRANSCODE_BOXES` | a JP2 header box a lenient parse read past, or that the JP2 file writer refuses, written afresh as what a lenient decode uses of it |
+| `PNJ2K_TRANSCODE_PASSED_THROUGH` | carried: an input that is HTJ2K already, the output being the input, after a decode of it in the codestream's mode |
+| `PNJ2K_TRANSCODE_BOXES_LEFT_OUT` | carried: what a JP2 header says that a JPH file cannot, as a second opacity channel, left out; a decode into pixels may then give otherwise than one of the input |
+| `PNJ2K_TRANSCODE_REGION_SHIFT` | a region-of-interest shift past 37, which HTJ2K does not allow, lowered to the least that sets the region apart, where that is 37 or less |
+| `PNJ2K_TRANSCODE_REGION_SHIFT_PAST_37` | carried: a region-of-interest shift past 37 that no shift of 37 or less can replace |
+
+`repairs & PNJ2K_TRANSCODE_CARRIED` is not zero where something was
+carried, or an HTJ2K input passed through. Each flag keeps its bit from
+release to release, and a library newer than the header may set one the
+header does not name. The header says each flag in full.
+
+The codestream's limits hold, and its `max_decoded_bytes` bounds what the
+transcode writes as well. `PNJ2K_INVALID_REQUEST` refuses a prefix that
+holds no layer whole, which a later prefix may, and a bound outside 8 to
+74, but for one past 255, past the field's range, which is
+`PNJ2K_INVALID_ARGUMENT`; `PNJ2K_UNSUPPORTED` what the Rust API lists, as
+a code-block of more bit-planes than the decoder holds, and in a strict
+transcode a region-of-interest shift past 37. A transcode cannot be
+cancelled.
 
 `out` is checked first, as an encode checks it ([Checks](#checks)): a
 buffer still holding the library's bytes is `PNJ2K_INVALID_ARGUMENT`. A
 failure leaves `out` and `report` as they were, and keeps a message that
-`pnj2k_transcoder_last_error` returns. What a transcode that succeeded
-worked around is kept as warnings, read as a decoder's are
-([Warnings](#warnings)), with `pnj2k_transcoder_warning_count` and
-`pnj2k_transcoder_warning`: a prefix warns `PNJ2K_WARNING_TRUNCATED`. The
-message and the warnings last until the next transcode on the
+`pnj2k_transcoder_last_error` returns. A transcode that succeeded keeps
+what a lenient decode of the input warns of, of the layers the transcode
+keeps, in the order the decode gives them, read as a decoder's warnings
+are ([Warnings](#warnings)), with `pnj2k_transcoder_warning_count` and
+`pnj2k_transcoder_warning`: a prefix warns `PNJ2K_WARNING_TRUNCATED`, a
+colour transform of one component `PNJ2K_WARNING_COLOUR_TRANSFORM_SKIPPED`
+beside `PNJ2K_TRANSCODE_COLOUR_TRANSFORM`. A strict transcode keeps none.
+A tile's warnings of its code-blocks come in the order the tile lays the
+blocks out, which may take two kinds the other way round from a decode.
+The message and the warnings last until the next transcode on the
 transcoder, or its free.
 
 ## Statuses
