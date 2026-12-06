@@ -6,7 +6,7 @@ codestreams and JPH files, defined by ISO/IEC 15444-15 and
 [ITU-T T.814]. The encoder includes a preset for Second Life's texture
 upload profile.
 
-Version 0.1.0 is a beta. The API may change in 0.2. See the
+Version 0.2.0 is a beta. The API may change in 0.3. See the
 [known limits](#known-limits).
 
 ## Installing

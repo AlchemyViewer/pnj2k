@@ -4,7 +4,7 @@ Notable changes to the pnj2k crates. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.1.0] - Unreleased
+## [0.2.0] - Unreleased
 
 The first release.
 
@@ -871,7 +871,8 @@ as written.
   and `roi`, which has no count, where a `fields` bit names it; memory a
   caller's allocator returns off `PNJ2K_ALIGNMENT` is given back and
   refused; no panic crosses the boundary. `pnj2k_version` gives the
-  library's version.
+  library's version, and `pnj2k_version_string` its name and version,
+  `ParanoidJ2K 0.2.0`.
 - `PNJ2K_BLOCK_HT` codes HT code-blocks, written over several layers as
   `pnj2k_codestream_params.ht_sets` says: one HT set to a code-block or
   several (`pnj2k_ht_sets`).

@@ -139,6 +139,8 @@ static int all_equal(const unsigned char *p, size_t n, unsigned char v) {
 static void test_version(void) {
     CHECK(pnj2k_abi_version() == PNJ2K_ABI_VERSION);
     CHECK(strlen(pnj2k_version()) >= 5);
+    CHECK(strncmp(pnj2k_version_string(), "ParanoidJ2K ", 12) == 0);
+    CHECK(strcmp(pnj2k_version_string() + 12, pnj2k_version()) == 0);
     CHECK(strcmp(pnj2k_status_message(PNJ2K_OK), "success") == 0);
     CHECK(strcmp(pnj2k_status_message(1000), "unknown status") == 0);
 }

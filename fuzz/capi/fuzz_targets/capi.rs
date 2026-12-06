@@ -792,6 +792,7 @@ fn probe(p: &mut Pick, data: &[u8]) {
     let s = unsafe { pnj2k_probe(at, data.len(), info.at()) };
     wrote::<pnj2k_info>(holed(s, missing, false), &info);
     text(pnj2k_version());
+    text(pnj2k_version_string());
     text(pnj2k_status_message(p.int(0..=u32::MAX)));
     assert_eq!(pnj2k_abi_version(), PNJ2K_ABI_VERSION);
     // A probe under limits, which takes them as a parse does.

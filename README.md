@@ -11,7 +11,7 @@ layouts: one tile, 8-bit samples and a few components. These textures are
 often decoded at reduced resolution from a file prefix. General decoder
 paths support other Part 1 image layouts.
 
-Version 0.1.0 is a beta. The Rust API may change in 0.2. The C API has a
+Version 0.2.0 is a beta. The Rust API may change in 0.3. The C API has a
 separate ABI version, currently 6. pnj2k is not yet published on crates.io
 and has no public repository URL.
 

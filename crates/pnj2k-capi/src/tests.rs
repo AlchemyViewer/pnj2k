@@ -330,6 +330,14 @@ fn version_is_the_crate_version() {
 }
 
 #[test]
+fn version_string_is_the_name_and_version() {
+    // SAFETY: a static string.
+    let v = unsafe { CStr::from_ptr(pnj2k_version_string()) };
+    let want = format!("ParanoidJ2K {}", env!("CARGO_PKG_VERSION"));
+    assert_eq!(v.to_str().unwrap(), want);
+}
+
+#[test]
 fn every_status_has_a_message() {
     for s in 0..=PNJ2K_INTERNAL {
         // SAFETY: a static string.
@@ -2794,6 +2802,7 @@ fn panics_are_caught_at_the_boundary() {
     unsafe {
         let _ = pnj2k_abi_version();
         let _ = pnj2k_version();
+        let _ = pnj2k_version_string();
         let _ = pnj2k_status_message(PNJ2K_OK);
         let _ = pnj2k_codestream_comment_count(c);
         let _ = pnj2k_decoder_warning_count(d);

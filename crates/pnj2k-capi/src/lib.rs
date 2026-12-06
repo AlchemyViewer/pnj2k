@@ -112,15 +112,31 @@ pub extern "C" fn pnj2k_abi_version() -> u32 {
     PNJ2K_ABI_VERSION
 }
 
-const VERSION: &std::ffi::CStr = match std::ffi::CStr::from_bytes_with_nul(
-    concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes(),
-) {
-    Ok(v) => v,
-    Err(_) => panic!("the version holds a NUL"),
-};
+/// `text`, which ends in its one NUL, as a C string.
+const fn c_string(text: &'static str) -> &'static std::ffi::CStr {
+    match std::ffi::CStr::from_bytes_with_nul(text.as_bytes()) {
+        Ok(s) => s,
+        Err(_) => panic!("the version holds a NUL"),
+    }
+}
+
+const VERSION: &std::ffi::CStr = c_string(concat!(env!("CARGO_PKG_VERSION"), "\0"));
+
+/// The library's name before its version.
+const VERSION_STRING: &std::ffi::CStr =
+    c_string(concat!("ParanoidJ2K ", env!("CARGO_PKG_VERSION"), "\0"));
 
 /// Returns the library's version, `major.minor.patch`, as a static string.
 #[unsafe(no_mangle)]
 pub extern "C" fn pnj2k_version() -> *const std::ffi::c_char {
     VERSION.as_ptr()
+}
+
+/// Returns the library's name and version, `ParanoidJ2K major.minor.patch`,
+/// as a static string: for a program's log or about box.
+///
+/// The version is the one `pnj2k_version` returns.
+#[unsafe(no_mangle)]
+pub extern "C" fn pnj2k_version_string() -> *const std::ffi::c_char {
+    VERSION_STRING.as_ptr()
 }
