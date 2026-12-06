@@ -5,7 +5,8 @@
 //! The rate allocation writes a layer's packets many times over while it
 //! searches for the layer's threshold, so the state that packets change
 //! (the trees, each code-block's length indicator) is a value the search
-//! copies and throws away.
+//! copies and throws away: its trees are a [`Forest`], whose values are
+//! one list to copy.
 
 /// A tag tree value no layer reaches: a code-block not yet included.
 pub(crate) const UNKNOWN: u32 = u32::MAX / 2;
@@ -13,13 +14,22 @@ pub(crate) const UNKNOWN: u32 = u32::MAX / 2;
 /// A tag tree node: its value, the lower bound sent for it, and whether its
 /// value has been sent.
 #[derive(Clone, Copy, Debug)]
-struct Node {
+pub(crate) struct Node {
     value: u32,
     low: u32,
     known: bool,
 }
 
 impl Node {
+    /// A node of value `value`, nothing sent of it.
+    fn new(value: u32) -> Self {
+        Self {
+            value,
+            low: 0,
+            known: false,
+        }
+    }
+
     /// Codes this node from the bound `low` its parent left it to
     /// `threshold`, as the decoder reads it (B.10.2): from the greater of
     /// that bound and its own, a 0 bit for each value below its own and a
@@ -47,29 +57,28 @@ impl Node {
     }
 }
 
+/// Each level's width and where its nodes start, leaves first, of a tree
+/// over `width` by `height` leaves, onto `levels`; gives its nodes.
+fn lay_levels(levels: &mut Vec<(u32, u32)>, width: u32, height: u32) -> u32 {
+    let (mut w, mut h) = (width.max(1), height.max(1));
+    let mut count = 0;
+    loop {
+        levels.push((w, count));
+        count += w * h;
+        if w == 1 && h == 1 {
+            return count;
+        }
+        w = w.div_ceil(2);
+        h = h.div_ceil(2);
+    }
+}
+
 /// One tag tree (B.10.2) over a precinct band's code-blocks.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct TagTree {
     /// Each level's width and where its nodes start, leaves first.
     levels: Vec<(u32, u32)>,
     nodes: Vec<Node>,
-}
-
-impl Clone for TagTree {
-    fn clone(&self) -> Self {
-        Self {
-            levels: self.levels.clone(),
-            nodes: self.nodes.clone(),
-        }
-    }
-
-    /// Copies `source` into this tree's own buffers. The allocator copies
-    /// every tree of a tile for each trial of a layer, which the derived
-    /// form would allocate anew each time.
-    fn clone_from(&mut self, source: &Self) {
-        self.levels.clone_from(&source.levels);
-        self.nodes.clone_from(&source.nodes);
-    }
 }
 
 impl TagTree {
@@ -84,26 +93,123 @@ impl TagTree {
     /// `value`, in the buffers it has.
     pub(crate) fn reset(&mut self, width: u32, height: u32, value: u32) {
         self.levels.clear();
-        let (mut w, mut h) = (width.max(1), height.max(1));
-        let mut count = 0;
-        loop {
-            self.levels.push((w, count));
-            count += w * h;
-            if w == 1 && h == 1 {
-                break;
-            }
-            w = w.div_ceil(2);
-            h = h.div_ceil(2);
-        }
-        let node = Node {
-            value,
-            low: 0,
-            known: false,
-        };
+        let count = lay_levels(&mut self.levels, width, height);
         self.nodes.clear();
-        self.nodes.resize(count as usize, node);
+        self.nodes.resize(count as usize, Node::new(value));
     }
 
+    /// The tree to code in.
+    fn tree(&mut self) -> Tree<'_> {
+        Tree {
+            levels: &self.levels,
+            nodes: &mut self.nodes,
+        }
+    }
+
+    /// [`Tree::lower`].
+    pub(crate) fn lower(&mut self, x: u32, y: u32, value: u32) {
+        self.tree().lower(x, y, value);
+    }
+
+    /// [`Tree::encode`].
+    pub(crate) fn encode(&mut self, bits: &mut BitWriter, x: u32, y: u32, threshold: u32) {
+        self.tree().encode(bits, x, y, threshold);
+    }
+
+    /// [`Tree::encode_next`].
+    #[cfg(test)]
+    fn encode_next(
+        &mut self,
+        bits: &mut BitWriter,
+        x: u32,
+        y: u32,
+        threshold: u32,
+        path: &mut TreePath,
+    ) {
+        self.tree().encode_next(bits, x, y, threshold, path);
+    }
+}
+
+/// Tag trees of many shapes, held one after another so that a set of them
+/// is made again, and copied, in lists that last from encode to encode:
+/// the shapes once, here, and each set of values for them as one list of
+/// nodes ([`Nodes`]). The allocator keeps a set for what its packets have
+/// sent and one for a trial, of an inclusion tree and a zero bit-plane
+/// tree for each precinct band, which share their shapes.
+#[derive(Debug, Default)]
+pub(crate) struct Forest {
+    /// Each tree's first level in `levels`, and its first node.
+    trees: Vec<(usize, usize)>,
+    /// Each tree's levels, as [`TagTree`]'s, their nodes counted from the
+    /// tree's first.
+    levels: Vec<(u32, u32)>,
+    /// The nodes of every tree.
+    nodes: usize,
+}
+
+/// The values of a [`Forest`]'s trees, every node of each in turn.
+pub(crate) type Nodes = Vec<Node>;
+
+impl Forest {
+    /// No trees.
+    pub(crate) fn clear(&mut self) {
+        self.trees.clear();
+        self.levels.clear();
+        self.nodes = 0;
+    }
+
+    /// Adds a tree over `width` by `height` leaves, refusing where a list
+    /// cannot grow.
+    pub(crate) fn add(&mut self, width: u32, height: u32) -> Result<(), crate::Error> {
+        self.trees.try_reserve(1)?;
+        // A tree of 2^32 leaves a side has 33 levels.
+        self.levels.try_reserve(33)?;
+        self.trees.push((self.levels.len(), self.nodes));
+        self.nodes += lay_levels(&mut self.levels, width, height) as usize;
+        Ok(())
+    }
+
+    /// Makes `nodes` the values of every tree, each `value`, in the list's
+    /// own storage.
+    pub(crate) fn fill(&self, nodes: &mut Nodes, value: u32) -> Result<(), crate::Error> {
+        nodes.clear();
+        nodes.try_reserve_exact(self.nodes)?;
+        nodes.resize(self.nodes, Node::new(value));
+        Ok(())
+    }
+
+    /// Where tree `t` starts: its first level and its first node, or for
+    /// the tree past the last, where one would.
+    fn start(&self, t: usize) -> (usize, usize) {
+        self.trees
+            .get(t)
+            .copied()
+            .unwrap_or((self.levels.len(), self.nodes))
+    }
+
+    /// The nodes of trees `trees`, which follow one another.
+    pub(crate) fn span(&self, trees: std::ops::Range<usize>) -> std::ops::Range<usize> {
+        self.start(trees.start).1..self.start(trees.end).1
+    }
+
+    /// Tree `t`, its values in `nodes`.
+    pub(crate) fn tree<'a>(&'a self, t: usize, nodes: &'a mut Nodes) -> Tree<'a> {
+        let ((first, at), (end, to)) = (self.start(t), self.start(t + 1));
+        Tree {
+            levels: &self.levels[first..end],
+            nodes: &mut nodes[at..to],
+        }
+    }
+}
+
+/// A tag tree's levels and values, wherever they are held.
+pub(crate) struct Tree<'a> {
+    /// Each level's width and where its nodes start, leaves first.
+    levels: &'a [(u32, u32)],
+    nodes: &'a mut [Node],
+}
+
+impl Tree<'_> {
     /// Lowers leaf `(x, y)` to `value` and every node above it with it,
     /// each node's value being its children's least.
     pub(crate) fn lower(&mut self, x: u32, y: u32, value: u32) {
@@ -185,7 +291,7 @@ impl TagTree {
 }
 
 /// Where the last leaf a tree coded in turn left the path to it
-/// ([`TagTree::encode_next`]): the leaf, the bound each of its nodes left
+/// ([`Tree::encode_next`]): the leaf, the bound each of its nodes left
 /// its children, and one past the level it stopped at, 0 for none.
 #[derive(Debug, Default)]
 pub(crate) struct TreePath {
@@ -467,6 +573,79 @@ mod tests {
             }
             prop_assert_eq!(&out[1].out, &out[0].out);
             prop_assert_eq!(&out[2].out, &out[0].out);
+        }
+
+        /// Trees of a forest, made again in the lists of another, code as
+        /// trees of their own do, each in its own nodes; and the nodes of
+        /// trees that follow one another are theirs alone.
+        #[test]
+        fn trees_of_a_forest_code_as_trees_alone(
+            before in proptest::collection::vec((1u32..9, 1u32..9), 0..6),
+            (shapes, rounds) in proptest::collection::vec((1u32..9, 1u32..9), 1..6)
+                .prop_flat_map(|shapes| {
+                    let leaves: u32 = shapes.iter().map(|&(w, h)| w * h).sum();
+                    let round = (
+                        proptest::collection::vec(0u32..6, leaves as usize),
+                        proptest::collection::vec(any::<bool>(), leaves as usize),
+                        0u32..8,
+                    );
+                    (Just(shapes), proptest::collection::vec(round, 1..4))
+                }),
+        ) {
+            let mut forest = Forest::default();
+            let mut nodes = Nodes::new();
+            for &(w, h) in &before {
+                forest.add(w, h).unwrap();
+            }
+            forest.fill(&mut nodes, 3).unwrap();
+            forest.clear();
+            for &(w, h) in &shapes {
+                forest.add(w, h).unwrap();
+            }
+            forest.fill(&mut nodes, UNKNOWN).unwrap();
+            let mut alone: Vec<TagTree> =
+                shapes.iter().map(|&(w, h)| TagTree::new(w, h, UNKNOWN)).collect();
+            let (mut a, mut b) = (BitWriter::default(), BitWriter::default());
+            a.clear();
+            b.clear();
+            let mut path = TreePath::default();
+            for (lowered, coded, threshold) in &rounds {
+                // Every leaf lowered, then the leaves coded in turn.
+                for pass in 0..2 {
+                    let mut leaf = 0;
+                    for (t, &(w, h)) in shapes.iter().enumerate() {
+                        path.clear();
+                        for y in 0..h {
+                            for x in 0..w {
+                                if pass == 0 {
+                                    alone[t].lower(x, y, lowered[leaf]);
+                                    forest.tree(t, &mut nodes).lower(x, y, lowered[leaf]);
+                                } else if coded[leaf] {
+                                    alone[t].encode(&mut a, x, y, *threshold);
+                                    forest
+                                        .tree(t, &mut nodes)
+                                        .encode_next(&mut b, x, y, *threshold, &mut path);
+                                }
+                                leaf += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            a.finish();
+            b.finish();
+            prop_assert_eq!(a.out, b.out);
+            let mut at = 0;
+            for (t, tree) in alone.iter().enumerate() {
+                let span = forest.span(t..t + 1);
+                prop_assert_eq!(span.start, at);
+                prop_assert_eq!(span.len(), tree.nodes.len());
+                for (x, y) in nodes[span.clone()].iter().zip(&tree.nodes) {
+                    prop_assert_eq!((x.value, x.low, x.known), (y.value, y.low, y.known));
+                }
+                at = span.end;
+            }
+            prop_assert_eq!(forest.span(0..shapes.len()), 0..nodes.len());
         }
 
         /// A tree made again in the buffers of another is the tree made

@@ -76,7 +76,7 @@
 //! encoder allows for the image end the encode.
 
 use super::ht::SET_VALUES;
-use super::packets::{BitWriter, TagTree, TreePath, UNKNOWN, bit_len};
+use super::packets::{BitWriter, Forest, Nodes, TreePath, UNKNOWN, bit_len};
 use super::params::{EncodeParams, HtSets, Markers};
 use super::write::{self, Header};
 use super::{Coded, Target, log_slope, slope_of};
@@ -103,13 +103,13 @@ impl Default for Sent {
     }
 }
 
-/// Everything the packets change: each block's state and each precinct
-/// band's trees.
+/// Everything the packets change: each block's state and the values of
+/// each precinct band's trees, in the allocator's [`Forest`].
 #[derive(Clone, Debug, Default)]
 struct State {
     sent: Vec<Sent>,
-    inclusion: Vec<TagTree>,
-    zero_planes: Vec<TagTree>,
+    inclusion: Nodes,
+    zero_planes: Nodes,
 }
 
 impl State {
@@ -165,6 +165,13 @@ pub(crate) struct Done {
 pub(crate) struct Allocator {
     committed: State,
     trial: State,
+    /// The shapes of the precinct bands' trees, an inclusion tree and a
+    /// zero bit-plane tree for each, whose values the states hold. Like
+    /// the allocator's other lists of the tiles allocated, its lists and
+    /// the states' keep the storage of the largest allocation made, for
+    /// the next to be made in, uncounted against what an image allows:
+    /// four nodes of 12 bytes, and a third as many again, a code-block.
+    forest: Forest,
     bits: BitWriter,
     /// Where the last block a precinct band's inclusion tree and zero
     /// bit-plane tree coded left the path to it.
@@ -1108,9 +1115,18 @@ impl Allocator {
         st.sent.clear();
         st.sent.try_reserve_exact(end - first.blocks)?;
         st.sent.resize(end - first.blocks, Sent::default());
-        // The trees are made again in the buffers of the last allocation's,
-        // as many of them as there are.
-        let mut trees = 0;
+        // The trees are made again in the lists of the last allocation's:
+        // their shapes, in the precinct bands' order, then their values.
+        let forest = &mut self.forest;
+        forest.clear();
+        for tile in tiles {
+            let lay = &tile.layout;
+            for pb in &lay.precinct_bands {
+                forest.add(pb.bx1 - pb.bx0, pb.by1 - pb.by0)?;
+            }
+        }
+        forest.fill(&mut st.inclusion, UNKNOWN)?;
+        forest.fill(&mut st.zero_planes, UNKNOWN)?;
         for tile in tiles {
             let lay = &tile.layout;
             for res in &lay.resolutions {
@@ -1121,18 +1137,8 @@ impl Allocator {
                         let pb = lay.precinct_bands[p.bands as usize + b];
                         let band = &coded.bands[tile.bands + res.bands as usize + b];
                         let (w, h) = (pb.bx1 - pb.bx0, pb.by1 - pb.by0);
-                        if trees == st.inclusion.len() {
-                            st.inclusion.try_reserve(1)?;
-                            st.inclusion.push(TagTree::default());
-                        }
-                        if trees == st.zero_planes.len() {
-                            st.zero_planes.try_reserve(1)?;
-                            st.zero_planes.push(TagTree::default());
-                        }
-                        st.inclusion[trees].reset(w, h, UNKNOWN);
-                        let zp = &mut st.zero_planes[trees];
-                        zp.reset(w, h, UNKNOWN);
-                        trees += 1;
+                        let tree = tile.precinct_bands + p.bands as usize + b - self.tree_base;
+                        let mut zp = forest.tree(tree, &mut st.zero_planes);
                         for y in 0..h {
                             for x in 0..w {
                                 let i = block_index(band, pb.bx0 + x, pb.by0 + y);
@@ -1171,8 +1177,6 @@ impl Allocator {
                 }
             }
         }
-        st.inclusion.truncate(trees);
-        st.zero_planes.truncate(trees);
         // The trial state's trees are of the committed state's shape from
         // here on, each precinct's made the committed state's again before
         // that precinct is sized ([`restore`](Self::restore)).
@@ -1253,11 +1257,12 @@ impl Allocator {
     /// changes.
     fn restore(&self, tile: &super::TileCoded, st: &mut State, res: &crate::tile::Res, p: u32) {
         let precinct = tile.layout.precincts[p as usize];
-        for b in 0..usize::from(res.band_count) {
-            let tree = tile.precinct_bands + precinct.bands as usize + b - self.tree_base;
-            st.inclusion[tree].clone_from(&self.committed.inclusion[tree]);
-            st.zero_planes[tree].clone_from(&self.committed.zero_planes[tree]);
-        }
+        // The precinct's bands' trees follow one another, and so do their
+        // nodes.
+        let first = tile.precinct_bands + precinct.bands as usize - self.tree_base;
+        let nodes = self.forest.span(first..first + usize::from(res.band_count));
+        st.inclusion[nodes.clone()].copy_from_slice(&self.committed.inclusion[nodes.clone()]);
+        st.zero_planes[nodes.clone()].copy_from_slice(&self.committed.zero_planes[nodes]);
     }
 
     /// Writes (or sizes) the packet of layer `l` of precinct `p` of
@@ -1285,6 +1290,7 @@ impl Allocator {
         let precinct = lay.precincts[p as usize];
         let last = self.bound.then_some((&*self.last, &*self.flips));
         let placeholders = self.placeholders;
+        let forest = &self.forest;
         let bits = &mut self.bits;
         let spans = &mut self.spans;
         let pieces = &mut self.pieces;
@@ -1347,7 +1353,10 @@ impl Allocator {
                     if passes > sent {
                         any = true;
                         if sent == 0 {
-                            st.inclusion[tree].lower(x - pb.bx0, y - pb.by0, u32::from(l));
+                            let (lx, ly) = (x - pb.bx0, y - pb.by0);
+                            forest
+                                .tree(tree, &mut st.inclusion)
+                                .lower(lx, ly, u32::from(l));
                             if band.style & HT != 0 && !placeholders {
                                 // The bit-planes above its HT set's cleanup
                                 // pass: its zero bit-planes, and one for
@@ -1357,7 +1366,9 @@ impl Allocator {
                                 let skipped =
                                     u32::from(band.mb + band.roi - coded.blocks[g].planes)
                                         + u32::from(passes - 1) / 3;
-                                st.zero_planes[tree].lower(x - pb.bx0, y - pb.by0, skipped);
+                                forest
+                                    .tree(tree, &mut st.zero_planes)
+                                    .lower(lx, ly, skipped);
                             }
                         }
                     }
@@ -1414,13 +1425,25 @@ impl Allocator {
                     let (passes, len) = *taken.next().expect("a take for every block");
                     let new = passes.saturating_sub(sent.passes);
                     if sent.passes == 0 {
-                        st.inclusion[tree].encode_next(bits, lx, ly, u32::from(l) + 1, included);
+                        forest.tree(tree, &mut st.inclusion).encode_next(
+                            bits,
+                            lx,
+                            ly,
+                            u32::from(l) + 1,
+                            included,
+                        );
                         if new == 0 {
                             continue;
                         }
                         // No value reaches this threshold, so P is coded in
                         // full (B.10.5).
-                        st.zero_planes[tree].encode_next(bits, lx, ly, u32::MAX, planes);
+                        forest.tree(tree, &mut st.zero_planes).encode_next(
+                            bits,
+                            lx,
+                            ly,
+                            u32::MAX,
+                            planes,
+                        );
                     } else {
                         bits.put(u32::from(new > 0));
                         if new == 0 {

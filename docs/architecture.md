@@ -1540,7 +1540,11 @@ trial sizes its block's precinct again, and puts back what was kept
 where the point is not kept. An HT code-block's sets are chosen by their
 error as well as their slope, so its choice holds over the thresholds
 both leave (`choose_over`), which bound what a precinct of HT code-blocks
-keeps.
+keeps. A trial sizing works on a copy of its precinct bands' tag trees,
+which are held as one list of nodes, each tree's after the one before
+(`packets::Forest`), made again each allocation in the lists of the
+last: a precinct is made the committed state's again by copying one run
+of nodes, and an encode of more bands than the last makes no tree.
 A sizing that reuses packets is counted against the allocation's steps
 as one that sizes every packet, so the bytes and every refusal are as
 they would be without the reuse.
