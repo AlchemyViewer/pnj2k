@@ -7,23 +7,30 @@
 //! 1. Parsed leniently, it transcodes, in every form and on one thread and
 //!    several, wherever a lenient decode of it succeeds. Only a limit and a
 //!    cancellation may stop it; an input whose lenient parse or decode
-//!    fails asks nothing, and nor does an HTJ2K codestream (one with a CAP
-//!    marker segment, or HT code-blocks) or a JPH file, which are not
-//!    Part 1.
+//!    fails asks nothing, and nor do the two the transcoder refuses by
+//!    design: a prefix that holds no quality layer whole, and a code-block
+//!    of more bit-planes than the decoder holds. An HTJ2K codestream or a
+//!    JPH file passes through: the output is the input.
 //! 2. At every discard of levels the input decodes at, and every quality
 //!    layer the transcode keeps, the output decodes to the samples a
 //!    lenient decode of the input gives there, bit for bit in floating
-//!    point; and its decode of every layer holds whole each layer the
-//!    input's held whole there (its reach), where the output keeps it.
+//!    point (the codestream's components where JP2 boxes were left out);
+//!    its decode of every layer holds whole each layer the input's held
+//!    whole there (its reach), where the output keeps it; and where asked,
+//!    its decode of every layer into pixels gives the input's pixels.
 //! 3. Where nothing was carried, the output parses and decodes strictly
-//!    with no warning.
-//! 4. Where a colour transform over components of other bit depths was
-//!    carried ([`Warning::ColourTransformDepth`], the one flaw with no
-//!    repair that keeps the samples), the output decodes leniently with
-//!    that warning alone, and a strict decode refuses it with that warning.
-//! 5. The report's warnings are the lenient decode's, in its order, and it
-//!    says a flaw was carried where the decode warns of one (behind
-//!    [`said`], which reads what the report gives).
+//!    with no warning; so does it where only JP2 boxes a JPH file cannot
+//!    hold were left out.
+//! 4. Where a flaw was carried, a colour transform over components of
+//!    other bit depths ([`Warning::ColourTransformDepth`]) or a region
+//!    shift past 37 that no lower shift can take
+//!    ([`Warning::HtRestriction`]), the output decodes leniently with the
+//!    carried flaw's warnings alone, and a strict decode refuses it with
+//!    one of them.
+//! 5. The report's warnings are the lenient decode's, in its order, of the
+//!    layers transcoded; and it says the colour transform was carried
+//!    exactly where the decode warns of it, and the input passed through
+//!    exactly where it is HTJ2K.
 //! 6. Parsed strictly, the input transcodes where a strict decode succeeds
 //!    and is refused where one fails, and transcodes to the bytes and the
 //!    report it transcodes to parsed leniently.
@@ -34,8 +41,8 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use pnj2k::decode::{Planes, Samples, ScopedThreads};
-use pnj2k::transcode::{Layers, TranscodeParams, TranscodeReport, Transcoder};
+use pnj2k::decode::{Image, Planes, Samples, ScopedThreads};
+use pnj2k::transcode::{Layers, Repairs, TranscodeParams, TranscodeReport, Transcoder};
 use pnj2k::{Codestream, DecodeRequest, Decoder, Error, Limits, Mode, Warning};
 
 /// Every form a transcode writes.
@@ -56,6 +63,11 @@ pub(crate) struct How {
     /// The most layer counts of [`Layers::Exact`] compared at each discard,
     /// the first half and the last half of them where there are more.
     pub(crate) most_layers: usize,
+    /// Whether a decode into pixels of every layer at full resolution is
+    /// compared too, which goes through the decoder's choice of fixed point
+    /// or floating point, judged from the data a decode holds: a damaged
+    /// input and its whole output may be judged otherwise.
+    pub(crate) pixels: bool,
 }
 
 impl Default for How {
@@ -66,6 +78,7 @@ impl Default for How {
             bound: None,
             limits: Limits::default(),
             most_layers: usize::MAX,
+            pixels: true,
         }
     }
 }
@@ -83,8 +96,8 @@ pub(crate) enum Checked {
         limited: usize,
         /// The decodes of the output compared with the input's.
         cells: usize,
-        /// Whether a flaw was carried.
-        carried: bool,
+        /// What the transcodes repaired and carried, together.
+        repairs: Repairs,
         /// Whether the input parsed strictly, so that the strict arm ran.
         strict: bool,
     },
@@ -97,8 +110,12 @@ pub(crate) enum Kind {
     Refused(Error),
     /// The output decodes otherwise than the input, or not at all (2).
     Decodes,
+    /// The output decodes into other pixels than the input (2), where the
+    /// samples are the same.
+    Pixels,
     /// The output does not conform where nothing was carried, or a carried
-    /// flaw is not as it should be (3, 4).
+    /// flaw is not as it should be, or an input passed through is not the
+    /// output (3, 4).
     Conforms,
     /// The report says otherwise than the decode (5).
     Report,
@@ -135,6 +152,7 @@ impl Failure {
             Kind::Refused(error) => format!("refused: {}", error_site(error)),
             Kind::StrictRefused(error) => format!("refused strictly: {}", error_site(error)),
             Kind::Decodes => "decodes otherwise".to_owned(),
+            Kind::Pixels => "other pixels".to_owned(),
             Kind::Conforms => "does not conform".to_owned(),
             Kind::Report => "report".to_owned(),
             Kind::Threads => "threads".to_owned(),
@@ -201,33 +219,6 @@ fn kind_of(debug: &str) -> String {
         .to_owned()
 }
 
-/// What a transcode's report says beyond its counts: the lenient decode's
-/// warnings and whether a flaw was carried, where it gives them.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Said {
-    pub(crate) warnings: Option<Vec<Warning>>,
-    pub(crate) carried: Option<bool>,
-}
-
-// The report's warnings and what it repaired or carried come with the
-// never-fail transcoder (`TranscodeReport::warnings` and `repairs`). Until
-// `TranscodeReport` has them, `said` gives nothing and the check infers
-// what was carried from the decode's warnings; once it has them, turn
-// `any()` into `all()` in both attributes below.
-#[cfg(any())]
-pub(crate) fn said(report: &TranscodeReport) -> Said {
-    Said {
-        warnings: Some(report.warnings.clone()),
-        carried: Some(report.repairs.carried()),
-    }
-}
-
-#[cfg(not(any()))]
-pub(crate) fn said(report: &TranscodeReport) -> Said {
-    let _ = report;
-    Said::default()
-}
-
 /// Whether `error` is a limit's, the system's or a cancellation's, which a
 /// transcode may meet where a decode does not.
 fn limited(error: &Error) -> bool {
@@ -237,15 +228,21 @@ fn limited(error: &Error) -> bool {
     )
 }
 
-/// Whether `error` refuses an input that is not Part 1.
-fn not_part_1(error: &Error) -> bool {
-    matches!(error, Error::Unsupported(m) if *m == "an HTJ2K codestream" || m.starts_with("a JPH file"))
+/// Whether `error` refuses what the transcoder refuses by design, though a
+/// lenient decode decodes it: a prefix that holds no quality layer whole,
+/// which gives no layer to write, and a code-block of more bit-planes than
+/// the decoder holds, which no HT block pnj2k reads can give again.
+fn by_design(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::InvalidRequest("a transcode of a prefix that holds no quality layer whole")
+            | Error::Unsupported("a code-block of more bit-planes than the decoder holds")
+    )
 }
 
 /// Whether the codestream of `data`, or of its first codestream box, has a
 /// CAP marker segment in its main header, as an HTJ2K codestream does
-/// (T.814 A.2, A.3): capabilities of a part beyond Part 1, which a Part 1
-/// transcoder does not take.
+/// (T.814 A.2, A.3).
 fn has_cap(data: &[u8]) -> bool {
     let be32 = |at: usize| -> Option<usize> {
         let b = data.get(at..at + 4)?;
@@ -294,20 +291,67 @@ fn has_cap(data: &[u8]) -> bool {
     false
 }
 
-/// Every component of `layers` layers (all of them where `None`) at
-/// `reduce`, unrounded.
+/// Whether `cs`, parsed from `data`, is HTJ2K already, which a transcode
+/// passes through: a JPH file, or a codestream whose main header gives HT
+/// code-blocks and that declares itself HTJ2K, by a CAP marker segment, or
+/// of which the parse warns that it does not.
+fn is_htj2k(cs: &Codestream, data: &[u8]) -> bool {
+    let declared = has_cap(data) || cs.warnings().contains(&Warning::HtNotDeclared);
+    cs.jp2_header().is_some_and(|h| h.jph) || declared && cs.info().code_block_style & 0x40 != 0
+}
+
+/// What a cell decodes: the planes a decode gives, JP2 channels where the
+/// input is a JP2 file, or the codestream's components alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Of {
+    Planes,
+    Components,
+}
+
+/// Every plane of `layers` layers (all of them where `None`) at `reduce`,
+/// unrounded.
 fn decode(
     decoder: &mut Decoder,
     cs: &Codestream,
     data: &[u8],
     reduce: u8,
     layers: Option<u16>,
+    of: Of,
 ) -> Result<Planes, Error> {
     let mut req = DecodeRequest::new().reduce(reduce).float_planes(true);
     if let Some(layers) = layers {
         req = req.layers(layers);
     }
+    if of == Of::Components {
+        req = req.components(..);
+    }
     decoder.decode_planes(cs, data, &req)
+}
+
+/// The pixels of `layers` layers (all of them where `None`) at full
+/// resolution, in the format the decode chooses, the 9/7 wavelet in
+/// floating point.
+///
+/// Not in fixed point, the default for components of up to 8 bits: the
+/// decoder judges where fixed point holds from the data a decode holds,
+/// the bit-planes code-blocks reach and their bytes
+/// ([`DecodeRequest::fixed_point`]), which a transcode changes by coding
+/// every block again and a damaged input's incomplete reach changes too,
+/// so that an output whose planes are the input's, bit for bit, may be
+/// judged otherwise and decode into pixels a code value apart. That is
+/// the decoder's policy, not the transcode's; in floating point the
+/// pixels follow from the samples alone.
+fn pixels(
+    decoder: &mut Decoder,
+    cs: &Codestream,
+    data: &[u8],
+    layers: Option<u16>,
+) -> Result<Image, Error> {
+    let mut req = DecodeRequest::new().fixed_point(false);
+    if let Some(layers) = layers {
+        req = req.layers(layers);
+    }
+    decoder.decode(cs, data, &req)
 }
 
 /// Where two decodes first differ, or `None` where they give the same
@@ -381,13 +425,13 @@ pub(crate) fn check(data: &[u8], how: &How) -> Result<Checked, Failure> {
             forms,
             limited,
             cells,
-            carried,
+            repairs,
             ..
         } => Checked::Held {
             forms,
             limited,
             cells,
-            carried,
+            repairs,
             strict,
         },
         not_asked @ Checked::NotAsked(_) => not_asked,
@@ -399,6 +443,10 @@ type Transcoded = (Layers, Vec<u8>, TranscodeReport);
 
 /// The lenient arm of [`check`]: what it found, and the first form's
 /// transcode for the strict arm.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one input's promises, in the order the module's documentation gives them"
+)]
 fn lenient(data: &[u8], how: &How) -> Result<(Checked, Option<Transcoded>), Failure> {
     let Ok(cs) = Codestream::parse_with_limits(data, Mode::Lenient, how.limits) else {
         return Ok((
@@ -407,27 +455,28 @@ fn lenient(data: &[u8], how: &How) -> Result<(Checked, Option<Transcoded>), Fail
         ));
     };
     let mut decoder = Decoder::new();
-    let full = match decode(&mut decoder, &cs, data, 0, None) {
+    let full = match decode(&mut decoder, &cs, data, 0, None, Of::Planes) {
         Ok(full) => full,
         Err(error) => {
             let why = format!("the lenient decode fails: {error}");
             return Ok((Checked::NotAsked(why), None));
         }
     };
-    if has_cap(data) {
-        let why = "not Part 1: a CAP marker segment".to_owned();
-        return Ok((Checked::NotAsked(why), None));
-    }
     let truncated = cs.warnings().contains(&Warning::Truncated);
-    // The flaw a transcode carries rather than mends.
+    let htj2k = is_htj2k(&cs, data);
+    // The input's colour transform over other bit depths, which a
+    // transcode carries rather than mends.
     let depth = |w: &Warning| matches!(w, Warning::ColourTransformDepth { .. });
-    let carried = full.warnings().iter().any(depth);
+    let region = |w: &Warning| matches!(w, Warning::HtRestriction { .. });
+    let depth_warned = full.warnings().iter().any(depth);
     let levels = cs.min_levels();
-    // The input's lenient decodes, by discard and layers.
-    let mut inputs: HashMap<(u8, Option<u16>), Result<Planes, Error>> = HashMap::new();
-    inputs.insert((0, None), Ok(full.clone()));
+    // The input's lenient decodes, by discard, layers and what they give.
+    let mut inputs: HashMap<(u8, Option<u16>, Of), Result<Planes, Error>> = HashMap::new();
+    inputs.insert((0, None, Of::Planes), Ok(full.clone()));
+    let mut input_pixels: Option<Result<Image, Error>> = None;
     let mut out_decoder = Decoder::new();
     let (mut forms, mut limited_forms, mut cells) = (0, 0, 0);
+    let mut all_repairs = Repairs::NONE;
     // The first form's bytes and report, for the strict arm.
     let mut first: Option<Transcoded> = None;
 
@@ -439,8 +488,11 @@ fn lenient(data: &[u8], how: &How) -> Result<(Checked, Option<Transcoded>), Fail
         let mut out = Vec::new();
         let report = match Transcoder::new(params).transcode_into(&cs, data, &mut out) {
             Ok(report) => report,
-            Err(error) if not_part_1(&error) => {
-                return Ok((Checked::NotAsked(format!("not Part 1: {error}")), None));
+            Err(error) if by_design(&error) => {
+                return Ok((
+                    Checked::NotAsked(format!("refused by design: {error}")),
+                    None,
+                ));
             }
             Err(error) if limited(&error) => {
                 limited_forms += 1;
@@ -472,43 +524,61 @@ fn lenient(data: &[u8], how: &How) -> Result<(Checked, Option<Transcoded>), Fail
             }
         }
         forms += 1;
+        let repairs = report.repairs;
+        all_repairs |= repairs;
 
         // What the report says: the decode's warnings, in its order, those
-        // of a decode of the layers transcoded among them, and what was
-        // carried.
-        let said = said(&report);
-        if let Some(warnings) = &said.warnings {
-            let held =
-                (truncated || report.layers_held < cs.info().layers).then_some(report.layers_held);
-            let of_held = match held {
-                None => Some(full.warnings().to_vec()),
-                Some(l) => decode(&mut decoder, &cs, data, 0, Some(l))
-                    .ok()
-                    .map(|p| p.warnings().to_vec()),
-            };
-            let short = of_held.is_some_and(|h| h.iter().any(|w| !warnings.contains(w)));
-            if short || !subsequence(warnings, full.warnings()) {
-                let detail = format!(
-                    "the report's warnings {warnings:?}, the decode's {:?}",
-                    full.warnings()
-                );
-                return Err(Failure::new(Kind::Report, f, detail));
-            }
-        }
-        if let Some(said_carried) = said.carried
-            && said_carried != carried
-        {
+        // of a decode of the layers transcoded among them; the colour
+        // transform carried where the decode warns of it; and the input
+        // passed through where it is HTJ2K.
+        let held =
+            (truncated || report.layers_held < cs.info().layers).then_some(report.layers_held);
+        let of_held = match held {
+            None => Some(full.warnings().to_vec()),
+            Some(l) => decode(&mut decoder, &cs, data, 0, Some(l), Of::Planes)
+                .ok()
+                .map(|p| p.warnings().to_vec()),
+        };
+        let warnings = &report.warnings;
+        let short = of_held.is_some_and(|h| h.iter().any(|w| !warnings.contains(w)));
+        if short || !subsequence(warnings, full.warnings()) {
             let detail = format!(
-                "the report says carried {said_carried}, the decode warns {:?}",
+                "the report's warnings {warnings:?}, the decode's {:?}",
+                full.warnings()
+            );
+            return Err(Failure::new(Kind::Report, f, detail));
+        }
+        let passed = repairs.contains(Repairs::PASSED_THROUGH);
+        let depth_carried = repairs.contains(Repairs::COLOUR_TRANSFORM_DEPTH);
+        if passed != htj2k || !passed && depth_carried != depth_warned {
+            let detail = format!(
+                "the report's repairs {repairs:?}, of an input {}HTJ2K whose decode warns {:?}",
+                if htj2k { "" } else { "not " },
                 full.warnings()
             );
             return Err(Failure::new(Kind::Report, f, detail));
         }
 
-        // The output conforms where nothing was carried: it parses and
-        // decodes strictly with no warning. Where a flaw was carried, a
-        // strict decode refuses it with that warning.
-        let mode = if carried { Mode::Lenient } else { Mode::Strict };
+        // An input passed through is the output, which decodes as it does.
+        if passed {
+            if out != data {
+                let detail = "an input passed through, and the output is other bytes";
+                return Err(Failure::new(Kind::Conforms, f, detail));
+            }
+            if first.is_none() {
+                first = Some((form, out, report));
+            }
+            continue;
+        }
+
+        // The output conforms where nothing was carried, or JP2 boxes alone
+        // were left out: it parses and decodes strictly with no warning.
+        // Where a flaw was carried, it decodes leniently with that flaw's
+        // warnings alone, and a strict decode refuses it with one of them.
+        let region_carried = repairs.contains(Repairs::REGION_SHIFT_PAST_37);
+        let flaw = depth_carried || region_carried;
+        let allowed = |w: &Warning| depth_carried && depth(w) || region_carried && region(w);
+        let mode = if flaw { Mode::Lenient } else { Mode::Strict };
         let ht = match Codestream::parse_with_limits(&out, mode, how.limits) {
             Ok(ht) => ht,
             Err(error) => {
@@ -516,17 +586,18 @@ fn lenient(data: &[u8], how: &How) -> Result<(Checked, Option<Transcoded>), Fail
                 return Err(Failure::new(Kind::Conforms, f, detail));
             }
         };
-        if !ht.warnings().is_empty() {
-            let detail = format!("the output parses with warnings {:?}", ht.warnings());
+        if let Some(w) = ht.warnings().iter().find(|w| !allowed(w)) {
+            let detail = format!("the output parses with the warning {w:?}");
             return Err(Failure::new(Kind::Conforms, f, detail));
         }
-        if carried {
+        if flaw {
             let strict = Codestream::parse_with_limits(&out, Mode::Strict, how.limits);
-            let refusal = strict.and_then(|s| decode(&mut out_decoder, &s, &out, 0, None));
-            let refused_depth = matches!(&refusal, Err(Error::Strict(w)) if depth(w));
-            if !refused_depth && !matches!(&refusal, Err(e) if limited(e)) {
+            let refusal =
+                strict.and_then(|s| decode(&mut out_decoder, &s, &out, 0, None, Of::Planes));
+            let refused = matches!(&refusal, Err(Error::Strict(w)) if allowed(w));
+            if !refused && !matches!(&refusal, Err(e) if limited(e)) {
                 let detail = format!(
-                    "a carried colour transform, and a strict decode gives {:?}",
+                    "a carried flaw ({repairs:?}), and a strict decode gives {:?}",
                     refusal.map(|p| p.warnings().to_vec())
                 );
                 return Err(Failure::new(Kind::Conforms, f, detail));
@@ -535,7 +606,14 @@ fn lenient(data: &[u8], how: &How) -> Result<(Checked, Option<Transcoded>), Fail
 
         // The cells compared: the output's layers, and the input's they
         // decode as. A whole input's every layer is all of them; a prefix's
-        // the layers it held whole.
+        // the layers it held whole. Where JP2 boxes were left out, the
+        // codestream's components, which they do not touch.
+        let boxes_left_out = repairs.contains(Repairs::BOXES_LEFT_OUT);
+        let of = if boxes_left_out {
+            Of::Components
+        } else {
+            Of::Planes
+        };
         let input_all = truncated.then_some(report.layers_held);
         let mut pairs: Vec<(Option<u16>, Option<u16>)> = vec![(None, input_all)];
         if form == Layers::Exact && report.code_blocks_inexact == 0 {
@@ -549,12 +627,12 @@ fn lenient(data: &[u8], how: &How) -> Result<(Checked, Option<Transcoded>), Fail
         for reduce in 0..=levels {
             for &(at_out, at_in) in &pairs {
                 let input = inputs
-                    .entry((reduce, at_in))
-                    .or_insert_with(|| decode(&mut decoder, &cs, data, reduce, at_in));
+                    .entry((reduce, at_in, of))
+                    .or_insert_with(|| decode(&mut decoder, &cs, data, reduce, at_in, of));
                 let Ok(input) = input else {
                     continue;
                 };
-                let output = decode(&mut out_decoder, &ht, &out, reduce, at_out);
+                let output = decode(&mut out_decoder, &ht, &out, reduce, at_out, of);
                 let where_ = format!("reduce {reduce}, layers {at_out:?} against {at_in:?}");
                 let output = match output {
                     Ok(output) => output,
@@ -576,8 +654,7 @@ fn lenient(data: &[u8], how: &How) -> Result<(Checked, Option<Transcoded>), Fail
                     let detail = format!("{where_}: {how_}");
                     return Err(Failure::new(Kind::Decodes, f, detail));
                 }
-                let stray = output.warnings().iter().find(|w| !depth(w));
-                if let Some(w) = stray {
+                if let Some(w) = output.warnings().iter().find(|w| !allowed(w)) {
                     let detail = format!("{where_}: the output's decode warns {w:?}");
                     return Err(Failure::new(Kind::Conforms, f, detail));
                 }
@@ -604,6 +681,34 @@ fn lenient(data: &[u8], how: &How) -> Result<(Checked, Option<Transcoded>), Fail
                 }
             }
         }
+
+        // Every layer into pixels at full resolution, where the boxes that
+        // say how are the input's.
+        if how.pixels && !boxes_left_out && report.passes_dropped == 0 {
+            let input =
+                input_pixels.get_or_insert_with(|| pixels(&mut decoder, &cs, data, input_all));
+            if let Ok(input) = input {
+                match pixels(&mut out_decoder, &ht, &out, None) {
+                    Ok(output) if output.pixels() == input.pixels() => cells += 1,
+                    Err(error) if limited(&error) => {}
+                    output => {
+                        let detail = match output {
+                            Ok(output) => format!(
+                                "{} by {} {:?} against {} by {} {:?}",
+                                output.width(),
+                                output.height(),
+                                output.format(),
+                                input.width(),
+                                input.height(),
+                                input.format()
+                            ),
+                            Err(error) => format!("the output does not decode: {error}"),
+                        };
+                        return Err(Failure::new(Kind::Pixels, f, detail));
+                    }
+                }
+            }
+        }
         if first.is_none() {
             first = Some((form, out, report));
         }
@@ -612,7 +717,7 @@ fn lenient(data: &[u8], how: &How) -> Result<(Checked, Option<Transcoded>), Fail
         forms,
         limited: limited_forms,
         cells,
-        carried,
+        repairs: all_repairs,
         strict: false,
     };
     Ok((held, first))
@@ -626,10 +731,7 @@ fn strict(data: &[u8], how: &How, first: Option<&Transcoded>) -> Result<bool, Fa
     let Ok(strict) = Codestream::parse_with_limits(data, Mode::Strict, how.limits) else {
         return Ok(false);
     };
-    if has_cap(data) {
-        return Ok(true);
-    }
-    let decoded = decode(&mut Decoder::new(), &strict, data, 0, None);
+    let decoded = decode(&mut Decoder::new(), &strict, data, 0, None, Of::Planes);
     for &form in &how.forms {
         let f = Some(form);
         let params = TranscodeParams::new()
@@ -639,7 +741,7 @@ fn strict(data: &[u8], how: &How, first: Option<&Transcoded>) -> Result<bool, Fa
         let transcoded = Transcoder::new(params).transcode_into(&strict, data, &mut out);
         match (&decoded, transcoded) {
             (Err(e), _) if limited(e) => {}
-            (_, Err(e)) if limited(&e) || not_part_1(&e) => {}
+            (_, Err(e)) if limited(&e) || by_design(&e) => {}
             (Ok(_), Ok(report)) => {
                 if let Some((first, bytes, lenient)) = first
                     && *first == form

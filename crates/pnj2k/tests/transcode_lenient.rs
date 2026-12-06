@@ -8,10 +8,10 @@
 //! nonregression files, T.803's streams and their prefixes, and a corpus
 //! of textures and its mutants.
 //!
-//! [`NEVER_FAIL`] says whether a refusal fails the tests: until the
-//! transcoder transcodes whatever a lenient decode decodes, the tests list
-//! the refusals and hold every transcode that succeeds to the rest of the
-//! check.
+//! Every failure fails the tests. Pixels are compared as the check
+//! decodes them, the 9/7 wavelet in floating point: in fixed point, the
+//! decoder's default for 8-bit components, whether fixed point holds is
+//! judged from the code-blocks' bytes, which a transcode codes again.
 
 #[path = "../../../fuzz/fuzz_targets/transcode_check.rs"]
 mod transcode_check;
@@ -32,13 +32,7 @@ use pnj2k::jp2::Jp2;
 use pnj2k::{
     Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, ImageRef, Limits, Mode, Progression,
 };
-use transcode_check::{Checked, Failure, How, Kind, check, warning_kind};
-
-/// Whether a lenient transcode that refuses what a lenient decode decodes
-/// fails the tests. Off until the transcoder never fails there; the tests
-/// then list the refusals, by where the transcoder refused, and hold the
-/// rest of the check.
-const NEVER_FAIL: bool = false;
+use transcode_check::{Checked, Failure, How, check, warning_kind};
 
 /// An input to check: what it is, its bytes, and the kinds of warning (as
 /// [`warning_kind`] names them, or a prefix of the name) a lenient parse and
@@ -891,6 +885,58 @@ fn colour_inputs() -> Vec<Input> {
     out
 }
 
+/// HTJ2K inputs, which pass through, and a region-of-interest shift past
+/// T.814 A.5's 37, which a transcode lowers to its subbands' Mb (at most
+/// 7 guard bits and 31 of exponent less one, 37, so that a shift past 37
+/// is always lowered, never carried).
+fn ht_and_region_inputs() -> Vec<Input> {
+    let mut out = Vec::new();
+    let ht = encode(
+        EncodeParams::builder()
+            .block_style(BlockStyle::HT)
+            .layers(&[Layer::Bytes(900), Layer::All]),
+        40,
+        32,
+        3,
+        80,
+    );
+    let mut damaged = ht.clone();
+    let at = damaged.len() * 2 / 3;
+    damaged[at] ^= 0x5A;
+    out.push(Input::new("an HTJ2K codestream", ht, &[]));
+    out.push(Input::new("an HTJ2K codestream damaged", damaged, &[]));
+    out.push(Input::new(
+        "a JPH file",
+        encode(
+            EncodeParams::builder()
+                .block_style(BlockStyle::HT)
+                .jp2(Jp2::new()),
+            40,
+            32,
+            3,
+            81,
+        ),
+        &[],
+    ));
+    // A region's shift raised from the encoder's to 40, past 37.
+    let mut raised = apart(&encode(
+        layered().roi(Roi::new().rect(6, 6, 20, 16)),
+        40,
+        32,
+        3,
+        82,
+    ));
+    for seg in raised.main.iter_mut().filter(|s| be16(s, 0) == 0xFF5E) {
+        *seg.last_mut().unwrap() = 40;
+    }
+    out.push(Input::new(
+        "a region shift raised past 37",
+        together(&raised),
+        &[],
+    ));
+    out
+}
+
 /// JP2 files whose boxes a lenient parse works around.
 fn jp2_inputs() -> Vec<Input> {
     let file = encode(layered().jp2(Jp2::new()), 40, 32, 3, 60);
@@ -1063,6 +1109,7 @@ fn built_inputs() -> Vec<Input> {
     all.extend(block_inputs());
     all.extend(colour_inputs());
     all.extend(jp2_inputs());
+    all.extend(ht_and_region_inputs());
     all.extend(mutant_inputs(40));
     all
 }
@@ -1092,11 +1139,13 @@ struct Found {
     held: usize,
     not_asked: usize,
     /// Of the inputs that held: the forms transcoded, those a limit
-    /// stopped, the decodes compared, the inputs that carried a flaw and
-    /// those that parsed strictly.
+    /// stopped, the decodes compared, the inputs that something was
+    /// repaired of, those that carried a flaw or passed through, and those
+    /// that parsed strictly.
     forms: usize,
     limited: usize,
     cells: usize,
+    repaired: usize,
     carried: usize,
     strict: usize,
     failures: Vec<(String, Failure)>,
@@ -1112,18 +1161,13 @@ impl Found {
         self.forms += more.forms;
         self.limited += more.limited;
         self.cells += more.cells;
+        self.repaired += more.repaired;
         self.carried += more.carried;
         self.strict += more.strict;
         self.failures.extend(more.failures);
         self.panics.extend(more.panics);
         self.failures.sort_by(|a, b| a.0.cmp(&b.0));
         self.panics.sort();
-    }
-
-    /// Whether a failure fails the tests: every one where [`NEVER_FAIL`],
-    /// and otherwise all but refusals.
-    fn fatal(failure: &Failure) -> bool {
-        NEVER_FAIL || !matches!(failure.kind, Kind::Refused(_) | Kind::StrictRefused(_))
     }
 
     /// The failures by where they failed, each with its inputs.
@@ -1140,13 +1184,15 @@ impl Found {
     fn summary(&self) -> String {
         let mut s = format!(
             "{} held, {} asked nothing, {} failed; of those that held, {} forms transcoded, \
-             {} stopped by a limit, {} decodes compared, {} carried a flaw, {} parsed strictly\n",
+             {} stopped by a limit, {} decodes compared, {} repaired, {} carried a flaw or \
+             passed through, {} parsed strictly\n",
             self.held,
             self.not_asked,
             self.failures.len(),
             self.forms,
             self.limited,
             self.cells,
+            self.repaired,
             self.carried,
             self.strict,
         );
@@ -1162,20 +1208,14 @@ impl Found {
         s
     }
 
-    /// Prints the summary, and fails on every panic and every failure
-    /// [`fatal`](Self::fatal) counts.
+    /// Prints the summary, and fails on every panic and every failure.
     fn assert(&self) {
         let mut fatal: Vec<String> = self
             .panics
             .iter()
             .map(|(name, message)| format!("{name}: panicked: {message}"))
             .collect();
-        fatal.extend(
-            self.failures
-                .iter()
-                .filter(|(_, f)| Self::fatal(f))
-                .map(|(name, f)| format!("{name}: {f}")),
-        );
+        fatal.extend(self.failures.iter().map(|(name, f)| format!("{name}: {f}")));
         let summary = self.summary();
         // The summary, where `PNJ2K_TRANSCODE_FINDINGS` names a file for it.
         if let Some(path) = std::env::var_os("PNJ2K_TRANSCODE_FINDINGS") {
@@ -1217,14 +1257,15 @@ fn run(inputs: &[Input], how: &How, threads: usize) -> Found {
                             forms,
                             limited,
                             cells,
-                            carried,
+                            repairs,
                             strict,
                         }) => {
                             found.held += 1;
                             found.forms += forms;
                             found.limited += limited;
                             found.cells += cells;
-                            found.carried += usize::from(carried);
+                            found.repaired += usize::from(!repairs.is_empty());
+                            found.carried += usize::from(repairs.carried());
                             found.strict += usize::from(strict);
                         }
                         Ok(Checked::NotAsked(_)) => found.not_asked += 1,
@@ -1275,13 +1316,13 @@ fn each_built_input_gives_the_warnings_it_is_built_to_give() {
 }
 
 /// A lenient transcode of each built input, in every form, on one thread
-/// and three, succeeds wherever a lenient decode does, and its output
-/// decodes at every discard and every layer it keeps to the samples a
-/// lenient decode of the input gives there; conforms where nothing was
-/// carried; and carries a colour transform over other bit depths with that
-/// warning alone. A strict transcode is refused where a strict decode is,
-/// and writes the lenient one's bytes elsewhere. Until [`NEVER_FAIL`], a
-/// refusal is listed and not failed.
+/// and three, succeeds wherever a lenient decode does, but for a prefix
+/// that holds no layer whole; its output decodes at every discard and every
+/// layer it keeps to the samples a lenient decode of the input gives there,
+/// and into its pixels; it conforms where nothing was carried, and carries
+/// a colour transform over other bit depths with that warning alone; an
+/// HTJ2K input passes through. A strict transcode is refused where a
+/// strict decode is, and writes the lenient one's bytes elsewhere.
 #[test]
 fn lenient_transcodes_of_built_inputs_decode_as_the_input_does() {
     let inputs = built_inputs();
