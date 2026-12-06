@@ -262,8 +262,10 @@ pub(crate) struct Allocator {
     takes: Vec<(u8, u32)>,
     /// Every hull point of the tiles allocated, steepest first, with the
     /// codeword bytes it adds to its block and those of the points before
-    /// it summed: what a search estimates a layer's bytes from.
+    /// it summed: what a search estimates a layer's bytes from; and a
+    /// list as long to sort it through.
     steps: Vec<(u16, u64)>,
+    spare_steps: Vec<(u16, u64)>,
     /// Whether, for the tests, every sizing sizes every packet.
     #[cfg(test)]
     pub(crate) uncached: bool,
@@ -1008,7 +1010,9 @@ impl Allocator {
                 was = p.len;
             }
         }
-        self.steps.sort_unstable_by_key(|s| std::cmp::Reverse(s.0));
+        self.spare_steps.clear();
+        self.spare_steps.try_reserve_exact(points)?;
+        steepest_first(&mut self.steps, &mut self.spare_steps);
         let mut sum = 0;
         for s in &mut self.steps {
             sum += s.1;
@@ -1795,6 +1799,35 @@ fn block_index(band: &super::Band, x: u32, y: u32) -> usize {
     (band.blocks + (y - band.by0) * band.bw + (x - band.bx0)) as usize
 }
 
+/// Sorts `steps` by their slopes, steepest first, by the slope's low byte
+/// and then its high byte, each pass a count and a scatter through
+/// `spare`, which ends as long: a sort of no comparisons. Points of one
+/// slope may come in any order, as they did by the sort of comparisons
+/// this replaces: what a search reads of the list, the bytes above a
+/// threshold ([`Allocator::above`]) and the threshold of some bytes
+/// ([`Allocator::lowest`]), comes out the same for every order of them.
+fn steepest_first(steps: &mut Vec<(u16, u64)>, spare: &mut Vec<(u16, u64)>) {
+    spare.clear();
+    spare.resize(steps.len(), (0, 0));
+    for shift in [0, 8] {
+        let byte = |s: &(u16, u64)| usize::from(!s.0 >> shift & 0xFF);
+        let mut at = [0usize; 257];
+        for s in steps.iter() {
+            at[byte(s) + 1] += 1;
+        }
+        for d in 1..257 {
+            at[d] += at[d - 1];
+        }
+        for s in steps.iter() {
+            let d = byte(s);
+            spare[at[d]] = *s;
+            at[d] += 1;
+        }
+        std::mem::swap(steps, spare);
+    }
+    debug_assert!(steps.windows(2).all(|w| w[0].0 >= w[1].0));
+}
+
 /// The number of points of a hull a block takes at threshold `t`: those
 /// whose slope lies above it, and at least `forced`.
 fn taken(points: &[super::Point], forced: u8, t: u16) -> usize {
@@ -2423,6 +2456,53 @@ mod tests {
             }
             for passes in first + 1..=most {
                 check(set(first), first, passes, false);
+            }
+        }
+    }
+
+    proptest! {
+        /// Steps sorted with no comparisons fall steepest first, and what a
+        /// search reads of them, the bytes above every threshold and the
+        /// threshold of any bytes, is what it reads of them sorted by
+        /// comparisons with points of one slope in either order.
+        #[test]
+        fn a_search_reads_any_order_of_one_slope_alike(
+            points in proptest::collection::vec((0u16..12, 0u64..40), 0..80),
+            high in any::<bool>(),
+        ) {
+            // Slopes that differ in their high byte too.
+            let points: Vec<(u16, u64)> = points
+                .iter()
+                .map(|&(s, b)| (if high { s.wrapping_mul(997) } else { s }, b))
+                .collect();
+            let summed = |mut steps: Vec<(u16, u64)>| {
+                let mut sum = 0;
+                for s in &mut steps {
+                    sum += s.1;
+                    s.1 = sum;
+                }
+                Allocator {
+                    steps,
+                    ..Allocator::default()
+                }
+            };
+            let mut fast = points.clone();
+            steepest_first(&mut fast, &mut Vec::new());
+            let mut first = points.clone();
+            first.sort_by_key(|s| std::cmp::Reverse(s.0));
+            let mut last = points.clone();
+            last.reverse();
+            last.sort_by_key(|s| std::cmp::Reverse(s.0));
+            let (fast, first, last) = (summed(fast), summed(first), summed(last));
+            let total: u64 = points.iter().map(|p| p.1).sum();
+            let ts: Vec<u16> = points.iter().flat_map(|p| [p.0, p.0.wrapping_sub(1), p.0.wrapping_add(1)]).chain([0, u16::MAX]).collect();
+            for &t in &ts {
+                prop_assert_eq!(fast.above(t), first.above(t));
+                prop_assert_eq!(last.above(t), first.above(t));
+            }
+            for b in 0..=total + 1 {
+                prop_assert_eq!(fast.lowest(b), first.lowest(b));
+                prop_assert_eq!(last.lowest(b), first.lowest(b));
             }
         }
     }

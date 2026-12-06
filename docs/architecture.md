@@ -1518,7 +1518,8 @@ block's next hull point, steepest first, retaining points that fit.
 A search sizes its layer four or five times: its empty packets, every
 pass, which it takes where that fits, and then the threshold an estimate
 gives. The estimate is the codeword bytes of the hull points whose slopes
-lie above the threshold, from one sorted list of every block's points,
+lie above the threshold, from one list of every block's points, sorted
+by counting on their slopes' two bytes,
 less the bytes the blocks have from the layers before, and what the last
 exact size came to beyond its own estimate, its packet headers mostly.
 Those change little near a layer's threshold, so the second or third try
