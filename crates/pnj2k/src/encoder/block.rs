@@ -682,15 +682,15 @@ fn last(rest: &mut u64) -> usize {
     (63 - lz) as usize
 }
 
-/// The sum of the figures `t` of the samples `of` names among a word's
-/// samples `word`, at the plane of bit `shift`, a sample at a time: for
-/// 64-bit magnitudes, whose deep blocks are few.
+/// The sum of the magnitudes below the plane above bit `shift` of the
+/// samples `of` names among a word's samples `word`, a sample at a time:
+/// for 64-bit magnitudes, whose deep blocks are few.
 #[inline(always)]
-fn sum<M: Magnitude>(word: &[M], of: u64, shift: u32, half: u32) -> M::Wide {
+fn sum<M: Magnitude>(word: &[M], of: u64, shift: u32) -> M::Wide {
     let mut t = M::Wide::default();
     let mut rest = of;
     while rest != 0 {
-        t += word[last(&mut rest) & 63].t(shift, half);
+        t += word[last(&mut rest) & 63].below(shift);
     }
     t
 }
@@ -737,8 +737,8 @@ pub(crate) trait Magnitude: Copy + Default + 'static {
     fn sign(self) -> u32;
     /// The magnitude, without the sign.
     fn magnitude(self) -> u64;
-    /// Twice the magnitude below the plane above bit `shift`, plus `half`.
-    fn t(self, shift: u32, half: u32) -> Self::Wide;
+    /// The magnitude below the plane above bit `shift`.
+    fn below(self, shift: u32) -> Self::Wide;
     /// The magnitudes as 32-bit ones, where they are.
     fn narrow(data: &[Self]) -> Option<&[u32]>;
     /// Takes the 64 samples of a word, the first 16 of four rows `w` apart
@@ -748,15 +748,25 @@ pub(crate) trait Magnitude: Copy + Default + 'static {
     /// Bit `shift` of each of the 64 samples of a word, in the order of the
     /// scan: a map.
     fn bits<S: Simd>(simd: S, word: &[Self], shift: u32) -> u64;
-    /// The sums of the figures `t` of the samples each of `of` names among
-    /// a word's 64 samples, at the plane of bit `shift`.
-    fn sums<S: Simd, const N: usize>(
+    /// Running sums of the magnitudes below the plane of a pass's
+    /// decisions, kept as the instruction set holds them until the pass
+    /// ends: a figure `t` is twice one, plus `half`.
+    type Sums<S: Simd>: Copy;
+    /// Sums of no magnitudes.
+    fn no_sums<S: Simd>(simd: S) -> Self::Sums<S>;
+    /// Adds to each of `sums` the magnitudes below the plane above bit
+    /// `shift` of the samples the same one of `of` names among a word's 64
+    /// samples. A pass adds a sample's magnitude to a sum once at most.
+    fn add_sums<S: Simd, const N: usize>(
         simd: S,
+        sums: &mut [Self::Sums<S>; N],
         word: &[Self],
         shift: u32,
-        half: u32,
         of: [u64; N],
-    ) -> [Self::Wide; N];
+    );
+    /// The sum of the figures `t` of `n` decisions whose magnitudes below
+    /// the plane `sums` holds: twice those, and `half` for each.
+    fn sums<S: Simd>(sums: Self::Sums<S>, n: u64, half: u32) -> Self::Wide;
     /// The buffer of `scan` that holds magnitudes of this width.
     fn buffer(scan: &mut Scan) -> &mut Vec<Self>;
 }
@@ -772,9 +782,8 @@ impl Magnitude for u32 {
         u64::from(self & !NEG)
     }
     #[inline(always)]
-    fn t(self, shift: u32, half: u32) -> u64 {
-        let below = self & !NEG & ((2u32 << shift) - 1);
-        u64::from(2 * below + half)
+    fn below(self, shift: u32) -> u64 {
+        u64::from(self & !NEG & ((2u32 << shift) - 1))
     }
     #[inline(always)]
     fn narrow(data: &[u32]) -> Option<&[u32]> {
@@ -824,40 +833,43 @@ impl Magnitude for u32 {
         }
         map
     }
-    /// Sixteen samples at a time, a figure in 32 bits: it is at most
-    /// twice 2^31 - 1, plus 1. A lane's sums are kept in two halves of 16
-    /// bits, which four figures cannot carry out of.
+    /// Sums in 16 lanes: a lane takes one of the 4096 samples of a block
+    /// at most once in a pass. Magnitudes below the plane above bit 18 or
+    /// lower are below 2^19, and their sums below 2^31; deeper ones are
+    /// summed in two halves of 16 bits, the low halves' in the first
+    /// vector and the high halves' in the second, neither passing 2^28.
+    type Sums<S: Simd> = [u32x16<S>; 2];
     #[inline(always)]
-    fn sums<S: Simd, const N: usize>(
+    fn no_sums<S: Simd>(simd: S) -> [u32x16<S>; 2] {
+        [u32x16::splat(simd, 0); 2]
+    }
+    /// Sixteen samples at a time.
+    #[inline(always)]
+    fn add_sums<S: Simd, const N: usize>(
         simd: S,
+        sums: &mut [[u32x16<S>; 2]; N],
         word: &[u32],
         shift: u32,
-        half: u32,
         of: [u64; N],
-    ) -> [u64; N] {
+    ) {
         let below = u32x16::splat(simd, (2u32 << shift) - 1);
-        let (half, low, zero) = (
-            u32x16::splat(simd, half),
-            u32x16::splat(simd, 0xFFFF),
-            u32x16::splat(simd, 0),
-        );
-        let (mut lows, mut highs) = ([zero; N], [zero; N]);
+        let (low, zero) = (u32x16::splat(simd, 0xFFFF), u32x16::splat(simd, 0));
         for q in 0..4 {
             let v = u32x16::from_slice(simd, &word[16 * q..16 * q + 16]) & below;
-            let t = v + v + half;
             for i in 0..N {
-                let chosen = mask32x16::from_bitmask(simd, of[i] >> (16 * q)).select(t, zero);
-                lows[i] += chosen & low;
-                highs[i] += chosen >> 16;
+                let chosen = mask32x16::from_bitmask(simd, of[i] >> (16 * q)).select(v, zero);
+                if shift <= 18 {
+                    sums[i][0] += chosen;
+                } else {
+                    sums[i][0] += chosen & low;
+                    sums[i][1] += chosen >> 16;
+                }
             }
         }
-        // Not by `array::from_fn`, whose closure the optimiser may leave
-        // out of line, compiled without the instruction set.
-        let mut sums = [0; N];
-        for i in 0..N {
-            sums[i] = total(lows[i]) + (total(highs[i]) << 16);
-        }
-        sums
+    }
+    #[inline(always)]
+    fn sums<S: Simd>([lows, highs]: [u32x16<S>; 2], n: u64, half: u32) -> u64 {
+        2 * (total(lows) + (total(highs) << 16)) + n * u64::from(half)
     }
     #[inline(always)]
     fn buffer(scan: &mut Scan) -> &mut Vec<u32> {
@@ -876,9 +888,8 @@ impl Magnitude for u64 {
         self & !(1 << 63)
     }
     #[inline(always)]
-    fn t(self, shift: u32, half: u32) -> u128 {
-        let below = self & !(1 << 63) & ((2u64 << shift) - 1);
-        u128::from(below) * 2 + u128::from(half)
+    fn below(self, shift: u32) -> u128 {
+        u128::from(self & !(1 << 63) & ((2u64 << shift) - 1))
     }
     #[inline(always)]
     fn narrow(_: &[u64]) -> Option<&[u32]> {
@@ -906,15 +917,26 @@ impl Magnitude for u64 {
         }
         map
     }
+    type Sums<S: Simd> = u128;
     #[inline(always)]
-    fn sums<S: Simd, const N: usize>(
+    fn no_sums<S: Simd>(_: S) -> u128 {
+        0
+    }
+    #[inline(always)]
+    fn add_sums<S: Simd, const N: usize>(
         _: S,
+        sums: &mut [u128; N],
         word: &[u64],
         shift: u32,
-        half: u32,
         of: [u64; N],
-    ) -> [u128; N] {
-        of.map(|m| sum(word, m, shift, half))
+    ) {
+        for i in 0..N {
+            sums[i] += sum(word, of[i], shift);
+        }
+    }
+    #[inline(always)]
+    fn sums<S: Simd>(sums: u128, n: u64, half: u32) -> u128 {
+        2 * sums + u128::from(n) * u128::from(half)
     }
     #[inline(always)]
     fn buffer(scan: &mut Scan) -> &mut Vec<u64> {
@@ -1573,7 +1595,7 @@ impl<M: Magnitude> Block<'_, M> {
         let (shift, half, vcausal, orient) = (self.shift, self.half, self.vcausal, self.orient);
         let (inside, neg, bits, scan) = (self.inside, self.neg, &*self.bits, self.scan);
         let (sig, visited, list) = (&mut *self.sig, &mut *self.visited, &mut *self.list);
-        let (mut sig_n, mut sig_t) = (0u64, M::Wide::default());
+        let (mut sig_n, mut sig_t) = (0u64, [M::no_sums(simd)]);
         let mut n = 0;
         // Words at a time by a vector of four, or of two for blocks of two
         // words a stripe or one.
@@ -1655,7 +1677,7 @@ impl<M: Magnitude> Block<'_, M> {
                         put(simd, list, &mut n, simd.zip_high_u8x64(zero, sign), last);
                         let i = s * groups + g0 + j;
                         sig_n += u64::from(new.count_ones());
-                        sig_t += M::sums(simd, &scan[64 * i..64 * i + 64], shift, half, [new])[0];
+                        M::add_sums(simd, &mut sig_t, &scan[64 * i..64 * i + 64], shift, [new]);
                         sig[k] = seen;
                         was = new;
                     }
@@ -1664,7 +1686,7 @@ impl<M: Magnitude> Block<'_, M> {
             }
         }
         self.acc.sig_n += sig_n;
-        self.acc.sig_t += sig_t;
+        self.acc.sig_t += M::sums(sig_t[0], sig_n, half);
         n
     }
 
@@ -1678,9 +1700,8 @@ impl<M: Magnitude> Block<'_, M> {
         let (shift, half, vcausal) = (self.shift, self.half, self.vcausal);
         let (sig, visited, bits, scan) = (&*self.sig, &*self.visited, &*self.bits, self.scan);
         let (refined, list) = (&mut *self.refined, &mut *self.list);
-        let none = M::Wide::default();
         let (mut all_n, mut one_n) = (0u64, 0u64);
-        let (mut one_t, mut zero_t) = (none, none);
+        let mut t = [M::no_sums(simd); 2];
         let mut n = 0;
         for s in 0..stripes {
             for g in 0..groups {
@@ -1711,15 +1732,13 @@ impl<M: Magnitude> Block<'_, M> {
                 all_n += u64::from(old.count_ones());
                 one_n += u64::from((old & bits[k]).count_ones());
                 let word = &scan[64 * (s * groups + g)..][..64];
-                let [one, zero] = M::sums(simd, word, shift, half, [old & bits[k], old & !bits[k]]);
-                one_t += one;
-                zero_t += zero;
+                M::add_sums(simd, &mut t, word, shift, [old & bits[k], old & !bits[k]]);
             }
         }
         self.acc.one_n += one_n;
-        self.acc.one_t += one_t;
+        self.acc.one_t += M::sums(t[0], one_n, half);
         self.acc.zero_n += all_n - one_n;
-        self.acc.zero_t += zero_t;
+        self.acc.zero_t += M::sums(t[1], all_n - one_n, half);
         n
     }
 
@@ -1742,7 +1761,7 @@ impl<M: Magnitude> Block<'_, M> {
         let (shift, half, vcausal, orient) = (self.shift, self.half, self.vcausal, self.orient);
         let (inside, neg, bits, scan) = (self.inside, self.neg, &*self.bits, self.scan);
         let (sig, visited, list) = (&mut *self.sig, &mut *self.visited, &mut *self.list);
-        let (mut sig_n, mut sig_t) = (0u64, M::Wide::default());
+        let (mut sig_n, mut sig_t) = (0u64, [M::no_sums(simd)]);
         let mut n = 0;
         // The quiet columns met and not yet on the list.
         let mut quiet = 0u32;
@@ -1842,7 +1861,7 @@ impl<M: Magnitude> Block<'_, M> {
                 if new != 0 {
                     let i = s * groups + g;
                     sig_n += u64::from(new.count_ones());
-                    sig_t += M::sums(simd, &scan[64 * i..64 * i + 64], shift, half, [new])[0];
+                    M::add_sums(simd, &mut sig_t, &scan[64 * i..64 * i + 64], shift, [new]);
                     sig[k] = seen;
                 }
             }
@@ -1850,7 +1869,7 @@ impl<M: Magnitude> Block<'_, M> {
         flush(list, &mut n, &mut quiet);
         visited[..self.size].fill(0);
         self.acc.sig_n += sig_n;
-        self.acc.sig_t += sig_t;
+        self.acc.sig_t += M::sums(sig_t[0], sig_n, half);
         n
     }
 }

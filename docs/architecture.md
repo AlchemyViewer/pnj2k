@@ -1250,7 +1250,11 @@ samples have a significant neighbour four words of a stripe at a time,
 in a vector (two for blocks of one or two words a stripe), from the maps
 as they stand at the first: of the samples it makes significant after
 that, a word's neighbours are the word before's, which reach its first
-column alone. The encoder's contexts hold Qe beside their
+column alone. A figure a pass sums for the squared error it removes is
+twice a coefficient's value below the plane and a half; the values alone
+run on in a vector's lanes to the pass's end, one 32-bit sum a lane
+where they fit, and the doubling and the halves are added there. The
+encoder's contexts hold Qe beside their
 state as the decoder's do, and a decision is coded with no branch on the
 symbol, on the exchange of the sub-intervals or on renormalisation: the
 one branch is on whether the shift fills the byte in hand. Each kind of
