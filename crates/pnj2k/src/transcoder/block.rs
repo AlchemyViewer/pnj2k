@@ -23,7 +23,11 @@
 //! layer that takes the same set, ending within its bit-plane's passes,
 //! reads it as that decode gives it: where its own decode gives the passes
 //! it takes otherwise, the block is counted, as one of which a layer is not
-//! the input's.
+//! the input's. Those last symbols may hold a segmentation symbol that the
+//! decoder reads wrong, which ends its decode short of the passes the
+//! layers take (T.800 D.5): Exact then ends each layer where its decode
+//! ends, at no more passes than a later layer holds, and counts the block
+//! where a layer holds fewer passes than its own decode does.
 
 use std::ops::Range;
 
@@ -385,128 +389,159 @@ pub(super) fn transcode(
     stats.cleanup_planes = ob.zero_planes + last_set + 1;
     stats.cleanup_bits = last_set + 1;
 
-    // What a decode of the layers up to each holds of the block: its HT
-    // set and how many of that set's refinement passes, or nothing yet.
-    s.m.clear();
-    s.m.extend(s.passes.iter().map(|&n| n.min(keep)));
-    s.targets.clear();
-    for &m in &s.m {
-        s.targets.push(match layers {
-            Layers::Exact => (m > 0).then(|| ((m - 1) / 3, (m - 1) % 3)),
-            _ => (m > 3 * last_set).then(|| (last_set, m - 3 * last_set - 1)),
-        });
-    }
-    // The sets to code, each with the most refinement passes a layer takes
-    // of it, whether one layer takes its SigProp pass and a later its
-    // MagRef pass, and the contributions of the last layer that takes it:
-    // Exact codes each layer's set from what a decode of the layers up to
-    // it gives.
-    s.sets.clear();
-    s.checks.clear();
-    let mut prev: Option<(u32, u32)> = None;
-    for (l, &t) in s.targets.iter().enumerate() {
-        let Some(t) = t else {
-            continue;
-        };
-        let upto = match layers {
-            Layers::Exact => cut(&s.contributions, l),
-            _ => all,
-        };
-        let index = s.sets.len().wrapping_sub(1);
-        match s.sets.last_mut() {
-            Some(set) if set.k == t.0 => {
-                if prev == Some((t.0, 1)) && t.1 == 2 {
-                    set.split = true;
-                }
-                // The layers before took the set from a decode of fewer
-                // bytes of a segment they end inside than this one does.
-                if set.upto != upto && set.upto != all {
-                    s.checks.push(Check {
-                        set: index,
-                        refined: set.refined,
-                        upto: set.upto,
-                    });
-                }
-                set.refined = set.refined.max(t.1);
-                set.upto = upto;
-            }
-            _ => s.sets.push(Set {
-                k: t.0,
-                refined: t.1,
-                split: false,
-                upto,
-            }),
-        }
-        prev = Some(t);
-    }
-    stats.sets = s.sets.len() as u32;
     // What the lists take for the block, reserved where the system may
     // refuse it: each set's bytes before it is coded, below; a
     // contribution to each layer; and its segments, three to a set taken
     // and two to a set skipped between, a placeholder or the rest of a
     // refinement segment more to each contribution.
-    coded.contribs.try_reserve(s.m.len())?;
+    coded.contribs.try_reserve(s.passes.len())?;
     coded
         .pieces
-        .try_reserve(3 * s.m.len() + 3 * (last_set as usize + 1))?;
+        .try_reserve(3 * s.passes.len() + 3 * (last_set as usize + 1))?;
+    // The sets are planned and coded from the passes after each layer, and
+    // planned again, once, where Exact finds that a decode of a layer's
+    // bytes stops short of the passes the layer takes ([`stops`]).
+    let samples = (blk.width * blk.height) as usize;
+    let arena_start = coded.arena.len();
+    let mut decoded = all;
+    let mut planned_again = false;
+    loop {
+        // What a decode of the layers up to each holds of the block: its
+        // HT set and how many of that set's refinement passes, or nothing
+        // yet.
+        s.m.clear();
+        s.m.extend(s.passes.iter().map(|&n| n.min(keep)));
+        s.targets.clear();
+        for &m in &s.m {
+            s.targets.push(match layers {
+                Layers::Exact => (m > 0).then(|| ((m - 1) / 3, (m - 1) % 3)),
+                _ => (m > 3 * last_set).then(|| (last_set, m - 3 * last_set - 1)),
+            });
+        }
+        // The sets to code, each with the most refinement passes a layer
+        // takes of it, whether one layer takes its SigProp pass and a later
+        // its MagRef pass, and the contributions of the last layer that
+        // takes it: Exact codes each layer's set from what a decode of the
+        // layers up to it gives.
+        s.sets.clear();
+        s.checks.clear();
+        let mut prev: Option<(u32, u32)> = None;
+        for (l, &t) in s.targets.iter().enumerate() {
+            let Some(t) = t else {
+                continue;
+            };
+            let upto = match layers {
+                Layers::Exact => cut(&s.contributions, l),
+                _ => all,
+            };
+            let index = s.sets.len().wrapping_sub(1);
+            match s.sets.last_mut() {
+                Some(set) if set.k == t.0 => {
+                    if prev == Some((t.0, 1)) && t.1 == 2 {
+                        set.split = true;
+                    }
+                    // The layers before took the set from a decode of fewer
+                    // bytes of a segment they end inside than this one does.
+                    if set.upto != upto && set.upto != all {
+                        s.checks.push(Check {
+                            set: index,
+                            refined: set.refined,
+                            upto: set.upto,
+                        });
+                    }
+                    set.refined = set.refined.max(t.1);
+                    set.upto = upto;
+                }
+                _ => s.sets.push(Set {
+                    k: t.0,
+                    refined: t.1,
+                    split: false,
+                    upto,
+                }),
+            }
+            prev = Some(t);
+        }
+        // The sets the decode of every contribution gives, then each of
+        // the rest from a decode of its layers', the fewest contributions
+        // first, whose faults are a later layer's to give, but for a wrong
+        // segmentation symbol that stops it short of the passes the layers
+        // take.
+        s.coded_sets.clear();
+        let mut short = false;
+        'sets: for whole in [true, false] {
+            for i in 0..s.sets.len() {
+                let set = s.sets[i];
+                if (set.upto == all) != whole {
+                    continue;
+                }
+                if set.upto != decoded {
+                    let found = decode(blk, data, t1, s, set.upto, false, wide)?;
+                    decoded = set.upto;
+                    let passes = 3 * set.k + set.refined + 1;
+                    if !planned_again && stops_short(found, t1, blk, &ob, passes) {
+                        short = true;
+                        break 'sets;
+                    }
+                }
+                let refined = set.refined > 0;
+                coded.arena.try_reserve(set_bytes(samples, ob.planes))?;
+                let bytes = code_set(&ob, coder, s, &mut coded.arena, set.k, refined, set.split)?;
+                s.coded_sets.push((set.k, bytes));
+            }
+        }
+        // Whether each layer that takes a set as a later layer decodes it
+        // decodes otherwise than the input's: the first that does is
+        // enough.
+        for i in 0..s.checks.len() {
+            if short {
+                break;
+            }
+            let check = s.checks[i];
+            let set = s.sets[check.set];
+            if check.upto != decoded {
+                let found = decode(blk, data, t1, s, check.upto, false, wide)?;
+                decoded = check.upto;
+                let passes = 3 * set.k + check.refined + 1;
+                if !planned_again && stops_short(found, t1, blk, &ob, passes) {
+                    short = true;
+                    break;
+                }
+            }
+            let refined = check.refined > 0;
+            let mut arena = std::mem::take(&mut s.check_arena);
+            arena.clear();
+            arena.try_reserve(set_bytes(samples, ob.planes))?;
+            let own = code_set(&ob, coder, s, &mut arena, set.k, refined, set.split);
+            s.check_arena = arena;
+            let own = own?;
+            let taken = s
+                .coded_sets
+                .iter()
+                .find(|c| c.0 == set.k)
+                .map(|c| c.1)
+                .unwrap_or_default();
+            let same = |(at, len): (u32, u32), (taken_at, taken_len): (u32, u32)| {
+                s.check_arena[at as usize..][..len as usize]
+                    == coded.arena[taken_at as usize..][..taken_len as usize]
+            };
+            if !same(own.cleanup, taken.cleanup) || refined && !same(own.sigprop, taken.sigprop) {
+                stats.inexact = true;
+                break;
+            }
+        }
+        if !short {
+            break;
+        }
+        coded.arena.truncate(arena_start);
+        (decoded, stats.inexact) = stops(blk, data, t1, s, &ob, wide)?;
+        planned_again = true;
+    }
+    stats.sets = s.sets.len() as u32;
     // The sets before the first are bit-planes skipped: counted with the
     // zero bit-planes but for the placeholder passes that keep the block in
     // the packet that first held it, as T.803's HTJ2K codestreams have it.
     let first = s.m.iter().copied().find(|&m| m > 0).unwrap_or(1);
     let base = s.sets[0].k.min((first - 1) / 3);
-    // The sets the decode of every contribution gives, then each of the
-    // rest from a decode of its layers', the fewest contributions first,
-    // whose faults are a later layer's to give.
-    s.coded_sets.clear();
-    let samples = (blk.width * blk.height) as usize;
-    let mut decoded = all;
-    for whole in [true, false] {
-        for i in 0..s.sets.len() {
-            let set = s.sets[i];
-            if (set.upto == all) != whole {
-                continue;
-            }
-            if set.upto != decoded {
-                decode(blk, data, t1, s, set.upto, false, wide)?;
-                decoded = set.upto;
-            }
-            let refined = set.refined > 0;
-            coded.arena.try_reserve(set_bytes(samples, ob.planes))?;
-            let bytes = code_set(&ob, coder, s, &mut coded.arena, set.k, refined, set.split)?;
-            s.coded_sets.push((set.k, bytes));
-        }
-    }
-    // Whether each layer that takes a set as a later layer decodes it
-    // decodes otherwise than the input's: the first that does is enough.
-    for i in 0..s.checks.len() {
-        let check = s.checks[i];
-        let set = s.sets[check.set];
-        if check.upto != decoded {
-            decode(blk, data, t1, s, check.upto, false, wide)?;
-            decoded = check.upto;
-        }
-        let refined = check.refined > 0;
-        let mut arena = std::mem::take(&mut s.check_arena);
-        arena.clear();
-        arena.try_reserve(set_bytes(samples, ob.planes))?;
-        let own = code_set(&ob, coder, s, &mut arena, set.k, refined, set.split);
-        s.check_arena = arena;
-        let own = own?;
-        let taken = s
-            .coded_sets
-            .iter()
-            .find(|c| c.0 == set.k)
-            .map(|c| c.1)
-            .unwrap_or_default();
-        let same = |(at, len): (u32, u32), (taken_at, taken_len): (u32, u32)| {
-            s.check_arena[at as usize..][..len as usize]
-                == coded.arena[taken_at as usize..][..taken_len as usize]
-        };
-        if !same(own.cleanup, taken.cleanup) || refined && !same(own.sigprop, taken.sigprop) {
-            stats.inexact = true;
-            break;
-        }
-    }
 
     // Each layer's contribution, as codeword segments (T.814 B.3): a
     // segment ends at a cleanup pass, at a MagRef pass, or with the
@@ -673,6 +708,66 @@ fn end_at(passes: &mut [u32], most: u32) -> u32 {
     passes.last().copied().unwrap_or(0)
 }
 
+/// The output's passes of block `ob`, of `blk`, that decode what `blk`'s
+/// first `n` Part 1 passes decode ([`lowered_passes`] where the output
+/// lowers a region-of-interest shift).
+fn output_passes(n: u32, blk: &BlockIn, ob: &BlockIn) -> u32 {
+    if blk.shift_down > 0 {
+        lowered_passes(n, blk, ob)
+    } else {
+        n
+    }
+}
+
+/// Whether a decode of some of the block's layers, which found the fault
+/// bits `found`, stopped short of the first `passes` of the output's: a
+/// wrong segmentation symbol ended it before them, which a decode of more
+/// bytes may have read right.
+fn stops_short(found: u8, t1: &tier1::Decoder, blk: &BlockIn, ob: &BlockIn, passes: u32) -> bool {
+    found & SEGMENTATION != 0 && output_passes(t1.segmented_passes(), blk, ob) < passes
+}
+
+/// Ends the block, of the passes after each layer `s.passes`, where a
+/// decode of the layers up to one stops: [`Layers::Exact`] codes each
+/// layer's set from a decode of the layers up to it, which reads the last
+/// symbols before the layers' end from the 1 bits fed past it ([`cut`]),
+/// and may read a wrong segmentation symbol there that ends it, as a
+/// decoder of those layers does. Each layer then takes the passes its
+/// decode stops at, and no more than a later layer takes: where its decode
+/// holds more passes than a later one's, it takes the later one's, which
+/// decode otherwise than its own. Gives the contributions of the decode the
+/// decoder then holds and whether a layer took a later layer's passes.
+fn stops(
+    blk: &BlockIn,
+    data: &[u8],
+    t1: &mut tier1::Decoder,
+    s: &mut Scratch,
+    ob: &BlockIn,
+    wide: bool,
+) -> Result<(usize, bool), Error> {
+    let all = s.contributions.len();
+    let (mut decoded, mut taken) = (all, false);
+    let mut lowest = u32::MAX;
+    for l in (0..s.passes.len()).rev() {
+        let mut n = s.passes[l];
+        let upto = cut(&s.contributions, l);
+        if n > 0 && upto != all {
+            let found = decode(blk, data, t1, s, upto, false, wide)?;
+            decoded = upto;
+            if found & SEGMENTATION != 0 {
+                n = n.min(output_passes(t1.segmented_passes(), blk, ob));
+            }
+        }
+        if n > lowest {
+            n = lowest;
+            taken = true;
+        }
+        lowest = n;
+        s.passes[l] = n;
+    }
+    Ok((decoded, taken))
+}
+
 /// The block's contributions that a decode of its layers up to `l` reads,
 /// where that decode may give otherwise than one of them all: the layers
 /// end inside a codeword segment that later layers bring more bytes of,
@@ -700,9 +795,9 @@ fn cut(contributions: &[Contribution], l: usize) -> usize {
 /// coefficient's magnitude bits, as far as they were decoded, in the HT
 /// coder's input: the decoder holds a magnitude doubled with the half bit of
 /// its last plane decoded set, which `m & (m - 1)` clears, and the sign goes
-/// in the top bit. Every fault is decoded through as a lenient decode does;
-/// those of the decode that `check` says are refused in a strict transcode,
-/// and given as fault bits ([`MARKER`] and the rest) in a lenient one.
+/// in the top bit. Every fault is decoded through as a lenient decode does
+/// and given as fault bits ([`MARKER`] and the rest); those of the decode
+/// that `check` says are refused in a strict transcode.
 ///
 /// A strict transcode holds the decode that `check` says, of every
 /// contribution, to what a strict decode does: a block under predictable
@@ -766,7 +861,7 @@ fn decode(
     if strict && let Some(w) = fault(faults, blk.tile) {
         return Err(Error::Strict(w));
     }
-    let found = if check { fault_bits(faults) } else { 0 };
+    let found = fault_bits(faults);
     if t1.dropped_planes() > 0 {
         return Err(Error::Unsupported(
             "a code-block of more bit-planes than the decoder holds",

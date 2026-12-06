@@ -702,7 +702,10 @@ as written.
   bit-plane whose set a later layer refines takes it as the later layer
   decodes it, where a segment cut short there makes the two differ, and
   `TranscodeReport::code_blocks_inexact` counts the code-blocks where
-  it does.
+  it does. A layer whose decode reads a wrong segmentation symbol there,
+  short of the passes it takes, ends where that decode ends, at no more
+  passes than a later layer holds; the block is counted where that is
+  fewer than its own decode holds.
 - `TranscodeParams::magnitude_bound` holds the output to a decoder's
   magnitude bound, dropping as few passes as that takes, as T.803's HTJ2K
   codestreams were made; `TranscodeReport` says what was written and

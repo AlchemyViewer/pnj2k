@@ -71,6 +71,13 @@ pub enum Layers {
     /// are kept. [`TranscodeReport::code_blocks_inexact`] counts the
     /// code-blocks where that happens.
     ///
+    /// Those last symbols may hold a segmentation symbol the decoder of
+    /// fewer layers reads wrong, which ends its decode short of the passes
+    /// they take (T.800 D.5): each layer then ends where its decode ends,
+    /// as a lenient decode of those layers does. Where a layer's decode
+    /// holds more passes than a later layer's, it takes the later layer's
+    /// passes, and the block is counted too.
+    ///
     /// Each set codes the block over again, so a codestream of many layers
     /// takes several times the bytes. Some decoders read one HT set of a
     /// code-block only.
@@ -149,8 +156,10 @@ pub struct TranscodeReport {
     /// cut the codeword segment the earlier layer ends inside short, so
     /// that a decoder of the layers up to it reads the passes it takes
     /// otherwise, no one set decodes as both, and the earlier layer
-    /// decodes otherwise than the input's. The full quality is the
-    /// input's; 0 where every layer decodes as the input's does.
+    /// decodes otherwise than the input's. So does a layer that holds more
+    /// passes of a block of segmentation symbols than a later layer, whose
+    /// decode a wrong symbol ends sooner. The full quality is the input's;
+    /// 0 where every layer decodes as the input's does.
     pub code_blocks_inexact: u64,
     /// The MAGB parameter B that CAP gives (T.814 8.7.3): the least that
     /// holds every HT cleanup pass written, as
