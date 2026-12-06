@@ -12,20 +12,23 @@ often decoded at reduced resolution from a file prefix. General decoder
 paths support other Part 1 image layouts.
 
 Version 0.2.0 is a beta. The Rust API may change in 0.3. The C API has a
-separate ABI version, currently 6. pnj2k is not yet published on crates.io
-and has no public repository URL.
+separate ABI version, currently 6. pnj2k is not yet published on crates.io;
+its repository is <https://github.com/AlchemyViewer/pnj2k>.
 
 ## Quick start
 
 ### Rust
 
-Depend on the `pnj2k` crate from a checkout of this repository (Rust 1.89
-or later):
+Depend on the `pnj2k` crate from its repository at a release's tag (Rust
+1.89 or later):
 
 ```toml
 [dependencies]
-pnj2k = { path = "path/to/pnj2k/crates/pnj2k" }
+pnj2k = { git = "https://github.com/AlchemyViewer/pnj2k", tag = "v0.2.0" }
 ```
+
+or from a checkout, with `path = "path/to/pnj2k/crates/pnj2k"` in place of
+`git` and `tag`.
 
 This example decodes a texture at half size, then encodes RGBA pixels twice:
 a lossless codestream with two quality layers, and a codestream using

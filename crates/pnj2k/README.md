@@ -11,13 +11,16 @@ Version 0.2.0 is a beta. The API may change in 0.3. See the
 
 ## Installing
 
-pnj2k is not published on crates.io yet. Depend on it from a checkout of
-its repository:
+pnj2k is not published on crates.io yet. Depend on it from its
+[repository](https://github.com/AlchemyViewer/pnj2k) at a release's tag:
 
 ```toml
 [dependencies]
-pnj2k = { path = "path/to/pnj2k/crates/pnj2k" }
+pnj2k = { git = "https://github.com/AlchemyViewer/pnj2k", tag = "v0.2.0" }
 ```
+
+or from a checkout, with `path = "path/to/pnj2k/crates/pnj2k"` in place of
+`git` and `tag`.
 
 The crate root holds what a decode or an encode begins with: `Decoder`
 and `DecodeRequest`, `Encoder`, `EncodeParams` and `ImageRef`,

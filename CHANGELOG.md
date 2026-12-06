@@ -4,7 +4,7 @@ Notable changes to the pnj2k crates. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.2.0] - Unreleased
+## [0.2.0] - 2026-12-06
 
 The first release.
 
@@ -957,3 +957,5 @@ as written.
 - Exit code 1 for a file that could not be read, parsed, decoded, encoded
   or written, and 2 for a usage error, an output that names an input
   file among them.
+
+[0.2.0]: https://github.com/AlchemyViewer/pnj2k/releases/tag/v0.2.0
