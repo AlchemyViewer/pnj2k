@@ -101,6 +101,23 @@ fn allocations() -> u64 {
     ALLOCATIONS.with(Cell::get)
 }
 
+/// The bytes this thread holds: those it allocated and has not freed.
+fn held() -> usize {
+    HELD.with(Cell::get)
+}
+
+/// Starts this thread's count of the most bytes it holds again from what
+/// it holds now.
+fn reset_peak() {
+    let now = held();
+    PEAK.with(|p| p.set(now));
+}
+
+/// The most bytes this thread has held since [`reset_peak`].
+fn peak_held() -> usize {
+    PEAK.with(Cell::get)
+}
+
 /// Every thread's allocations so far.
 fn all_allocations() -> u64 {
     ALL_ALLOCATIONS.load(Ordering::Relaxed)
@@ -651,6 +668,12 @@ fn a_reused_decoder_releases_storage_when_limits_tighten() {
 /// again, fit them at the least limit under which it keeps the storage,
 /// and one byte less gives up the storage. No size is assumed for a lock;
 /// on pthreads each allocates its own when first taken.
+///
+/// The decodes run on the test's thread alone, and the bytes counted are
+/// that thread's. Counted over every thread, the test failed now and then
+/// on Linux, some 900 bytes still held after the decoder was dropped: the
+/// test harness allocates on its main thread after it starts the test's,
+/// which on a busy machine can fall inside the count.
 #[test]
 fn a_reused_decoder_counts_the_lock_of_every_chain_it_keeps() {
     let _turn = turn();
@@ -672,21 +695,21 @@ fn a_reused_decoder_counts_the_lock_of_every_chain_it_keeps() {
             .max_layout_bytes(layout);
         let cs = Codestream::parse_with_limits(&small, Mode::Strict, limits).unwrap();
         let warm = warm.map(|data| (Codestream::parse(data, Mode::Strict).unwrap(), data));
-        let base = ALL_HELD.load(Ordering::Relaxed);
+        let base = held();
         let mut decoder = Decoder::new();
         if let Some((warm_cs, data)) = &warm {
             drop(decoder.decode(warm_cs, data, &req).unwrap());
         }
         let image = decoder.decode(&cs, &small, &req).unwrap();
-        let kept = ALL_HELD.load(Ordering::Relaxed).saturating_sub(base);
+        let kept = held().saturating_sub(base);
         assert_eq!(image, expected, "under the decoded limit {decoded}");
         drop(image);
-        ALL_PEAK.store(ALL_HELD.load(Ordering::Relaxed), Ordering::Relaxed);
+        reset_peak();
         let again = decoder.decode(&cs, &small, &req).unwrap();
-        let most = ALL_PEAK.load(Ordering::Relaxed).saturating_sub(base);
+        let most = peak_held().saturating_sub(base);
         assert_eq!(again, expected, "again under the decoded limit {decoded}");
         drop((again, decoder));
-        assert_eq!(ALL_HELD.load(Ordering::Relaxed), base, "a dropped decoder");
+        assert_eq!(held(), base, "a dropped decoder");
         (kept as u64, most as u64)
     };
     let (alone, _) = run(None, fresh.max_decoded_bytes);
