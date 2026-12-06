@@ -839,6 +839,21 @@ fn transcode_params(p: &mut Pick) -> pnj2k_transcode_params {
     t
 }
 
+/// The `PNJ2K_TRANSCODE_*` flags this header names.
+const REPAIRS: u32 = PNJ2K_TRANSCODE_HEADERS
+    | PNJ2K_TRANSCODE_MISSING_TILES
+    | PNJ2K_TRANSCODE_PACKETS
+    | PNJ2K_TRANSCODE_CODE_BLOCKS
+    | PNJ2K_TRANSCODE_COLOUR_TRANSFORM
+    | PNJ2K_TRANSCODE_COLOUR_TRANSFORM_DEPTH
+    | PNJ2K_TRANSCODE_PROGRESSION_SAMPLING
+    | PNJ2K_TRANSCODE_PROGRESSION_VOLUMES
+    | PNJ2K_TRANSCODE_BOXES
+    | PNJ2K_TRANSCODE_PASSED_THROUGH
+    | PNJ2K_TRANSCODE_BOXES_LEFT_OUT
+    | PNJ2K_TRANSCODE_REGION_SHIFT
+    | PNJ2K_TRANSCODE_REGION_SHIFT_PAST_37;
+
 /// Parses the data, or a prefix of it, now and then strictly, and
 /// transcodes it: by a transcoder with the caller's allocator or none,
 /// with parameters or none, into a buffer, with a report or none. Where it
@@ -859,7 +874,8 @@ fn transcode(p: &mut Pick, data: &[u8]) {
     // SAFETY: valid decoder, data, params and out pointer.
     let s = unsafe { pnj2k_codestream_parse(dec, data.as_ptr(), cut, parse.at(), &mut cs) };
     if refused(said(dec, s), &[&parse]) == PNJ2K_OK {
-        transcode_parsed(p, cs, data);
+        let strict = parse_value.mode == pnj2k_mode::PNJ2K_MODE_STRICT as u32;
+        transcode_parsed(p, cs, data, strict);
         // SAFETY: the codestream the parse made, freed once.
         unsafe { pnj2k_codestream_free(cs) };
     }
@@ -867,7 +883,13 @@ fn transcode(p: &mut Pick, data: &[u8]) {
     unsafe { pnj2k_decoder_free(dec) };
 }
 
-fn transcode_parsed(p: &mut Pick, cs: *const pnj2k_codestream, data: &[u8]) {
+/// Transcodes `cs`, parsed from `data` strictly where `strict` says.
+///
+/// A transcode that succeeds sets none but the flags of `REPAIRS`; one
+/// that says it passed its input through gives the input as it is; and one
+/// of a codestream parsed strictly keeps no warning, a strict decode having
+/// refused what it would have warned of.
+fn transcode_parsed(p: &mut Pick, cs: *const pnj2k_codestream, data: &[u8], strict: bool) {
     let alloc = allocator(p);
     // SAFETY: NULL or an allocator struct of the size it claims.
     let tr = unsafe { pnj2k_transcoder_new(ptr_of(&alloc)) };
@@ -902,11 +924,26 @@ fn transcode_parsed(p: &mut Pick, cs: *const pnj2k_codestream, data: &[u8]) {
     structs.extend(&params);
     structs.extend(&report);
     let s = refused(s, &structs);
-    if let (Some(r), Some(before)) = (&report, &report_before) {
-        filled::<pnj2k_transcode_report>(s, r, before);
+    // What the report says it repaired or carried, where there is one.
+    let mut repairs = None;
+    if let (Some(r), Some(before)) = (&report, &report_before)
+        && filled::<pnj2k_transcode_report>(s, r, before) == PNJ2K_OK
+    {
+        let flags = read_back::<pnj2k_transcode_report>(r).repairs;
+        assert_eq!(flags & !REPAIRS, 0, "repairs {flags:#x} name no flag");
+        repairs = Some(flags);
     }
     if filled::<pnj2k_buffer>(s, &buf, &before) == PNJ2K_OK {
         let bytes = read_back::<pnj2k_buffer>(&buf);
+        if repairs.is_some_and(|r| r & PNJ2K_TRANSCODE_PASSED_THROUGH != 0) {
+            // SAFETY: the buffer's bytes, which live until it is freed.
+            let output = unsafe { std::slice::from_raw_parts(bytes.data, bytes.len) };
+            assert!(output == data, "an input passed through changed");
+        }
+        if strict {
+            // SAFETY: a live transcoder.
+            assert_eq!(unsafe { pnj2k_transcoder_warning_count(tr) }, 0);
+        }
         // SAFETY: a decoder with the library's allocator, the buffer's
         // bytes, and an image for the library to allocate.
         unsafe {
