@@ -140,7 +140,9 @@ pub(super) fn lay_out(
         }
         seg(buf, &mut scan.main, CRG, &body);
     }
-    for comment in cs.comments() {
+    // A comment of no bytes, which T.800 Table A.43 does not allow (Lcom
+    // from 5), says nothing, and goes.
+    for comment in cs.comments().iter().filter(|c| !c.data.is_empty()) {
         body.clear();
         // Rcom other than 0 and 1 is reserved (T.800 Table A.44): its bytes
         // are written as of general use, which they read as.

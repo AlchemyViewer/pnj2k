@@ -849,8 +849,10 @@ fn marker_segments_a_parse_works_around_are_written_again() {
         a,
         Warning::InvalidSegment { code: 0, offset: 0 },
     ));
-    // A comment's length below the least.
+    // Comments' lengths below the least: one of a registration alone,
+    // and one short of that.
     let mut a = take_apart(&put_together(&base));
+    a.main.push(vec![0xFF, 0x64, 0, 4, 0, 1]);
     a.main.push(vec![0xFF, 0x64, 0, 3, 0]);
     cases.push((
         "a short COM",
