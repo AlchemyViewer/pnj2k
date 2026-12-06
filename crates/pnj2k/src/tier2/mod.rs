@@ -3611,12 +3611,14 @@ mod tests {
     /// T.800 B.12.1.3 has XRsiz and YRsiz powers of two for each component
     /// RPCL orders ("must"), and B.12.1.4 for PCRL ("shall"): a tile whose
     /// packets follow either over a component sampled otherwise is warned
-    /// of, which fails strict mode and a transcode, and read all the same.
+    /// of, which fails strict mode and a strict transcode, and read all the
+    /// same; a lenient transcode carries it, as no other order gives the
+    /// packets as they come.
     /// The order is COD's where no POC gives volumes, and otherwise each
     /// volume's over its components. CPRL (B.12.1.5) has no such rule.
     #[test]
     fn position_orders_need_sampling_by_powers_of_two() {
-        use crate::transcoder::{TranscodeParams, Transcoder};
+        use crate::transcoder::{Repairs, TranscodeParams, Transcoder};
         use crate::{Codestream, DecodeRequest, Decoder, Mode};
         let (lrcp, rlcp, rpcl, pcrl, cprl) = (0, 1, 2, 3, 4);
         let warned = Warning::ProgressionSampling { tile: 0 };
@@ -3648,22 +3650,24 @@ mod tests {
             };
             let lenient = decode(Mode::Lenient).unwrap();
             let strict = decode(Mode::Strict);
-            // A transcode, which copies only what it can read whole, refuses
-            // what strict mode refuses.
-            let cs = Codestream::parse(&b, Mode::Lenient).unwrap();
-            let transcoded = Transcoder::new(TranscodeParams::new()).transcode(&cs, &b);
+            // A strict transcode refuses what strict mode refuses; a lenient
+            // one carries it.
+            let transcode = |mode| {
+                let cs = Codestream::parse(&b, mode).unwrap();
+                Transcoder::new(TranscodeParams::new()).transcode_into(&cs, &b, &mut Vec::new())
+            };
+            let carried = transcode(Mode::Lenient).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let refused = transcode(Mode::Strict);
             if warns {
                 assert_eq!(lenient.warnings(), std::slice::from_ref(&warned), "{what}");
                 assert_eq!(strict.err(), Some(Error::Strict(warned.clone())), "{what}");
-                assert_eq!(
-                    transcoded.err(),
-                    Some(Error::Strict(warned.clone())),
-                    "{what}"
-                );
+                assert_eq!(refused.err(), Some(Error::Strict(warned.clone())), "{what}");
+                assert_eq!(carried.repairs, Repairs::PROGRESSION_SAMPLING, "{what}");
             } else {
                 assert_eq!(lenient.warnings(), [], "{what}");
                 assert_eq!(strict.unwrap().warnings(), [], "{what}");
-                transcoded.unwrap_or_else(|e| panic!("{what}: {e}"));
+                refused.unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert_eq!(carried.repairs, Repairs::NONE, "{what}");
             }
         }
     }
