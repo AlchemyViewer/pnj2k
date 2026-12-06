@@ -679,6 +679,83 @@ fn ready<S: Simd>(simd: S, sample: u32x16<S>, shift: u32) -> (mask32x16<S>, u32x
     (on, exponent, twice - one - one + (sample >> 31))
 }
 
+/// Each quad's bound and residual among the sixteen samples of a row of
+/// quads from `$at`, into `$bounds` and `$residuals`, from whether each
+/// sample of its upper row (`$on`) and its lower (`$under`) is significant
+/// and their exponents (`$exponent` and `$deeper`), and the exponents
+/// `$above` of the row above; and in `$rows` the significant samples of
+/// each row, and in `$reach` those that reach their quad's bound where it
+/// lies above the predictor, the whole EMB pattern.
+///
+/// [`cleanup_at`] writes it out in place where debug assertions are off,
+/// as in release builds, and calls the function `quad_bounds`, which holds
+/// it alone, where they are on, as it does `magsgn_sixteen!`: at the
+/// scalar fallback it took 0.14 MB of [`cleanup_at`]'s frame, which with
+/// `magsgn_sixteen`'s below it passed half a Windows main thread's stack
+/// once `fearless_simd` 1.3 gave an unoptimised build's vector operations
+/// more stack.
+macro_rules! quad_bounds {
+    (
+        $simd:expr, $at:expr, $on:expr, $exponent:expr, $under:expr, $deeper:expr,
+        $above:expr, $bounds:expr, $residuals:expr, $rows:expr, $reach:expr, $zero:expr,
+        $one:expr, $none:expr
+    ) => {
+        // The largest exponent of each quad.
+        let (left, right) = $exponent.max($deeper).split();
+        let (even, odd) = left.deinterleave(right);
+        let most = even.max(odd);
+        // The predictor (T.814 Equation 5): for a quad of more than one
+        // significant sample, one less than the largest exponent of the
+        // four samples above it and beside those, and 1 at least.
+        let near = u32x16::from_slice($simd, &$above[$at..$at + 16])
+            .max(u32x16::from_slice($simd, &$above[$at + 2..$at + 18]));
+        let (left, right) = near.split();
+        let (even, odd) = left.deinterleave(right);
+        let around = even.max(odd).max(u32x8::splat($simd, 2)) - 1;
+        let ones = $on.select($one, $zero) + $under.select($one, $zero);
+        let (left, right) = ones.split();
+        let (even, odd) = left.deinterleave(right);
+        let several = ((even + odd) >> 1).simd_ne($none);
+        let predictor = several.select(around, u32x8::splat($simd, 1));
+        let bound = most.max(predictor);
+        let residual = bound - predictor;
+        bound.store_slice(&mut $bounds[$at / 2..$at / 2 + 8]);
+        residual.store_slice(&mut $residuals[$at / 2..$at / 2 + 8]);
+        // Each of a quad's columns, with its largest exponent, and every
+        // bit where it has a residual.
+        let (left, right) = most.interleave(most);
+        let most = left.combine(right);
+        let over = residual
+            .simd_ne($none)
+            .select(u32x8::splat($simd, u32::MAX), $none);
+        let (left, right) = over.interleave(over);
+        let over = left.combine(right);
+        $rows[0] |= $on.to_bitmask() << $at;
+        $rows[1] |= $under.to_bitmask() << $at;
+        let reaches = $exponent.simd_eq(most).select(over, $zero).simd_ne($zero);
+        $reach[0] |= reaches.to_bitmask() << $at;
+        let reaches = $deeper.simd_eq(most).select(over, $zero).simd_ne($zero);
+        $reach[1] |= reaches.to_bitmask() << $at;
+    };
+}
+
+/// `quad_bounds!` alone, for an unoptimised build ([`cleanup_at`]).
+#[cfg(debug_assertions)]
+fn quad_bounds<S: Simd>(
+    simd: S,
+    at: usize,
+    (on, exponent, under, deeper): (mask32x16<S>, u32x16<S>, mask32x16<S>, u32x16<S>),
+    above: &[u32; SIDE + 20],
+    (bounds, residuals): (&mut [u32; SIDE / 2], &mut [u32; SIDE / 2]),
+    (rows, reach): (&mut [u64; 2], &mut [u64; 2]),
+    (zero, one, none): (u32x16<S>, u32x16<S>, u32x8<S>),
+) {
+    quad_bounds!(
+        simd, at, on, exponent, under, deeper, above, *bounds, *residuals, *rows, *reach, zero,
+        one, none
+    );
+}
+
 /// Puts the MagSgn bits of the sixteen samples of a row of quads from
 /// column `$at` of a block `$w` wide into `$magsgn`: of the quads'
 /// `$bounds`, the top bits their codewords tell (`$tolds`) and the
@@ -811,11 +888,12 @@ fn magsgn_sixteen<S: Simd>(
 /// Its vector helpers ([`Squares::add`], [`sixteen`], [`ready`],
 /// [`nibbles`], [`residual_pairs`], [`uvlc_parts`]) are inlined only where
 /// debug assertions are off, as in release builds, and its MagSgn bits
-/// (`magsgn_sixteen!`) written out in place only there: an unoptimised
-/// build gives each inlined copy stack of its own, and with them inlined
-/// this kernel's frame was 0.6 MB at SSE2 and SSE4.2, over half the 1 MB a
-/// Windows main thread has, and with the MagSgn bits in place 0.44 MB at
-/// the scalar fallback, whose vectors are arrays.
+/// (`magsgn_sixteen!`) and its quads' bounds (`quad_bounds!`) written out
+/// in place only there: an unoptimised build gives each inlined copy stack
+/// of its own, and with them inlined this kernel's frame was 0.6 MB at
+/// SSE2 and SSE4.2, over half the 1 MB a Windows main thread has, and with
+/// the MagSgn bits in place 0.44 MB at the scalar fallback, whose vectors
+/// are arrays.
 #[inline(always)]
 fn cleanup_at<S: Simd, const MEASURED: bool>(
     simd: S,
@@ -907,43 +985,21 @@ fn cleanup_at<S: Simd, const MEASURED: bool>(
             value.store_slice(&mut values[0][at..at + 16]);
             other.store_slice(&mut values[1][at..at + 16]);
             deeper.store_slice(&mut below[at + 1..at + 17]);
-            // The largest exponent of each quad.
-            let (left, right) = exponent.max(deeper).split();
-            let (even, odd) = left.deinterleave(right);
-            let most = even.max(odd);
-            // The predictor (T.814 Equation 5): for a quad of more than
-            // one significant sample, one less than the largest exponent
-            // of the four samples above it and beside those, and 1 at
-            // least.
-            let near = u32x16::from_slice(simd, &above[at..at + 16])
-                .max(u32x16::from_slice(simd, &above[at + 2..at + 18]));
-            let (left, right) = near.split();
-            let (even, odd) = left.deinterleave(right);
-            let around = even.max(odd).max(u32x8::splat(simd, 2)) - 1;
-            let ones = on.select(one, zero) + under.select(one, zero);
-            let (left, right) = ones.split();
-            let (even, odd) = left.deinterleave(right);
-            let several = ((even + odd) >> 1).simd_ne(none);
-            let predictor = several.select(around, u32x8::splat(simd, 1));
-            let bound = most.max(predictor);
-            let residual = bound - predictor;
-            bound.store_slice(&mut bounds[at / 2..at / 2 + 8]);
-            residual.store_slice(&mut residuals[at / 2..at / 2 + 8]);
-            // Each of a quad's columns, with its largest exponent, and
-            // every bit where it has a residual.
-            let (left, right) = most.interleave(most);
-            let most = left.combine(right);
-            let over = residual
-                .simd_ne(none)
-                .select(u32x8::splat(simd, u32::MAX), none);
-            let (left, right) = over.interleave(over);
-            let over = left.combine(right);
-            rows[0] |= on.to_bitmask() << at;
-            rows[1] |= under.to_bitmask() << at;
-            let reaches = exponent.simd_eq(most).select(over, zero).simd_ne(zero);
-            reach[0] |= reaches.to_bitmask() << at;
-            let reaches = deeper.simd_eq(most).select(over, zero).simd_ne(zero);
-            reach[1] |= reaches.to_bitmask() << at;
+            #[cfg(not(debug_assertions))]
+            quad_bounds!(
+                simd, at, on, exponent, under, deeper, above, bounds, residuals, rows, reach, zero,
+                one, none
+            );
+            #[cfg(debug_assertions)]
+            quad_bounds(
+                simd,
+                at,
+                (on, exponent, under, deeper),
+                above,
+                (&mut bounds, &mut residuals),
+                (&mut rows, &mut reach),
+                (zero, one, none),
+            );
         }
         significant[2 * qy] = rows[0];
         if lower.is_some() {
