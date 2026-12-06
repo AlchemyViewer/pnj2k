@@ -27,6 +27,13 @@
 //! same steps on the same operands as a pass for each step gives it, so
 //! the coefficients are the same to the bit; the vector kernels take them
 //! in the scalar kernels' order.
+//!
+//! A tile-component whose rows come from elsewhere, as interleaved pixels'
+//! do, is streamed instead ([`stream`]): every level in the one
+//! pass down its rows, each level's ring filled by the level before it,
+//! and every band's rows written once, straight to their places. The plane
+//! is then read by no step, so no row is copied into a ring and none
+//! waits.
 
 use super::kernels;
 use crate::Error;
@@ -105,6 +112,13 @@ pub(crate) trait Lifting: Copy + Default {
     fn turn<S: Simd>(simd: S, fresh: &[Self], ring: &mut [Self], at: &[usize], len: usize) {
         let last = at.len() - 1;
         ring[at[last]..at[last] + len].copy_from_slice(fresh);
+        Self::turn_in(simd, ring, at, len);
+    }
+    /// [`turn`](Self::turn) with the next row in the ring at `at[last]`
+    /// already.
+    #[inline(always)]
+    fn turn_in<S: Simd>(simd: S, ring: &mut [Self], at: &[usize], len: usize) {
+        let last = at.len() - 1;
         for which in 0..Self::STEPS.len() {
             let m = last - 1 - which;
             step_at(simd, which, ring, len, at[m], at[m - 1], at[m + 1]);
@@ -128,7 +142,11 @@ impl Lifting for f32 {
     }
     #[inline(always)]
     fn turn<S: Simd>(simd: S, fresh: &[f32], ring: &mut [f32], at: &[usize], len: usize) {
-        turn_f32(simd, fresh, ring, at, len);
+        turn_f32(simd, Some(fresh), ring, at, len);
+    }
+    #[inline(always)]
+    fn turn_in<S: Simd>(simd: S, ring: &mut [f32], at: &[usize], len: usize) {
+        turn_f32(simd, None, ring, at, len);
     }
     fn double(self) -> Self {
         2.0 * self
@@ -150,7 +168,11 @@ impl Lifting for i16 {
     }
     #[inline(always)]
     fn turn<S: Simd>(simd: S, fresh: &[i16], ring: &mut [i16], at: &[usize], len: usize) {
-        turn_i16(simd, fresh, ring, at, len);
+        turn_i16(simd, Some(fresh), ring, at, len);
+    }
+    #[inline(always)]
+    fn turn_in<S: Simd>(simd: S, ring: &mut [i16], at: &[usize], len: usize) {
+        turn_i16(simd, None, ring, at, len);
     }
     fn double(self) -> Self {
         self.wrapping_mul(2)
@@ -273,6 +295,323 @@ impl Forward {
     }
 }
 
+/// The most tile-components a transform streams at once ([`stream`]).
+pub(crate) const JOINT: usize = 4;
+
+/// Up to [`JOINT`] of something, one for each tile-component a transform
+/// streams.
+pub(crate) type Each<A> = [Option<A>; JOINT];
+
+/// One of something, for a tile-component streamed alone.
+pub(crate) fn one<A>(a: A) -> Each<A> {
+    [Some(a), None, None, None]
+}
+
+/// Transforms the tile-components `planes`, each of the area `rect` and
+/// `levels` levels deep, their rows from `feed`, as [`Forward::run`]
+/// transforms each in place: every level in one pass down the rows
+/// ([`cascade`]), each sample of a plane written once, with its band's
+/// coefficient. The tile-components go down their rows together, a row of
+/// each at a time, so that `feed` makes the rows of all of them at once;
+/// each has the working memory of the [`Forward`] beside it in
+/// `forwards`.
+///
+/// Its working memory, a ring of rows for each level, is reserved before
+/// any sample is read: [`Error::OutOfMemory`] where the system refuses it.
+pub(crate) fn stream<T: Lifting>(
+    level: Level,
+    forwards: Each<&mut Forward>,
+    feed: &impl Feed<T>,
+    mut planes: Each<&mut [T]>,
+    rect: Rect,
+    levels: u8,
+) -> Result<(), Error> {
+    // A tile-component for each plane, with the working memory beside it.
+    let mut scratch: Each<&mut Scratch<T>> = [None, None, None, None];
+    for ((s, f), plane) in scratch.iter_mut().zip(forwards).zip(&planes) {
+        debug_assert_eq!(
+            f.is_some(),
+            plane.is_some(),
+            "working memory for each plane"
+        );
+        if let (Some(f), Some(_)) = (f, plane) {
+            let f = T::scratch(f);
+            f.reserve(rect, levels)?;
+            *s = Some(f);
+        }
+    }
+    dispatch!(level, simd => cascade(simd, &mut scratch, feed, &mut planes, rect, levels));
+    Ok(())
+}
+
+/// Where the rows a transform is streamed from come from ([`stream`]).
+pub(crate) trait Feed<T> {
+    /// Row `y` of each tile-component, into `rows`, which hold as many
+    /// samples as a row has, the first tile-component's first.
+    fn rows<S: Simd>(&self, simd: S, y: usize, rows: Each<&mut [T]>);
+}
+
+/// One level of a streamed transform ([`cascade`]): the region it splits,
+/// at the top left of the plane, and where it has come to.
+#[derive(Clone, Copy, Debug, Default)]
+struct Stage {
+    rw: usize,
+    rh: usize,
+    odd_x: bool,
+    odd_y: bool,
+    /// Its low-pass rows, and the low-pass samples of each row.
+    nl: usize,
+    nlx: usize,
+    /// Its rows' stride in its ring, and where its ring starts among the
+    /// rings of the levels after the first.
+    stride: usize,
+    ring: usize,
+    /// Its next turn: the rows before it have come into its ring.
+    n: usize,
+}
+
+/// [`stream`] for the instruction set of `simd`, each tile-component with
+/// its own working memory, `s`, and plane, all of one geometry.
+///
+/// Each level is the pass [`decompose`] makes down its rows, turn by
+/// turn, its ring filled from elsewhere: the first level's from `feed`,
+/// and each other's by the level before it, whose low-pass rows' low-pass
+/// halves (the band the next level splits) [`across`] writes straight into
+/// it, so that the next level takes its turn on each as it comes. The
+/// plane is read by no level, so every band's row goes to its place there
+/// as soon as it is made, a high-pass row's too, and no low-pass band but
+/// the last is written to it. Each sample has the same steps on the same
+/// operands as in [`decompose`], so the coefficients are the same to the
+/// bit.
+#[inline(always)]
+fn cascade<S: Simd, T: Lifting, F: Feed<T>>(
+    simd: S,
+    s: &mut Each<&mut Scratch<T>>,
+    feed: &F,
+    planes: &mut Each<&mut [T]>,
+    rect: Rect,
+    levels: u8,
+) {
+    let width = rect.width() as usize;
+    // The levels that run, as `transform` runs them: up to the first whose
+    // region is empty. Part 1 allows 32 levels, and the parameters hold a
+    // component to them.
+    let mut stages = [Stage::default(); 32];
+    let mut count = 0;
+    let (mut lo_len, mut hi_len, mut rings) = (0, 0, 0);
+    for j in 0..levels.min(32) {
+        let r = rect_at_level(rect, u32::from(j));
+        let (rw, rh) = (r.width() as usize, r.height() as usize);
+        if rw == 0 || rh == 0 {
+            break;
+        }
+        let (odd_x, odd_y) = (r.x0 % 2 == 1, r.y0 % 2 == 1);
+        let (nlx, nhx) = halves(rw, odd_x);
+        if rw >= 2 {
+            lo_len = lo_len.max(nlx + 2);
+            hi_len = hi_len.max(nhx + 2);
+        }
+        let stride = stride(rw);
+        stages[count] = Stage {
+            rw,
+            rh,
+            odd_x,
+            odd_y,
+            nl: halves(rh, odd_y).0,
+            nlx,
+            stride,
+            ring: rings,
+            n: 0,
+        };
+        if count > 0 {
+            rings += RING * stride;
+        }
+        count += 1;
+    }
+    let line = |y: usize| y * width..(y + 1) * width;
+    let Some(first) = stages[..count].first().copied() else {
+        // No level: the planes are the rows.
+        for y in 0..rect.height() as usize {
+            let mut rows: Each<&mut [T]> = [None, None, None, None];
+            for (row, plane) in rows.iter_mut().zip(planes.iter_mut().flatten()) {
+                *row = Some(&mut plane[line(y)]);
+            }
+            feed.rows(simd, y, rows);
+        }
+        return;
+    };
+    // The first level's ring, and those of the others, one after another.
+    for s in s.iter_mut().flatten() {
+        grown(&mut s.lo, lo_len);
+        grown(&mut s.hi, hi_len);
+        grown(&mut s.ring, RING * first.stride);
+        grown(&mut s.rows_hi, rings);
+    }
+    let stages = &mut stages[..count];
+    let steps = T::STEPS.len();
+    // Each row from `feed` takes the first level's turn on it, and those
+    // of the levels it sends rows to; then the turns past each level's last
+    // row, which finish its rows and send the next level its last, a level
+    // at a time from the first. One place takes every turn.
+    let (mut y, mut flushed) = (0, 0);
+    loop {
+        let j = if y < first.rh {
+            let at = (y % RING) * first.stride;
+            let mut rows: Each<&mut [T]> = [None, None, None, None];
+            for (row, s) in rows.iter_mut().zip(s.iter_mut().flatten()) {
+                *row = Some(&mut s.ring[at..at + first.rw]);
+            }
+            feed.rows(simd, y, rows);
+            y += 1;
+            0
+        } else {
+            let end = |st: &Stage| if st.rh == 1 { 1 } else { st.rh + steps };
+            while flushed < count && stages[flushed].n >= end(&stages[flushed]) {
+                flushed += 1;
+            }
+            if flushed == count {
+                break;
+            }
+            flushed
+        };
+        let mut k = j;
+        while turn_each(simd, stages, k, s, planes, width) {
+            k += 1;
+        }
+    }
+}
+
+/// Takes the next turn of level `j` of each tile-component of a streamed
+/// transform ([`advance`]), its working memory in `s` and its plane in
+/// `planes`. Says whether a row went to the next level's ring.
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn turn_each<S: Simd, T: Lifting>(
+    simd: S,
+    stages: &mut [Stage],
+    j: usize,
+    s: &mut Each<&mut Scratch<T>>,
+    planes: &mut Each<&mut [T]>,
+    width: usize,
+) -> bool {
+    let mut sent = false;
+    for (s, plane) in s.iter_mut().flatten().zip(planes.iter_mut().flatten()) {
+        let Scratch {
+            lo,
+            hi,
+            ring,
+            rows_hi,
+        } = &mut **s;
+        sent = advance(simd, stages, j, ring, rows_hi, lo, hi, plane, width);
+    }
+    stages[j].n += 1;
+    sent
+}
+
+/// Takes the next turn of level `j` of a streamed transform ([`cascade`]),
+/// whose ring is `ring` for the first level and in `rings` for the others:
+/// a turn of [`decompose`] whose row is in the ring already, and whose
+/// rows go to the plane, all but the low-pass band's where a level follows,
+/// which go into its ring. Says whether a row went there, so that the next
+/// level takes its turn.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the levels and the working memory they share"
+)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn advance<S: Simd, T: Lifting>(
+    simd: S,
+    stages: &[Stage],
+    j: usize,
+    ring: &mut [T],
+    rings: &mut [T],
+    lo: &mut [T],
+    hi: &mut [T],
+    plane: &mut [T],
+    width: usize,
+) -> bool {
+    let st = stages[j];
+    let n = st.n;
+    let (rw, rh) = (st.rw, st.rh);
+    let steps = T::STEPS.len();
+    let o = usize::from(st.odd_y);
+    let line = |y: usize| y * width..y * width + rw;
+    // This level's ring, and the place of the next level's next row in its
+    // own, where a level follows.
+    let (mine, mut next): (&mut [T], Option<&mut [T]>) = match (j, stages.get(j + 1)) {
+        (0, None) => (ring, None),
+        (0, Some(nx)) => {
+            let at = nx.ring + (nx.n % RING) * nx.stride;
+            (ring, Some(&mut rings[at..at + nx.rw]))
+        }
+        (_, None) => (&mut rings[st.ring..], None),
+        (_, Some(nx)) => {
+            let (mine, after) = rings.split_at_mut(nx.ring);
+            let at = (nx.n % RING) * nx.stride;
+            (&mut mine[st.ring..], Some(&mut after[at..at + nx.rw]))
+        }
+    };
+    let at = |m: usize| (m % RING) * st.stride;
+    // The rows this turn finishes: a low-pass one and a high-pass one at
+    // the most, each with whether it is low-pass.
+    let mut done = [None, None];
+    if rh == 1 {
+        // One row: low-pass at an even place, and at an odd one high-pass,
+        // doubled.
+        if st.odd_y {
+            for v in &mut mine[..rw] {
+                *v = v.double();
+            }
+        }
+        done[0] = Some((0, !st.odd_y));
+    } else if (n + o).is_multiple_of(2) {
+        // The steps run where row n - 1 is high-pass; the row waits in the
+        // ring till then.
+        if n > steps && n < rh {
+            let mut rows = [0; 6];
+            for (i, row) in rows[..steps + 2].iter_mut().enumerate() {
+                *row = at(n + i - steps - 1);
+            }
+            T::turn_in(simd, mine, &rows[..steps + 2], rw);
+        } else {
+            // The rows either side of row m, reflected at the ends.
+            let before = |m: usize| if m == 0 { 1 } else { m - 1 };
+            let after = |m: usize| if m + 1 == rh { rh - 2 } else { m + 1 };
+            for which in 0..steps {
+                let Some(m) = n.checked_sub(1 + which) else {
+                    break;
+                };
+                if m < rh {
+                    step_at(simd, which, mine, rw, at(m), at(before(m)), at(after(m)));
+                }
+            }
+        }
+        done = [
+            n.checked_sub(steps).filter(|&m| m < rh).map(|m| (m, true)),
+            (n + 1)
+                .checked_sub(steps)
+                .filter(|&m| m < rh)
+                .map(|m| (m, false)),
+        ];
+    }
+    // Each row to its place: a low-pass row's low-pass half into the next
+    // level's ring where one follows.
+    let mut sent = false;
+    for (m, low) in done.into_iter().flatten() {
+        let row = &mine[at(m)..at(m) + rw];
+        let y = if low { m / 2 } else { st.nl + m / 2 };
+        let (pl, ph) = plane[line(y)].split_at_mut(st.nlx);
+        let dst = match next.as_deref_mut() {
+            Some(next) if low => {
+                sent = true;
+                next
+            }
+            _ => pl,
+        };
+        across(simd, lo, hi, row, dst, ph, st.odd_x);
+    }
+    sent
+}
+
 /// [`Forward::run`] for the instruction set of `simd`, every level under
 /// one dispatch.
 #[inline(always)]
@@ -304,9 +643,11 @@ fn stride(rw: usize) -> usize {
 /// The samples of working memory `levels` levels of tile-component `rect`
 /// take: the halves of the longest row, with their reflected samples, the
 /// ring of the widest level, and the most high-pass rows of a level that
-/// wait ([`waiting`]).
+/// wait ([`waiting`]), or, where the transform is streamed ([`cascade`]),
+/// the rings of the levels after the first, if they take more.
 fn needs(rect: Rect, levels: u8) -> [usize; 4] {
     let (mut lo, mut hi, mut ring, mut rows_hi) = (0, 0, 0, 0);
+    let mut rings = 0;
     for j in 0..levels {
         let r = rect_at_level(rect, u32::from(j));
         let (rw, rh) = (r.width() as usize, r.height() as usize);
@@ -314,6 +655,9 @@ fn needs(rect: Rect, levels: u8) -> [usize; 4] {
             break;
         }
         ring = ring.max(RING * stride(rw));
+        if j > 0 {
+            rings += RING * stride(rw);
+        }
         if rw >= 2 {
             let (nl, nh) = halves(rw, r.x0 % 2 == 1);
             lo = lo.max(nl + 2);
@@ -324,7 +668,7 @@ fn needs(rect: Rect, levels: u8) -> [usize; 4] {
             rows_hi = rows_hi.max(waiting(nl, nh) * rw);
         }
     }
-    [lo, hi, ring, rows_hi]
+    [lo, hi, ring, rows_hi.max(rings)]
 }
 
 /// The samples of working memory the transform of tile-component `rect`
@@ -449,7 +793,7 @@ fn decompose<S: Simd, T: Lifting>(
         for (v, &p) in first.iter_mut().zip(&plane[..rw]) {
             *v = if odd_y { p.double() } else { p };
         }
-        across(simd, lo, hi, first, &mut plane[..rw], odd_x);
+        across_into(simd, lo, hi, first, &mut plane[..rw], odd_x);
         return;
     }
     let (nl, nh) = halves(rh, odd_y);
@@ -499,7 +843,7 @@ fn decompose<S: Simd, T: Lifting>(
                 && m < rh
             {
                 let row = &ring[at(m)..at(m) + rw];
-                across(simd, lo, hi, row, &mut plane[line(m / 2)], odd_x);
+                across_into(simd, lo, hi, row, &mut plane[line(m / 2)], odd_x);
             }
             if let Some(m) = (n + 1).checked_sub(steps)
                 && m < rh
@@ -512,7 +856,7 @@ fn decompose<S: Simd, T: Lifting>(
                     let k = j % waiting;
                     &mut rows_hi[k * rw..(k + 1) * rw]
                 };
-                across(simd, lo, hi, row, to, odd_x);
+                across_into(simd, lo, hi, row, to, odd_x);
             }
         }
     }
@@ -545,22 +889,33 @@ fn step_at<S: Simd, T: Lifting>(
     }
 }
 
-/// Transforms row `src` into `dst`: its low-pass half followed by its
-/// high-pass half; its first sample lies on an odd place where `odd`.
-/// `lo` and `hi` hold its halves with a reflected sample at each end.
+/// Transforms row `src` into its low-pass half, `dst_lo`, and its
+/// high-pass half, `dst_hi`; its first sample lies on an odd place where
+/// `odd`. `lo` and `hi` hold its halves with a reflected sample at each
+/// end.
 #[inline(always)]
 fn across<S: Simd, T: Lifting>(
     simd: S,
     lo: &mut [T],
     hi: &mut [T],
     src: &[T],
-    dst: &mut [T],
+    dst_lo: &mut [T],
+    dst_hi: &mut [T],
     odd: bool,
 ) {
     let n = src.len();
     if n < 2 {
-        if let (Some(&v), Some(d)) = (src.first(), dst.first_mut()) {
-            *d = if odd { v.double() } else { v };
+        if let Some(&v) = src.first() {
+            // Its one sample is the low-pass half, or doubled the
+            // high-pass half.
+            let d = if odd {
+                dst_hi.first_mut().map(|d| (d, v.double()))
+            } else {
+                dst_lo.first_mut().map(|d| (d, v))
+            };
+            if let Some((d, v)) = d {
+                *d = v;
+            }
         }
         return;
     }
@@ -598,8 +953,22 @@ fn across<S: Simd, T: Lifting>(
             );
         }
     }
-    dst[..nl].copy_from_slice(&lo[1..=nl]);
-    dst[nl..n].copy_from_slice(&hi[1..=nh]);
+    dst_lo.copy_from_slice(&lo[1..=nl]);
+    dst_hi.copy_from_slice(&hi[1..=nh]);
+}
+
+/// [`across`] into a row `dst` of the plane, its low-pass half first.
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn across_into<S: Simd, T: Lifting>(
+    simd: S,
+    lo: &mut [T],
+    hi: &mut [T],
+    src: &[T],
+    dst: &mut [T],
+    odd: bool,
+) {
+    let (dst_lo, dst_hi) = dst.split_at_mut(halves(src.len(), odd).0);
+    across(simd, lo, hi, src, dst_lo, dst_hi, odd);
 }
 
 /// `x += c * (a + b)`, as [`kernels::lift_f32`].
@@ -619,12 +988,12 @@ fn lift_f32<S: Simd>(simd: S, x: &mut [f32], a: &[f32], b: &[f32], c: f32) {
 }
 
 /// A turn of the 9/7 down the columns ([`Lifting::turn`]) on rows `n - 5`
-/// to `n`, at `at[0]` to `at[5]`, `n` from `fresh`: each column's four
-/// steps on the rows the turn takes, in registers, each sample read and
-/// written once. Each step's arithmetic is [`kernels::lift_f32`]'s, its
-/// operands in the same order.
+/// to `n`, at `at[0]` to `at[5]`, `n` from `fresh`, or in the ring already
+/// where there is none: each column's four steps on the rows the turn
+/// takes, in registers, each sample read and written once. Each step's
+/// arithmetic is [`kernels::lift_f32`]'s, its operands in the same order.
 #[inline(always)]
-fn turn_f32<S: Simd>(simd: S, fresh: &[f32], ring: &mut [f32], at: &[usize], len: usize) {
+fn turn_f32<S: Simd>(simd: S, fresh: Option<&[f32]>, ring: &mut [f32], at: &[usize], len: usize) {
     let row = |i: usize| at[i]..at[i] + len;
     let Ok([r0, r1, r2, r3, r4, r5]) =
         ring.get_disjoint_mut([row(0), row(1), row(2), row(3), row(4), row(5)])
@@ -633,36 +1002,66 @@ fn turn_f32<S: Simd>(simd: S, fresh: &[f32], ring: &mut [f32], at: &[usize], len
         return;
     };
     let [alpha, beta, gamma, delta] = LIFT;
-    let (va, vb) = (f32x16::splat(simd, alpha), f32x16::splat(simd, beta));
-    let (vg, vd) = (f32x16::splat(simd, gamma), f32x16::splat(simd, delta));
-    let (fs, ft) = fresh[..len].as_chunks::<N>();
+    let lift = [
+        f32x16::splat(simd, alpha),
+        f32x16::splat(simd, beta),
+        f32x16::splat(simd, gamma),
+        f32x16::splat(simd, delta),
+    ];
     let (c0, t0) = r0.as_chunks::<N>();
     let (c1, t1) = r1.as_chunks_mut::<N>();
     let (c2, t2) = r2.as_chunks_mut::<N>();
     let (c3, t3) = r3.as_chunks_mut::<N>();
     let (c4, t4) = r4.as_chunks_mut::<N>();
     let (c5, t5) = r5.as_chunks_mut::<N>();
-    let rows = fs.iter().zip(c0).zip(c1).zip(c2).zip(c3).zip(c4).zip(c5);
-    for ((((((f, x0), x1), x2), x3), x4), x5) in rows {
-        let v5 = f32x16::from_slice(simd, f);
-        v5.store_slice(x5);
-        let v3 = f32x16::from_slice(simd, x3);
-        let v4 = f32x16::from_slice(simd, x4) + va * (v3 + v5);
-        v4.store_slice(x4);
-        let v2 = f32x16::from_slice(simd, x2);
-        let v3 = v3 + vb * (v2 + v4);
-        v3.store_slice(x3);
-        let v1 = f32x16::from_slice(simd, x1);
-        let v2 = v2 + vg * (v1 + v3);
-        v2.store_slice(x2);
-        let v1 = v1 + vd * (f32x16::from_slice(simd, x0) + v2);
-        v1.store_slice(x1);
+    let rows = c0.iter().zip(c1).zip(c2).zip(c3).zip(c4);
+    if let Some(fresh) = fresh {
+        let (fs, ft) = fresh[..len].as_chunks::<N>();
+        for (((((x0, x1), x2), x3), x4), (f, x5)) in rows.zip(fs.iter().zip(c5)) {
+            let v5 = f32x16::from_slice(simd, f);
+            v5.store_slice(x5);
+            column_f32(simd, lift, v5, x0, x1, x2, x3, x4);
+        }
+        t5.copy_from_slice(ft);
+    } else {
+        for (((((x0, x1), x2), x3), x4), x5) in rows.zip(c5.iter()) {
+            column_f32(simd, lift, f32x16::from_slice(simd, x5), x0, x1, x2, x3, x4);
+        }
     }
-    t5.copy_from_slice(ft);
     kernels::lift_f32(t4, t3, t5, alpha);
     kernels::lift_f32(t3, t2, t4, beta);
     kernels::lift_f32(t2, t1, t3, gamma);
     kernels::lift_f32(t1, t0, t2, delta);
+}
+
+/// The four steps of a turn of the 9/7 on one vector of each of its rows,
+/// `v5` the newest row's ([`turn_f32`]).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a vector of each of the six rows a turn takes"
+)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn column_f32<S: Simd>(
+    simd: S,
+    [va, vb, vg, vd]: [f32x16<S>; 4],
+    v5: f32x16<S>,
+    x0: &[f32; N],
+    x1: &mut [f32; N],
+    x2: &mut [f32; N],
+    x3: &mut [f32; N],
+    x4: &mut [f32; N],
+) {
+    let v3 = f32x16::from_slice(simd, x3);
+    let v4 = f32x16::from_slice(simd, x4) + va * (v3 + v5);
+    v4.store_slice(x4);
+    let v2 = f32x16::from_slice(simd, x2);
+    let v3 = v3 + vb * (v2 + v4);
+    v3.store_slice(x3);
+    let v1 = f32x16::from_slice(simd, x1);
+    let v2 = v2 + vg * (v1 + v3);
+    v2.store_slice(x2);
+    let v1 = v1 + vd * (f32x16::from_slice(simd, x0) + v2);
+    v1.store_slice(x1);
 }
 
 /// Splits a line into its even and odd samples, as [`kernels::split`].
@@ -711,32 +1110,53 @@ fn step_i16<S: Simd>(simd: S, update: bool, x: &mut [i16], a: &[i16], b: &[i16])
 }
 
 /// A turn of the 5/3 down the columns ([`Lifting::turn`]) on rows `n - 3`
-/// to `n`, at `at[0]` to `at[3]`, `n` from `fresh`: each column's two
-/// steps in registers, as [`turn_f32`] takes the 9/7's.
+/// to `n`, at `at[0]` to `at[3]`, `n` from `fresh`, or in the ring already
+/// where there is none: each column's two steps in registers, as
+/// [`turn_f32`] takes the 9/7's.
 #[inline(always)]
-fn turn_i16<S: Simd>(simd: S, fresh: &[i16], ring: &mut [i16], at: &[usize], len: usize) {
+fn turn_i16<S: Simd>(simd: S, fresh: Option<&[i16]>, ring: &mut [i16], at: &[usize], len: usize) {
     let row = |i: usize| at[i]..at[i] + len;
     let Ok([r0, r1, r2, r3]) = ring.get_disjoint_mut([row(0), row(1), row(2), row(3)]) else {
         debug_assert!(false, "rows of the ring overlap: {at:?}");
         return;
     };
-    let (fs, ft) = fresh[..len].as_chunks::<W>();
     let (c0, t0) = r0.as_chunks::<W>();
     let (c1, t1) = r1.as_chunks_mut::<W>();
     let (c2, t2) = r2.as_chunks_mut::<W>();
     let (c3, t3) = r3.as_chunks_mut::<W>();
-    for ((((f, x0), x1), x2), x3) in fs.iter().zip(c0).zip(c1).zip(c2).zip(c3) {
-        let v3 = i16x32::from_slice(simd, f);
-        v3.store_slice(x3);
-        let v1 = i16x32::from_slice(simd, x1);
-        let v2 = i16x32::from_slice(simd, x2) - ((v1 + v3) >> 1);
-        v2.store_slice(x2);
-        let v1 = v1 + ((i16x32::from_slice(simd, x0) + v2 + 2) >> 2);
-        v1.store_slice(x1);
+    let rows = c0.iter().zip(c1).zip(c2);
+    if let Some(fresh) = fresh {
+        let (fs, ft) = fresh[..len].as_chunks::<W>();
+        for (((x0, x1), x2), (f, x3)) in rows.zip(fs.iter().zip(c3)) {
+            let v3 = i16x32::from_slice(simd, f);
+            v3.store_slice(x3);
+            column_i16(simd, v3, x0, x1, x2);
+        }
+        t3.copy_from_slice(ft);
+    } else {
+        for (((x0, x1), x2), x3) in rows.zip(c3.iter()) {
+            column_i16(simd, i16x32::from_slice(simd, x3), x0, x1, x2);
+        }
     }
-    t3.copy_from_slice(ft);
     kernels::predict_i16(t2, t1, t3);
     kernels::update_i16(t1, t0, t2);
+}
+
+/// The two steps of a turn of the 5/3 on one vector of each of its rows,
+/// `v3` the newest row's ([`turn_i16`]).
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn column_i16<S: Simd>(
+    simd: S,
+    v3: i16x32<S>,
+    x0: &[i16; W],
+    x1: &mut [i16; W],
+    x2: &mut [i16; W],
+) {
+    let v1 = i16x32::from_slice(simd, x1);
+    let v2 = i16x32::from_slice(simd, x2) - ((v1 + v3) >> 1);
+    v2.store_slice(x2);
+    let v1 = v1 + ((i16x32::from_slice(simd, x0) + v2 + 2) >> 2);
+    v1.store_slice(x1);
 }
 
 /// Splits a line into its even and odd samples, as [`kernels::split`].

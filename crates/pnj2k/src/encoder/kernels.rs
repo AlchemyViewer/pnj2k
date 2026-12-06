@@ -109,48 +109,34 @@ pub(crate) fn int_from_u8(out: &mut [i16], px: &[u8], channels: usize, c: usize)
     }
 }
 
-/// The forward irreversible colour transform from the first three of
-/// `channels` interleaved 8-bit channels.
-pub(crate) fn ict_from_u8(
-    y: &mut [f32],
-    cb: &mut [f32],
-    cr: &mut [f32],
-    px: &[u8],
-    channels: usize,
-) {
-    let rows = y.iter_mut().zip(cb.iter_mut()).zip(cr.iter_mut());
-    for (((y, cb), cr), p) in rows.zip(px.chunks_exact(channels)) {
+/// Component `c` of the forward irreversible colour transform from the
+/// first three of `channels` interleaved 8-bit channels.
+pub(crate) fn ict_from_u8(out: &mut [f32], px: &[u8], channels: usize, c: usize) {
+    let k = &ICT[c];
+    for (o, p) in out.iter_mut().zip(px.chunks_exact(channels)) {
         let (r, g, b) = (
             f32::from(p[0]) - 128.0,
             f32::from(p[1]) - 128.0,
             f32::from(p[2]) - 128.0,
         );
-        let t = |k: &[f32; 3]| k[0] * r + k[1] * g + k[2] * b;
-        *y = t(&ICT[0]);
-        *cb = t(&ICT[1]);
-        *cr = t(&ICT[2]);
+        *o = k[0] * r + k[1] * g + k[2] * b;
     }
 }
 
-/// The forward reversible colour transform (T.800 G.2) from the first
-/// three of `channels` interleaved 8-bit channels.
-pub(crate) fn rct_from_u8(
-    y: &mut [i16],
-    cb: &mut [i16],
-    cr: &mut [i16],
-    px: &[u8],
-    channels: usize,
-) {
-    let rows = y.iter_mut().zip(cb.iter_mut()).zip(cr.iter_mut());
-    for (((y, cb), cr), p) in rows.zip(px.chunks_exact(channels)) {
+/// Component `c` of the forward reversible colour transform (T.800 G.2)
+/// from the first three of `channels` interleaved 8-bit channels.
+pub(crate) fn rct_from_u8(out: &mut [i16], px: &[u8], channels: usize, c: usize) {
+    for (o, p) in out.iter_mut().zip(px.chunks_exact(channels)) {
         let (r, g, b) = (
             i16::from(p[0]) - 128,
             i16::from(p[1]) - 128,
             i16::from(p[2]) - 128,
         );
-        *y = (r + 2 * g + b) >> 2;
-        *cb = b - g;
-        *cr = r - g;
+        *o = match c {
+            0 => (r + 2 * g + b) >> 2,
+            1 => b - g,
+            _ => r - g,
+        };
     }
 }
 
@@ -261,11 +247,20 @@ pub(crate) fn quantise_i32(out: &mut [u32], row: &[i32]) -> u32 {
 mod tests {
     use super::*;
 
+    /// The three components of the irreversible colour transform of one
+    /// pixel.
+    fn ict(px: &[u8; 3]) -> [[f32; 1]; 3] {
+        [0, 1, 2].map(|c| {
+            let mut out = [0f32];
+            ict_from_u8(&mut out, px, 3, c);
+            out
+        })
+    }
+
     #[test]
     fn grey_stays_grey() {
         let px = [77u8, 77, 77];
-        let (mut y, mut cb, mut cr) = ([0f32], [0f32], [0f32]);
-        ict_from_u8(&mut y, &mut cb, &mut cr, &px, 3);
+        let [y, cb, cr] = ict(&px);
         assert!((y[0] + 51.0).abs() < 1e-4);
         assert!(cb[0].abs() < 1e-4 && cr[0].abs() < 1e-4);
     }
@@ -313,8 +308,11 @@ mod tests {
     #[test]
     fn the_reversible_colour_transform_is_formulae_g3_to_g5() {
         let px = [28u8, 158, 201, 201, 100, 28];
-        let (mut y0, mut y1, mut y2) = ([0i16; 2], [0i16; 2], [0i16; 2]);
-        rct_from_u8(&mut y0, &mut y1, &mut y2, &px, 3);
+        let [y0, y1, y2] = [0, 1, 2].map(|c| {
+            let mut out = [0i16; 2];
+            rct_from_u8(&mut out, &px, 3, c);
+            out
+        });
         assert_eq!((y0, y1, y2), ([8, -21], [43, -72], [-130, 101]));
     }
 
@@ -324,8 +322,7 @@ mod tests {
     #[test]
     fn the_colour_transform_is_formulae_g9_to_g11() {
         let px = [200u8, 100, 28];
-        let (mut y, mut cb, mut cr) = ([0f32], [0f32], [0f32]);
-        ict_from_u8(&mut y, &mut cb, &mut cr, &px, 3);
+        let [y, cb, cr] = ict(&px);
         assert!((y[0] + 6.308).abs() < 2e-3, "{}", y[0]);
         assert!((cb[0] + 52.874_72).abs() < 2e-3, "{}", cb[0]);
         assert!((cr[0] - 55.854_32).abs() < 2e-3, "{}", cr[0]);

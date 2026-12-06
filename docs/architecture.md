@@ -1220,7 +1220,23 @@ copied instead, from the pixel with alpha each level of the pyramid picks.
 The forward wavelet transforms each component in place, columns then rows
 of the current LL band, with low-pass and high-pass halves as in decoding:
 a level in one pass down its rows, through a ring of eight, a row taken
-along as soon as it is done down its column (`forward.rs`).
+along as soon as it is done down its column (`forward.rs`). A component
+of an interleaved tile of 2^19 samples or more is transformed as it is
+read in (`forward::stream`):
+each row goes from the pixels, level shifted and through the colour
+transform, straight into the first level's ring, and every level runs in
+the one pass down the rows, each taking its turn on a row as soon as the
+level before it sends one, the low-pass half of each of that level's
+low-pass rows. The plane is then written once, each sample with its
+band's coefficient, and no level's low-pass band but the last is written
+to it or read back. On one thread the components go down their rows
+together, so that each pixel is read once, the colour transform's three
+components from it at once; spread over threads, each component's
+thread reads the pixels for its own. On a smaller tile the stream's work
+for each tile and each turn outweighs the passes it saves (32 to 128
+samples a side took up to 5% longer streamed), so its components are
+read into their planes, together, each pixel once, and transformed
+there a level at a time, as planar components are.
 The 9/7 uses `f32` for components up to 16 bits and `f64` above that.
 Coarse-band steps can be only a few hundredths of a code value, too fine
 for 16-bit fixed point. K and 1/K are folded into band quantisation.
@@ -1292,21 +1308,21 @@ segment. An encode whose layers end in one of every pass codes one set
 of each block alone (below).
 
 An encode made through `Encoder::on` spreads each tile over an executor's
-threads in three steps, each a set of jobs of its own, and gives the
-bytes it gives on one thread. No job waits for another: each takes the
-next piece of work none has taken, so the jobs run at once, in turn or in
-any order, and one run alone does it all. A step with little to do takes
+threads in two steps, each a set of jobs of its own, and gives the bytes
+it gives on one thread. No job waits for another: each takes the next
+piece of work none has taken, so the jobs run at once, in turn or in any
+order, and one run alone does it all. A step with little to do takes
 fewer threads, or the caller's with no job made.
 
-- The rows of interleaved pixels are read in, level shifted and taken
-  through the colour transform in bands of whole rows (`samples.rs`), a
-  thread for each 2^19 samples of the tile. A row is read by the kernels
-  that read it on one thread, whole.
 - Each component is transformed by a thread of its own, where it has 2^17
   samples, with working memory of its own: about a quarter as many
   samples again as the component has, two rings of its rows and its
   longest row's halves, for each thread, where one thread has one
   component's. More threads than components gain nothing more here. A
+  component of an interleaved tile of 2^19 samples or more is read in
+  by the thread that transforms it, in the same pass (`samples.rs`);
+  smaller tiles and planar components are read in on the caller's
+  thread before. A
   level is one pass down its rows through a ring of eight, each lifting
   step taking a row as soon as the rows either side have had the step
   before, and a high-pass row waits only until its place below is read

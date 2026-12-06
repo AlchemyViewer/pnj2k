@@ -454,19 +454,99 @@ fn columns_by_passes<T: Scalar>(plane: &mut [T], width: usize, rw: usize, rh: us
     }
 }
 
-/// Runs the transform at every instruction set level on `px` and checks
-/// it against [`by_passes`], sample by sample to the bit.
+/// The rows of planes `width` samples wide, as a streamed transform reads
+/// them in: the first tile-component's from the first.
+struct Rows<'a, T>(Vec<&'a [T]>, usize);
+
+impl<T: Copy> Feed<T> for Rows<'_, T> {
+    fn rows<S: Simd>(&self, _: S, y: usize, rows: Each<&mut [T]>) {
+        for (out, plane) in rows.into_iter().flatten().zip(&self.0) {
+            out.copy_from_slice(&plane[y * self.1..][..out.len()]);
+        }
+    }
+}
+
+/// Runs the transform at every instruction set level on `px`, in place and
+/// streamed from its rows, and checks it against [`by_passes`], sample by
+/// sample to the bit. The streamed transform writes every sample of its
+/// plane: it starts from a plane of the samples, and from one of zeros.
+/// Three tile-components streamed together, `px` between two others,
+/// are each transformed as alone.
 fn check_against_passes<T: Scalar>(px: &[T], rect: Rect, levels: u8) -> Result<(), String> {
     let mut want = px.to_vec();
     by_passes(&mut want, rect, levels);
+    let others = [px.iter().rev().copied().collect::<Vec<T>>(), {
+        let mut v = px.to_vec();
+        v.rotate_left(px.len() / 3);
+        v
+    }];
+    let wants = others.clone().map(|mut v| {
+        by_passes(&mut v, rect, levels);
+        v
+    });
     let mut forward = Forward::default();
+    let mut joint = [Forward::default(), Forward::default(), Forward::default()];
+    let width = rect.width() as usize;
+    let differs = |got: &[T], want: &[T], how: &str, level: Level| {
+        (0..got.len())
+            .find(|&i| got[i].bits() != want[i].bits())
+            .map(|i| {
+                format!(
+                    "{level:?}, {rect:?}, {levels} levels, {how}: sample {i} is {:?}, not {:?}",
+                    got[i], want[i]
+                )
+            })
+    };
     for level in self::levels() {
         let mut got = px.to_vec();
         forward.run(level, &mut got, rect, levels).unwrap();
-        if let Some(i) = (0..got.len()).find(|&i| got[i].bits() != want[i].bits()) {
+        let mut streamed = px.to_vec();
+        let rows = Rows(vec![px], width);
+        stream(
+            level,
+            one(&mut forward),
+            &rows,
+            one(&mut *streamed),
+            rect,
+            levels,
+        )
+        .unwrap();
+        let mut fresh = vec![T::default(); px.len()];
+        stream(
+            level,
+            one(&mut forward),
+            &rows,
+            one(&mut *fresh),
+            rect,
+            levels,
+        )
+        .unwrap();
+        for (how, got) in [("in place", got), ("streamed", streamed), ("fresh", fresh)] {
+            if let Some(e) = differs(&got, &want, how, level) {
+                return Err(e);
+            }
+        }
+        let rows = Rows(vec![&*others[0], px, &*others[1]], width);
+        let mut planes = [px.to_vec(), vec![T::default(); px.len()], px.to_vec()];
+        let [f0, f1, f2] = &mut joint;
+        let [p0, p1, p2] = &mut planes;
+        let forwards = [Some(f0), Some(f1), Some(f2), None];
+        let each = [Some(&mut **p0), Some(&mut **p1), Some(&mut **p2), None];
+        stream(level, forwards, &rows, each, rect, levels).unwrap();
+        for (got, want) in planes.iter().zip([&wants[0], &want, &wants[1]]) {
+            if let Some(e) = differs(got, want, "three together", level) {
+                return Err(e);
+            }
+        }
+    }
+    // None holds more than an encode counts for it, but for the few
+    // samples a vector's least room may add to each of its four buffers.
+    let counted = (working_samples(rect, levels) + 16) * size_of::<T>() as u64;
+    for f in [&forward].into_iter().chain(&joint) {
+        if f.held() > counted {
             return Err(format!(
-                "{level:?}, {rect:?}, {levels} levels: sample {i} is {:?}, not {:?}",
-                got[i], want[i]
+                "{rect:?}, {levels} levels: {} bytes held, {counted} counted",
+                f.held()
             ));
         }
     }

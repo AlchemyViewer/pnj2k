@@ -91,9 +91,9 @@ fn the_colour_transform_is_formulae_g9_to_g11() {
         .copied()
         .collect();
     for level in levels() {
-        let (mut y, mut cb, mut cr) = (vec![0.0f32; 37], vec![0.0f32; 37], vec![0.0f32; 37]);
-        ict_from_u8(level, &mut y, &mut cb, &mut cr, &px, 3);
-        for (row, want) in [y, cb, cr].iter().zip([-6.308, -52.874_72, 55.854_32]) {
+        for (c, want) in [-6.308, -52.874_72, 55.854_32].into_iter().enumerate() {
+            let mut row = vec![0.0f32; 37];
+            dispatch!(level, simd => pixels_f32(simd, &mut row, &px, 3, c, true));
             assert!(
                 row.iter().all(|v| (f64::from(*v) - want).abs() < 2e-3),
                 "{level:?}: {row:?}"
@@ -148,8 +148,8 @@ proptest! {
     }
 
     /// Rows of 1 to 6 channels, of any width, read in as the scalar
-    /// forms read them: each channel to `f32` and to integers, and the
-    /// first three through each colour transform.
+    /// forms read them: each channel to `f32` and to integers, and each
+    /// component of each colour transform of the first three.
     #[test]
     fn reading_pixels_in_matches_its_scalar_form(
         (n, px) in (1usize..7, 0usize..90).prop_flat_map(|(n, w)| {
@@ -164,29 +164,47 @@ proptest! {
             kernels::int_from_u8(&mut ints, &px, n, c);
             for level in levels() {
                 let mut got = vec![0.0; w];
-                f32_from_u8(level, &mut got, &px, n, c);
+                dispatch!(level, simd => pixels_f32(simd, &mut got, &px, n, c, false));
                 prop_assert_eq!(bits(&got), bits(&want), "{} {} {:?}", n, c, level);
                 let mut got = vec![0; w];
-                int_from_u8(level, &mut got, &px, n, c);
+                dispatch!(level, simd => pixels_i16(simd, &mut got, &px, n, c, false));
                 prop_assert_eq!(&got, &ints, "{} {} {:?}", n, c, level);
             }
         }
         if n >= 3 {
-            let (mut y, mut cb, mut cr) = (vec![0.0; w], vec![0.0; w], vec![0.0; w]);
-            kernels::ict_from_u8(&mut y, &mut cb, &mut cr, &px, n);
-            let (mut l, mut u, mut v) = (vec![0; w], vec![0; w], vec![0; w]);
-            kernels::rct_from_u8(&mut l, &mut u, &mut v, &px, n);
+            // The three components from one reading of the pixels.
+            let mut ict = [vec![0.0; w], vec![0.0; w], vec![0.0; w]];
+            let mut rct = [vec![0; w], vec![0; w], vec![0; w]];
+            for (c, (ict, rct)) in ict.iter_mut().zip(&mut rct).enumerate() {
+                kernels::ict_from_u8(ict, &px, n, c);
+                kernels::rct_from_u8(rct, &px, n, c);
+            }
             for level in levels() {
-                let (mut y2, mut cb2, mut cr2) = (vec![0.0; w], vec![0.0; w], vec![0.0; w]);
-                ict_from_u8(level, &mut y2, &mut cb2, &mut cr2, &px, n);
-                prop_assert_eq!(bits(&y2), bits(&y), "{} {:?}", n, level);
-                prop_assert_eq!(bits(&cb2), bits(&cb), "{} {:?}", n, level);
-                prop_assert_eq!(bits(&cr2), bits(&cr), "{} {:?}", n, level);
-                let (mut l2, mut u2, mut v2) = (vec![0; w], vec![0; w], vec![0; w]);
-                rct_from_u8(level, &mut l2, &mut u2, &mut v2, &px, n);
-                prop_assert_eq!(&l2, &l, "{} {:?}", n, level);
-                prop_assert_eq!(&u2, &u, "{} {:?}", n, level);
-                prop_assert_eq!(&v2, &v, "{} {:?}", n, level);
+                let [mut y, mut cb, mut cr] = [vec![f32::NAN; w], vec![f32::NAN; w], vec![f32::NAN; w]];
+                dispatch!(level, simd => pixels3_f32(simd, [&mut y, &mut cb, &mut cr], &px, n));
+                for (got, want) in [y, cb, cr].iter().zip(&ict) {
+                    prop_assert_eq!(bits(got), bits(want), "{} {:?}", n, level);
+                }
+                let [mut y, mut cb, mut cr] = [vec![i16::MIN; w], vec![i16::MIN; w], vec![i16::MIN; w]];
+                dispatch!(level, simd => pixels3_i16(simd, [&mut y, &mut cb, &mut cr], &px, n));
+                for (got, want) in [y, cb, cr].iter().zip(&rct) {
+                    prop_assert_eq!(got, want, "{} {:?}", n, level);
+                }
+            }
+        }
+        let joined = if n >= 3 { 0..3 } else { 0..0 };
+        for c in joined {
+            let mut ict = vec![0.0; w];
+            kernels::ict_from_u8(&mut ict, &px, n, c);
+            let mut rct = vec![0; w];
+            kernels::rct_from_u8(&mut rct, &px, n, c);
+            for level in levels() {
+                let mut got = vec![0.0; w];
+                dispatch!(level, simd => pixels_f32(simd, &mut got, &px, n, c, true));
+                prop_assert_eq!(bits(&got), bits(&ict), "{} {} {:?}", n, c, level);
+                let mut got = vec![0; w];
+                dispatch!(level, simd => pixels_i16(simd, &mut got, &px, n, c, true));
+                prop_assert_eq!(&got, &rct, "{} {} {:?}", n, c, level);
             }
         }
     }

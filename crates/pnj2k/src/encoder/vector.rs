@@ -179,7 +179,50 @@ fn steps(len: usize) -> usize {
 }
 
 #[inline(always)]
-fn ict<S: Simd, const C: usize>(simd: S, y: &mut [f32], cb: &mut [f32], cr: &mut [f32], px: &[u8]) {
+fn ict<S: Simd, const C: usize>(simd: S, out: &mut [f32], px: &[u8], c: usize) {
+    let len = out.len().min(px.len() / C);
+    let whole = steps(len);
+    let k = kernels::ICT[c];
+    let (os, _) = out[..whole].as_chunks_mut::<N>();
+    for (o, px) in os.iter_mut().zip(px[..whole * C].chunks_exact(N * C)) {
+        let v = pixels::<S, C>(simd, px);
+        // Each level shifted sample is exact in `f32`, and each sum is
+        // the scalar form's, products of the same factors added in the
+        // same order.
+        let r = f32x16::float_from(channel(v, 0));
+        let g = f32x16::float_from(channel(v, 1));
+        let b = f32x16::float_from(channel(v, 2));
+        (r * k[0] + g * k[1] + b * k[2]).store_slice(o);
+    }
+    kernels::ict_from_u8(&mut out[whole..len], &px[whole * C..len * C], C, c);
+}
+
+#[inline(always)]
+fn rct<S: Simd, const C: usize>(simd: S, out: &mut [i16], px: &[u8], c: usize) {
+    let len = out.len().min(px.len() / C);
+    let whole = steps(len);
+    let (os, _) = out[..whole].as_chunks_mut::<N>();
+    for (o, px) in os.iter_mut().zip(px[..whole * C].chunks_exact(N * C)) {
+        let v = pixels::<S, C>(simd, px);
+        let (r, g, b) = (channel(v, 0), channel(v, 1), channel(v, 2));
+        let v = match c {
+            0 => (r + g + g + b) >> 2,
+            1 => b - g,
+            _ => r - g,
+        };
+        narrow(simd, v).store_slice(o);
+    }
+    kernels::rct_from_u8(&mut out[whole..len], &px[whole * C..len * C], C, c);
+}
+
+#[inline(always)]
+fn ict3<S: Simd, const C: usize>(
+    simd: S,
+    y: &mut [f32],
+    cb: &mut [f32],
+    cr: &mut [f32],
+    px: &[u8],
+) {
     let len = y.len().min(cb.len()).min(cr.len()).min(px.len() / C);
     let whole = steps(len);
     let k = kernels::ICT;
@@ -189,9 +232,7 @@ fn ict<S: Simd, const C: usize>(simd: S, y: &mut [f32], cb: &mut [f32], cr: &mut
     let pxs = px[..whole * C].chunks_exact(N * C);
     for (((y, cb), cr), px) in ys.iter_mut().zip(cbs).zip(crs).zip(pxs) {
         let v = pixels::<S, C>(simd, px);
-        // Each level shifted sample is exact in `f32`, and each sum is
-        // the scalar form's, products of the same factors added in the
-        // same order.
+        // As `ict` makes each.
         let r = f32x16::float_from(channel(v, 0));
         let g = f32x16::float_from(channel(v, 1));
         let b = f32x16::float_from(channel(v, 2));
@@ -199,34 +240,20 @@ fn ict<S: Simd, const C: usize>(simd: S, y: &mut [f32], cb: &mut [f32], cr: &mut
         (r * k[1][0] + g * k[1][1] + b * k[1][2]).store_slice(cb);
         (r * k[2][0] + g * k[2][1] + b * k[2][2]).store_slice(cr);
     }
-    kernels::ict_from_u8(
-        &mut y[whole..len],
-        &mut cb[whole..len],
-        &mut cr[whole..len],
-        &px[whole * C..len * C],
-        C,
-    );
-}
-
-/// The irreversible colour transform from interleaved pixels, as
-/// [`kernels::ict_from_u8`].
-pub(crate) fn ict_from_u8(
-    level: Level,
-    y: &mut [f32],
-    cb: &mut [f32],
-    cr: &mut [f32],
-    px: &[u8],
-    channels: usize,
-) {
-    match channels {
-        3 => dispatch!(level, simd => ict::<_, 3>(simd, y, cb, cr, px)),
-        4 => dispatch!(level, simd => ict::<_, 4>(simd, y, cb, cr, px)),
-        _ => kernels::ict_from_u8(y, cb, cr, px, channels),
-    }
+    let px = &px[whole * C..len * C];
+    kernels::ict_from_u8(&mut y[whole..len], px, C, 0);
+    kernels::ict_from_u8(&mut cb[whole..len], px, C, 1);
+    kernels::ict_from_u8(&mut cr[whole..len], px, C, 2);
 }
 
 #[inline(always)]
-fn rct<S: Simd, const C: usize>(simd: S, y: &mut [i16], cb: &mut [i16], cr: &mut [i16], px: &[u8]) {
+fn rct3<S: Simd, const C: usize>(
+    simd: S,
+    y: &mut [i16],
+    cb: &mut [i16],
+    cr: &mut [i16],
+    px: &[u8],
+) {
     let len = y.len().min(cb.len()).min(cr.len()).min(px.len() / C);
     let whole = steps(len);
     let (ys, _) = y[..whole].as_chunks_mut::<N>();
@@ -240,29 +267,51 @@ fn rct<S: Simd, const C: usize>(simd: S, y: &mut [i16], cb: &mut [i16], cr: &mut
         narrow(simd, b - g).store_slice(cb);
         narrow(simd, r - g).store_slice(cr);
     }
-    kernels::rct_from_u8(
-        &mut y[whole..len],
-        &mut cb[whole..len],
-        &mut cr[whole..len],
-        &px[whole * C..len * C],
-        C,
-    );
+    let px = &px[whole * C..len * C];
+    kernels::rct_from_u8(&mut y[whole..len], px, C, 0);
+    kernels::rct_from_u8(&mut cb[whole..len], px, C, 1);
+    kernels::rct_from_u8(&mut cr[whole..len], px, C, 2);
 }
 
-/// The reversible colour transform from interleaved pixels, as
-/// [`kernels::rct_from_u8`].
-pub(crate) fn rct_from_u8(
-    level: Level,
-    y: &mut [i16],
-    cb: &mut [i16],
-    cr: &mut [i16],
+/// The irreversible colour transform's three components of a row of
+/// interleaved 8-bit pixels of `channels` channels, each as
+/// [`pixels_f32`] makes it, from one reading of the pixels. For the
+/// instruction set of `simd`, inside a function it dispatches.
+#[inline(always)]
+pub(crate) fn pixels3_f32<S: Simd>(
+    simd: S,
+    [y, cb, cr]: [&mut [f32]; 3],
     px: &[u8],
     channels: usize,
 ) {
     match channels {
-        3 => dispatch!(level, simd => rct::<_, 3>(simd, y, cb, cr, px)),
-        4 => dispatch!(level, simd => rct::<_, 4>(simd, y, cb, cr, px)),
-        _ => kernels::rct_from_u8(y, cb, cr, px, channels),
+        3 => ict3::<S, 3>(simd, y, cb, cr, px),
+        4 => ict3::<S, 4>(simd, y, cb, cr, px),
+        _ => {
+            kernels::ict_from_u8(y, px, channels, 0);
+            kernels::ict_from_u8(cb, px, channels, 1);
+            kernels::ict_from_u8(cr, px, channels, 2);
+        }
+    }
+}
+
+/// [`pixels3_f32`] for the reversible colour transform, each component as
+/// [`pixels_i16`] makes it.
+#[inline(always)]
+pub(crate) fn pixels3_i16<S: Simd>(
+    simd: S,
+    [y, cb, cr]: [&mut [i16]; 3],
+    px: &[u8],
+    channels: usize,
+) {
+    match channels {
+        3 => rct3::<S, 3>(simd, y, cb, cr, px),
+        4 => rct3::<S, 4>(simd, y, cb, cr, px),
+        _ => {
+            kernels::rct_from_u8(y, px, channels, 0);
+            kernels::rct_from_u8(cb, px, channels, 1);
+            kernels::rct_from_u8(cr, px, channels, 2);
+        }
     }
 }
 
@@ -278,17 +327,6 @@ fn floats<S: Simd, const C: usize>(simd: S, out: &mut [f32], px: &[u8], c: usize
     kernels::f32_from_u8(&mut out[whole..len], &px[whole * C..len * C], C, c);
 }
 
-/// Channel `c` of interleaved pixels to `f32`, as [`kernels::f32_from_u8`].
-pub(crate) fn f32_from_u8(level: Level, out: &mut [f32], px: &[u8], channels: usize, c: usize) {
-    match channels {
-        1 => dispatch!(level, simd => floats::<_, 1>(simd, out, px, c)),
-        2 => dispatch!(level, simd => floats::<_, 2>(simd, out, px, c)),
-        3 => dispatch!(level, simd => floats::<_, 3>(simd, out, px, c)),
-        4 => dispatch!(level, simd => floats::<_, 4>(simd, out, px, c)),
-        _ => kernels::f32_from_u8(out, px, channels, c),
-    }
-}
-
 #[inline(always)]
 fn ints<S: Simd, const C: usize>(simd: S, out: &mut [i16], px: &[u8], c: usize) {
     let len = out.len().min(px.len() / C);
@@ -301,15 +339,53 @@ fn ints<S: Simd, const C: usize>(simd: S, out: &mut [i16], px: &[u8], c: usize) 
     kernels::int_from_u8(&mut out[whole..len], &px[whole * C..len * C], C, c);
 }
 
-/// Channel `c` of interleaved pixels to integers, as
-/// [`kernels::int_from_u8`].
-pub(crate) fn int_from_u8(level: Level, out: &mut [i16], px: &[u8], channels: usize, c: usize) {
-    match channels {
-        1 => dispatch!(level, simd => ints::<_, 1>(simd, out, px, c)),
-        2 => dispatch!(level, simd => ints::<_, 2>(simd, out, px, c)),
-        3 => dispatch!(level, simd => ints::<_, 3>(simd, out, px, c)),
-        4 => dispatch!(level, simd => ints::<_, 4>(simd, out, px, c)),
-        _ => kernels::int_from_u8(out, px, channels, c),
+/// Component `c` of a row of interleaved 8-bit pixels of `channels`
+/// channels, level shifted, in `f32`: channel `c`, or where `ict` the
+/// irreversible colour transform's component `c` of the first three, as
+/// [`kernels::f32_from_u8`] and [`kernels::ict_from_u8`]. For the
+/// instruction set of `simd`, inside a function it dispatches.
+#[inline(always)]
+pub(crate) fn pixels_f32<S: Simd>(
+    simd: S,
+    out: &mut [f32],
+    px: &[u8],
+    channels: usize,
+    c: usize,
+    ict: bool,
+) {
+    match (ict, channels) {
+        (true, 3) => self::ict::<S, 3>(simd, out, px, c),
+        (true, 4) => self::ict::<S, 4>(simd, out, px, c),
+        (true, _) => kernels::ict_from_u8(out, px, channels, c),
+        (false, 1) => floats::<S, 1>(simd, out, px, c),
+        (false, 2) => floats::<S, 2>(simd, out, px, c),
+        (false, 3) => floats::<S, 3>(simd, out, px, c),
+        (false, 4) => floats::<S, 4>(simd, out, px, c),
+        (false, _) => kernels::f32_from_u8(out, px, channels, c),
+    }
+}
+
+/// [`pixels_f32`] in 16-bit integers, through the reversible colour
+/// transform where `rct`, as [`kernels::int_from_u8`] and
+/// [`kernels::rct_from_u8`].
+#[inline(always)]
+pub(crate) fn pixels_i16<S: Simd>(
+    simd: S,
+    out: &mut [i16],
+    px: &[u8],
+    channels: usize,
+    c: usize,
+    rct: bool,
+) {
+    match (rct, channels) {
+        (true, 3) => self::rct::<S, 3>(simd, out, px, c),
+        (true, 4) => self::rct::<S, 4>(simd, out, px, c),
+        (true, _) => kernels::rct_from_u8(out, px, channels, c),
+        (false, 1) => ints::<S, 1>(simd, out, px, c),
+        (false, 2) => ints::<S, 2>(simd, out, px, c),
+        (false, 3) => ints::<S, 3>(simd, out, px, c),
+        (false, 4) => ints::<S, 4>(simd, out, px, c),
+        (false, _) => kernels::int_from_u8(out, px, channels, c),
     }
 }
 

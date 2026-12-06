@@ -6,9 +6,9 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use fearless_simd::Level;
+use fearless_simd::{Level, Simd};
 
-use super::forward::Forward;
+use super::forward::{self, Feed, Forward};
 use super::plan::Plan;
 use super::prepare::Pixels;
 use super::source::Components;
@@ -111,10 +111,26 @@ pub(crate) struct Planes {
     pub(crate) w: Vec<Vec<i32>>,
     pub(crate) d: Vec<Vec<f64>>,
     pub(crate) l: Vec<Vec<i64>>,
+    /// The working memory of the transforms [`fill`](Self::fill) streams
+    /// from interleaved pixels, one for each of its jobs.
+    pub(crate) streams: Vec<Mutex<Forward>>,
+    /// The working memory of the components [`fill`](Self::fill) streams
+    /// together on the caller's thread, one for each. Apart from the
+    /// jobs', whose working memory each job's thread makes as it first
+    /// needs it: taken over from these, the threads' transforms of 1
+    /// megapixel textures ran 3-6% slower.
+    together: Vec<Forward>,
+    /// Whether each component's plane was transformed as it was read in,
+    /// so that [`transform`](Self::transform) leaves it.
+    streamed: Vec<bool>,
     /// Whether, for the tests, a tile is read in and transformed on every
     /// thread an executor has, however few its samples.
     #[cfg(test)]
     pub(crate) every: bool,
+    /// The samples from which, for the tests, an interleaved tile is
+    /// streamed, in place of [`SAMPLES_PER_STREAM`].
+    #[cfg(test)]
+    pub(crate) stream_from: Option<u64>,
 }
 
 /// Makes `planes[c]` a plane of `len` samples for a tile-component to be
@@ -150,38 +166,29 @@ enum Rows<'a> {
     L(&'a mut [i64]),
 }
 
-impl Rows<'_> {
-    fn len(&self) -> usize {
-        match self {
-            Rows::F(p) => p.len(),
-            Rows::I(p) => p.len(),
-            Rows::W(p) => p.len(),
-            Rows::D(p) => p.len(),
-            Rows::L(p) => p.len(),
-        }
-    }
-}
-
-/// The samples of a tile that a thread reads in from interleaved pixels,
-/// at the least, and of a tile-component that a thread transforms.
-/// Starting a thread costs tens of microseconds, which is the reading in
-/// of about a tenth of the first, and the transform of as much of the
-/// second.
+/// The samples of a tile-component that a thread transforms, and reads in
+/// where it is streamed from interleaved pixels, at the least. Starting a
+/// thread costs tens of microseconds, the transform of about a tenth of
+/// these.
 ///
-/// The transform passes over a whole plane and its working memory at
-/// every level, so past what a processor's cache holds it is bound by
-/// memory and not by the processor: three components of 1 megapixel took
-/// under half the time on three threads, and three of 9 megapixels a
-/// third longer than on the one thread that had read their rows in.
-/// Those are transformed a thread each all the same: on the caller's
-/// thread alone, after other threads had read their rows in, they took
-/// half as long again.
-const SAMPLES_PER_FILL: u64 = 1 << 19;
+/// The transform of a plane read in before it passes over the plane and
+/// its working memory at every level, so past what a processor's cache
+/// holds it is bound by memory and not by the processor: three components
+/// of 1 megapixel took under half the time on three threads, and three of
+/// 9 megapixels a third longer than on the one thread that had read their
+/// rows in. Those are transformed a thread each all the same: on the
+/// caller's thread alone, after other threads had read their rows in, they
+/// took half as long again.
 const SAMPLES_PER_TRANSFORM: u64 = 1 << 17;
 
-/// The bands of rows each thread reads in, where the rows allow: fewer,
-/// and the threads that finish first wait for the last.
-const BANDS_PER_THREAD: usize = 4;
+/// The samples of an interleaved tile at the least for its components to
+/// be transformed as they are read in ([`forward::stream`]): below them
+/// the stream's work for each tile and for each turn of each level
+/// outweighs the passes it saves. Paired against reading a tile in and
+/// transforming it a level at a time, tiles of 32 to 128 samples a side
+/// took up to 5% longer streamed, of 256 and 512 up to 1.5%, while those
+/// of 1024 and 2048 took up to 2.5% less and photographs 3-6% less.
+const SAMPLES_PER_STREAM: u64 = 1 << 19;
 
 /// Runs `unit(u, job)` once for each `u` under `units`, on `jobs` jobs of
 /// `executor`, each taking the next unit none has taken: the jobs may run
@@ -221,9 +228,16 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Planes {
     /// Reads tile-component `rects[c]` of each component from `src` into its
     /// plane, level shifted, the first three through the colour transform
-    /// where the plan has it: the rows of interleaved pixels in bands over
-    /// `executor`'s threads, where one is given and the tile has samples
-    /// enough for them. Each row is read in as one thread reads it in.
+    /// where the plan has it. From interleaved pixels, where the tile has
+    /// [`SAMPLES_PER_STREAM`] samples, each component is transformed by its
+    /// wavelet as it is read in, its rows streamed through every level
+    /// ([`forward::stream`]), so that its plane is written once, with its
+    /// coefficients, which [`transform`](Self::transform) then leaves as
+    /// they are: a component to each of `executor`'s threads where one is
+    /// given and the components have samples enough for them, as
+    /// `transform` spreads them, and otherwise all of them together, so
+    /// that each pixel is read once. A smaller tile's components are read
+    /// in together, each pixel once, and `transform` transforms them.
     pub(crate) fn fill(
         &mut self,
         level: Level,
@@ -244,89 +258,140 @@ impl Planes {
             }
         }
         match src {
-            Source::Interleaved(img) => {
-                self.fill_interleaved(level, &img, plan, rects[0], executor)
+            Source::Interleaved(img) => self.fill_interleaved(level, img, plan, rects, executor),
+            Source::Planar(image, flip) => {
+                self.streamed.clear();
+                self.fill_planar(image, flip, plan, rects)
             }
-            Source::Planar(image, flip) => self.fill_planar(image, flip, plan, rects),
         }
-    }
-
-    /// Each component's plane, in the plan's order.
-    fn each(&mut self, plan: &Plan) -> Vec<Rows<'_>> {
-        let (mut f, mut i, mut w) = (self.f.iter_mut(), self.i.iter_mut(), self.w.iter_mut());
-        let (mut d, mut l) = (self.d.iter_mut(), self.l.iter_mut());
-        let held = "a plane for every component, made by `fill`";
-        plan.comps
-            .iter()
-            .map(|comp| {
-                // The planes of each type are a list by component, so
-                // each list moves on with the components.
-                let (f, i, w, d, l) = (f.next(), i.next(), w.next(), d.next(), l.next());
-                match comp.kind {
-                    Kind::F32 => Rows::F(f.expect(held)),
-                    Kind::I16 => Rows::I(i.expect(held)),
-                    Kind::I32 => Rows::W(w.expect(held)),
-                    Kind::F64 => Rows::D(d.expect(held)),
-                    Kind::I64 => Rows::L(l.expect(held)),
-                }
-            })
-            .collect()
     }
 
     /// From interleaved 8-bit pixels, whose components all have the tile's
-    /// area. The tile's rectangle is on the reference grid; the pixels
-    /// start at the image's origin there.
+    /// area, each component transformed as it is read in. The tile's
+    /// rectangle is on the reference grid; the pixels start at the image's
+    /// origin there.
     fn fill_interleaved(
         &mut self,
         level: Level,
-        img: &Pixels<'_>,
+        img: Pixels<'_>,
         plan: &Plan,
-        r: Rect,
+        rects: &[Rect],
         executor: Option<&dyn Executor>,
     ) -> Result<(), Error> {
-        let (tw, th) = (r.width() as usize, r.height() as usize);
-        let samples = r.area().saturating_mul(plan.comps.len() as u64);
-        let worth = usize::try_from(samples / SAMPLES_PER_FILL).unwrap_or(usize::MAX);
+        let r = rects[0];
+        let (ox, oy) = (plan.siz.x0, plan.siz.y0);
+        let (x0, x1) = ((r.x0 - ox) as usize, (r.x1 - ox) as usize);
+        let y0 = (r.y0 - oy) as usize;
+        // A tile of fewer samples is only read in, its components together
+        // on the caller's thread, and transformed a level at a time.
         #[cfg(test)]
-        let worth = if self.every { usize::MAX } else { worth };
-        let jobs = executor.map_or(1, |e| e.threads().min(worth).min(th));
-        let mut planes = self.each(plan);
-        let Some(executor) = executor.filter(|_| jobs >= 2) else {
-            fill_rows(level, img, plan, r, 0, &mut planes);
-            return Ok(());
+        let stream_from = self.stream_from.unwrap_or(SAMPLES_PER_STREAM);
+        #[cfg(not(test))]
+        let stream_from = SAMPLES_PER_STREAM;
+        let stream = r.area() >= stream_from;
+        let jobs = if stream {
+            self.transform_jobs(plan, rects, executor)
+        } else {
+            1
         };
-        // Bands of whole rows, each a slice of every plane.
-        let rows = th.div_ceil(jobs * BANDS_PER_THREAD);
-        let count = th.div_ceil(rows);
-        let mut bands = Vec::new();
-        bands.try_reserve_exact(count)?;
-        bands.resize_with(count, || Mutex::new(Vec::new()));
-        for whole in planes {
-            // Each band's slice of the plane onto the band's list.
-            fn deal<'a, T>(
-                bands: &mut [Mutex<Vec<Rows<'a>>>],
-                plane: &'a mut [T],
-                len: usize,
-                rows: fn(&'a mut [T]) -> Rows<'a>,
-            ) {
-                for (band, chunk) in bands.iter_mut().zip(plane.chunks_mut(len)) {
-                    band.get_mut()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .push(rows(chunk));
+        let Planes {
+            f,
+            i,
+            w,
+            d,
+            l,
+            streams,
+            together: own,
+            streamed,
+            ..
+        } = self;
+        streamed.clear();
+        streamed.resize(plan.comps.len(), stream);
+        let levels_of = |c: usize| {
+            if stream {
+                plan.comps[c].style.levels
+            } else {
+                0
+            }
+        };
+        let feed = |first, count| Pixel {
+            img,
+            first,
+            count,
+            mct: plan.mct,
+            y0,
+            x0,
+            x1,
+        };
+        // On one thread the components go down their rows together, all of
+        // one type and one number of levels.
+        let first = &plan.comps[0];
+        let together = jobs < 2
+            && plan.comps.len() <= forward::JOINT
+            && (0..plan.comps.len())
+                .all(|c| plan.comps[c].kind == first.kind && levels_of(c) == levels_of(0));
+        if together {
+            let n = plan.comps.len();
+            if own.len() < n {
+                own.try_reserve_exact(n - own.len())?;
+                own.resize_with(n, Forward::default);
+            }
+            let mut forwards: forward::Each<&mut Forward> = [None, None, None, None];
+            for (f, s) in forwards.iter_mut().zip(own.iter_mut().take(n)) {
+                *f = Some(s);
+            }
+            let (rect, levels) = (rects[0], levels_of(0));
+            let feed = feed(0, n);
+            macro_rules! together {
+                ($planes:expr) => {{
+                    let mut planes = [None, None, None, None];
+                    for (p, plane) in planes.iter_mut().zip($planes.iter_mut().take(n)) {
+                        *p = Some(&mut plane[..]);
+                    }
+                    forward::stream(level, forwards, &feed, planes, rect, levels)
+                }};
+            }
+            return match first.kind {
+                Kind::F32 => together!(f),
+                Kind::I16 => together!(i),
+                Kind::I32 => together!(w),
+                Kind::F64 | Kind::I64 => unreachable!("8-bit components take 32 bits at most"),
+            };
+        }
+        let planes = each((f, i, w, d, l), plan);
+        let executor = executor.filter(|_| stream);
+        per_component(planes, streams, jobs, executor, &|forward, c, rows| {
+            let (rect, levels) = (rects[c], levels_of(c));
+            let feed = feed(c, 1);
+            match rows {
+                Rows::F(p) => forward::stream(
+                    level,
+                    forward::one(forward),
+                    &feed,
+                    forward::one(p),
+                    rect,
+                    levels,
+                ),
+                Rows::I(p) => forward::stream(
+                    level,
+                    forward::one(forward),
+                    &feed,
+                    forward::one(p),
+                    rect,
+                    levels,
+                ),
+                Rows::W(p) => forward::stream(
+                    level,
+                    forward::one(forward),
+                    &feed,
+                    forward::one(p),
+                    rect,
+                    levels,
+                ),
+                Rows::D(_) | Rows::L(_) => {
+                    unreachable!("8-bit components take 32 bits at most")
                 }
             }
-            let len = rows * tw;
-            match whole {
-                Rows::F(p) => deal(&mut bands, p, len, Rows::F),
-                Rows::I(p) => deal(&mut bands, p, len, Rows::I),
-                Rows::W(p) => deal(&mut bands, p, len, Rows::W),
-                Rows::D(p) => deal(&mut bands, p, len, Rows::D),
-                Rows::L(p) => deal(&mut bands, p, len, Rows::L),
-            }
-        }
-        spread(executor, jobs, count, &|band, _| {
-            let mut planes = std::mem::take(&mut *lock(&bands[band]));
-            fill_rows(level, img, plan, r, band * rows, &mut planes);
         })
     }
 
@@ -482,7 +547,25 @@ impl Planes {
         rects: &[Rect],
         executor: Option<&dyn Executor>,
     ) -> Result<(), Error> {
-        let one = |forward: &mut Forward, c: usize, rows: Rows<'_>| {
+        let jobs = self.transform_jobs(plan, rects, executor);
+        let Planes {
+            f,
+            i,
+            w,
+            d,
+            l,
+            streamed,
+            ..
+        } = self;
+        let streamed = &*streamed;
+        if streamed.len() == plan.comps.len() && streamed.iter().all(|&s| s) {
+            return Ok(());
+        }
+        let planes = each((f, i, w, d, l), plan);
+        per_component(planes, forwards, jobs, executor, &|forward, c, rows| {
+            if streamed.get(c) == Some(&true) {
+                return Ok(());
+            }
             let levels = plan.comps[c].style.levels;
             match rows {
                 Rows::F(p) => forward.run(level, p, rects[c], levels),
@@ -491,49 +574,7 @@ impl Planes {
                 Rows::D(p) => forward.run(level, p, rects[c], levels),
                 Rows::L(p) => forward.run(level, p, rects[c], levels),
             }
-        };
-        let jobs = self.transform_jobs(plan, rects, executor);
-        if forwards.is_empty() {
-            forwards.push(Mutex::default());
-        }
-        let planes = self.each(plan);
-        let Some(executor) = executor.filter(|_| jobs >= 2) else {
-            let forward = forwards[0]
-                .get_mut()
-                .unwrap_or_else(PoisonError::into_inner);
-            for (c, rows) in planes.into_iter().enumerate() {
-                one(forward, c, rows)?;
-            }
-            return Ok(());
-        };
-        if forwards.len() < jobs {
-            forwards.try_reserve_exact(jobs - forwards.len())?;
-            forwards.resize_with(jobs, Mutex::default);
-        }
-        let forwards = &*forwards;
-        let count = planes.len();
-        let planes: Vec<Mutex<Option<Rows<'_>>>> =
-            planes.into_iter().map(|p| Mutex::new(Some(p))).collect();
-        // The first component, in their order, whose transform failed.
-        let failed = Mutex::new(None);
-        spread(executor, jobs, count, &|c, job| {
-            let Some(rows) = lock(&planes[c]).take() else {
-                return;
-            };
-            // A job's own working memory; another's where an executor
-            // gives two jobs one number.
-            let mut forward = lock(&forwards[job % forwards.len()]);
-            if let Err(e) = one(&mut forward, c, rows) {
-                let mut failed = lock(&failed);
-                if failed.as_ref().is_none_or(|(first, _)| c < *first) {
-                    *failed = Some((c, e));
-                }
-            }
-        })?;
-        match failed.into_inner().unwrap_or_else(PoisonError::into_inner) {
-            Some((_, e)) => Err(e),
-            None => Ok(()),
-        }
+        })
     }
 
     /// The jobs the tile-components `rects` are transformed on: one for
@@ -669,66 +710,261 @@ impl Planes {
     }
 }
 
-/// Reads rows of interleaved 8-bit pixels into `planes`, a slice of each
-/// component's plane that holds the tile's rows from `first` on, as many
-/// as the slices hold: level shifted, the first three through the colour
-/// transform where the plan has it. The tile's rectangle `r` is on the
-/// reference grid; the pixels start at the image's origin there.
-fn fill_rows(
-    level: Level,
-    img: &Pixels<'_>,
+/// Each component's plane, in the plan's order, from the planes of each
+/// type ([`Planes`]'s `f`, `i`, `w`, `d` and `l`).
+#[expect(
+    clippy::type_complexity,
+    reason = "the five lists of planes, one for each sample type"
+)]
+fn each<'a>(
+    (f, i, w, d, l): (
+        &'a mut [Vec<f32>],
+        &'a mut [Vec<i16>],
+        &'a mut [Vec<i32>],
+        &'a mut [Vec<f64>],
+        &'a mut [Vec<i64>],
+    ),
     plan: &Plan,
-    r: Rect,
-    first: usize,
-    planes: &mut [Rows<'_>],
-) {
-    let n = usize::from(img.step);
-    let (ox, oy) = (plan.siz.x0, plan.siz.y0);
-    let (x0, x1) = ((r.x0 - ox) as usize, (r.x1 - ox) as usize);
-    let tw = x1 - x0;
-    let rows = planes.first().map_or(0, Rows::len) / tw.max(1);
-    let mct = plan.mct;
-    for ty in 0..rows {
-        let y = (r.y0 - oy) as usize + first + ty;
-        let px = img.row(y, x0, x1);
-        let row = ty * tw..(ty + 1) * tw;
-        if mct {
-            // Interleaved input is 8-bit, where `Kind::of` gives the
-            // irreversible transform's components `F32` planes and the
-            // reversible one's `I16`.
-            match planes {
-                [Rows::F(l), Rows::F(cb), Rows::F(cr), ..] => vector::ict_from_u8(
-                    level,
-                    &mut l[row.clone()],
-                    &mut cb[row.clone()],
-                    &mut cr[row.clone()],
-                    px,
-                    n,
-                ),
-                [Rows::I(l), Rows::I(cb), Rows::I(cr), ..] => vector::rct_from_u8(
-                    level,
-                    &mut l[row.clone()],
-                    &mut cb[row.clone()],
-                    &mut cr[row.clone()],
-                    px,
-                    n,
-                ),
-                _ => unreachable!("the colour transform joins three 8-bit components of one type"),
+) -> Vec<Rows<'a>> {
+    let (mut f, mut i, mut w) = (f.iter_mut(), i.iter_mut(), w.iter_mut());
+    let (mut d, mut l) = (d.iter_mut(), l.iter_mut());
+    let held = "a plane for every component, made by `fill`";
+    plan.comps
+        .iter()
+        .map(|comp| {
+            // The planes of each type are a list by component, so each list
+            // moves on with the components.
+            let (f, i, w, d, l) = (f.next(), i.next(), w.next(), d.next(), l.next());
+            match comp.kind {
+                Kind::F32 => Rows::F(f.expect(held)),
+                Kind::I16 => Rows::I(i.expect(held)),
+                Kind::I32 => Rows::W(w.expect(held)),
+                Kind::F64 => Rows::D(d.expect(held)),
+                Kind::I64 => Rows::L(l.expect(held)),
+            }
+        })
+        .collect()
+}
+
+/// Runs `one` on each component's plane `planes[c]`, with a [`Forward`]
+/// of `forwards` as its working memory: on the caller's thread, with the
+/// first, where `jobs` is under two, and otherwise a component at a time
+/// on `jobs` jobs of `executor`, each with its own, which `forwards` is
+/// lengthened to. The error of the first component, in their order, whose
+/// `one` failed.
+fn per_component<'p>(
+    planes: Vec<Rows<'p>>,
+    forwards: &mut Vec<Mutex<Forward>>,
+    jobs: usize,
+    executor: Option<&dyn Executor>,
+    one: &(dyn Fn(&mut Forward, usize, Rows<'p>) -> Result<(), Error> + Sync),
+) -> Result<(), Error> {
+    if forwards.is_empty() {
+        forwards.push(Mutex::default());
+    }
+    let Some(executor) = executor.filter(|_| jobs >= 2) else {
+        let forward = forwards[0]
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        for (c, rows) in planes.into_iter().enumerate() {
+            one(forward, c, rows)?;
+        }
+        return Ok(());
+    };
+    if forwards.len() < jobs {
+        forwards.try_reserve_exact(jobs - forwards.len())?;
+        forwards.resize_with(jobs, Mutex::default);
+    }
+    let forwards = &*forwards;
+    let count = planes.len();
+    let planes: Vec<Mutex<Option<Rows<'p>>>> =
+        planes.into_iter().map(|p| Mutex::new(Some(p))).collect();
+    // The first component, in their order, whose transform failed.
+    let failed = Mutex::new(None);
+    spread(executor, jobs, count, &|c, job| {
+        let Some(rows) = lock(&planes[c]).take() else {
+            return;
+        };
+        // A job's own working memory; another's where an executor gives
+        // two jobs one number.
+        let mut forward = lock(&forwards[job % forwards.len()]);
+        if let Err(e) = one(&mut forward, c, rows) {
+            let mut failed = lock(&failed);
+            if failed.as_ref().is_none_or(|(first, _)| c < *first) {
+                *failed = Some((c, e));
             }
         }
-        let plain = if mct { 3 } else { 0 };
-        for (c, plane) in planes.iter_mut().enumerate().skip(plain) {
-            match plane {
-                Rows::F(p) => vector::f32_from_u8(level, &mut p[row.clone()], px, n, c),
-                Rows::I(p) => vector::int_from_u8(level, &mut p[row.clone()], px, n, c),
-                Rows::W(p) => {
-                    for (o, q) in p[row.clone()].iter_mut().zip(px.chunks_exact(n)) {
-                        *o = i32::from(q[c]) - 128;
-                    }
+    })?;
+    match failed.into_inner().unwrap_or_else(PoisonError::into_inner) {
+        Some((_, e)) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// Components `first` to `first + count` of a tile of interleaved 8-bit
+/// pixels, as a transform is streamed from them ([`forward::stream`]):
+/// their rows from `y0` on, pixels `x0` to `x1` of each, level shifted,
+/// the first three through the colour transform where `mct`, from one
+/// reading of the pixels where all three are fed together.
+#[derive(Clone, Copy, Debug)]
+struct Pixel<'a> {
+    img: Pixels<'a>,
+    first: usize,
+    count: usize,
+    mct: bool,
+    y0: usize,
+    x0: usize,
+    x1: usize,
+}
+
+impl Pixel<'_> {
+    /// The pixels of row `y`, and the samples of each.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    fn pixels(&self, y: usize) -> (&[u8], usize) {
+        (
+            self.img.row(self.y0 + y, self.x0, self.x1),
+            usize::from(self.img.step),
+        )
+    }
+
+    /// Whether the colour transform's three components are fed together.
+    fn joined(&self) -> bool {
+        self.mct && self.first == 0 && self.count >= 3
+    }
+}
+
+impl Feed<f32> for Pixel<'_> {
+    #[inline(always)]
+    fn rows<S: Simd>(&self, simd: S, y: usize, rows: forward::Each<&mut [f32]>) {
+        let (px, n) = self.pixels(y);
+        let mut rest = rows;
+        let mut first = self.first;
+        if self.joined()
+            && let [Some(y), Some(cb), Some(cr), d] = rest
+        {
+            vector::pixels3_f32(simd, [y, cb, cr], px, n);
+            rest = [d, None, None, None];
+            first = 3;
+        }
+        for (k, row) in rest.into_iter().enumerate() {
+            if let Some(row) = row {
+                let c = first + k;
+                vector::pixels_f32(simd, row, px, n, c, self.mct && c < 3);
+            }
+        }
+    }
+}
+
+impl Feed<i16> for Pixel<'_> {
+    #[inline(always)]
+    fn rows<S: Simd>(&self, simd: S, y: usize, rows: forward::Each<&mut [i16]>) {
+        let (px, n) = self.pixels(y);
+        let mut rest = rows;
+        let mut first = self.first;
+        if self.joined()
+            && let [Some(y), Some(cb), Some(cr), d] = rest
+        {
+            vector::pixels3_i16(simd, [y, cb, cr], px, n);
+            rest = [d, None, None, None];
+            first = 3;
+        }
+        for (k, row) in rest.into_iter().enumerate() {
+            if let Some(row) = row {
+                let c = first + k;
+                vector::pixels_i16(simd, row, px, n, c, self.mct && c < 3);
+            }
+        }
+    }
+}
+
+/// Interleaved 8-bit components are transformed in 16 bits
+/// ([`Kind::of`]); this serves them in 32 all the same, a sample at a
+/// time.
+impl Feed<i32> for Pixel<'_> {
+    #[inline(always)]
+    fn rows<S: Simd>(&self, _: S, y: usize, rows: forward::Each<&mut [i32]>) {
+        let (px, n) = self.pixels(y);
+        for (k, row) in rows.into_iter().enumerate() {
+            let Some(row) = row else {
+                continue;
+            };
+            let c = self.first + k;
+            for (o, q) in row.iter_mut().zip(px.chunks_exact(n)) {
+                let s = |c: usize| i32::from(q[c]) - 128;
+                *o = match (self.mct, c) {
+                    (true, 0) => (s(0) + 2 * s(1) + s(2)) >> 2,
+                    (true, 1) => s(2) - s(1),
+                    (true, 2) => s(0) - s(1),
+                    _ => s(c),
+                };
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::encode::Tiles;
+    use crate::{EncodeParams, Encoder, ImageRef};
+
+    /// Interleaved pixels, `channels` to a pixel, from `seed`: a gradient
+    /// and noise.
+    fn pixels(w: u32, h: u32, channels: u8, seed: u32) -> Vec<u8> {
+        let mut s = seed.wrapping_mul(2_654_435_761) | 1;
+        let n = u32::from(channels);
+        (0..w * h * n)
+            .map(|i| {
+                s ^= s << 13;
+                s ^= s >> 17;
+                s ^= s << 5;
+                let grad = i / n % w * 3 + i / (w * n);
+                ((grad + (s >> 26)) % 256) as u8
+            })
+            .collect()
+    }
+
+    /// A tile streamed from its pixels and one read in and transformed a
+    /// level at a time give the same coefficients and the same codestream,
+    /// whichever side of the size that chooses between them it is on:
+    /// tiles of one to four channels, lossy and lossless, whole and cut
+    /// into tiles that start on odd places.
+    #[test]
+    fn tiles_streamed_and_read_in_have_the_same_coefficients() {
+        let lossless = EncodeParams::second_life()
+            .into_builder()
+            .reversible(true)
+            .build()
+            .unwrap();
+        let tiled = EncodeParams::second_life()
+            .into_builder()
+            .tiles(Tiles::new(47, 39))
+            .build()
+            .unwrap();
+        for (w, h, n) in [
+            (37, 29, 3),
+            (64, 64, 4),
+            (130, 70, 1),
+            (90, 61, 2),
+            (101, 83, 3),
+        ] {
+            let px = pixels(w, h, n, w * h);
+            let image = ImageRef::new(&px, w, h, (w * u32::from(n)) as usize, n);
+            for params in [EncodeParams::second_life(), lossless.clone(), tiled.clone()] {
+                let mut planes = Vec::new();
+                let mut bytes = Vec::new();
+                for from in [0, u64::MAX] {
+                    let mut encoder = Encoder::new(params.clone());
+                    encoder.working.planes.stream_from = Some(from);
+                    bytes.push(encoder.encode(&image).unwrap());
+                    let p = &encoder.working.planes;
+                    let f: Vec<Vec<u32>> =
+                        p.f.iter()
+                            .map(|v| v.iter().map(|x| x.to_bits()).collect())
+                            .collect();
+                    planes.push((f, p.i.clone()));
                 }
-                Rows::D(_) | Rows::L(_) => {
-                    unreachable!("8-bit components take 32 bits at most")
-                }
+                assert!(planes[0] == planes[1], "{w}x{h}x{n}: the coefficients");
+                assert!(bytes[0] == bytes[1], "{w}x{h}x{n}: the codestreams");
             }
         }
     }
