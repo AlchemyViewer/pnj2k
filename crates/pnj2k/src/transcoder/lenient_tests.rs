@@ -1345,3 +1345,23 @@ fn htj2k_input_passes_through() {
         }
     }
 }
+
+/// A prefix that holds no layer whole, as one that has not yet reached
+/// every tile, is refused in either mode (Rye: a cache waits for more of
+/// it), though a lenient decode decodes it as far as it goes: here one that
+/// ends inside the third of four tiles' tile-parts.
+#[test]
+fn a_prefix_that_holds_no_layer_whole_is_refused() {
+    let base = put_together(&four_tiles());
+    let a = four_tiles();
+    let sots: Vec<usize> = (0..base.len() - 3)
+        .filter(|&i| base[i..i + 4] == [0xFF, 0x90, 0, 10])
+        .collect();
+    let third = (0..a.parts.len()).find(|&i| a.parts[i].tile == 2).unwrap();
+    let prefix = &base[..sots[third] + 40];
+    decode(prefix, Mode::Lenient, 0, u16::MAX);
+    for form in FORMS {
+        let e = transcode(prefix, TranscodeParams::new().layers(form)).unwrap_err();
+        assert!(matches!(e, Error::InvalidRequest(_)), "{form:?}: {e}");
+    }
+}

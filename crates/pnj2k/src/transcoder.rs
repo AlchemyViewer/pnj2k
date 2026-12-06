@@ -900,7 +900,8 @@ impl Transcoder {
     /// Transcodes the Part 1 codestream `cs`, parsed from `data`, onto the
     /// end of `out`, and says what it did.
     ///
-    /// A prefix of a codestream gives the layers it holds whole.
+    /// A prefix of a codestream gives the layers it holds whole; one that
+    /// holds none whole is refused, in either mode.
     ///
     /// The transcode keeps the codestream's [`mode`](Codestream::mode). A
     /// codestream parsed in [`Mode::Strict`] is refused what a strict
