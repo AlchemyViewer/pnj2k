@@ -162,20 +162,48 @@ impl Case {
     /// Whether some tile holds no sample of some component: valid in
     /// Part 1, but more than some decoders take.
     pub(crate) fn has_empty_tile_component(&self) -> bool {
-        let (Input::Planar(p), Some((tw, th, tx0, ty0))) = (&self.input, self.grid) else {
+        self.any_tile_component(0, |columns, rows| !columns || !rows)
+    }
+
+    /// Whether some tile's component keeps neither a column nor a row
+    /// `reduce` resolution levels down (T.800 B.5), where every component
+    /// has at least `reduce` levels.
+    pub(crate) fn has_tile_component_gone_at(&self, reduce: u8) -> bool {
+        self.any_tile_component(reduce, |columns, rows| !columns && !rows)
+    }
+
+    /// Whether `gone` holds of some tile's component, given whether it
+    /// keeps a column and a row `reduce` resolution levels down.
+    fn any_tile_component(&self, reduce: u8, gone: impl Fn(bool, bool) -> bool) -> bool {
+        let Some((tw, th, tx0, ty0)) = self.grid else {
             return false;
         };
-        let (x1, y1) = (p.x0 + p.width, p.y0 + p.height);
-        let span = |lo: u32, hi: u32, d: u32| hi.div_ceil(d) > lo.div_ceil(d);
+        // The image's area and its components' sample separations.
+        let (x0, y0, x1, y1, separations) = match &self.input {
+            Input::Planar(p) => (
+                p.x0,
+                p.y0,
+                p.x0 + p.width,
+                p.y0 + p.height,
+                p.comps.iter().map(|c| (c.dx, c.dy)).collect(),
+            ),
+            Input::Interleaved { w, h, channels, .. } => {
+                (0, 0, *w, *h, vec![(1, 1); usize::from(*channels)])
+            }
+        };
+        let span = |lo: u32, hi: u32, d: u8| {
+            let d = u64::from(d) << reduce;
+            u64::from(hi).div_ceil(d) > u64::from(lo).div_ceil(d)
+        };
         let mut ty = ty0;
         while ty < y1 {
             let mut tx = tx0;
             while tx < x1 {
-                let (ax, bx) = (tx.max(p.x0), (tx + tw).min(x1));
-                let (ay, by) = (ty.max(p.y0), (ty + th).min(y1));
-                if p.comps
+                let (ax, bx) = (tx.max(x0), (tx + tw).min(x1));
+                let (ay, by) = (ty.max(y0), (ty + th).min(y1));
+                if separations
                     .iter()
-                    .any(|c| !span(ax, bx, u32::from(c.dx)) || !span(ay, by, u32::from(c.dy)))
+                    .any(|&(dx, dy)| gone(span(ax, bx, dx), span(ay, by, dy)))
                 {
                     return true;
                 }

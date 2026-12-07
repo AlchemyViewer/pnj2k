@@ -992,6 +992,7 @@ test draws, which its twin passes over:
 | PPT segments in more than one tile-part header of a tile | keeps a tile's segments by their index through all its tile-parts, and refuses the second header's 0 ("Zppt 0 already read") | A.7.5 counts Zppt among the segments of its own header, as T.804's JJ2000 writes and reads it |
 | A tile-part with no bytes after SOD, its packets' headers packed elsewhere and every packet empty | fails the tile | Part 1 allows it |
 | A tile holding no sample of a component | fails the tile | Part 1 allows it: B.3's bounds may be empty |
+| A tile whose component keeps neither a column nor a row at a reduced resolution, as a tile of one sample at the image's edge | fails the tile at that reduction: with no packet to decode, it takes the resolution as decoded all the same, and its inverse wavelet fails to allocate an empty buffer | B.5's bounds may be empty |
 | A region of interest over code-blocks coded with bypass | codes passes without the arithmetic coder from the block's planes less the shift | D.6 counts from the first plane coded |
 | Code-blocks of more than 30 bit-planes with the region of interest's shift | refuses them | Part 1 bounds the shift at 255 (37 in Profiles 0 and 1) |
 | Samples of more than 16 bits | holds them in 32 bits, its 9/7 in `f32` | Part 1 takes up to 38 bits |

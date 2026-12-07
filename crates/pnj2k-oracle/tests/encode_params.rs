@@ -75,6 +75,14 @@ proptest! {
             if reduce > 0 && empty {
                 continue;
             }
+            // And OpenJPEG fails a tile whose component keeps neither a
+            // column nor a row at the reduced resolution: with no packet
+            // there to decode, it takes the reduced resolution as decoded
+            // all the same, and fails to allocate the empty buffer its
+            // inverse wavelet then sizes.
+            if reduce > 0 && c.has_tile_component_gone_at(reduce) {
+                continue;
+            }
             let theirs = openjpeg::decode_planes(&bytes, u32::from(reduce), 0)
                 .map_err(|e| TestCaseError::fail(format!("OpenJPEG, reduce {reduce}: {}", e.0)))?;
             prop_assert_eq!(ours.planes().len(), theirs.len());
