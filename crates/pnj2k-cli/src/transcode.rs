@@ -215,6 +215,10 @@ fn repairs(r: Repairs) -> (Vec<&'static str>, Vec<&'static str>) {
             Repairs::BOXES_LEFT_OUT,
             "what a JPH file cannot say of the JP2 header",
         ),
+        (
+            Repairs::BACKGROUND_BITS,
+            "background bits past Mb where cutting them leaves what HT cannot code",
+        ),
     ];
     let named = |list: &[(Repairs, &'static str)]| {
         list.iter()

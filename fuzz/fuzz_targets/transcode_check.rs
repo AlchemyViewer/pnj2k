@@ -22,9 +22,11 @@
 //!    with no warning; so does it where only JP2 boxes a JPH file cannot
 //!    hold were left out.
 //! 4. Where a flaw was carried, a colour transform over components of
-//!    other bit depths ([`Warning::ColourTransformDepth`]), the output
-//!    decodes leniently with the carried flaw's warnings alone, and a
-//!    strict decode refuses it with one of them.
+//!    other bit depths ([`Warning::ColourTransformDepth`]) or background
+//!    bits from 2^Mb that cut would leave coefficients no HT set codes
+//!    ([`Warning::BackgroundPastMb`]), the output decodes leniently with
+//!    the carried flaws' warnings alone, and a strict decode refuses it
+//!    with one of them.
 //! 5. The report's warnings are a lenient decode's at full resolution of
 //!    the layers transcoded, in its order: of every layer, or of the
 //!    layers a prefix holds whole where it holds fewer, whose decode of
@@ -32,7 +34,8 @@
 //!    order hangs on what it is asked (a discard of levels can change it),
 //!    so it is held at full resolution alone. And the report says the
 //!    colour transform was carried exactly where the decode warns of it,
-//!    and the input passed through exactly where it is HTJ2K.
+//!    background bits carried only where it warns of them, and the input
+//!    passed through exactly where it is HTJ2K.
 //! 6. Parsed strictly, the input transcodes where a strict decode succeeds
 //!    and is refused where one fails, and transcodes to the bytes and the
 //!    report it transcodes to parsed leniently. The one refusal a strict
@@ -474,6 +477,10 @@ fn lenient(data: &[u8], how: &How) -> Result<(Checked, Option<Transcoded>), Fail
     // transcode carries rather than mends.
     let depth = |w: &Warning| matches!(w, Warning::ColourTransformDepth { .. });
     let depth_warned = full.warnings().iter().any(depth);
+    // Background bits from 2^Mb a decode cuts, which a transcode carries
+    // where cut they leave coefficients no HT set codes.
+    let background = |w: &Warning| matches!(w, Warning::BackgroundPastMb { .. });
+    let background_warned = full.warnings().iter().any(background);
     let levels = cs.min_levels();
     // The input's lenient decodes, by discard, layers and what they give.
     let mut inputs: HashMap<(u8, Option<u16>, Of), Result<Planes, Error>> = HashMap::new();
@@ -563,7 +570,11 @@ fn lenient(data: &[u8], how: &How) -> Result<(Checked, Option<Transcoded>), Fail
         }
         let passed = repairs.contains(Repairs::PASSED_THROUGH);
         let depth_carried = repairs.contains(Repairs::COLOUR_TRANSFORM_DEPTH);
-        if passed != htj2k || !passed && depth_carried != depth_warned {
+        let background_carried = repairs.contains(Repairs::BACKGROUND_BITS);
+        if passed != htj2k
+            || !passed && depth_carried != depth_warned
+            || background_carried && !background_warned
+        {
             let detail = format!(
                 "the report's repairs {repairs:?}, of an input {}HTJ2K whose decode warns {:?}",
                 if htj2k { "" } else { "not " },
@@ -588,8 +599,9 @@ fn lenient(data: &[u8], how: &How) -> Result<(Checked, Option<Transcoded>), Fail
         // were left out: it parses and decodes strictly with no warning.
         // Where a flaw was carried, it decodes leniently with that flaw's
         // warnings alone, and a strict decode refuses it with one of them.
-        let flaw = depth_carried;
-        let allowed = |w: &Warning| depth_carried && depth(w);
+        let flaw = depth_carried || background_carried;
+        let allowed =
+            |w: &Warning| depth_carried && depth(w) || background_carried && background(w);
         let mode = if flaw { Mode::Lenient } else { Mode::Strict };
         let ht = match Codestream::parse_with_limits(&out, mode, how.limits) {
             Ok(ht) => ht,

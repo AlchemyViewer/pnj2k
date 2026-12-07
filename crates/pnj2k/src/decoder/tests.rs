@@ -6881,16 +6881,28 @@ fn tiles_decoded_at_once_match_one_thread() {
 thread_local! {
     /// The group of a [`Noting`] executor's that this thread's job runs in.
     static GROUP: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// Whether this thread's job has yet to make its first run in a group.
+    static FIRST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// An executor of groups on threads of its own that notes the runs a
 /// decode makes: the jobs of each run, and for each run in one group that
 /// group and the group of the thread that made it.
+///
+/// A decode hands its tiles to whichever job asks first, so a job whose
+/// thread starts late, as on a loaded machine, could find them all taken.
+/// Each job's first run in a group waits until every job of the run has
+/// made one, so that each job decodes a tile whatever order its thread
+/// starts in: the runs this executor is given have a tile for every job.
 struct Noting {
     threads: usize,
     groups: usize,
     runs: std::sync::Mutex<Vec<usize>>,
     asked: std::sync::Mutex<Vec<(usize, Option<usize>)>>,
+    /// The jobs of the latest run that have made their first run in a
+    /// group, and the jobs of that run.
+    arrived: std::sync::Mutex<(usize, usize)>,
+    all_arrived: std::sync::Condvar,
 }
 
 impl Noting {
@@ -6900,6 +6912,8 @@ impl Noting {
             groups,
             runs: std::sync::Mutex::default(),
             asked: std::sync::Mutex::default(),
+            arrived: std::sync::Mutex::default(),
+            all_arrived: std::sync::Condvar::new(),
         }
     }
 
@@ -6927,11 +6941,27 @@ impl crate::decode::Executor for Noting {
 
     fn run(&self, count: usize, job: &(dyn Fn(usize) + Sync)) {
         self.runs.lock().unwrap().push(count);
-        Self::each(count, job, &|i| i % self.groups);
+        *self.arrived.lock().unwrap() = (0, count);
+        let first = |i: usize| {
+            FIRST.set(true);
+            job(i);
+        };
+        Self::each(count, &first, &|i| i % self.groups);
     }
 
     fn run_in(&self, group: usize, count: usize, job: &(dyn Fn(usize) + Sync)) {
         self.asked.lock().unwrap().push((group, GROUP.get()));
+        if FIRST.replace(false) {
+            let mut arrived = self.arrived.lock().unwrap();
+            arrived.0 += 1;
+            self.all_arrived.notify_all();
+            let (arrived, waited) = self
+                .all_arrived
+                .wait_timeout_while(arrived, std::time::Duration::from_secs(30), |a| a.0 < a.1)
+                .unwrap();
+            drop(arrived);
+            assert!(!waited.timed_out(), "a job of the run claimed no tile");
+        }
         Self::each(count, job, &|_| group);
     }
 }

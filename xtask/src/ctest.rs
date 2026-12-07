@@ -311,8 +311,53 @@ pub(crate) fn host_triple() -> Result<String, String> {
         .ok_or_else(|| "rustc -vV names no host".to_owned())
 }
 
+/// The workspace's target directory as Cargo resolves it: from
+/// `CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR` or a config file's
+/// `build.target-dir`, else `target` in the workspace. It is read from
+/// `cargo metadata`, and from `CARGO_TARGET_DIR` alone where that cannot
+/// run.
 pub(crate) fn target_dir(root: &Path) -> PathBuf {
-    env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), PathBuf::from)
+    let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    Command::new(cargo)
+        .current_dir(root)
+        .args(["metadata", "--format-version", "1", "--no-deps"])
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| json_string(&String::from_utf8_lossy(&out.stdout), "target_directory"))
+        .map_or_else(
+            || env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), PathBuf::from),
+            PathBuf::from,
+        )
+}
+
+/// The first string value of `key` in `json`, unescaped: enough for the
+/// paths `cargo metadata` writes.
+fn json_string(json: &str, key: &str) -> Option<String> {
+    let field = format!("\"{key}\":\"");
+    let start = json.find(&field)? + field.len();
+    let mut out = String::new();
+    let mut chars = json[start..].chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                'u' => {
+                    let hex: String = chars.by_ref().take(4).collect();
+                    out.push(char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?);
+                }
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                'r' => out.push('\r'),
+                'b' => out.push('\u{8}'),
+                'f' => out.push('\u{c}'),
+                escaped => out.push(escaped),
+            },
+            c => out.push(c),
+        }
+    }
+    None
 }
 
 /// Runs `build`, a `cargo rustc` of the C API's library, and gives the

@@ -1,0 +1,29 @@
+[package]
+name = "pnj2k-wasm"
+description = "JavaScript bindings of the pnj2k JPEG 2000 codec, built for WebAssembly"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+# Shipped as an npm package that `cargo xtask wasm` builds, not as a crate.
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+default = ["encode", "transcode"]
+# encode, encodeComponents, resize and Encoder.
+encode = []
+# transcode and Transcoder.
+transcode = []
+
+[dependencies]
+js-sys.workspace = true
+pnj2k.workspace = true
+wasm-bindgen.workspace = true
+
+[lints]
+workspace = true

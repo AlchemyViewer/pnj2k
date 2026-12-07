@@ -852,7 +852,8 @@ const REPAIRS: u32 = PNJ2K_TRANSCODE_HEADERS
     | PNJ2K_TRANSCODE_BOXES
     | PNJ2K_TRANSCODE_PASSED_THROUGH
     | PNJ2K_TRANSCODE_BOXES_LEFT_OUT
-    | PNJ2K_TRANSCODE_REGION_SHIFT;
+    | PNJ2K_TRANSCODE_REGION_SHIFT
+    | PNJ2K_TRANSCODE_BACKGROUND_BITS;
 
 /// Parses the data, or a prefix of it, now and then strictly, and
 /// transcodes it: by a transcoder with the caller's allocator or none,

@@ -98,6 +98,7 @@ pub(super) fn assert_repaired(data: &[u8], what: &str, repairs: Repairs) -> Vec<
                     "{what}, {form:?}: {l} of {written} layers at reduce {reduce} differ"
                 );
                 if carried {
+                    let background = report.repairs.contains(Repairs::BACKGROUND_BITS);
                     let carried: Vec<Warning> = decoded
                         .iter()
                         .filter(|w| {
@@ -106,7 +107,7 @@ pub(super) fn assert_repaired(data: &[u8], what: &str, repairs: Repairs) -> Vec<
                                 Warning::ColourTransformDepth { .. }
                                     | Warning::ProgressionSampling { .. }
                                     | Warning::TooManyVolumes { .. }
-                            )
+                            ) || background && matches!(w, Warning::BackgroundPastMb { .. })
                         })
                         .cloned()
                         .collect();
@@ -513,6 +514,86 @@ fn background_bits_past_mb_under_a_region_shift_are_cut() {
             }
         }
     }
+}
+
+/// Under a region-of-interest shift past Mb, a code-block's first cleanup
+/// pass can make the coefficients it reaches significant by a bit at 2^Mb
+/// alone, which a decode cuts (T.800 H.1), and its SigProp pass then make
+/// their neighbours significant below 2^Mb: the cut leaves those alone,
+/// with no significant neighbour, where an HT set's SigProp pass reaches
+/// none. A lenient transcode codes them in a cleanup pass at their bit-plane,
+/// and the output decodes as the input does. The block here is a lone
+/// block's first two passes under zero bit-planes that put its first at
+/// 2^Mb; the transcode fuzz target came to it through a damaged codestream.
+#[test]
+fn a_sigprop_pass_through_background_bits_cut_is_coded_as_a_cleanup_pass() {
+    let (mut a, blk) = lone_block(BlockStyle::NONE, 9);
+    // The subband's Mb: Sqcd's guard bits and the exponent in SPqcd's first
+    // five bits, less one.
+    let qcd = a.main.iter().find(|s| marker_of(s) == 0xFF5C).unwrap();
+    let mb = u32::from(qcd[4] >> 5) + u32::from(qcd[5] >> 3) - 1;
+    let shift = mb + 3;
+    a.main.push(segment_of(0xFF5E, &[0, 0, shift as u8]));
+    let two = OneBlock {
+        zero_planes: shift - 1,
+        passes: 2,
+        codeword: blk.codeword.clone(),
+    };
+    let data = in_layers(&a, &two, &[(2, &blk.codeword)]);
+    let what = "a SigProp pass through background bits cut";
+    // The cut leaves coefficients the SigProp pass made significant.
+    let (samples, _) = decode(&data, Mode::Lenient, 0, u16::MAX);
+    let (flat, _) = decode(&data, Mode::Lenient, 0, 0);
+    assert_ne!(samples, flat, "{what}: nothing left");
+    let warning = Warning::BackgroundPastMb { tile: 0 };
+    assert_eq!(strict_refusal(&data, what), Error::Strict(warning.clone()));
+    let warned = assert_repaired(&data, what, Repairs::CODE_BLOCKS);
+    assert_eq!(warned, [warning]);
+}
+
+/// Where the cut leaves coefficients of two bit-planes, a SigProp pass's
+/// some of whose significant neighbours it took to zero beside those
+/// decoded to the plane above, no HT set codes them: a lenient transcode
+/// carries the block's bits from 2^Mb, the block coded as it was, which a
+/// lenient decode of the output cuts as one of the input does and a strict
+/// one refuses; a strict transcode refuses the input, as a strict decode
+/// does. Lone blocks' first passes under zero bit-planes that put the first
+/// at 2^Mb, ending with a SigProp pass two or three planes below it: of
+/// those, the ones whose cut leaves such a coefficient.
+#[test]
+fn background_bits_a_cut_block_cannot_code_are_carried() {
+    let warning = Warning::BackgroundPastMb { tile: 0 };
+    let mut carried = 0;
+    for seed in 0..12 {
+        let (mut a, blk) = lone_block(BlockStyle::NONE, seed);
+        let qcd = a.main.iter().find(|s| marker_of(s) == 0xFF5C).unwrap();
+        let mb = u32::from(qcd[4] >> 5) + u32::from(qcd[5] >> 3) - 1;
+        let shift = mb + 3;
+        a.main.push(segment_of(0xFF5E, &[0, 0, shift as u8]));
+        for passes in [5, 8] {
+            let first = OneBlock {
+                zero_planes: shift - 1,
+                passes,
+                codeword: blk.codeword.clone(),
+            };
+            let data = in_layers(&a, &first, &[(passes, &blk.codeword)]);
+            if !report_of(&data, Layers::One)
+                .repairs
+                .contains(Repairs::BACKGROUND_BITS)
+            {
+                continue;
+            }
+            carried += 1;
+            let what = format!("seed {seed}, {passes} passes");
+            assert_eq!(strict_refusal(&data, &what), Error::Strict(warning.clone()));
+            let warned = assert_repaired(&data, &what, Repairs::BACKGROUND_BITS);
+            assert_eq!(warned, std::slice::from_ref(&warning), "{what}");
+        }
+    }
+    assert!(
+        carried > 0,
+        "no block whose cut leaves what no HT set codes"
+    );
 }
 
 /// A colour transform of three components of other bit depths, which

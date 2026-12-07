@@ -6,6 +6,27 @@ Notable changes to the pnj2k crates. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- JavaScript bindings, `crates/pnj2k-wasm`, which `cargo xtask wasm`
+  builds into an npm package of the codec compiled to WebAssembly with
+  SIMD, for browsers, workers, bundlers, Deno and Node. They do what the
+  C API does: `decode`, `decodePlanes`, `encode`, `encodeComponents`,
+  `resize`, `transcode` and `probe` take option objects, the encoder's
+  every parameter and a JP2 header's among them, and return plain
+  objects, decoded pixels as a `Uint8ClampedArray` that `ImageData`
+  takes, or a `Uint16Array`. A `Codestream` holds a stream's bytes as
+  they arrive and decodes from its main header on, extending its parse
+  with each chunk, and keeps its memory from file to file; a `Decoder`,
+  an `Encoder` and a `Transcoder` keep their own. Errors are
+  `Pnj2kError`s with a `code`, and options of the wrong type or range,
+  unknown ones included, throw `TypeError` and `RangeError`. Decodes,
+  encodes and transcodes give what the native library gives, bit for
+  bit. The package holds a decode-only module too, `pnj2k/decode`, which
+  leaves the encoder and the transcoder out: 373 KiB over brotli, against
+  597 KiB. TypeScript types come with the package, and a CI job builds
+  it and runs its Node tests.
+
 ### Changed
 
 - Encodes are faster, with the same bytes. On one thread of a Zen 5
@@ -40,6 +61,24 @@ Notable changes to the pnj2k crates. The format follows
 
 ### Fixed
 
+- A lenient transcode of a code-block under a region-of-interest shift
+  past Mb, whose background bits from 2^Mb a decode cuts, could decode
+  otherwise than its input where the cut left only coefficients a
+  SigProp pass had made significant: their significant neighbours were
+  gone, and the block's HT SigProp pass, which reaches no sample without
+  one, coded nothing. Where every coefficient the cut leaves was decoded
+  to one bit-plane, the block is now coded in a cleanup pass there.
+  Where they were decoded to two, a SigProp pass's beside earlier ones,
+  no conforming HT set may code them: such a block is now coded as it
+  was, its bits from 2^Mb carried for a decode of the output to cut as
+  one of the input does, which a strict decode refuses, and the report
+  says so with `Repairs::BACKGROUND_BITS` (C API
+  `PNJ2K_TRANSCODE_BACKGROUND_BITS`, bit 13). Each such block is found
+  by decoding the HT set its passes give and comparing it with the cut
+  coefficients. A shift past 37, which the output lowers, leaves no room
+  for carried bits at or above the lower shift: such a block is coded
+  cut, as before. The transcode fuzz target found the first case in a
+  damaged codestream.
 - An HT encode that keeps every pass of an irreversible code-block (one
   layer of every pass, a last layer of every pass, or a size the estimate
   finds takes every pass) wrote the block's last HT set, which leaves

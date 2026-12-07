@@ -141,6 +141,27 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --workspace --all-targets --locked
 
+  wasm:
+    name: WebAssembly package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      # wasm-bindgen's CLI must be the version of the crate Cargo.lock
+      # holds. rust-cache keeps ~/.cargo/bin, so it is built once a version.
+      - run: |
+          version=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')
+          cargo install wasm-bindgen-cli --version "$version" --locked
+      # The workspace's clippy runs build the bindings for the host alone.
+      - run: cargo clippy -p pnj2k-wasm --target wasm32-unknown-unknown --locked -- -D warnings
+      - run: cargo clippy -p pnj2k-wasm --target wasm32-unknown-unknown --no-default-features --locked -- -D warnings
+      - run: node --version
+      - run: cargo --locked xtask wasm --test
+
   test-data:
     name: Test data
     runs-on: ubuntu-latest
