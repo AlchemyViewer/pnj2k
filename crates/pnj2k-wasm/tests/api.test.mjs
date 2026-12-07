@@ -216,6 +216,8 @@ test("options of the wrong type or out of range throw TypeError and RangeError",
   assert.throws(() => encode(rgba, W, H, { layers: [{ bytes: 100, psnr: 30 }] }), TypeError);
   assert.throws(() => encode(rgba, W, H, { precision: 8 }), TypeError);
   assert.throws(() => new Codestream(null, { strict: "yes" }), TypeError);
+  assert.throws(() => probe(lossless, { strict: true }), TypeError);
+  assert.throws(() => probe(lossless, { limits: { maxWidth: W - 1 } }), { code: "limitExceeded" });
 });
 
 test("encode options: layers, progression, content, comments", () => {

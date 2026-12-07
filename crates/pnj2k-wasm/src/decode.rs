@@ -8,7 +8,7 @@ use wasm_bindgen::prelude::*;
 use crate::codestream::Codestream;
 use crate::js::{self, Options};
 use crate::types::{
-    DecodeFileOptions, DecodeOptions, DecodedImage, DecodedPlanes, Info, ParseOptions,
+    DecodeFileOptions, DecodeOptions, DecodedImage, DecodedPlanes, Info, ProbeOptions,
 };
 
 /// The keys of `DecodeOptions`.
@@ -229,7 +229,7 @@ pub fn decode_planes(
 /// Throws a `Pnj2kError` where the data is not a JPEG 2000 file or ends
 /// inside its main header.
 #[wasm_bindgen]
-pub fn probe(data: &[u8], options: Option<ParseOptions>) -> Result<Info, JsValue> {
+pub fn probe(data: &[u8], options: Option<ProbeOptions>) -> Result<Info, JsValue> {
     let options = Options::new(
         options.map_or(JsValue::UNDEFINED, Into::into),
         "options",

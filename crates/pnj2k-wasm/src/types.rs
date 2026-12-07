@@ -17,6 +17,12 @@ export interface ParseOptions {
   limits?: Limits;
 }
 
+/** What a probe may allocate: a probe has no strict mode. */
+export interface ProbeOptions {
+  /** Bounds on what a file's headers can make the probe allocate. */
+  limits?: Limits;
+}
+
 /**
  * Bounds on what hostile headers can make a parse or decode allocate, each
  * checked before what it bounds is allocated. A bound left out keeps its
@@ -561,6 +567,10 @@ extern "C" {
     /// A `ParseOptions` object, or `undefined`.
     #[wasm_bindgen(typescript_type = "ParseOptions")]
     pub type ParseOptions;
+
+    /// A `ProbeOptions` object, or `undefined`.
+    #[wasm_bindgen(typescript_type = "ProbeOptions")]
+    pub type ProbeOptions;
 
     /// A `DecodeOptions` object, or `undefined`.
     #[wasm_bindgen(typescript_type = "DecodeOptions")]

@@ -80,13 +80,29 @@ fn build(root: &Path) -> Result<(), String> {
         "--target",
         TARGET,
     ]);
-    // RUSTFLAGS, where it is set, takes the place of the target's own
-    // flags: simd128 is added to it then.
-    let simd = "-C target-feature=+simd128";
-    match env::var("RUSTFLAGS") {
-        Ok(flags) => command.env("RUSTFLAGS", format!("{flags} {simd}")),
-        Err(_) => command.env("CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS", simd),
-    };
+    // Cargo reads CARGO_ENCODED_RUSTFLAGS before RUSTFLAGS, and RUSTFLAGS
+    // before the target's own flags, and takes the first that is set:
+    // simd128 is added to that one.
+    let simd = ["-C", "target-feature=+simd128"];
+    if let Some(flags) = env::var_os("CARGO_ENCODED_RUSTFLAGS") {
+        let mut flags = flags
+            .into_string()
+            .map_err(|_| "CARGO_ENCODED_RUSTFLAGS is not UTF-8")?;
+        for flag in simd {
+            if !flags.is_empty() {
+                flags.push('\x1f');
+            }
+            flags.push_str(flag);
+        }
+        command.env("CARGO_ENCODED_RUSTFLAGS", flags);
+    } else if let Ok(flags) = env::var("RUSTFLAGS") {
+        command.env("RUSTFLAGS", format!("{flags} {}", simd.join(" ")));
+    } else {
+        command.env(
+            "CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS",
+            simd.join(" "),
+        );
+    }
     let status = command.status().map_err(|e| format!("cargo: {e}"))?;
     if status.success() {
         Ok(())

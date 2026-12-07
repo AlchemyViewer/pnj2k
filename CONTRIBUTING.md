@@ -479,8 +479,9 @@ warnings`.
   in the crate's key list, its TypeScript interface in `src/types.rs`,
   and the README.
 - Results are plain objects, built in `src/js.rs`, whose TypeScript
-  interfaces `src/types.rs` declares; only `Codestream` and `Decoder`,
-  which keep memory between calls, are classes. pnj2k's errors become
+  interfaces `src/types.rs` declares; only `Codestream`, `Decoder`,
+  `Encoder` and `Transcoder`, which keep memory between calls, are
+  classes. pnj2k's errors become
   `Pnj2kError`s whose `code` names the `Error` variant.
 
 [wasm-bindgen]: https://github.com/wasm-bindgen/wasm-bindgen

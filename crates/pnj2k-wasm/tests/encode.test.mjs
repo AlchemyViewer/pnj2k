@@ -5,7 +5,8 @@ import { test } from "node:test";
 
 import { image, pnj2k } from "./common.mjs";
 
-const { Codestream, Encoder, decode, encode, probe, resize } = pnj2k;
+const { Codestream, Encoder, decode, decodePlanes, encode, encodeComponents, probe, resize } =
+  pnj2k;
 
 const W = 64;
 const H = 48;
@@ -134,4 +135,47 @@ test("resize averages as an encode asked to resize does", () => {
   assert.equal(data.length, 16 * 16 * 4);
   assert.throws(() => resize(new Uint16Array(W * H), W, H, 8, 8), TypeError);
   assert.throws(() => resize(rgba, W, H, 0, 8), { code: "invalidRequest" });
+});
+
+test("an option's getter may encode again", () => {
+  const small = new Uint8ClampedArray(4 * 4).fill(9);
+  let nested;
+  const options = {
+    get lossless() {
+      nested = encode(small, 4, 4, { lossless: true });
+      return true;
+    },
+  };
+  assert.deepEqual(decode(encode(rgba, W, H, options)).data, rgba);
+  assert.deepEqual(decode(nested).data, small);
+  const image = {
+    width: 4,
+    height: 4,
+    get components() {
+      nested = encode(small, 4, 4);
+      return [{ data: small, width: 4, height: 4 }];
+    },
+  };
+  assert.deepEqual(decodePlanes(encodeComponents(image, { lossless: true })).planes[0].data, Int32Array.from(small));
+});
+
+test("sizes past a 32-bit count of samples are RangeErrors", () => {
+  assert.throws(() => encode(new Uint8Array(4), 65536, 65536), RangeError);
+  assert.throws(
+    () =>
+      encodeComponents({
+        width: 65536,
+        height: 65536,
+        components: [{ data: new Uint8Array(4), width: 65536, height: 65536 }],
+      }),
+    RangeError,
+  );
+  assert.throws(() => resize(new Uint8Array(4), 65536, 65536, 8, 8), RangeError);
+});
+
+test("a mask's array holds booleans", () => {
+  const inside = new Array(W * H).fill("false");
+  assert.throws(() => encode(rgba, W, H, { roi: { mask: { width: W, height: H, inside } } }), TypeError);
+  const booleans = new Array(W * H).fill(false).map((_, i) => i % W < 20);
+  assert.equal(decode(encode(rgba, W, H, { roi: { mask: { width: W, height: H, inside: booleans } } })).width, W);
 });

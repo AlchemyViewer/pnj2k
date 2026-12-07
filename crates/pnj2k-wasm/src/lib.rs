@@ -20,8 +20,8 @@ pub use transcode::{Transcoder, transcode};
 pub use types::{
     Comments, ComponentImage, Components, DecodeFileOptions, DecodeOptions, DecodedImage,
     DecodedPlanes, DecodedShape, EncodeOptions, Info, Numbers, Pairs, ParseOptions, Pixels,
-    Pixels8, Reach, ResizeOptions, TranscodeFileOptions, TranscodeOptions, TranscodeReport,
-    Transcoded, Warnings,
+    Pixels8, ProbeOptions, Reach, ResizeOptions, TranscodeFileOptions, TranscodeOptions,
+    TranscodeReport, Transcoded, Warnings,
 };
 
 /// The version of pnj2k this module was built from.

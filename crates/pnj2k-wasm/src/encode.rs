@@ -124,14 +124,20 @@ impl Samples {
 /// The channels of `len` interleaved samples over `width × height` pixels,
 /// 1 to 16 of them.
 fn channels(len: usize, width: u32, height: u32) -> Result<usize, JsValue> {
-    let area = width as usize * height as usize;
+    let wrong = || {
+        js::range_error(&format!(
+            "pixels holds {len} samples, which is not {width} × {height} pixels of 1 to 16 channels"
+        ))
+    };
+    // Each product can pass a 32-bit usize, as wasm32's is.
+    let area = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(wrong)?;
     let channels = len.checked_div(area).unwrap_or(0);
-    if (1..=16).contains(&channels) && channels * area == len {
+    if (1..=16).contains(&channels) && channels.checked_mul(area) == Some(len) {
         Ok(channels)
     } else {
-        Err(js::range_error(&format!(
-            "pixels holds {len} samples, which is not {width} × {height} pixels of 1 to 16 channels"
-        )))
+        Err(wrong())
     }
 }
 
@@ -297,7 +303,14 @@ fn roi(o: &Options) -> Result<Option<Roi>, JsValue> {
         let inside: Vec<bool> = if let Some(a) = inside.dyn_ref::<Uint8Array>() {
             a.to_vec().into_iter().map(|v| v != 0).collect()
         } else if let Some(a) = inside.dyn_ref::<Array>() {
-            a.iter().map(|v| v.is_truthy()).collect()
+            let name = mask.name("inside");
+            a.iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    v.as_bool()
+                        .ok_or_else(|| js::type_error(&format!("{name}[{i}] must be a boolean")))
+                })
+                .collect::<Result<_, _>>()?
         } else {
             return Err(js::type_error(&format!(
                 "{} must be a Uint8Array or an array",
@@ -668,6 +681,125 @@ fn params(o: &Options) -> Result<EncodeParams, JsValue> {
     b.build().map_err(js::thrown)
 }
 
+/// One component of a planar image, read from JavaScript.
+struct Planar {
+    samples: Samples,
+    width: u32,
+    height: u32,
+    precision: Option<u64>,
+    signed: Option<bool>,
+    dx: u8,
+    dy: u8,
+}
+
+/// An encode's image and parameters, read from JavaScript before any
+/// encoder is borrowed: a getter on an option may call the bindings again,
+/// and the encoder is not to be borrowed twice.
+enum Prepared {
+    Pixels {
+        params: EncodeParams,
+        samples: Samples,
+        width: u32,
+        height: u32,
+        channels: usize,
+        precision: Option<u64>,
+    },
+    Components {
+        params: EncodeParams,
+        width: u32,
+        height: u32,
+        x0: u32,
+        y0: u32,
+        components: Vec<Planar>,
+    },
+}
+
+impl Prepared {
+    /// An image of interleaved samples, and its options.
+    fn pixels(
+        pixels: &JsValue,
+        width: u32,
+        height: u32,
+        options: JsValue,
+    ) -> Result<Self, JsValue> {
+        let o = Options::new(options, "options", ENCODE_KEYS)?;
+        let samples = Samples::read(pixels, "pixels", false)?;
+        let channels = channels(samples.len(), width, height)?;
+        let precision = o.integer("precision", 1, 16)?;
+        if precision.is_some() && matches!(samples, Samples::U8(_)) {
+            return Err(js::type_error(
+                "options.precision is for a Uint16Array's samples",
+            ));
+        }
+        Ok(Self::Pixels {
+            params: params(&o)?,
+            samples,
+            width,
+            height,
+            channels,
+            precision,
+        })
+    }
+
+    /// A planar image, and its options.
+    fn components(image: JsValue, options: JsValue) -> Result<Self, JsValue> {
+        const KEYS: &[&str] = &["data", "width", "height", "precision", "signed", "dx", "dy"];
+        let keys: Vec<&str> = ENCODE_KEYS
+            .iter()
+            .copied()
+            .filter(|&k| k != "precision")
+            .collect();
+        let o = Options::new(options, "options", &keys)?;
+        let image = Options::new(
+            image,
+            "image",
+            &["width", "height", "x0", "y0", "components"],
+        )?;
+        let max = u64::from(u32::MAX);
+        let width = image.required("width", 1, max)? as u32;
+        let height = image.required("height", 1, max)? as u32;
+        let x0 = image.integer("x0", 0, max)?.unwrap_or(0) as u32;
+        let y0 = image.integer("y0", 0, max)?.unwrap_or(0) as u32;
+        let list = image
+            .array("components")?
+            .ok_or_else(|| js::type_error("image.components must be given"))?;
+        let mut components = Vec::new();
+        for (i, v) in list.iter().enumerate() {
+            let name = format!("image.components[{i}]");
+            let c = Options::new(v, &name, KEYS)?;
+            let data = c
+                .value("data")?
+                .ok_or_else(|| js::type_error(&format!("{name}.data must be given")))?;
+            let samples = Samples::read(&data, &format!("{name}.data"), true)?;
+            let w = c.required("width", 1, max)? as u32;
+            let h = c.required("height", 1, max)? as u32;
+            if (w as usize).checked_mul(h as usize) != Some(samples.len()) {
+                return Err(js::range_error(&format!(
+                    "{name}.data holds {} samples, not {w} × {h}",
+                    samples.len()
+                )));
+            }
+            components.push(Planar {
+                samples,
+                width: w,
+                height: h,
+                precision: c.integer("precision", 1, 38)?,
+                signed: c.bool("signed")?,
+                dx: c.integer("dx", 1, 255)?.unwrap_or(1) as u8,
+                dy: c.integer("dy", 1, 255)?.unwrap_or(1) as u8,
+            });
+        }
+        Ok(Self::Components {
+            params: params(&o)?,
+            width,
+            height,
+            x0,
+            y0,
+            components,
+        })
+    }
+}
+
 /// An encoder, which keeps memory and tables from one encode for the next.
 ///
 /// Encodes of one image after another go faster through one encoder than
@@ -691,107 +823,67 @@ impl Encoder {
         self.inner.insert(encoder)
     }
 
-    fn encode_pixels(
-        &mut self,
-        pixels: &JsValue,
-        width: u32,
-        height: u32,
-        options: JsValue,
-    ) -> Result<Vec<u8>, JsValue> {
-        let o = Options::new(options, "options", ENCODE_KEYS)?;
-        let samples = Samples::read(pixels, "pixels", false)?;
-        let channels = channels(samples.len(), width, height)?;
-        let precision = o.integer("precision", 1, 16)?;
-        let params = params(&o)?;
-        let stride = channels * width as usize;
-        let encoder = self.with(params);
-        let encoded = match &samples {
-            Samples::U16(v) => {
-                let mut image = ImageRef16::new(v, width, height, stride, channels as u8);
-                if let Some(bits) = precision {
-                    image = image.precision(bits as u8);
+    /// Encodes what `prepared` holds, reading nothing of JavaScript's.
+    fn run(&mut self, prepared: Prepared) -> Result<Vec<u8>, JsValue> {
+        let encoded = match prepared {
+            Prepared::Pixels {
+                params,
+                samples,
+                width,
+                height,
+                channels,
+                precision,
+            } => {
+                let stride = channels * width as usize;
+                let encoder = self.with(params);
+                match &samples {
+                    Samples::U16(v) => {
+                        let mut image = ImageRef16::new(v, width, height, stride, channels as u8);
+                        if let Some(bits) = precision {
+                            image = image.precision(bits as u8);
+                        }
+                        encoder.encode16(&image)
+                    }
+                    Samples::U8(v) => {
+                        encoder.encode(&ImageRef::new(v, width, height, stride, channels as u8))
+                    }
+                    Samples::I32(_) | Samples::I64(_) => unreachable!("read as 8 or 16 bits"),
                 }
-                encoder.encode16(&image)
             }
-            Samples::U8(v) => {
-                if precision.is_some() {
-                    return Err(js::type_error(
-                        "options.precision is for a Uint16Array's samples",
-                    ));
-                }
-                encoder.encode(&ImageRef::new(v, width, height, stride, channels as u8))
+            Prepared::Components {
+                params,
+                width,
+                height,
+                x0,
+                y0,
+                components,
+            } => {
+                let refs: Vec<ComponentRef<'_>> = components
+                    .iter()
+                    .map(|p| {
+                        let mut c = ComponentRef::new(
+                            p.samples.component(),
+                            p.width,
+                            p.height,
+                            p.width as usize,
+                        );
+                        if p.precision.is_some() || p.signed.is_some() {
+                            let typed = if matches!(p.samples, Samples::U8(_)) {
+                                8
+                            } else {
+                                16
+                            };
+                            let bits = p.precision.map_or(typed, |bits| bits as u8);
+                            c = c.precision(bits, p.signed.unwrap_or(false));
+                        }
+                        c.subsampling(p.dx, p.dy)
+                    })
+                    .collect();
+                let image = Components::new(width, height, &refs).offset(x0, y0);
+                self.with(params).encode_components(&image)
             }
-            Samples::I32(_) | Samples::I64(_) => unreachable!("read as 8 or 16 bits"),
         };
         encoded.map_err(js::thrown)
-    }
-
-    fn encode_planar(&mut self, image: JsValue, options: JsValue) -> Result<Vec<u8>, JsValue> {
-        const KEYS: &[&str] = &["data", "width", "height", "precision", "signed", "dx", "dy"];
-        let keys: Vec<&str> = ENCODE_KEYS
-            .iter()
-            .copied()
-            .filter(|&k| k != "precision")
-            .collect();
-        let o = Options::new(options, "options", &keys)?;
-        let image = Options::new(
-            image,
-            "image",
-            &["width", "height", "x0", "y0", "components"],
-        )?;
-        let max = u64::from(u32::MAX);
-        let width = image.required("width", 1, max)? as u32;
-        let height = image.required("height", 1, max)? as u32;
-        let x0 = image.integer("x0", 0, max)?.unwrap_or(0) as u32;
-        let y0 = image.integer("y0", 0, max)?.unwrap_or(0) as u32;
-        let list = image
-            .array("components")?
-            .ok_or_else(|| js::type_error("image.components must be given"))?;
-        let mut read = Vec::new();
-        for (i, v) in list.iter().enumerate() {
-            let name = format!("image.components[{i}]");
-            let c = Options::new(v, &name, KEYS)?;
-            let data = c
-                .value("data")?
-                .ok_or_else(|| js::type_error(&format!("{name}.data must be given")))?;
-            let samples = Samples::read(&data, &format!("{name}.data"), true)?;
-            let w = c.required("width", 1, max)? as u32;
-            let h = c.required("height", 1, max)? as u32;
-            if samples.len() != w as usize * h as usize {
-                return Err(js::range_error(&format!(
-                    "{name}.data holds {} samples, not {w} × {h}",
-                    samples.len()
-                )));
-            }
-            let precision = c.integer("precision", 1, 38)?;
-            let signed = c.bool("signed")?;
-            let dx = c.integer("dx", 1, 255)?.unwrap_or(1) as u8;
-            let dy = c.integer("dy", 1, 255)?.unwrap_or(1) as u8;
-            read.push((samples, w, h, precision, signed, dx, dy));
-        }
-        let refs: Vec<ComponentRef<'_>> = read
-            .iter()
-            .map(|(samples, w, h, precision, signed, dx, dy)| {
-                let mut c = ComponentRef::new(samples.component(), *w, *h, *w as usize);
-                if precision.is_some() || signed.is_some() {
-                    let bits = precision.map_or(
-                        if matches!(samples, Samples::U8(_)) {
-                            8
-                        } else {
-                            16
-                        },
-                        |p| p as u8,
-                    );
-                    c = c.precision(bits, signed.unwrap_or(false));
-                }
-                c.subsampling(*dx, *dy)
-            })
-            .collect();
-        let params = params(&o)?;
-        let components = Components::new(width, height, &refs).offset(x0, y0);
-        self.with(params)
-            .encode_components(&components)
-            .map_err(js::thrown)
     }
 }
 
@@ -817,12 +909,8 @@ impl Encoder {
         height: u32,
         options: Option<EncodeOptions>,
     ) -> Result<Vec<u8>, JsValue> {
-        self.encode_pixels(
-            pixels,
-            width,
-            height,
-            options.map_or(JsValue::UNDEFINED, Into::into),
-        )
+        let options = options.map_or(JsValue::UNDEFINED, Into::into);
+        self.run(Prepared::pixels(pixels, width, height, options)?)
     }
 
     /// Encodes an image of separate components, as the function
@@ -837,7 +925,8 @@ impl Encoder {
         image: ComponentImage,
         options: Option<EncodeOptions>,
     ) -> Result<Vec<u8>, JsValue> {
-        self.encode_planar(image.into(), options.map_or(JsValue::UNDEFINED, Into::into))
+        let options = options.map_or(JsValue::UNDEFINED, Into::into);
+        self.run(Prepared::components(image.into(), options)?)
     }
 }
 
@@ -866,7 +955,8 @@ pub fn encode(
     options: Option<EncodeOptions>,
 ) -> Result<Vec<u8>, JsValue> {
     let options = options.map_or(JsValue::UNDEFINED, Into::into);
-    ENCODER.with_borrow_mut(|e| e.encode_pixels(pixels, width, height, options))
+    let prepared = Prepared::pixels(pixels, width, height, options)?;
+    ENCODER.with_borrow_mut(|e| e.run(prepared))
 }
 
 /// Encodes an image of separate components, each at its own size,
@@ -887,7 +977,8 @@ pub fn encode_components(
     options: Option<EncodeOptions>,
 ) -> Result<Vec<u8>, JsValue> {
     let options = options.map_or(JsValue::UNDEFINED, Into::into);
-    ENCODER.with_borrow_mut(|e| e.encode_planar(image.into(), options))
+    let prepared = Prepared::components(image.into(), options)?;
+    ENCODER.with_borrow_mut(|e| e.run(prepared))
 }
 
 /// Resizes an image of interleaved 8-bit samples to `newWidth` by
