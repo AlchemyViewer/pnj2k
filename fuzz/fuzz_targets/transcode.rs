@@ -23,7 +23,9 @@
 //! the input's layers kept, its layers exact, or all three), a magnitude
 //! bound (bit 2, from 8 to 36 in fours by bits 3-5) and the threads (bits
 //! 6-7, one less than their number), and its second where the data is cut:
-//! 254 keeps it whole, as 255 does. The rest is the codestream or JP2 file.
+//! 254 keeps it whole, as 255 does. The rest is the codestream or JP2 file
+//! ([`How::of_fuzz_input`]). The inputs under `fuzz/regressions/transcode`,
+//! each of which once failed here, are checked by pnj2k's tests.
 
 #![no_main]
 
@@ -35,44 +37,14 @@ mod held;
 mod transcode_check;
 
 use libfuzzer_sys::fuzz_target;
-use pnj2k::Limits;
-use pnj2k::transcode::Layers;
-use transcode_check::{FORMS, How, check};
+use transcode_check::{How, check};
 
 fuzz_target!(|input: &[u8]| {
     held::hold(input);
-    let [a, b, data @ ..] = input else {
+    let Some((how, data)) = How::of_fuzz_input(input) else {
         return;
     };
-    let forms = match a & 3 {
-        0 => vec![Layers::One],
-        1 => vec![Layers::Kept],
-        2 => vec![Layers::Exact],
-        _ => FORMS.to_vec(),
-    };
-    // A bound from 8 to 36 in fours, or none.
-    let bound = (a & 4 != 0).then_some(8 + ((a >> 3) & 7) * 4);
-    let threads = usize::from(a >> 6) + 1;
-    // Cut the data at a fraction of its length, or not at all.
-    let len = if *b >= 254 {
-        data.len()
-    } else {
-        data.len() * usize::from(*b) / 255
-    };
-    let how = How {
-        forms,
-        threads,
-        bound,
-        limits: Limits::default()
-            .max_area(1 << 18)
-            .max_components(4)
-            .max_tiles(256)
-            .max_code_blocks(1 << 12)
-            .max_decoded_bytes(16 << 20),
-        most_layers: 4,
-        pixels: false,
-    };
-    if let Err(failure) = check(&data[..len], &how) {
+    if let Err(failure) = check(data, &how) {
         panic!("{failure}");
     }
 });

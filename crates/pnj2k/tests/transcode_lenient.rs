@@ -4,7 +4,9 @@
 //! what a lenient decode works around (each warning a parse or a decode
 //! gives, damaged packets and code-blocks, colour transforms the decode
 //! skips or applies over other bit depths, prefixes) and over mutants of
-//! encoder-made codestreams; and, with the data sets, over OpenJPEG's
+//! encoder-made codestreams; over the inputs under
+//! `fuzz/regressions/transcode`, each shrunk from one that made the
+//! transcode fuzz target fail; and, with the data sets, over OpenJPEG's
 //! nonregression files, T.803's streams and their prefixes, and a corpus
 //! of textures and its mutants.
 //!
@@ -31,8 +33,9 @@ use pnj2k::encode::{
 use pnj2k::jp2::Jp2;
 use pnj2k::{
     Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, ImageRef, Limits, Mode, Progression,
+    Warning,
 };
-use transcode_check::{Checked, Failure, How, check, warning_kind};
+use transcode_check::{Checked, Failure, How, check, warned_alike, warning_kind};
 
 /// An input to check: what it is, its bytes, and the kinds of warning (as
 /// [`warning_kind`] names them, or a prefix of the name) a lenient parse and
@@ -903,7 +906,7 @@ fn ht_and_region_inputs() -> Vec<Input> {
     let mut damaged = ht.clone();
     let at = damaged.len() * 2 / 3;
     damaged[at] ^= 0x5A;
-    out.push(Input::new("an HTJ2K codestream", ht, &[]));
+    out.push(Input::new("an HTJ2K codestream", ht.clone(), &[]));
     out.push(Input::new("an HTJ2K codestream damaged", damaged, &[]));
     out.push(Input::new(
         "a JPH file",
@@ -933,6 +936,33 @@ fn ht_and_region_inputs() -> Vec<Input> {
         "a region shift raised past 37",
         together(&raised),
         &[],
+    ));
+    // HT code-blocks given by a tile-part header's COD alone, the main
+    // header's giving Part 1 ones: HTJ2K, which passes through.
+    let mut tile_ht = apart(&ht);
+    let cod = seg_mut(&mut tile_ht.main, 0xFF52).clone();
+    seg_mut(&mut tile_ht.main, 0xFF52)[12] = 0;
+    let first = tile_ht.parts.iter_mut().find(|p| p.index == 0).unwrap();
+    first.header.insert(0, cod);
+    out.push(Input::new(
+        "HT code-blocks in a tile-part header's COD alone",
+        together(&tile_ht),
+        &[],
+    ));
+    // HT code-blocks in the main header's COD, and a COC that gives the one
+    // component Part 1 ones: no tile-component codes HT code-blocks, so the
+    // input is no HTJ2K codestream, and is transcoded.
+    let mut taken_back = apart(&encode(layered(), 40, 32, 1, 83));
+    let cod = seg_mut(&mut taken_back.main, 0xFF52);
+    let mut coc = vec![0, cod[4] & 1];
+    coc.extend_from_slice(&cod[9..]);
+    cod[12] = 0x40;
+    let at = find(&taken_back.main, 0xFF52).unwrap();
+    taken_back.main.insert(at + 1, segment(0xFF53, &coc));
+    out.push(Input::new(
+        "HT code-blocks in the COD, and Part 1 ones in a COC",
+        together(&taken_back),
+        &["HtNotDeclared"],
     ));
     out
 }
@@ -1335,6 +1365,69 @@ fn lenient_transcodes_of_built_inputs_decode_as_the_input_does() {
     };
     found.add(run(&[volumes], &how, 1));
     found.assert();
+}
+
+/// Each input under `fuzz/regressions/transcode`, shrunk from one that
+/// made the transcode fuzz target fail, passes the target's check as the
+/// target reads it.
+#[test]
+fn the_transcode_fuzz_regressions_pass() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/regressions/transcode");
+    let files = files_in(&dir);
+    assert!(!files.is_empty(), "no inputs under {}", dir.display());
+    let mut failed = Vec::new();
+    for path in &files {
+        let input = fs::read(path).unwrap();
+        let (how, data) = How::of_fuzz_input(&input).expect("two bytes of choices");
+        if let Err(failure) = check(data, &how) {
+            failed.push(format!("{}: {failure}", path.display()));
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// The report's warnings compare with a decode's in their order, but for
+/// each tile's code-block warnings, which a transcode and a decode may meet
+/// in other orders, and which may differ where both lists are full.
+#[test]
+fn a_tiles_code_block_warnings_compare_in_any_order() {
+    let marker = Warning::MarkerInCodeBlock { tile: 3 };
+    let passes = Warning::TooManyPasses { tile: 3 };
+    let ended = Warning::BadTermination { tile: 3 };
+    let packet = Warning::BadPacketHeader { tile: 3 };
+    let next = Warning::BadTermination { tile: 4 };
+    // `n` warnings of missing tiles, then `last`.
+    let list = |n: u32, last: &[&Warning]| {
+        let mut w: Vec<Warning> = (0..n).map(|tile| Warning::MissingTile { tile }).collect();
+        w.extend(last.iter().map(|&l| l.clone()));
+        w
+    };
+    let alike = |a: &[&Warning], b: &[&Warning]| warned_alike(&list(0, a), &list(0, b));
+    assert!(alike(
+        &[&packet, &marker, &ended, &next],
+        &[&packet, &ended, &marker, &next]
+    ));
+    // Across tiles, or past another warning, the order holds; and a kind
+    // left out is no other order.
+    assert!(!alike(&[&marker, &next], &[&next, &marker]));
+    assert!(!alike(
+        &[&marker, &packet, &ended],
+        &[&ended, &packet, &marker]
+    ));
+    assert!(!alike(&[&marker, &ended], &[&marker]));
+    // Where both lists are full, the last tile's code-block warnings may be
+    // others of the tile's, as many of them; not where either has room.
+    let full = |a: &[&Warning], b: &[&Warning]| warned_alike(&list(254, a), &list(254, b));
+    assert!(full(&[&marker, &ended], &[&passes, &ended]));
+    assert!(!full(&[&marker, &ended], &[&marker, &next]));
+    assert!(!warned_alike(
+        &list(255, &[&marker]),
+        &list(254, &[&passes, &ended])
+    ));
+    assert!(!warned_alike(
+        &list(20, &[&marker, &ended]),
+        &list(20, &[&passes, &ended])
+    ));
 }
 
 // ---------------------------------------------------------------------

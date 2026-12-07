@@ -86,6 +86,11 @@ pub struct Info {
     /// reserve reads as clear, as a decode ignores it.
     /// [`BlockStyle::from_bits`](crate::encode::BlockStyle::from_bits)
     /// names bits 0 to 6, the flags an encode takes.
+    ///
+    /// A COC marker segment, or a tile-part header, may give a
+    /// tile-component another style:
+    /// [`Codestream::code_block_style`](crate::Codestream::code_block_style)
+    /// gives the one each tile-component's code-blocks are coded with.
     pub code_block_style: u8,
     /// Each resolution's precinct size; see [`precincts`](Self::precincts).
     pub(super) precincts: Precincts,

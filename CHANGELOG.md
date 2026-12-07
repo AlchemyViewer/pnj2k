@@ -26,6 +26,12 @@ Notable changes to the pnj2k crates. The format follows
   leaves the encoder and the transcoder out: 373 KiB over brotli, against
   597 KiB. TypeScript types come with the package, and a CI job builds
   it and runs its Node tests.
+- `Codestream::code_block_style`: the code-block style a tile-component's
+  code-blocks are coded with, from the tile's COC and COD marker segments
+  and the main header's, as a decode takes it. `Info::code_block_style`
+  gives the main header's COD alone, which a tile-part header or a COC
+  may override: HT code-blocks where it gives Part 1 ones, or Part 1
+  ones where it gives HT.
 
 ### Changed
 

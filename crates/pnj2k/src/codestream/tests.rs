@@ -551,6 +551,58 @@ fn tile_part_headers_override_and_misplaced_ones_are_ignored() {
     assert_eq!(cs.min_levels(), 0);
 }
 
+/// Each tile-component's code-block style is the one T.800 A.6.1's
+/// precedence gives: the tile's COC, the tile's COD, the main header's
+/// COC, the main header's COD.
+#[test]
+fn a_tile_components_code_block_style_follows_a_6_1() {
+    // Part 1 code-blocks in the main header's COD, HT ones for component 1
+    // in its COC.
+    let coc = |c: u8, style: u8| [c, 0, 1, 4, 4, style, 1];
+    let mut b = vec![0xFF, 0x4F];
+    seg(&mut b, SIZ, &siz(24, 8, 8, 2));
+    seg(&mut b, markers::COD, &COD);
+    seg(&mut b, markers::COC, &coc(1, block_style::HT));
+    seg(&mut b, markers::QCD, &QCD);
+    // Tile 1: HT code-blocks in its COD. Tile 2: the same, and vertically
+    // causal Part 1 ones for component 1 in its COC.
+    let mut ht = COD;
+    ht[8] = block_style::HT;
+    let mut one = Vec::new();
+    seg(&mut one, markers::COD, &ht);
+    let mut two = one.clone();
+    seg(&mut two, markers::COC, &coc(1, block_style::VCAUSAL));
+    let b = eoc([
+        b,
+        tile_part(0, &[], &[0], None),
+        tile_part(1, &one, &[0], None),
+        tile_part(2, &two, &[0], None),
+    ]
+    .concat());
+    let cs = lenient(&b);
+    let styles: Vec<_> = (0..3)
+        .map(|t| [cs.code_block_style(t, 0), cs.code_block_style(t, 1)])
+        .collect();
+    let (part1, ht) = (Some(0), Some(block_style::HT));
+    assert_eq!(
+        styles,
+        [[part1, ht], [ht, ht], [ht, Some(block_style::VCAUSAL)]]
+    );
+    assert_eq!(cs.info().code_block_style, 0);
+    // No tile 3, no component 2.
+    assert_eq!(cs.code_block_style(3, 0), None);
+    assert_eq!(cs.code_block_style(0, 2), None);
+    // A prefix that ends before tile 2's tile-part leaves it the main
+    // header's.
+    let at = b
+        .windows(4)
+        .rposition(|w| w == [0xFF, 0x90, 0, 10])
+        .unwrap();
+    let cut = lenient(&b[..at]);
+    assert_eq!(cut.code_block_style(2, 0), part1);
+    assert_eq!(cut.code_block_style(2, 1), ht);
+}
+
 #[test]
 fn a_tile_index_past_the_grid_is_skipped() {
     let b = eoc([
