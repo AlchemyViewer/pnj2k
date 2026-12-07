@@ -6,6 +6,38 @@ Notable changes to the pnj2k crates. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- Encodes are faster, with the same bytes. On one thread of a Zen 5
+  machine, at AVX-512 and held to AVX2 alike, as a fraction of the time
+  they took before:
+  - Part 1 under the Second Life preset: 0.96-0.97 on textures of 256 to
+    2048 px, 0.93-0.94 on images of 32 to 128 px and on photographs;
+    lossless 0.93-0.99; with precincts 0.85-0.93; on 64x64 tiles
+    0.69-0.89.
+  - HT under the preset, against the encoder with the fix below:
+    0.62-0.67 on textures and photographs, 0.77 on images of 32 to 128
+    px; with every pass kept 0.42-0.55; lossless 0.89-0.99.
+  - On 4 and 16 threads, 0.64-0.96 on 1024 px textures and photographs.
+
+  The Part 1 block coder finds a significance pass's neighbours four
+  words at a time, sums a pass's error in vectors to the pass's end, and
+  tries pass lengths below the byte in hand only where one can fit. The
+  HT block coder finds a whole block's cut of least error from its
+  magnitudes and codes that set alone, tallies magnitudes in vectors and
+  keeps the MEL coder's state in registers. The rate allocation sizes
+  packets with fewer bit writes, holds its tag trees as one list, sizes
+  only the precinct a fill's trial changes, writes a layer's packets as
+  its last trial sized them, keeps its lists from encode to encode, and
+  takes the last encode's layout where an encode's plan is the same
+  (counted with the layouts against what an image allows, and not kept
+  where it does not fit). Tiles of 2^19 samples or more are transformed
+  straight from their pixels, every wavelet level in one pass.
+- Transcodes of textures take 0.99 of the time at AVX-512, with the same
+  bytes: the magnitudes handed to the HT coder are halved in a kernel
+  dispatched to the machine's instruction set. Transcodes of images of
+  32 to 128 px, and at AVX2, take the time they did.
+
 ### Fixed
 
 - An HT encode that keeps every pass of an irreversible code-block (one
@@ -15,9 +47,12 @@ Notable changes to the pnj2k crates. The format follows
   from an earlier encode, its coefficients lie nearer the middles of a
   plane above, and the last set decoded up to 12.8 dB below the same
   encode in Part 1 code-blocks, in more bytes. Such a block is now
-  written as its cut of least error, as a Part 1 block is; every set of
-  it is coded to find the cut, which takes such encodes two to three
-  times as long. Reversible blocks are unchanged.
+  written as its cut of least error, as a Part 1 block is. The cut is
+  found from the block's magnitudes and only that set is coded: with the
+  changes above, an HT lossy encode that keeps every pass takes 1.03 to
+  1.39 times as long as in 0.3.0 (photographs to textures, one thread),
+  and the preset's HT lossy encodes 0.89 to 1.09 times. Reversible
+  blocks are unchanged.
 
 ## [0.3.0] - 2026-12-06
 
