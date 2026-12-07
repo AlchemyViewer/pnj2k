@@ -2,3 +2,4 @@
 *.j2c binary
 *.j2k binary
 *.jp2 binary
+fuzz/regressions/** binary

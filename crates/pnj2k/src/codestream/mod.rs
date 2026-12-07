@@ -796,6 +796,46 @@ impl Codestream {
         levels
     }
 
+    /// The code-block style flags of a tile-component, by bit as
+    /// [`Info::code_block_style`] gives the main header's: those of
+    /// component `component` in tile `tile`, the tiles numbered in raster
+    /// order from 0. `None` where the codestream has no such tile or
+    /// component.
+    ///
+    /// The style is the one a decode uses, under the precedence of T.800
+    /// A.6.1: of the tile's COC for the component, the tile's COD, the main
+    /// header's COC for it and the main header's COD, the first there is. A
+    /// tile whose tile-part headers set none of their own, or that the data
+    /// does not reach, has the main header's. So a tile-component may code
+    /// HT code-blocks (bit 6, 0x40) where the main header's COD does not,
+    /// or Part 1 ones where it gives HT code-blocks.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use pnj2k::encode::BlockStyle;
+    ///
+    /// let grey = vec![128u8; 8 * 8];
+    /// let params = pnj2k::EncodeParams::builder()
+    ///     .block_style(BlockStyle::HT)
+    ///     .build()?;
+    /// let bytes = pnj2k::Encoder::new(params).encode(&pnj2k::ImageRef::new(&grey, 8, 8, 8, 1))?;
+    /// let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Lenient)?;
+    /// assert_eq!(cs.code_block_style(0, 0), Some(0x40)); // HT code-blocks
+    /// assert_eq!(cs.code_block_style(0, 1), None); // one component
+    /// assert_eq!(cs.code_block_style(1, 0), None); // one tile
+    /// # Ok::<(), pnj2k::Error>(())
+    /// ```
+    #[must_use]
+    pub fn code_block_style(&self, tile: u32, component: u16) -> Option<u8> {
+        if tile >= self.siz.tiles() {
+            return None;
+        }
+        let comps = &self.tile_params(tile).comps;
+        let c = usize::from(component);
+        (c < comps.len()).then(|| comps[c].style.block_style)
+    }
+
     /// Extends the parsed codestream with a longer prefix of the same data.
     ///
     /// Headers are parsed again. Packet reading resumes at each tile's first
