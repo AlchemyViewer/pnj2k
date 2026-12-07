@@ -120,7 +120,9 @@ for await (const chunk of response.body) {
 Each chunk is copied into the module once, and no decode copies the file
 again. Bytes added after a decode are parsed with the headers before
 them, which are read again, but the packets already read are kept: their
-reading resumes at each tile's first packet that was not yet whole.
+reading resumes at each tile's first packet that was not yet whole. A
+tile whose parameters, tile-parts already read or packed packet headers
+the longer data gives otherwise is read again from its start.
 
 `reset()` starts the next file in the same codestream. Its parse reuses the
 memory of the last one, and the last file's main header too where the new
