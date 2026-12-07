@@ -7,10 +7,12 @@ use wasm_bindgen::prelude::*;
 
 use crate::codestream::Codestream;
 use crate::js::{self, Options};
-use crate::types::{DecodeFileOptions, DecodeOptions, DecodedImage, Info, ParseOptions};
+use crate::types::{
+    DecodeFileOptions, DecodeOptions, DecodedImage, DecodedPlanes, Info, ParseOptions,
+};
 
 /// The keys of `DecodeOptions`.
-const DECODE_KEYS: &[&str] = &[
+pub(crate) const DECODE_KEYS: &[&str] = &[
     "reduce",
     "layers",
     "region",
@@ -21,10 +23,11 @@ const DECODE_KEYS: &[&str] = &[
     "upsample",
     "interpolate",
     "fixedPoint",
+    "floatPlanes",
 ];
 
 /// A decode request from `options`' decode options.
-fn request(options: &Options) -> Result<DecodeRequest<'static>, JsValue> {
+pub(crate) fn request(options: &Options) -> Result<DecodeRequest<'static>, JsValue> {
     let mut req = DecodeRequest::new();
     if let Some(n) = options.integer("reduce", 0, 32)? {
         req = req.reduce(n as u8);
@@ -66,6 +69,9 @@ fn request(options: &Options) -> Result<DecodeRequest<'static>, JsValue> {
     }
     if let Some(fixed) = options.bool("fixedPoint")? {
         req = req.fixed_point(fixed);
+    }
+    if let Some(float) = options.bool("floatPlanes")? {
+        req = req.float_planes(float);
     }
     Ok(req)
 }
@@ -122,6 +128,38 @@ impl Decoder {
         let image = self.inner.decode(cs, data, &req).map_err(js::thrown)?;
         Ok(js::image(image))
     }
+
+    /// Decodes the data `codestream` holds into a plane for each component,
+    /// at its own size, precision and signedness, without scaling to a
+    /// pixel format: integers, or with `options.floatPlanes` unrounded
+    /// floating-point samples.
+    ///
+    /// `format`, `flipRows` and `srgb` do not apply; the rest of the
+    /// options do as they do for `decode`.
+    ///
+    /// # Errors
+    ///
+    /// As `decode`, and a `Pnj2kError` with code `"invalidRequest"` for
+    /// `srgb`.
+    #[wasm_bindgen(js_name = decodePlanes)]
+    pub fn decode_planes(
+        &mut self,
+        codestream: &Codestream,
+        options: Option<DecodeOptions>,
+    ) -> Result<DecodedPlanes, JsValue> {
+        let options = Options::new(
+            options.map_or(JsValue::UNDEFINED, Into::into),
+            "options",
+            DECODE_KEYS,
+        )?;
+        let req = request(&options)?;
+        let (cs, data) = codestream.parsed().map_err(js::thrown)?;
+        let planes = self
+            .inner
+            .decode_planes(cs, data, &req)
+            .map_err(js::thrown)?;
+        Ok(js::planes(planes))
+    }
 }
 
 thread_local! {
@@ -153,6 +191,32 @@ pub fn decode(data: &[u8], options: Option<DecodeFileOptions>) -> Result<Decoded
         .with_borrow_mut(|d| d.decode(&cs, data, &req))
         .map_err(js::thrown)?;
     Ok(js::image(image))
+}
+
+/// Decodes a JPEG 2000 codestream or JP2 file, or a prefix of one, into a
+/// plane for each component in one call, as `Decoder.decodePlanes` does.
+///
+/// # Errors
+///
+/// As `decode`.
+#[wasm_bindgen(js_name = decodePlanes)]
+pub fn decode_planes(
+    data: &[u8],
+    options: Option<DecodeFileOptions>,
+) -> Result<DecodedPlanes, JsValue> {
+    let keys: Vec<&str> = js::PARSE_KEYS.iter().chain(DECODE_KEYS).copied().collect();
+    let options = Options::new(
+        options.map_or(JsValue::UNDEFINED, Into::into),
+        "options",
+        &keys,
+    )?;
+    let (mode, limits) = js::parse_options(&options)?;
+    let req = request(&options)?;
+    let cs = pnj2k::Codestream::parse_with_limits(data, mode, limits).map_err(js::thrown)?;
+    let planes = DECODER
+        .with_borrow_mut(|d| d.decode_planes(&cs, data, &req))
+        .map_err(js::thrown)?;
+    Ok(js::planes(planes))
 }
 
 /// Reads the main header of a JPEG 2000 codestream or JP2 file, quickly and

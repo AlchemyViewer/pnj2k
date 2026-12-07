@@ -10,17 +10,20 @@ Notable changes to the pnj2k crates. The format follows
 
 - JavaScript bindings, `crates/pnj2k-wasm`, which `cargo xtask wasm`
   builds into an npm package of the codec compiled to WebAssembly with
-  SIMD, for browsers, workers, bundlers, Deno and Node. `decode`,
-  `encode` and `probe` take option objects and return plain objects,
-  decoded pixels as a `Uint8ClampedArray` that `ImageData` takes, or a
-  `Uint16Array`. A `Codestream` holds a stream's bytes as they arrive
-  and decodes from its main header on, extending its parse with each
-  chunk, and keeps its memory from file to file; a `Decoder` keeps its
-  own. Errors are `Pnj2kError`s with a `code`, and options of the wrong
-  type or range, unknown ones included, throw `TypeError` and
-  `RangeError`. Decodes and encodes give what the native library gives,
-  bit for bit. TypeScript types come with the package, and a CI job
-  builds it and runs its Node tests.
+  SIMD, for browsers, workers, bundlers, Deno and Node. They do what the
+  C API does: `decode`, `decodePlanes`, `encode`, `encodeComponents`,
+  `resize`, `transcode` and `probe` take option objects, the encoder's
+  every parameter and a JP2 header's among them, and return plain
+  objects, decoded pixels as a `Uint8ClampedArray` that `ImageData`
+  takes, or a `Uint16Array`. A `Codestream` holds a stream's bytes as
+  they arrive and decodes from its main header on, extending its parse
+  with each chunk, and keeps its memory from file to file; a `Decoder`,
+  an `Encoder` and a `Transcoder` keep their own. Errors are
+  `Pnj2kError`s with a `code`, and options of the wrong type or range,
+  unknown ones included, throw `TypeError` and `RangeError`. Decodes,
+  encodes and transcodes give what the native library gives, bit for
+  bit. TypeScript types come with the package, and a CI job builds it
+  and runs its Node tests.
 
 ### Changed
 

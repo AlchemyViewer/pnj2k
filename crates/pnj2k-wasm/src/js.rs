@@ -1,9 +1,13 @@
 //! Reading option objects, and turning pnj2k's results and errors into
 //! JavaScript values.
 
-use js_sys::{Array, Object, RangeError, Reflect, TypeError, Uint8ClampedArray, Uint16Array};
-use pnj2k::decode::{Image, PixelFormat, Pixels, Reach};
-use pnj2k::{Error, Limits, Mode, Progression, Warning};
+use js_sys::{
+    Array, BigInt64Array, Float32Array, Float64Array, Int32Array, Object, RangeError, Reflect,
+    TypeError, Uint8Array, Uint8ClampedArray, Uint16Array,
+};
+use pnj2k::decode::{DecodedShape, Image, PixelFormat, Pixels, Planes, Reach, Samples};
+use pnj2k::transcode::{Repairs, TranscodeReport};
+use pnj2k::{Comment, Component, Error, Limits, Mode, Progression, Warning};
 use wasm_bindgen::{JsCast, JsValue};
 
 use crate::types;
@@ -27,7 +31,7 @@ impl Options {
         if value.is_undefined() || value.is_null() {
             return Ok(Self { object: None, name });
         }
-        if !value.is_object() || value.is_function() {
+        if !value.is_object() || value.is_function() || Array::is_array(&value) {
             return Err(type_error(&format!("{name} must be an object")));
         }
         let object: Object = value.unchecked_into();
@@ -120,11 +124,125 @@ impl Options {
         }
     }
 
+    /// An array.
+    pub(crate) fn array(&self, key: &str) -> Result<Option<Array>, JsValue> {
+        self.value(key)?
+            .map(|v| array(&v, &self.name(key)))
+            .transpose()
+    }
+
+    /// An array of strings, each among `allowed`.
+    pub(crate) fn choices(
+        &self,
+        key: &str,
+        allowed: &[&str],
+    ) -> Result<Option<Vec<String>>, JsValue> {
+        let Some(array) = self.array(key)? else {
+            return Ok(None);
+        };
+        let name = self.name(key);
+        array
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let s = v
+                    .as_string()
+                    .ok_or_else(|| type_error(&format!("{name}[{i}] must be a string")))?;
+                if allowed.contains(&s.as_str()) {
+                    Ok(s)
+                } else {
+                    Err(range_error(&format!(
+                        "{name}[{i}] is {s:?}, not one of {}",
+                        allowed.join(", ")
+                    )))
+                }
+            })
+            .collect::<Result<_, _>>()
+            .map(Some)
+    }
+
+    /// An array of `len` integers from `min` to `max`.
+    pub(crate) fn tuple(
+        &self,
+        key: &str,
+        len: u32,
+        min: u64,
+        max: u64,
+    ) -> Result<Option<Vec<u64>>, JsValue> {
+        self.value(key)?
+            .map(|v| tuple(&v, len, min, max, &self.name(key)))
+            .transpose()
+    }
+
+    /// An array of pairs of integers from `min` to `max`.
+    pub(crate) fn pairs(
+        &self,
+        key: &str,
+        min: u64,
+        max: u64,
+    ) -> Result<Option<Vec<(u64, u64)>>, JsValue> {
+        let Some(array) = self.array(key)? else {
+            return Ok(None);
+        };
+        let name = self.name(key);
+        array
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let pair = tuple(&v, 2, min, max, &format!("{name}[{i}]"))?;
+                Ok((pair[0], pair[1]))
+            })
+            .collect::<Result<_, _>>()
+            .map(Some)
+    }
+
     /// A nested option object, whose keys must be among `known`.
     pub(crate) fn object(&self, key: &str, known: &[&str]) -> Result<Option<Options>, JsValue> {
         self.value(key)?
             .map(|v| Options::new(v, &self.name(key), known))
             .transpose()
+    }
+}
+
+/// `value` as an array.
+pub(crate) fn array(value: &JsValue, name: &str) -> Result<Array, JsValue> {
+    value
+        .dyn_ref::<Array>()
+        .cloned()
+        .ok_or_else(|| type_error(&format!("{name} must be an array")))
+}
+
+/// `value` as an array of `len` integers from `min` to `max`.
+pub(crate) fn tuple(
+    value: &JsValue,
+    len: u32,
+    min: u64,
+    max: u64,
+    name: &str,
+) -> Result<Vec<u64>, JsValue> {
+    let a = value
+        .dyn_ref::<Array>()
+        .filter(|a| a.length() == len)
+        .ok_or_else(|| type_error(&format!("{name} must be an array of {len} numbers")))?;
+    a.iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let n = v
+                .as_f64()
+                .ok_or_else(|| type_error(&format!("{name}[{i}] must be a number")))?;
+            integer(n, min, max, &format!("{name}[{i}]"))
+        })
+        .collect()
+}
+
+/// `n` as a signed integer from `min` to `max`.
+pub(crate) fn signed(n: f64, min: i64, max: i64, name: &str) -> Result<i64, JsValue> {
+    if n.fract() == 0.0 && n >= min as f64 && n <= max as f64 {
+        Ok(n as i64)
+    } else {
+        Err(range_error(&format!(
+            "{name} is {n}, not an integer from {min} to {max}"
+        )))
     }
 }
 
@@ -173,6 +291,7 @@ pub(crate) fn limits(options: &Options) -> Result<Limits, JsValue> {
         "maxCodeBlocks",
         "maxDecodedBytes",
         "maxLayoutBytes",
+        "maxProgressionVolumes",
     ];
     let mut limits = Limits::default();
     let Some(o) = options.object("limits", KEYS)? else {
@@ -202,6 +321,9 @@ pub(crate) fn limits(options: &Options) -> Result<Limits, JsValue> {
     }
     if let Some(n) = o.integer("maxLayoutBytes", 0, MAX_SAFE_INTEGER)? {
         limits = limits.max_layout_bytes(n);
+    }
+    if let Some(n) = o.integer("maxProgressionVolumes", 0, u32_max)? {
+        limits = limits.max_progression_volumes(n as u32);
     }
     Ok(limits)
 }
@@ -406,5 +528,121 @@ pub(crate) fn image(image: Image) -> types::DecodedImage {
         _ => JsValue::UNDEFINED,
     };
     set(&o, "data", data);
+    o.unchecked_into()
+}
+
+/// `shape` as a `DecodedShape` object.
+pub(crate) fn shape(shape: &DecodedShape) -> types::DecodedShape {
+    let o = Object::new();
+    set(&o, "width", shape.width);
+    set(&o, "height", shape.height);
+    set(&o, "format", format_name(shape.format));
+    set(&o, "channels", shape.format.channels() as u32);
+    set(&o, "bitDepth", shape.format.bits());
+    o.unchecked_into()
+}
+
+/// `components` as an array of `Component` objects.
+pub(crate) fn components(components: &[Component]) -> types::Components {
+    components
+        .iter()
+        .map(|c| {
+            let o = Object::new();
+            set(&o, "precision", c.precision);
+            set(&o, "signed", c.signed);
+            set(&o, "dx", c.dx);
+            set(&o, "dy", c.dy);
+            o
+        })
+        .collect::<Array>()
+        .unchecked_into()
+}
+
+/// `comments` as an array of `Comment` objects.
+pub(crate) fn comments(comments: &[Comment]) -> types::Comments {
+    comments
+        .iter()
+        .map(|c| {
+            let o = Object::new();
+            set(&o, "registration", c.registration);
+            set(&o, "data", Uint8Array::from(c.data.as_slice()));
+            set(
+                &o,
+                "text",
+                c.text().map_or(JsValue::NULL, |t| JsValue::from_str(&t)),
+            );
+            o
+        })
+        .collect::<Array>()
+        .unchecked_into()
+}
+
+/// `planes` as a `DecodedPlanes` object, its samples copied out of the
+/// module's memory.
+pub(crate) fn planes(planes: Planes) -> types::DecodedPlanes {
+    let o = Object::new();
+    set(&o, "warnings", warnings(planes.warnings()));
+    set(&o, "reach", reach(planes.reach()));
+    let array: Array = planes
+        .into_planes()
+        .into_iter()
+        .map(|plane| {
+            let p = Object::new();
+            let (x, y) = plane.origin();
+            set(&p, "width", plane.width());
+            set(&p, "height", plane.height());
+            set(&p, "x", x);
+            set(&p, "y", y);
+            set(&p, "precision", plane.precision());
+            set(&p, "signed", plane.signed());
+            let data: JsValue = match plane.into_samples() {
+                Samples::I32(v) => Int32Array::from(v.as_slice()).into(),
+                Samples::I64(v) => BigInt64Array::from(v.as_slice()).into(),
+                Samples::F32(v) => Float32Array::from(v.as_slice()).into(),
+                Samples::F64(v) => Float64Array::from(v.as_slice()).into(),
+                _ => JsValue::UNDEFINED,
+            };
+            set(&p, "data", data);
+            p
+        })
+        .collect();
+    set(&o, "planes", array);
+    o.unchecked_into()
+}
+
+/// The names of [`Repairs`]' flags, in the order of their bits.
+const REPAIRS: &[(Repairs, &str)] = &[
+    (Repairs::HEADERS, "headers"),
+    (Repairs::MISSING_TILES, "missingTiles"),
+    (Repairs::PACKETS, "packets"),
+    (Repairs::CODE_BLOCKS, "codeBlocks"),
+    (Repairs::COLOUR_TRANSFORM, "colourTransform"),
+    (Repairs::COLOUR_TRANSFORM_DEPTH, "colourTransformDepth"),
+    (Repairs::PROGRESSION_SAMPLING, "progressionSampling"),
+    (Repairs::PROGRESSION_VOLUMES, "progressionVolumes"),
+    (Repairs::BOXES, "boxes"),
+    (Repairs::PASSED_THROUGH, "passedThrough"),
+    (Repairs::BOXES_LEFT_OUT, "boxesLeftOut"),
+    (Repairs::REGION_SHIFT, "regionShift"),
+];
+
+/// `report` as a `TranscodeReport` object.
+pub(crate) fn transcode_report(report: &TranscodeReport) -> types::TranscodeReport {
+    let o = Object::new();
+    set(&o, "layersHeld", report.layers_held);
+    set(&o, "layers", report.layers);
+    set(&o, "codeBlocks", report.code_blocks as f64);
+    set(&o, "passesDropped", report.passes_dropped as f64);
+    set(&o, "codeBlocksDropping", report.code_blocks_dropping as f64);
+    set(&o, "extraHtSets", report.extra_ht_sets as f64);
+    set(&o, "codeBlocksInexact", report.code_blocks_inexact as f64);
+    set(&o, "magnitudeBound", report.magnitude_bound);
+    set(&o, "warnings", warnings(&report.warnings));
+    let repairs: Array = REPAIRS
+        .iter()
+        .filter(|(flag, _)| report.repairs.contains(*flag))
+        .map(|(_, name)| JsValue::from_str(name))
+        .collect();
+    set(&o, "repairs", repairs);
     o.unchecked_into()
 }

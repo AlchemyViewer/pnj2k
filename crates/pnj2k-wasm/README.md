@@ -1,8 +1,8 @@
 # pnj2k for JavaScript
 
-The pnj2k JPEG 2000 codec compiled to WebAssembly: a decoder and an encoder
-for JPEG 2000 Part 1 and HTJ2K (Part 15) codestreams and JP2 files, with
-typed options and results. It decodes a stream from its first bytes, so a
+The pnj2k JPEG 2000 codec compiled to WebAssembly: a decoder, an encoder
+and a transcoder to HTJ2K for JPEG 2000 Part 1 and HTJ2K (Part 15)
+codestreams and JP2 and JPH files, with typed options and results. It decodes a stream from its first bytes, so a
 viewer can show a texture while the rest is still arriving. It runs in
 browsers, workers, bundlers, Deno and Node, and its results match the
 native library's bit for bit.
@@ -79,6 +79,22 @@ present for a decode that discards `reduce` levels.
 `probe` reads a file's main header without decoding anything: its size,
 components, levels, layers and coding style.
 
+### Planes
+
+`decodePlanes` gives each component's samples as they are, without
+scaling them to a pixel format: one plane a component, at its own size,
+precision and signedness. Samples of up to 31 bits come as an
+`Int32Array`, deeper ones as a `BigInt64Array`, and with `floatPlanes`
+unrounded as a `Float32Array`, or a `Float64Array` past 16 bits. It is for
+subsampled, signed and deep components that no pixel format holds:
+
+```js
+const { planes } = decodePlanes(bytes, { floatPlanes: true });
+for (const plane of planes) console.log(plane.width, plane.height, plane.precision);
+```
+
+A `Decoder` decodes planes too, from a `Codestream`.
+
 ## Streaming
 
 A `Codestream` holds a file's bytes as they arrive and a `Decoder` decodes
@@ -113,6 +129,12 @@ one thread.
 `layerEnds()` gives, for each quality layer, the length of the prefix that
 holds it and the layers before it.
 
+A `Codestream` also says what its headers hold: `info`, `components` (each
+one's precision, signedness and subsampling), `comments` (each one's
+registration, bytes and text), `registration` (CRG offsets), `minLevels`,
+and `decodedShape(options)`, the size and pixel format a decode with
+`options` would give, found without decoding.
+
 ## Encoding
 
 `encode` takes interleaved samples, row after row, and returns the
@@ -127,22 +149,77 @@ const texture = encode(pixels, width, height, { preset: "secondLife" });
 const exact = encode(pixels, width, height, { lossless: true, ht: true });
 ```
 
-The options set the coding:
+The options set the coding, as the Rust crate's `EncodeParamsBuilder`
+and the C API's parameters do:
 
 - `preset`: `"secondLife"`, Second Life's texture upload profile, rather
   than Part 1's usual defaults.
 - `lossless`: the reversible wavelet, so that the image decodes exactly.
-- `ht`: HTJ2K's block coder.
-- `levels`, `codeBlocks`, `progression`, `content`, `comment`.
+- `ht`: HTJ2K's block coder, and `htSets` for its passes over layers.
 - `rate` (the Second Life layer schedule) or `layers`, quality layers of
   byte, slope or PSNR targets.
-- `jp2`: a JP2 file rather than a raw codestream.
-- `flipRows`, `dropOpaqueAlpha`, `fillTransparent`, `packetLengths`.
-- `precision`: for a `Uint16Array`'s samples, their bits.
+- The coding style: `levels`, `codeBlocks`, `blockStyle`, `precincts`,
+  `quantisation`, `colourTransform`, and `componentParams` for a
+  component's own.
+- The codestream's layout: `progression` or `progressionChanges`, `tiles`,
+  `tileParts`, `tileAllocation`, `markers`, `packetLengths` and `profile`.
+- How passes are chosen: `content`, `weighting`, `weightingStrength`,
+  `alphaWeight` and `qualityCap`; `roi`, a region of interest of
+  rectangles or a mask.
+- The image: `resize`, `flipRows`, `dropOpaqueAlpha`, `fillTransparent`,
+  and `precision` for a `Uint16Array`'s samples.
+- `comments` (text or binary), `registration`, and `jp2`: a JP2 file
+  rather than a raw codestream, with a header of a colour space or an ICC
+  profile, a palette, channel definitions and resolutions.
+
+An `Encoder` encodes as `encode` does and keeps its memory from one encode
+to the next.
+
+`encodeComponents` encodes an image of separate components, each at its
+own size, precision, signedness and subsampling: 4:2:0 YCbCr, say, or
+signed or deep samples, in a `Uint8Array`, `Uint16Array`, `Int32Array` or
+`BigInt64Array` each:
+
+```js
+const bytes = encodeComponents({
+  width, height,
+  components: [
+    { data: luma, width, height },
+    { data: cb, width: width / 2, height: height / 2, dx: 2, dy: 2 },
+    { data: cr, width: width / 2, height: height / 2, dx: 2, dy: 2 },
+  ],
+}, { lossless: true });
+```
+
+`resize` resizes 8-bit pixels as an encode asked to resize does: colour
+averaged in linear light, a normal map's vectors renormalised, data
+averaged as it is.
+
+## Transcoding
+
+`transcode` rewrites a Part 1 codestream as an HTJ2K one, and a JP2 file
+as a JPH file, without decoding it to pixels. The output decodes at full
+quality to the samples the input decodes to:
+
+```js
+const { data, report } = transcode(bytes, { layers: "kept" });
+```
+
+`layers` is `"one"` (the default), the input's layers `"kept"` with one HT
+set a code-block, or `"exact"`, each layer decoding to what the input's
+does. `magnitudeBound` holds the HT magnitudes to MAGB's bound for a
+decoder that claims one. The report says how many layers the input held
+whole and how many were written, the passes the bound dropped, and what a
+lenient transcode repaired: it succeeds wherever a lenient decode does.
+
+A `Transcoder` transcodes the data a `Codestream` holds and keeps its
+memory from one transcode to the next. A prefix gives the layers it holds
+whole.
 
 ## Errors
 
-A parse, decode or encode that fails throws an `Error` named `Pnj2kError`.
+A parse, decode, encode or transcode that fails throws an `Error` named
+`Pnj2kError`.
 Its `code` says why: `"notJpeg2000"`, `"truncated"`, `"invalid"`,
 `"unsupported"`, `"limitExceeded"`, `"invalidRequest"`,
 `"invalidParameter"`, `"outOfMemory"` or `"strict"`. A strict mode
@@ -157,13 +234,24 @@ state, so load it again after one.
 
 ## Memory
 
-`Codestream` and `Decoder` hold memory inside the module. `free()` releases
+`Codestream`, `Decoder`, `Encoder` and `Transcoder` hold memory inside the
+module. `free()` releases
 it, as does leaving a `using` declaration's scope. Otherwise the garbage
 collector releases it some time after the object becomes unreachable.
 Every other result, decoded pixels included, is an ordinary JavaScript
 object that owns its own memory.
 
 The full API, with every option and field documented, is in `pnj2k.d.ts`.
+
+## Beside the C API
+
+The package does what the C API does, but for what has no meaning in
+JavaScript or on one thread. The module runs on one thread, so it has no
+thread pools and no cancellation: a decode runs to its end before
+anything else on its thread runs. Decodes run in parallel on workers
+instead. Memory is the module's own and its results are JavaScript's, so
+there are no allocators, and errors are thrown rather than returned as
+statuses.
 
 ## License
 

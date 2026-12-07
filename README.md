@@ -116,7 +116,8 @@ transcoder.
 
 `cargo xtask wasm` builds an npm package of the codec compiled to
 WebAssembly, with SIMD, into `target/wasm/pkg`. It runs in browsers,
-workers, bundlers, Deno and Node, and decodes a stream as it arrives:
+workers, bundlers, Deno and Node, does what the C API does, transcoding
+included, and decodes a stream as it arrives:
 
 ```js
 import init, { Codestream, Decoder } from "pnj2k";
@@ -133,7 +134,8 @@ for await (const chunk of response.body) {
 ```
 
 [crates/pnj2k-wasm/README.md](crates/pnj2k-wasm/README.md) covers building
-and loading the package, decoding, streaming, encoding and errors.
+and loading the package, decoding, streaming, encoding, transcoding and
+errors.
 
 ### Command line
 

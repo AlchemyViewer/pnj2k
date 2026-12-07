@@ -6,41 +6,10 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { fileURLToPath, pathToFileURL } from "node:url";
 
-const pkg =
-  process.env.PNJ2K_WASM_PKG ??
-  fileURLToPath(new URL("../../../target/wasm/pkg", import.meta.url));
-const pnj2k = await import(pathToFileURL(join(pkg, "pnj2k.js")).href);
-pnj2k.initSync({ module: readFileSync(join(pkg, "pnj2k_bg.wasm")) });
+import { image, pkg, pnj2k, psnr } from "./common.mjs";
+
 const { Codestream, Decoder, decode, encode, probe, version } = pnj2k;
-
-/** An RGBA image of smooth gradients, a little noise and a soft alpha. */
-function image(width, height) {
-  const px = new Uint8ClampedArray(width * height * 4);
-  let s = 0x2545f491;
-  for (let y = 0; y < height; y++) {
-    for (let x = 0; x < width; x++) {
-      s ^= s << 13;
-      s ^= s >>> 17;
-      s ^= s << 5;
-      const n = s & 7;
-      const i = (y * width + x) * 4;
-      px[i] = (x * 255) / width + n;
-      px[i + 1] = (y * 255) / height;
-      px[i + 2] = 128 + 100 * Math.sin((x + y) / 9);
-      px[i + 3] = x < width / 2 ? 255 : (y * 255) / height;
-    }
-  }
-  return px;
-}
-
-function psnr(a, b) {
-  assert.equal(a.length, b.length);
-  let se = 0;
-  for (let i = 0; i < a.length; i++) se += (a[i] - b[i]) ** 2;
-  return 10 * Math.log10((255 * 255 * a.length) / se);
-}
 
 const W = 96;
 const H = 80;
@@ -249,21 +218,24 @@ test("options of the wrong type or out of range throw TypeError and RangeError",
   assert.throws(() => new Codestream(null, { strict: "yes" }), TypeError);
 });
 
-test("encode options: layers, progression, content, comment", () => {
+test("encode options: layers, progression, content, comments", () => {
   const bytes = encode(rgba, W, H, {
     layers: [{ bytes: 1000 }, { psnr: 40 }, "all"],
     progression: "RPCL",
     levels: 3,
     codeBlocks: [32, 32],
     packetLengths: true,
-    comment: "made by pnj2k's tests",
+    comments: ["made by pnj2k's tests"],
   });
   const info = probe(bytes);
   assert.equal(info.layers, 3);
   assert.equal(info.progression, "RPCL");
   assert.equal(info.levels, 3);
   assert.equal(info.codeBlockWidth, 32);
-  assert.deepEqual(new Codestream(bytes).comments, ["made by pnj2k's tests"]);
+  assert.deepEqual(
+    new Codestream(bytes).comments.map((c) => c.text),
+    ["made by pnj2k's tests"],
+  );
   const data = encode(rgba, W, H, { content: "data", lossless: true });
   assert.equal(probe(data).colourTransform, false);
 });

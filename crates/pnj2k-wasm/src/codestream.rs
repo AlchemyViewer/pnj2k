@@ -3,8 +3,12 @@
 use pnj2k::{Error, Limits, Mode, Warning};
 use wasm_bindgen::prelude::*;
 
+use crate::decode;
 use crate::js::{self, Options};
-use crate::types::{Info, Numbers, ParseOptions, Reach, Warnings};
+use crate::types::{
+    Comments, Components, DecodeOptions, DecodedShape, Info, Numbers, Pairs, ParseOptions, Reach,
+    Warnings,
+};
 
 /// A JPEG 2000 codestream or JP2 file, parsed as its bytes arrive.
 ///
@@ -218,20 +222,54 @@ impl Codestream {
         js::warnings(self.parsed().map_or(&[], |(cs, _)| cs.warnings()))
     }
 
-    /// The text of the comment marker segments, main header first. Binary
-    /// comments are left out.
+    /// The comment marker segments, main header first.
     #[wasm_bindgen(getter)]
     #[must_use]
-    pub fn comments(&self) -> Vec<String> {
-        self.parsed().map_or_else(
-            |_| Vec::new(),
-            |(cs, _)| {
-                cs.comments()
-                    .iter()
-                    .filter_map(|c| c.text().map(String::from))
-                    .collect()
-            },
-        )
+    pub fn comments(&self) -> Comments {
+        js::comments(self.parsed().map_or(&[], |(cs, _)| cs.comments()))
+    }
+
+    /// The components, as the SIZ marker segment describes them.
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn components(&self) -> Components {
+        js::components(self.parsed().map_or(&[], |(cs, _)| cs.components()))
+    }
+
+    /// Each component's registration offset (CRG), horizontal then
+    /// vertical, in 65,536ths of its sample separation: empty where the
+    /// main header holds none.
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn registration(&self) -> Pairs {
+        let offsets = self.parsed().map_or(&[][..], |(cs, _)| cs.registration());
+        let array: js_sys::Array = offsets
+            .iter()
+            .map(|&(x, y)| js_sys::Array::of2(&x.into(), &y.into()))
+            .collect();
+        array.unchecked_into()
+    }
+
+    /// The size and pixel format a decode with `options` gives, found from
+    /// the headers without decoding.
+    ///
+    /// # Errors
+    ///
+    /// Throws a `Pnj2kError` with code `"truncated"` where the codestream is
+    /// not `ready`, and as a decode with `options` fails for its request;
+    /// a `TypeError` or `RangeError` for an option of the wrong type or out
+    /// of range.
+    #[wasm_bindgen(js_name = decodedShape)]
+    pub fn decoded_shape(&self, options: Option<DecodeOptions>) -> Result<DecodedShape, JsValue> {
+        let options = js::Options::new(
+            options.map_or(JsValue::UNDEFINED, Into::into),
+            "options",
+            decode::DECODE_KEYS,
+        )?;
+        let req = decode::request(&options)?;
+        let (cs, _) = self.parsed().map_err(js::thrown)?;
+        let shape = cs.decoded_shape(&req).map_err(js::thrown)?;
+        Ok(js::shape(&shape))
     }
 
     /// The fewest decomposition levels any tile-component has: the most

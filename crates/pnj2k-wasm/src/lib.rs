@@ -8,16 +8,20 @@ mod codestream;
 mod decode;
 mod encode;
 mod js;
+mod transcode;
 mod types;
 
 use wasm_bindgen::prelude::*;
 
 pub use codestream::Codestream;
-pub use decode::{Decoder, decode, probe};
-pub use encode::encode;
+pub use decode::{Decoder, decode, decode_planes, probe};
+pub use encode::{Encoder, encode, encode_components, resize};
+pub use transcode::{Transcoder, transcode};
 pub use types::{
-    DecodeFileOptions, DecodeOptions, DecodedImage, EncodeOptions, Info, Numbers, ParseOptions,
-    Pixels, Reach, Warnings,
+    Comments, ComponentImage, Components, DecodeFileOptions, DecodeOptions, DecodedImage,
+    DecodedPlanes, DecodedShape, EncodeOptions, Info, Numbers, Pairs, ParseOptions, Pixels,
+    Pixels8, Reach, ResizeOptions, TranscodeFileOptions, TranscodeOptions, TranscodeReport,
+    Transcoded, Warnings,
 };
 
 /// The version of pnj2k this module was built from.
