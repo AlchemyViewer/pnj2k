@@ -48,6 +48,15 @@ opt-level = 1
 debug-assertions = true
 overflow-checks = true
 
+# The JavaScript package's modules (`cargo xtask wasm`). Fat LTO made the
+# module 2% smaller than thin and its decodes no slower, up to 1% faster.
+# Optimising for size (opt-level "s") made it a fifth smaller after brotli
+# and its decodes 1.5 to 4% slower, and "z" 18 to 56% slower: the speed is
+# kept, and a page that only decodes fetches the decode-only module.
+[profile.wasm]
+inherits = "release"
+lto = "fat"
+
 [workspace.lints.rust]
 ambiguous_negative_literals = "warn"
 missing_debug_implementations = "warn"

@@ -13,6 +13,13 @@ publish = false
 [lib]
 crate-type = ["cdylib"]
 
+[features]
+default = ["encode", "transcode"]
+# encode, encodeComponents, resize and Encoder.
+encode = []
+# transcode and Transcoder.
+transcode = []
+
 [dependencies]
 js-sys.workspace = true
 pnj2k.workspace = true

@@ -458,8 +458,14 @@ run `cargo xtask header` and commit the header with the change.
 `crates/pnj2k-wasm` binds the codec for JavaScript with [wasm-bindgen].
 `cargo xtask wasm` builds it for `wasm32-unknown-unknown` with simd128 on,
 which fearless_simd picks at build time on WebAssembly rather than at run
-time, then writes the package into `target/wasm/pkg` with wasm-bindgen's
-`--target web`. `cargo xtask wasm --test` runs `tests/*.test.mjs` on the
+time, in the `wasm` profile (release with fat LTO), then writes the
+package into `target/wasm/pkg` with wasm-bindgen's `--target web`, the
+name and producers sections left out. It builds the crate twice: with its
+default features, `encode` and `transcode`, as `pnj2k.js`, and with none,
+as `decode.js`, the decode-only module, whose features the linker leaves
+the encoder and the transcoder out of. `Cargo.toml`'s `wasm` profile says
+why the modules are not optimised for size. `cargo xtask wasm --test`
+runs `tests/*.test.mjs` on the
 package with Node's test runner. The task needs the target (`rustup target
 add wasm32-unknown-unknown`), Node 20 or later, and `wasm-bindgen-cli` at
 the version of `wasm-bindgen` that Cargo.lock holds, which it checks:
@@ -469,9 +475,17 @@ cargo install wasm-bindgen-cli --version <that version> --locked
 ```
 
 The crate also builds for the host, so that the workspace's clippy runs
-cover it, but it binds nothing there. Lint the wasm build too:
-`cargo clippy -p pnj2k-wasm --target wasm32-unknown-unknown -- -D
-warnings`.
+cover it, but it binds nothing there. Lint the wasm builds too, whole and
+decoding alone, as CI does:
+
+```
+cargo clippy -p pnj2k-wasm --target wasm32-unknown-unknown -- -D warnings
+cargo clippy -p pnj2k-wasm --target wasm32-unknown-unknown --no-default-features -- -D warnings
+```
+
+Code that only the encoder or the transcoder uses goes behind
+`#[cfg(feature = "encode")]` or `#[cfg(feature = "transcode")]`, and its
+TypeScript in that feature's section of `src/types.rs`.
 
 - An option object is read by `js::Options`, which refuses keys it does
   not know and values of the wrong type (`TypeError`) or range
@@ -481,8 +495,8 @@ warnings`.
 - Results are plain objects, built in `src/js.rs`, whose TypeScript
   interfaces `src/types.rs` declares; only `Codestream`, `Decoder`,
   `Encoder` and `Transcoder`, which keep memory between calls, are
-  classes. pnj2k's errors become
-  `Pnj2kError`s whose `code` names the `Error` variant.
+  classes. pnj2k's errors become `Pnj2kError`s whose `code` names the
+  `Error` variant.
 
 [wasm-bindgen]: https://github.com/wasm-bindgen/wasm-bindgen
 

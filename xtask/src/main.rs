@@ -53,8 +53,9 @@ tasks:
   wasm [--out <dir>] [--test]
                     build the JavaScript package of crates/pnj2k-wasm
                     into <dir> (default: target/wasm/pkg): the crate in
-                    release for wasm32-unknown-unknown with simd128, then
-                    wasm-bindgen --target web; needs that target (rustup
+                    the wasm profile for wasm32-unknown-unknown with
+                    simd128, whole and decoding alone, then wasm-bindgen
+                    --target web for each; needs that target (rustup
                     target add wasm32-unknown-unknown) and wasm-bindgen-cli
                     at the version Cargo.lock holds; with --test, run the
                     package's Node tests on it (Node 20 or later)

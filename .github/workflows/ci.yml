@@ -158,6 +158,7 @@ jobs:
           cargo install wasm-bindgen-cli --version "$version" --locked
       # The workspace's clippy runs build the bindings for the host alone.
       - run: cargo clippy -p pnj2k-wasm --target wasm32-unknown-unknown --locked -- -D warnings
+      - run: cargo clippy -p pnj2k-wasm --target wasm32-unknown-unknown --no-default-features --locked -- -D warnings
       - run: node --version
       - run: cargo --locked xtask wasm --test
 

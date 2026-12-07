@@ -2,13 +2,16 @@
 
 The pnj2k JPEG 2000 codec compiled to WebAssembly: a decoder, an encoder
 and a transcoder to HTJ2K for JPEG 2000 Part 1 and HTJ2K (Part 15)
-codestreams and JP2 and JPH files, with typed options and results. It decodes a stream from its first bytes, so a
-viewer can show a texture while the rest is still arriving. It runs in
-browsers, workers, bundlers, Deno and Node, and its results match the
-native library's bit for bit.
+codestreams and JP2 and JPH files, with typed options and results. It
+decodes a stream from its first bytes, so a viewer can show a texture
+while the rest is still arriving. It runs in browsers, workers, bundlers,
+Deno and Node, and its results match the native library's bit for bit.
 
-The module uses WebAssembly SIMD (simd128), which every current browser
-and Node 16.4 or later supports.
+The package holds two modules. `pnj2k` does everything. `pnj2k/decode`
+decodes alone, with the same decoding API, and leaves the encoder and the
+transcoder out of what a page fetches: 373 KiB over brotli, against 597
+KiB for the whole module. Both use WebAssembly SIMD (simd128), which every
+current browser and Node 16.4 or later supports.
 
 ## Building
 
@@ -23,7 +26,8 @@ cargo xtask wasm --test     # and runs its Node tests
 
 `target/wasm/pkg` is an npm package (`npm install path/to/pkg`) of ES
 modules: `pnj2k.js`, its types in `pnj2k.d.ts`, and the module itself in
-`pnj2k_bg.wasm`.
+`pnj2k_bg.wasm`; and the decode-only module's `decode.js`, `decode.d.ts`
+and `decode_bg.wasm`.
 
 ## Loading
 
@@ -36,8 +40,12 @@ import init, { decode } from "pnj2k";
 await init();
 ```
 
+A page that only decodes imports `pnj2k/decode` instead, whose `init`
+fetches `decode_bg.wasm`; everything this README says of decoding,
+streaming and errors holds of it.
+
 `init` also takes a URL, a `Response` or the module's bytes. Node takes the
-bytes:
+bytes, `pnj2k/decode_bg.wasm` for the decode-only module:
 
 ```js
 import { readFileSync } from "node:fs";

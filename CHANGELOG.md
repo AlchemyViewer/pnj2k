@@ -22,8 +22,10 @@ Notable changes to the pnj2k crates. The format follows
   `Pnj2kError`s with a `code`, and options of the wrong type or range,
   unknown ones included, throw `TypeError` and `RangeError`. Decodes,
   encodes and transcodes give what the native library gives, bit for
-  bit. TypeScript types come with the package, and a CI job builds it
-  and runs its Node tests.
+  bit. The package holds a decode-only module too, `pnj2k/decode`, which
+  leaves the encoder and the transcoder out: 373 KiB over brotli, against
+  597 KiB. TypeScript types come with the package, and a CI job builds
+  it and runs its Node tests.
 
 ### Changed
 

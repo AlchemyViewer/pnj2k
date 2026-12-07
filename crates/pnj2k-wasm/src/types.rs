@@ -286,6 +286,28 @@ export interface DecodedImage {
   reach: Reach;
 }
 
+/** What a pnj2k error's `code` says failed. */
+export type ErrorCode =
+  | "notJpeg2000" | "truncated" | "invalid" | "unsupported"
+  | "limitExceeded" | "invalidRequest" | "invalidParameter"
+  | "outOfMemory" | "dataMismatch" | "strict" | "cancelled" | "other";
+
+/**
+ * The `Error` a parse, decode, encode or transcode throws. An option of the
+ * wrong type or out of range throws a `TypeError` or a `RangeError`
+ * instead.
+ */
+export interface Pnj2kError extends Error {
+  name: "Pnj2kError";
+  code: ErrorCode;
+  /** For code `"strict"`, what strict mode refused. */
+  warning?: Warning;
+}
+"#;
+
+#[cfg(feature = "encode")]
+#[wasm_bindgen(typescript_custom_section)]
+const ENCODE_TYPES: &str = r#"
 /** A quality layer's target. */
 export type Layer =
   /** The bytes from the codestream's start to the end of the layer. */
@@ -491,7 +513,11 @@ export interface ResizeOptions {
   /** Colour in linear light, normal maps renormalised, data as it is. Default colour. */
   content?: "colour" | "data" | "normal";
 }
+"#;
 
+#[cfg(feature = "transcode")]
+#[wasm_bindgen(typescript_custom_section)]
+const TRANSCODE_TYPES: &str = r#"
 /** What a transcode writes. */
 export interface TranscodeOptions {
   /**
@@ -543,23 +569,6 @@ export interface Transcoded {
   data: Uint8Array;
   report: TranscodeReport;
 }
-
-/** What a pnj2k error's `code` says failed. */
-export type ErrorCode =
-  | "notJpeg2000" | "truncated" | "invalid" | "unsupported"
-  | "limitExceeded" | "invalidRequest" | "invalidParameter"
-  | "outOfMemory" | "dataMismatch" | "strict" | "cancelled" | "other";
-
-/**
- * The `Error` a parse, decode, encode or transcode throws. An option of the wrong type
- * or out of range throws a `TypeError` or a `RangeError` instead.
- */
-export interface Pnj2kError extends Error {
-  name: "Pnj2kError";
-  code: ErrorCode;
-  /** For code `"strict"`, what strict mode refused. */
-  warning?: Warning;
-}
 "#;
 
 #[wasm_bindgen]
@@ -579,18 +588,6 @@ extern "C" {
     /// A `DecodeFileOptions` object, or `undefined`.
     #[wasm_bindgen(typescript_type = "DecodeFileOptions")]
     pub type DecodeFileOptions;
-
-    /// An `EncodeOptions` object, or `undefined`.
-    #[wasm_bindgen(typescript_type = "EncodeOptions")]
-    pub type EncodeOptions;
-
-    /// An image's samples, interleaved.
-    #[wasm_bindgen(typescript_type = "Uint8Array | Uint8ClampedArray | Uint16Array")]
-    pub type Pixels;
-
-    /// An image's 8-bit samples, interleaved.
-    #[wasm_bindgen(typescript_type = "Uint8Array | Uint8ClampedArray")]
-    pub type Pixels8;
 
     /// An `Info` object.
     #[wasm_bindgen(typescript_type = "Info")]
@@ -631,6 +628,22 @@ extern "C" {
     /// An array of `Comment` objects.
     #[wasm_bindgen(typescript_type = "Comment[]")]
     pub type Comments;
+}
+
+#[cfg(feature = "encode")]
+#[wasm_bindgen]
+extern "C" {
+    /// An `EncodeOptions` object, or `undefined`.
+    #[wasm_bindgen(typescript_type = "EncodeOptions")]
+    pub type EncodeOptions;
+
+    /// An image's samples, interleaved.
+    #[wasm_bindgen(typescript_type = "Uint8Array | Uint8ClampedArray | Uint16Array")]
+    pub type Pixels;
+
+    /// An image's 8-bit samples, interleaved.
+    #[wasm_bindgen(typescript_type = "Uint8Array | Uint8ClampedArray")]
+    pub type Pixels8;
 
     /// A `ComponentImage` object.
     #[wasm_bindgen(typescript_type = "ComponentImage")]
@@ -639,7 +652,11 @@ extern "C" {
     /// A `ResizeOptions` object, or `undefined`.
     #[wasm_bindgen(typescript_type = "ResizeOptions")]
     pub type ResizeOptions;
+}
 
+#[cfg(feature = "transcode")]
+#[wasm_bindgen]
+extern "C" {
     /// A `TranscodeOptions` object, or `undefined`.
     #[wasm_bindgen(typescript_type = "TranscodeOptions")]
     pub type TranscodeOptions;

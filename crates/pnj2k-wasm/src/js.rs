@@ -6,6 +6,7 @@ use js_sys::{
     TypeError, Uint8Array, Uint8ClampedArray, Uint16Array,
 };
 use pnj2k::decode::{DecodedShape, Image, PixelFormat, Pixels, Planes, Reach, Samples};
+#[cfg(feature = "transcode")]
 use pnj2k::transcode::{Repairs, TranscodeReport};
 use pnj2k::{Comment, Component, Error, Limits, Mode, Progression, Warning};
 use wasm_bindgen::{JsCast, JsValue};
@@ -125,6 +126,7 @@ impl Options {
     }
 
     /// An array.
+    #[cfg(feature = "encode")]
     pub(crate) fn array(&self, key: &str) -> Result<Option<Array>, JsValue> {
         self.value(key)?
             .map(|v| array(&v, &self.name(key)))
@@ -132,6 +134,7 @@ impl Options {
     }
 
     /// An array of strings, each among `allowed`.
+    #[cfg(feature = "encode")]
     pub(crate) fn choices(
         &self,
         key: &str,
@@ -162,6 +165,7 @@ impl Options {
     }
 
     /// An array of `len` integers from `min` to `max`.
+    #[cfg(feature = "encode")]
     pub(crate) fn tuple(
         &self,
         key: &str,
@@ -175,6 +179,7 @@ impl Options {
     }
 
     /// An array of pairs of integers from `min` to `max`.
+    #[cfg(feature = "encode")]
     pub(crate) fn pairs(
         &self,
         key: &str,
@@ -205,6 +210,7 @@ impl Options {
 }
 
 /// `value` as an array.
+#[cfg(feature = "encode")]
 pub(crate) fn array(value: &JsValue, name: &str) -> Result<Array, JsValue> {
     value
         .dyn_ref::<Array>()
@@ -213,6 +219,7 @@ pub(crate) fn array(value: &JsValue, name: &str) -> Result<Array, JsValue> {
 }
 
 /// `value` as an array of `len` integers from `min` to `max`.
+#[cfg(feature = "encode")]
 pub(crate) fn tuple(
     value: &JsValue,
     len: u32,
@@ -236,6 +243,7 @@ pub(crate) fn tuple(
 }
 
 /// `n` as a signed integer from `min` to `max`.
+#[cfg(feature = "encode")]
 pub(crate) fn signed(n: f64, min: i64, max: i64, name: &str) -> Result<i64, JsValue> {
     if n.fract() == 0.0 && n >= min as f64 && n <= max as f64 {
         Ok(n as i64)
@@ -403,6 +411,7 @@ pub(crate) fn info(info: &pnj2k::Info) -> types::Info {
 }
 
 /// The progression order names, in [`Progression`]'s order.
+#[cfg(feature = "encode")]
 pub(crate) const PROGRESSIONS: &[&str] = &["LRCP", "RLCP", "RPCL", "PCRL", "CPRL"];
 
 fn progression_name(p: Progression) -> &'static str {
@@ -417,6 +426,7 @@ fn progression_name(p: Progression) -> &'static str {
 }
 
 /// The progression order `name`, one of [`PROGRESSIONS`].
+#[cfg(feature = "encode")]
 pub(crate) fn progression(name: &str) -> Progression {
     match name {
         "RLCP" => Progression::Rlcp,
@@ -611,6 +621,7 @@ pub(crate) fn planes(planes: Planes) -> types::DecodedPlanes {
 }
 
 /// The names of [`Repairs`]' flags, in the order of their bits.
+#[cfg(feature = "transcode")]
 const REPAIRS: &[(Repairs, &str)] = &[
     (Repairs::HEADERS, "headers"),
     (Repairs::MISSING_TILES, "missingTiles"),
@@ -627,6 +638,7 @@ const REPAIRS: &[(Repairs, &str)] = &[
 ];
 
 /// `report` as a `TranscodeReport` object.
+#[cfg(feature = "transcode")]
 pub(crate) fn transcode_report(report: &TranscodeReport) -> types::TranscodeReport {
     let o = Object::new();
     set(&o, "layersHeld", report.layers_held);

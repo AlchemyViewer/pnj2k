@@ -3,11 +3,18 @@
 //!
 //! `cargo xtask wasm` builds them into an npm package; the README says how
 //! to use it. The crate is not for Rust programs, which use `pnj2k` itself.
+//!
+//! The `encode` and `transcode` features, both on by default, bind the
+//! encoder and the transcoder. Without them the module decodes alone, and
+//! the linker leaves the rest of pnj2k out: the package's decode-only
+//! module is built so.
 
 mod codestream;
 mod decode;
+#[cfg(feature = "encode")]
 mod encode;
 mod js;
+#[cfg(feature = "transcode")]
 mod transcode;
 mod types;
 
@@ -15,14 +22,18 @@ use wasm_bindgen::prelude::*;
 
 pub use codestream::Codestream;
 pub use decode::{Decoder, decode, decode_planes, probe};
+#[cfg(feature = "encode")]
 pub use encode::{Encoder, encode, encode_components, resize};
+#[cfg(feature = "transcode")]
 pub use transcode::{Transcoder, transcode};
 pub use types::{
-    Comments, ComponentImage, Components, DecodeFileOptions, DecodeOptions, DecodedImage,
-    DecodedPlanes, DecodedShape, EncodeOptions, Info, Numbers, Pairs, ParseOptions, Pixels,
-    Pixels8, ProbeOptions, Reach, ResizeOptions, TranscodeFileOptions, TranscodeOptions,
-    TranscodeReport, Transcoded, Warnings,
+    Comments, Components, DecodeFileOptions, DecodeOptions, DecodedImage, DecodedPlanes,
+    DecodedShape, Info, Numbers, Pairs, ParseOptions, ProbeOptions, Reach, Warnings,
 };
+#[cfg(feature = "encode")]
+pub use types::{ComponentImage, EncodeOptions, Pixels, Pixels8, ResizeOptions};
+#[cfg(feature = "transcode")]
+pub use types::{TranscodeFileOptions, TranscodeOptions, TranscodeReport, Transcoded};
 
 /// The version of pnj2k this module was built from.
 #[wasm_bindgen]

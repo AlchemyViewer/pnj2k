@@ -133,6 +133,8 @@ for await (const chunk of response.body) {
 }
 ```
 
+A page that only decodes imports `pnj2k/decode`, a module of the decoder
+alone, about three fifths the size.
 [crates/pnj2k-wasm/README.md](crates/pnj2k-wasm/README.md) covers building
 and loading the package, decoding, streaming, encoding, transcoding and
 errors.

@@ -1,10 +1,14 @@
 //! `cargo xtask wasm`: builds the JavaScript package of
-//! `crates/pnj2k-wasm`. The crate is built in release for
-//! wasm32-unknown-unknown with simd128, which every current browser and
-//! Node runs and which fearless_simd only uses where the build turns it on,
-//! then wasm-bindgen writes the JavaScript and TypeScript around it for
-//! `--target web`, which browsers, workers, bundlers, Deno and Node all
-//! load. The package's `package.json`, README and licences go beside them.
+//! `crates/pnj2k-wasm`. The crate is built in the `wasm` profile (release
+//! with fat LTO) for wasm32-unknown-unknown with simd128, which every
+//! current browser and Node runs and which fearless_simd only uses where
+//! the build turns it on, then wasm-bindgen writes the JavaScript and
+//! TypeScript around it for `--target web`, which browsers, workers,
+//! bundlers, Deno and Node all load, leaving out the name and producers
+//! sections. It is built twice: whole, as the package's `pnj2k.js`, and
+//! with none of its features, as `decode.js`, which decodes alone and
+//! leaves the encoder and the transcoder out of what a page fetches. The
+//! package's `package.json`, README and licences go beside them.
 //!
 //! `cargo xtask wasm --test` then runs the package's Node tests,
 //! `crates/pnj2k-wasm/tests/*.test.mjs`, on it.
@@ -38,18 +42,13 @@ pub(crate) fn run(args: &[&str], root: &Path) -> Result<(), String> {
 
     let version = locked_version(root, "wasm-bindgen")?;
     check_wasm_bindgen(&version)?;
-    build(root)?;
-
-    let wasm = target.join(TARGET).join("release").join("pnj2k_wasm.wasm");
     fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
-    let status = Command::new("wasm-bindgen")
-        .args(["--target", "web", "--out-name", "pnj2k", "--out-dir"])
-        .arg(&out)
-        .arg(&wasm)
-        .status()
-        .map_err(|e| format!("wasm-bindgen: {e}"))?;
-    if !status.success() {
-        return Err(format!("wasm-bindgen: {status}"));
+    // Each build writes the same file, which wasm-bindgen reads before the
+    // next.
+    let wasm = target.join(TARGET).join("wasm").join("pnj2k_wasm.wasm");
+    for (name, whole) in [("pnj2k", true), ("decode", false)] {
+        build(root, whole)?;
+        bindgen(&wasm, &out, name)?;
     }
 
     let package = package_json(&locked_version(root, "pnj2k-wasm")?);
@@ -57,8 +56,13 @@ pub(crate) fn run(args: &[&str], root: &Path) -> Result<(), String> {
     copy(&crate_dir.join("README.md"), &out.join("README.md"))?;
     copy(&root.join("LICENSE-MIT"), &out.join("LICENSE-MIT"))?;
     copy(&root.join("LICENSE-APACHE"), &out.join("LICENSE-APACHE"))?;
-    let size = fs::metadata(out.join("pnj2k_bg.wasm")).map_or(0, |m| m.len());
-    println!("wrote {} ({} KiB of wasm)", out.display(), size / 1024);
+    let kib = |name: &str| fs::metadata(out.join(name)).map_or(0, |m| m.len()) / 1024;
+    println!(
+        "wrote {} ({} KiB of wasm, {} KiB decoding alone)",
+        out.display(),
+        kib("pnj2k_bg.wasm"),
+        kib("decode_bg.wasm")
+    );
 
     if test {
         node_tests(&crate_dir, &out)
@@ -67,19 +71,24 @@ pub(crate) fn run(args: &[&str], root: &Path) -> Result<(), String> {
     }
 }
 
-/// Builds the crate for the web, with simd128 on.
-fn build(root: &Path) -> Result<(), String> {
+/// Builds the crate for the web, with simd128 on: `whole`, or with none of
+/// its features, to decode alone.
+fn build(root: &Path, whole: bool) -> Result<(), String> {
     let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let mut command = Command::new(cargo);
     command.current_dir(root).args([
         "build",
-        "--release",
+        "--profile",
+        "wasm",
         "--locked",
         "--package",
         "pnj2k-wasm",
         "--target",
         TARGET,
     ]);
+    if !whole {
+        command.arg("--no-default-features");
+    }
     // Cargo reads CARGO_ENCODED_RUSTFLAGS before RUSTFLAGS, and RUSTFLAGS
     // before the target's own flags, and takes the first that is set:
     // simd128 is added to that one.
@@ -151,6 +160,28 @@ fn locked_version(root: &Path, package: &str) -> Result<String, String> {
     Err(format!("{} holds no {package}", path.display()))
 }
 
+/// Writes `name.js`, `name.d.ts` and `name_bg.wasm` into `out` from the
+/// module `wasm`, without its name and producers sections.
+fn bindgen(wasm: &Path, out: &Path, name: &str) -> Result<(), String> {
+    let status = Command::new("wasm-bindgen")
+        .args([
+            "--target",
+            "web",
+            "--remove-name-section",
+            "--remove-producers-section",
+        ])
+        .args(["--out-name", name, "--out-dir"])
+        .arg(out)
+        .arg(wasm)
+        .status()
+        .map_err(|e| format!("wasm-bindgen: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("wasm-bindgen: {status}"))
+    }
+}
+
 fn package_json(version: &str) -> String {
     format!(
         r#"{{
@@ -171,13 +202,22 @@ fn package_json(version: &str) -> String {
       "types": "./pnj2k.d.ts",
       "default": "./pnj2k.js"
     }},
-    "./pnj2k_bg.wasm": "./pnj2k_bg.wasm"
+    "./decode": {{
+      "types": "./decode.d.ts",
+      "default": "./decode.js"
+    }},
+    "./pnj2k_bg.wasm": "./pnj2k_bg.wasm",
+    "./decode_bg.wasm": "./decode_bg.wasm"
   }},
   "files": [
     "pnj2k.js",
     "pnj2k.d.ts",
     "pnj2k_bg.wasm",
     "pnj2k_bg.wasm.d.ts",
+    "decode.js",
+    "decode.d.ts",
+    "decode_bg.wasm",
+    "decode_bg.wasm.d.ts",
     "README.md",
     "LICENSE-MIT",
     "LICENSE-APACHE"
