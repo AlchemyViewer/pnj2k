@@ -1,7 +1,7 @@
 # pnj2k
 
-pnj2k is a JPEG 2000 codec written in Rust, with a C API and a command-line
-tool. It decodes and encodes Part 1 codestreams and JP2 files, as defined
+pnj2k is a JPEG 2000 codec written in Rust, with a C API, JavaScript
+bindings for WebAssembly and a command-line tool. It decodes and encodes Part 1 codestreams and JP2 files, as defined
 by ISO/IEC 15444-1 and [ITU-T T.800], and HTJ2K codestreams and JPH files,
 as defined by ISO/IEC 15444-15 and [ITU-T T.814]. The encoder includes a
 preset for Second Life's texture upload profile.
@@ -111,6 +111,29 @@ int decode_half(const uint8_t *data, size_t len) {
 [docs/c-api.md](docs/c-api.md) describes the C API: the ABI, ownership,
 threads, allocators, warnings, cancellation, the encoder and the
 transcoder.
+
+### JavaScript
+
+`cargo xtask wasm` builds an npm package of the codec compiled to
+WebAssembly, with SIMD, into `target/wasm/pkg`. It runs in browsers,
+workers, bundlers, Deno and Node, and decodes a stream as it arrives:
+
+```js
+import init, { Codestream, Decoder } from "pnj2k";
+
+await init();
+const codestream = new Codestream();
+const decoder = new Decoder();
+for await (const chunk of response.body) {
+  if (codestream.append(chunk)) {
+    const image = decoder.decode(codestream, { reduce: 1, format: "rgba8" });
+    context.putImageData(new ImageData(image.data, image.width, image.height), 0, 0);
+  }
+}
+```
+
+[crates/pnj2k-wasm/README.md](crates/pnj2k-wasm/README.md) covers building
+and loading the package, decoding, streaming, encoding and errors.
 
 ### Command line
 
@@ -226,6 +249,8 @@ textures from one viewer's cache:
   Cinema, broadcast and IMF profiles describe frame sequences whose limits
   cannot be established from one image.
 - The C API uses 64-bit struct layouts and builds only for 64-bit targets.
+- The JavaScript bindings decode and encode on one thread: a page spreads
+  its decodes over workers, a decoder to each.
 - The codec, the C API and the tool build only for little-endian targets:
   the vector kernels read memory in a little-endian target's byte order,
   and a big-endian build is refused at compile time rather than left to
@@ -235,7 +260,8 @@ textures from one viewer's cache:
 
 The codec crate and the command-line tool forbid `unsafe` code. The C API
 is the only shipped crate that uses it, with a safety comment for each
-block. No input should cause a panic or out-of-bounds access. Fuzz targets
+block. The JavaScript bindings write none of their own; the glue
+wasm-bindgen generates for them has its own. No input should cause a panic or out-of-bounds access. Fuzz targets
 check parsing, decoding, extension, colour conversion, encoding and
 transcoding against that requirement.
 
@@ -250,6 +276,7 @@ explains how to report them.
 | [`pnj2k`](crates/pnj2k) | The codec. |
 | [`pnj2k-capi`](crates/pnj2k-capi) | The C API: static and shared libraries, and `pnj2k.h`. |
 | [`pnj2k-cli`](crates/pnj2k-cli) | The `pnj2k` command-line tool. |
+| [`pnj2k-wasm`](crates/pnj2k-wasm) | JavaScript bindings for WebAssembly, built into an npm package by `cargo xtask wasm`. |
 | [`pnj2k-oracle`](crates/pnj2k-oracle) | Development only: reference decoders and encoders for differential tests and measurements. |
 | [`xtask`](xtask) | Development tasks: `cargo xtask help`. |
 

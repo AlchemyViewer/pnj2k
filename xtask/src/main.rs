@@ -9,6 +9,7 @@ mod ctest;
 mod fuzzcov;
 mod seed;
 mod testdata;
+mod wasm;
 
 const USAGE: &str = "\
 usage: cargo xtask <task>
@@ -49,6 +50,14 @@ tasks:
                     target/test-data/htj2k-codestreams) in <dir> (default:
                     fuzz/corpus), skipping files over <n> bytes (default:
                     1048576)
+  wasm [--out <dir>] [--test]
+                    build the JavaScript package of crates/pnj2k-wasm
+                    into <dir> (default: target/wasm/pkg): the crate in
+                    release for wasm32-unknown-unknown with simd128, then
+                    wasm-bindgen --target web; needs that target (rustup
+                    target add wasm32-unknown-unknown) and wasm-bindgen-cli
+                    at the version Cargo.lock holds; with --test, run the
+                    package's Node tests on it (Node 20 or later)
   baseline <sample dir> [options]
                     time pnj2k and the reference decoders on a sample, in
                     release, on one thread or with --threads <n,...> over
@@ -69,6 +78,7 @@ fn main() -> ExitCode {
         ["fuzz-coverage", rest @ ..] => fuzzcov::run(rest, &workspace_root()),
         ["testdata" | "conformance", rest @ ..] => testdata::run(rest, &workspace_root()),
         ["seed", rest @ ..] => seed::run(rest, &workspace_root()),
+        ["wasm", rest @ ..] => wasm::run(rest, &workspace_root()),
         ["baseline", rest @ ..] => baseline(rest),
         [] | ["help" | "--help" | "-h"] => {
             print!("{USAGE}");

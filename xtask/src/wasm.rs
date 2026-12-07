@@ -1,0 +1,205 @@
+//! `cargo xtask wasm`: builds the JavaScript package of
+//! `crates/pnj2k-wasm`. The crate is built in release for
+//! wasm32-unknown-unknown with simd128, which every current browser and
+//! Node runs and which fearless_simd only uses where the build turns it on,
+//! then wasm-bindgen writes the JavaScript and TypeScript around it for
+//! `--target web`, which browsers, workers, bundlers, Deno and Node all
+//! load. The package's `package.json`, README and licences go beside them.
+//!
+//! `cargo xtask wasm --test` then runs the package's Node tests,
+//! `crates/pnj2k-wasm/tests/*.test.mjs`, on it.
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use crate::ctest::target_dir;
+
+const TARGET: &str = "wasm32-unknown-unknown";
+
+pub(crate) fn run(args: &[&str], root: &Path) -> Result<(), String> {
+    let mut out = None;
+    let mut test = false;
+    let mut args = args.iter();
+    while let Some(&arg) = args.next() {
+        match arg {
+            "--out" => {
+                let dir = args.next().ok_or("--out needs a directory")?;
+                out = Some(PathBuf::from(dir));
+            }
+            "--test" => test = true,
+            _ => return Err(format!("wasm: unknown argument {arg}")),
+        }
+    }
+    let target = target_dir(root);
+    let out = out.unwrap_or_else(|| target.join("wasm").join("pkg"));
+    let crate_dir = root.join("crates").join("pnj2k-wasm");
+
+    let version = locked_version(root, "wasm-bindgen")?;
+    check_wasm_bindgen(&version)?;
+    build(root)?;
+
+    let wasm = target.join(TARGET).join("release").join("pnj2k_wasm.wasm");
+    fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+    let status = Command::new("wasm-bindgen")
+        .args(["--target", "web", "--out-name", "pnj2k", "--out-dir"])
+        .arg(&out)
+        .arg(&wasm)
+        .status()
+        .map_err(|e| format!("wasm-bindgen: {e}"))?;
+    if !status.success() {
+        return Err(format!("wasm-bindgen: {status}"));
+    }
+
+    let package = package_json(&locked_version(root, "pnj2k-wasm")?);
+    write(&out.join("package.json"), package.as_bytes())?;
+    copy(&crate_dir.join("README.md"), &out.join("README.md"))?;
+    copy(&root.join("LICENSE-MIT"), &out.join("LICENSE-MIT"))?;
+    copy(&root.join("LICENSE-APACHE"), &out.join("LICENSE-APACHE"))?;
+    let size = fs::metadata(out.join("pnj2k_bg.wasm")).map_or(0, |m| m.len());
+    println!("wrote {} ({} KiB of wasm)", out.display(), size / 1024);
+
+    if test {
+        node_tests(&crate_dir, &out)
+    } else {
+        Ok(())
+    }
+}
+
+/// Builds the crate for the web, with simd128 on.
+fn build(root: &Path) -> Result<(), String> {
+    let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let mut command = Command::new(cargo);
+    command.current_dir(root).args([
+        "build",
+        "--release",
+        "--locked",
+        "--package",
+        "pnj2k-wasm",
+        "--target",
+        TARGET,
+    ]);
+    // RUSTFLAGS, where it is set, takes the place of the target's own
+    // flags: simd128 is added to it then.
+    let simd = "-C target-feature=+simd128";
+    match env::var("RUSTFLAGS") {
+        Ok(flags) => command.env("RUSTFLAGS", format!("{flags} {simd}")),
+        Err(_) => command.env("CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS", simd),
+    };
+    let status = command.status().map_err(|e| format!("cargo: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "cargo build: {status}; the target is added by `rustup target add {TARGET}`"
+        ))
+    }
+}
+
+/// Checks that the wasm-bindgen on the path is the version the crate links,
+/// as the two must be.
+fn check_wasm_bindgen(version: &str) -> Result<(), String> {
+    let install = format!("cargo install wasm-bindgen-cli --version {version} --locked");
+    let out = Command::new("wasm-bindgen")
+        .arg("--version")
+        .output()
+        .map_err(|e| format!("wasm-bindgen: {e}; install it with `{install}`"))?;
+    let found = String::from_utf8_lossy(&out.stdout);
+    let found = found.trim();
+    if found == format!("wasm-bindgen {version}") {
+        Ok(())
+    } else {
+        Err(format!(
+            "found {found}, but Cargo.lock holds wasm-bindgen {version}; install it with `{install}`"
+        ))
+    }
+}
+
+/// The version of `package` that Cargo.lock holds.
+fn locked_version(root: &Path, package: &str) -> Result<String, String> {
+    let path = root.join("Cargo.lock");
+    let lock = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let name = format!("name = \"{package}\"");
+    let mut lines = lock.lines();
+    while let Some(line) = lines.next() {
+        if line == name
+            && let Some(version) = lines
+                .next()
+                .and_then(|l| l.strip_prefix("version = \""))
+                .and_then(|l| l.strip_suffix('"'))
+        {
+            return Ok(version.to_owned());
+        }
+    }
+    Err(format!("{} holds no {package}", path.display()))
+}
+
+fn package_json(version: &str) -> String {
+    format!(
+        r#"{{
+  "name": "pnj2k",
+  "version": "{version}",
+  "description": "JPEG 2000 Part 1 and HTJ2K decoder and encoder, in WebAssembly",
+  "license": "MIT OR Apache-2.0",
+  "repository": {{
+    "type": "git",
+    "url": "git+https://github.com/AlchemyViewer/pnj2k.git"
+  }},
+  "keywords": ["jpeg2000", "j2k", "jp2", "htj2k", "image", "codec", "wasm"],
+  "type": "module",
+  "main": "./pnj2k.js",
+  "types": "./pnj2k.d.ts",
+  "exports": {{
+    ".": {{
+      "types": "./pnj2k.d.ts",
+      "default": "./pnj2k.js"
+    }},
+    "./pnj2k_bg.wasm": "./pnj2k_bg.wasm"
+  }},
+  "files": [
+    "pnj2k.js",
+    "pnj2k.d.ts",
+    "pnj2k_bg.wasm",
+    "pnj2k_bg.wasm.d.ts",
+    "README.md",
+    "LICENSE-MIT",
+    "LICENSE-APACHE"
+  ],
+  "sideEffects": false
+}}
+"#
+    )
+}
+
+/// Runs the Node tests on the package at `pkg`.
+fn node_tests(crate_dir: &Path, pkg: &Path) -> Result<(), String> {
+    let tests = crate_dir.join("tests");
+    let mut files: Vec<PathBuf> = fs::read_dir(&tests)
+        .map_err(|e| format!("{}: {e}", tests.display()))?
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|p| p.to_string_lossy().ends_with(".test.mjs"))
+        .collect();
+    files.sort();
+    let status = Command::new("node")
+        .arg("--test")
+        .args(&files)
+        .env("PNJ2K_WASM_PKG", pkg)
+        .status()
+        .map_err(|e| format!("node: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("node --test: {status}"))
+    }
+}
+
+fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn copy(from: &Path, to: &Path) -> Result<(), String> {
+    fs::copy(from, to)
+        .map(drop)
+        .map_err(|e| format!("{} to {}: {e}", from.display(), to.display()))
+}

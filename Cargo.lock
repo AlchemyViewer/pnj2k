@@ -454,6 +454,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "75b49d7aa2b189e6a6a721dd745ae1e527f0d7b249a65534b64d378ec04d92ed"
 
 [[package]]
+name = "js-sys"
+version = "0.3.107"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8dc09d2154098bbf4ef54eab6b117a3c24cbbffe94046b16ee6d6d4510584d3a"
+dependencies = [
+ "cfg-if",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -646,6 +656,15 @@ dependencies = [
  "proptest",
  "rayon",
  "ssimulacra2",
+]
+
+[[package]]
+name = "pnj2k-wasm"
+version = "0.3.0"
+dependencies = [
+ "js-sys",
+ "pnj2k",
+ "wasm-bindgen",
 ]
 
 [[package]]
