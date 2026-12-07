@@ -957,6 +957,7 @@ Rust API's `Repairs`:
 | `PNJ2K_TRANSCODE_PASSED_THROUGH` | carried: an input that is HTJ2K already, the output being the input, after a decode of it in the codestream's mode |
 | `PNJ2K_TRANSCODE_BOXES_LEFT_OUT` | carried: what a JP2 header says that a JPH file cannot, as a second opacity channel, left out; a decode into pixels may then give otherwise than one of the input |
 | `PNJ2K_TRANSCODE_REGION_SHIFT` | a region-of-interest shift past 37, which HTJ2K does not allow, lowered to the least that sets the region apart, which is 37 at the most |
+| `PNJ2K_TRANSCODE_BACKGROUND_BITS` | carried: background bits from 2^Mb under a region of interest, in a code-block where cut they leave a coefficient no HT set codes, kept for a lenient decode of the output to cut as one of the input does |
 
 Bit 12 (`1 << 12`) is reserved.
 

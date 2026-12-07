@@ -634,6 +634,21 @@
 #define PNJ2K_TRANSCODE_REGION_SHIFT (1 << 11)
 
 /**
+ * `pnj2k_transcode_report.repairs`, carried: background bits past Mb in
+ * a code-block where cut they leave a coefficient no HT set codes.
+ *
+ * The bits are a background coefficient's from 2^Mb under a
+ * region-of-interest shift past Mb, which a lenient decode cuts (T.800
+ * H.1, `PNJ2K_WARNING_BACKGROUND_PAST_MB`). The coefficient is one a
+ * SigProp pass made significant whose significant neighbours the cut took
+ * to zero, beside others decoded to a bit-plane above it: an HT set's
+ * SigProp pass reaches no sample without a significant neighbour. The
+ * block is coded as it was, so that a lenient decode of the output cuts
+ * those bits as one of the input does; a strict decode refuses it.
+ */
+#define PNJ2K_TRANSCODE_BACKGROUND_BITS (1 << 13)
+
+/**
  * `pnj2k_transcode_report.repairs`: the flags of what is carried rather
  * than repaired, which a strict decode of the output then refuses, or of
  * an HTJ2K input passed through, which carries whatever it has.
@@ -641,7 +656,7 @@
  * `repairs & PNJ2K_TRANSCODE_CARRIED` is not zero where something was
  * carried.
  */
-#define PNJ2K_TRANSCODE_CARRIED ((PNJ2K_TRANSCODE_COLOUR_TRANSFORM_DEPTH | PNJ2K_TRANSCODE_PASSED_THROUGH) | PNJ2K_TRANSCODE_BOXES_LEFT_OUT)
+#define PNJ2K_TRANSCODE_CARRIED (((PNJ2K_TRANSCODE_COLOUR_TRANSFORM_DEPTH | PNJ2K_TRANSCODE_PASSED_THROUGH) | PNJ2K_TRANSCODE_BOXES_LEFT_OUT) | PNJ2K_TRANSCODE_BACKGROUND_BITS)
 
 /**
  * An interleaved pixel format, for `pnj2k_decode_params.format` and

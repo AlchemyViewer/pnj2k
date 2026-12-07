@@ -308,9 +308,23 @@ impl Repairs {
     /// shift.
     pub const REGION_SHIFT: Self = Self(1 << 11);
 
+    /// Carried: background coefficients' bits from 2^Mb under a
+    /// region-of-interest shift past Mb ([`Warning::BackgroundPastMb`]) in a
+    /// code-block where, cut as [`CODE_BLOCKS`](Self::CODE_BLOCKS) cuts
+    /// them, they leave a coefficient no HT set codes: one a SigProp pass
+    /// made significant, whose significant neighbours the cut took to zero,
+    /// beside others decoded to a bit-plane above it. An HT set's SigProp
+    /// pass reaches no sample without a significant neighbour. The block is
+    /// coded as it was, its passes in an HT set, so that a lenient decode of
+    /// the output cuts those bits as one of the input does (T.800 H.1); a
+    /// strict decode refuses it.
+    pub const BACKGROUND_BITS: Self = Self(1 << 13);
+
     /// What is carried rather than repaired.
-    const CARRIED: u32 =
-        Self::COLOUR_TRANSFORM_DEPTH.0 | Self::PASSED_THROUGH.0 | Self::BOXES_LEFT_OUT.0;
+    const CARRIED: u32 = Self::COLOUR_TRANSFORM_DEPTH.0
+        | Self::PASSED_THROUGH.0
+        | Self::BOXES_LEFT_OUT.0
+        | Self::BACKGROUND_BITS.0;
 
     /// The flags, each a bit.
     #[must_use]
@@ -1437,11 +1451,21 @@ impl Transcoder {
             if tally.faulty > faulty {
                 for (_, _, bi) in sweep.places(0, sweep.blocks) {
                     let faults = self.outs[bi].faults;
-                    if faults != 0 {
+                    // Background bits carried are not repaired.
+                    let carried = faults & block::CARRIED != 0;
+                    let mended = if carried {
+                        faults & !(block::CARRIED | block::BACKGROUND)
+                    } else {
+                        faults
+                    };
+                    if mended != 0 {
                         repairs |= Repairs::CODE_BLOCKS;
-                        for w in block::warnings(faults, t) {
-                            warned.push(w)?;
-                        }
+                    }
+                    if carried {
+                        repairs |= Repairs::BACKGROUND_BITS;
+                    }
+                    for w in block::warnings(faults, t) {
+                        warned.push(w)?;
                     }
                 }
             }

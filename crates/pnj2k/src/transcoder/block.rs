@@ -64,6 +64,9 @@ pub(super) struct BlockIn {
     /// Whether the transcode is strict, and holds the block to what a
     /// strict decode alone looks for.
     pub(super) strict: bool,
+    /// Whether its background bits from 2^Mb are kept rather than cut
+    /// ([`CARRIED`]), for a decode of the output to cut.
+    pub(super) carry: bool,
 }
 
 /// The bytes of a codeword segment in a tile's arena.
@@ -292,6 +295,12 @@ pub(super) const TERMINATION: u8 = 1 << 3;
 /// A background coefficient had bits from 2^Mb under a region-of-interest
 /// shift past Mb ([`Warning::BackgroundPastMb`]), which were cut.
 pub(super) const BACKGROUND: u8 = 1 << 4;
+/// With [`BACKGROUND`]: those bits were carried rather than cut. Cut, they
+/// left a coefficient its HT set cannot code: one a SigProp pass made
+/// significant, whose significant neighbours were all cut, where an HT
+/// set's SigProp pass reaches no sample without one. Coded as they were,
+/// a decode of the output cuts them as one of the input does.
+pub(super) const CARRIED: u8 = 1 << 5;
 
 /// The fault bits of what a decode of a Part 1 code-block found, as
 /// [`fault`] orders them.
@@ -407,6 +416,33 @@ pub(super) fn transcode(
         }
         total = s.passes.last().copied().unwrap_or(0);
     }
+    // Where the cut leaves a coefficient the block's HT set does not code,
+    // as where SigProp passes' coefficients were decoded to one bit-plane
+    // and those earlier to another, the block is coded as it was, its bits
+    // from 2^Mb carried, which gives T.800's passes in HT sets, for a decode
+    // of the output to cut as one of the input does ([`CARRIED`]). An output
+    // that lowers the shift holds a background coefficient below the lower
+    // one, which carried bits may pass: the block is then coded cut.
+    let carried;
+    let blk = if faults & BACKGROUND != 0
+        && total > 0
+        && !decodes_as_coded(&ob, coder, s, total, wide)?
+    {
+        carried = BlockIn {
+            carry: true,
+            ..blk.clone()
+        };
+        decode(&carried, data, t1, s, all, false, wide)?;
+        if fits_lowered(t1, &carried) {
+            faults |= CARRIED;
+            &carried
+        } else {
+            decode(blk, data, t1, s, all, false, wide)?;
+            blk
+        }
+    } else {
+        blk
+    };
     let empty = Out {
         faults,
         ..Out::empty()
@@ -754,6 +790,99 @@ fn end_at(passes: &mut [u32], most: u32) -> u32 {
     passes.last().copied().unwrap_or(0)
 }
 
+/// Whether the HT set the block's `total` passes end in, of output block
+/// `ob`, coded from the coder's input in `s`, decodes to that input: a
+/// SigProp pass reaches no sample without a significant neighbour, which
+/// the cut of a block's background bits from 2^Mb may leave it.
+fn decodes_as_coded(
+    ob: &BlockIn,
+    coder: &mut Coder,
+    s: &mut Scratch,
+    total: u32,
+    wide: bool,
+) -> Result<bool, Error> {
+    let (k, refined) = ((total - 1) / 3, (total - 1) % 3);
+    let mut arena = Vec::new();
+    arena.try_reserve(set_bytes((ob.width * ob.height) as usize, ob.planes))?;
+    let set = code_set(ob, coder, s, &mut arena, k, refined > 0, false)?;
+    let segment = |(start, len): (u32, u32), passes: u16| Contribution {
+        start: start as usize,
+        len,
+        passes,
+        layer: 0,
+        new_segment: true,
+        next: crate::tile::NONE,
+    };
+    let mut contributions = vec![segment(set.cleanup, 1)];
+    match refined {
+        1 => contributions.push(segment(set.sigprop, 1)),
+        2 => contributions.push(segment(set.both, 2)),
+        _ => {}
+    }
+    // The output's HT block: its zero bit-planes up to the set's, and the
+    // input's vertically causal flag (as the output's COD has them).
+    let block = tier1::Block {
+        width: ob.width,
+        height: ob.height,
+        orient: ob.orient,
+        style: 0x40 | ob.style & 0x08,
+        planes: ob.planes - k,
+        top: ob.planes + ob.zero_planes,
+        contributions: &contributions,
+        strict: None,
+    };
+    let mut t1 = tier1::Decoder::new(s.level);
+    let mut room = tier1::Room::default();
+    room.add(
+        ob.width,
+        ob.height,
+        arena.len(),
+        contributions.len(),
+        tier1::Decoder::fits_fast(&block),
+    );
+    t1.reserve(&room)?;
+    let faults = t1.decode(&arena, &block);
+    if faults.damaged || faults.irregular || t1.dropped_planes() > 0 {
+        return Ok(false);
+    }
+    let w = ob.width as usize;
+    for y in 0..ob.height as usize {
+        for x in 0..w {
+            let (m, neg) = t1.coefficient(x, y);
+            let q = (m & m.wrapping_sub(1)) >> 1;
+            let neg = neg && q != 0;
+            let i = y * w + x;
+            let same = if wide {
+                s.data64[i] == q | u64::from(neg) << 63
+            } else {
+                u64::from(s.data32[i]) == q | u64::from(neg) << 31
+            };
+            if !same {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Whether the block `t1` last decoded, `blk` with its background bits
+/// carried, holds each background coefficient below the shift an output
+/// that lowers it takes ([`lowered`]), as it must to stay one there.
+fn fits_lowered(t1: &tier1::Decoder, blk: &BlockIn) -> bool {
+    if blk.shift_down == 0 {
+        return true;
+    }
+    let (s, lower) = (blk.roi_shift, blk.roi_shift - blk.shift_down);
+    (0..blk.height as usize).all(|y| {
+        (0..blk.width as usize).all(|x| {
+            let (m, _) = t1.coefficient(x, y);
+            // Held doubled: of the region from 2^(s + 1), and below the
+            // lower shift under 2^(lower + 1).
+            m.checked_shr(s + 1).unwrap_or(0) != 0 || m.checked_shr(lower + 1).unwrap_or(0) == 0
+        })
+    })
+}
+
 /// The bit-plane every non-zero coefficient of the block `t1` last decoded
 /// was decoded down to, where they all were to one: each one's half bit,
 /// its lowest, marks it. `None` where they were not, where none is
@@ -882,8 +1011,9 @@ fn cut(contributions: &[Contribution], l: usize) -> usize {
 /// T.800 H.1 discards, as a decode of the input does and warns of
 /// ([`Warning::BackgroundPastMb`]): coded again as they were, an HT block
 /// would carry them into the output, and coded cut, it gives H.1's
-/// coefficients and conforms. A strict transcode refuses a block that has
-/// such bits, as a strict decode does.
+/// coefficients and conforms, which a block does but where `blk.carry`
+/// says to keep them ([`CARRIED`]). A strict transcode refuses a block
+/// that has such bits, as a strict decode does.
 fn decode(
     blk: &BlockIn,
     data: &[u8],
@@ -926,7 +1056,7 @@ fn decode(
     // A shift that passes Mb leaves a background coefficient room for bits
     // from 2^Mb. Without one, the compare, once a block, is all it costs.
     let mb = i64::from(tb.top) - i64::from(blk.roi_shift);
-    if i64::from(blk.roi_shift) > mb {
+    if !blk.carry && i64::from(blk.roi_shift) > mb {
         faults.background = t1.keep_background(blk.roi_shift, mb.max(0) as u32);
     }
     if strict && let Some(w) = fault(faults, blk.tile) {

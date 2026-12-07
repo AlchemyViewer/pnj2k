@@ -508,6 +508,7 @@ impl Sweep<'_> {
             reversible: lane.reversible,
             tile: self.t,
             strict: self.strict,
+            carry: false,
         };
         let zero_planes = block::lowered(&blk).zero_planes;
         // T.803's count of the bit-planes from Mb, and the bits 8.7.3

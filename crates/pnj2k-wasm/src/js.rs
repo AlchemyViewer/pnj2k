@@ -635,6 +635,7 @@ const REPAIRS: &[(Repairs, &str)] = &[
     (Repairs::PASSED_THROUGH, "passedThrough"),
     (Repairs::BOXES_LEFT_OUT, "boxesLeftOut"),
     (Repairs::REGION_SHIFT, "regionShift"),
+    (Repairs::BACKGROUND_BITS, "backgroundBits"),
 ];
 
 /// `report` as a `TranscodeReport` object.

@@ -67,8 +67,18 @@ Notable changes to the pnj2k crates. The format follows
   SigProp pass had made significant: their significant neighbours were
   gone, and the block's HT SigProp pass, which reaches no sample without
   one, coded nothing. Where every coefficient the cut leaves was decoded
-  to one bit-plane, the block is now coded in a cleanup pass there. The
-  transcode fuzz target found it in a damaged codestream.
+  to one bit-plane, the block is now coded in a cleanup pass there.
+  Where they were decoded to two, a SigProp pass's beside earlier ones,
+  no conforming HT set may code them: such a block is now coded as it
+  was, its bits from 2^Mb carried for a decode of the output to cut as
+  one of the input does, which a strict decode refuses, and the report
+  says so with `Repairs::BACKGROUND_BITS` (C API
+  `PNJ2K_TRANSCODE_BACKGROUND_BITS`, bit 13). Each such block is found
+  by decoding the HT set its passes give and comparing it with the cut
+  coefficients. A shift past 37, which the output lowers, leaves no room
+  for carried bits at or above the lower shift: such a block is coded
+  cut, as before. The transcode fuzz target found the first case in a
+  damaged codestream.
 - An HT encode that keeps every pass of an irreversible code-block (one
   layer of every pass, a last layer of every pass, or a size the estimate
   finds takes every pass) wrote the block's last HT set, which leaves

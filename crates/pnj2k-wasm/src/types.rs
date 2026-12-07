@@ -538,7 +538,7 @@ export type Repair =
   | "headers" | "missingTiles" | "packets" | "codeBlocks"
   | "colourTransform" | "colourTransformDepth" | "progressionSampling"
   | "progressionVolumes" | "boxes" | "passedThrough" | "boxesLeftOut"
-  | "regionShift";
+  | "regionShift" | "backgroundBits";
 
 /** What a transcode did. */
 export interface TranscodeReport {

@@ -86,10 +86,13 @@ that the output conforms:
 What has none is carried into the output, which a lenient decode then
 reads as one of the input, and a strict decode refuses: a colour
 transform of components of other bit depths, which a lenient decode
-applies all the same. (Packets in an order T.800 does not allow over the
-components' sampling are written in CPRL order, which allows any, and
-progression changes past the codestream's limits cut to those a decode
-walks.)
+applies all the same; and background bits past Mb in a code-block where
+cut they leave a coefficient no HT set codes (a SigProp pass's, whose
+significant neighbours the cut took), coded as they were for a decode of
+the output to cut as one of the input does. (Packets in an order T.800
+does not allow over the components' sampling are written in CPRL order,
+which allows any, and progression changes past the codestream's limits
+cut to those a decode walks.)
 The [`TranscodeReport`] says what a lenient decode of the input warns of
 ([`TranscodeReport::warnings`]), and what the transcode repaired or
 carried ([`Repairs`]). A transcode of an undamaged codestream does what
