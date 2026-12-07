@@ -74,11 +74,28 @@ fn lay_levels(levels: &mut Vec<(u32, u32)>, width: u32, height: u32) -> u32 {
 }
 
 /// One tag tree (B.10.2) over a precinct band's code-blocks.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub(crate) struct TagTree {
     /// Each level's width and where its nodes start, leaves first.
     levels: Vec<(u32, u32)>,
     nodes: Vec<Node>,
+}
+
+impl Clone for TagTree {
+    fn clone(&self) -> Self {
+        Self {
+            levels: self.levels.clone(),
+            nodes: self.nodes.clone(),
+        }
+    }
+
+    /// Copies `source` into this tree's own buffers. The transcoder makes
+    /// each precinct band's trees by copying a blank one into what they
+    /// held before, which the derived form would allocate anew each time.
+    fn clone_from(&mut self, source: &Self) {
+        self.levels.clone_from(&source.levels);
+        self.nodes.clone_from(&source.nodes);
+    }
 }
 
 impl TagTree {
@@ -793,6 +810,25 @@ mod tests {
             bits.put(1);
             bits.finish();
             assert_eq!(bits.out, bytes, "leaf {x}");
+        }
+    }
+
+    /// A tree copied into one that has held as many nodes is the copy, in
+    /// the buffers it had: the transcoder makes each precinct band's trees
+    /// so on every transcode.
+    #[test]
+    fn a_tree_copied_into_another_keeps_its_buffers() {
+        let mut blank = TagTree::new(5, 3, UNKNOWN);
+        blank.lower(4, 2, 2);
+        let mut tree = TagTree::new(7, 4, 1);
+        let (levels, nodes) = (tree.levels.as_ptr(), tree.nodes.as_ptr());
+        tree.clone_from(&blank);
+        assert_eq!(tree.levels.as_ptr(), levels);
+        assert_eq!(tree.nodes.as_ptr(), nodes);
+        assert_eq!(tree.levels, blank.levels);
+        assert_eq!(tree.nodes.len(), blank.nodes.len());
+        for (a, b) in tree.nodes.iter().zip(&blank.nodes) {
+            assert_eq!((a.value, a.low, a.known), (b.value, b.low, b.known));
         }
     }
 
