@@ -515,6 +515,41 @@ fn background_bits_past_mb_under_a_region_shift_are_cut() {
     }
 }
 
+/// Under a region-of-interest shift past Mb, a code-block's first cleanup
+/// pass can make the coefficients it reaches significant by a bit at 2^Mb
+/// alone, which a decode cuts (T.800 H.1), and its SigProp pass then make
+/// their neighbours significant below 2^Mb: the cut leaves those alone,
+/// with no significant neighbour, where an HT set's SigProp pass reaches
+/// none. A lenient transcode codes them in a cleanup pass at their bit-plane,
+/// and the output decodes as the input does. The block here is a lone
+/// block's first two passes under zero bit-planes that put its first at
+/// 2^Mb; the transcode fuzz target came to it through a damaged codestream.
+#[test]
+fn a_sigprop_pass_through_background_bits_cut_is_coded_as_a_cleanup_pass() {
+    let (mut a, blk) = lone_block(BlockStyle::NONE, 9);
+    // The subband's Mb: Sqcd's guard bits and the exponent in SPqcd's first
+    // five bits, less one.
+    let qcd = a.main.iter().find(|s| marker_of(s) == 0xFF5C).unwrap();
+    let mb = u32::from(qcd[4] >> 5) + u32::from(qcd[5] >> 3) - 1;
+    let shift = mb + 3;
+    a.main.push(segment_of(0xFF5E, &[0, 0, shift as u8]));
+    let two = OneBlock {
+        zero_planes: shift - 1,
+        passes: 2,
+        codeword: blk.codeword.clone(),
+    };
+    let data = in_layers(&a, &two, &[(2, &blk.codeword)]);
+    let what = "a SigProp pass through background bits cut";
+    // The cut leaves coefficients the SigProp pass made significant.
+    let (samples, _) = decode(&data, Mode::Lenient, 0, u16::MAX);
+    let (flat, _) = decode(&data, Mode::Lenient, 0, 0);
+    assert_ne!(samples, flat, "{what}: nothing left");
+    let warning = Warning::BackgroundPastMb { tile: 0 };
+    assert_eq!(strict_refusal(&data, what), Error::Strict(warning.clone()));
+    let warned = assert_repaired(&data, what, Repairs::CODE_BLOCKS);
+    assert_eq!(warned, [warning]);
+}
+
 /// A colour transform of three components of other bit depths, which
 /// T.800 G.2 and G.3 do not allow and a lenient decode applies all the
 /// same, has no pixel-free repair: a lenient transcode carries it, the

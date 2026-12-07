@@ -383,6 +383,24 @@ pub(super) fn transcode(
     if faults & SEGMENTATION != 0 {
         total = end_at(&mut s.passes, t1.segmented_passes());
     }
+    // A background coefficient's bits cut from 2^Mb may have been all that
+    // made it significant, and a later SigProp pass reached its neighbours
+    // through it; an HT set's SigProp pass reaches no sample with no
+    // significant neighbour, so the block coded as its passes say decodes
+    // without them. Where every coefficient the cut leaves was decoded to
+    // one bit-plane, a cleanup pass there codes them all as they are.
+    if faults & BACKGROUND != 0
+        && let Some(plane) = decoded_to(t1, blk)
+        && let Some(k) = (blk.planes - 1).checked_sub(plane)
+        && 3 * k + 1 > total
+    {
+        for n in &mut s.passes {
+            if *n == total {
+                *n = 3 * k + 1;
+            }
+        }
+        total = 3 * k + 1;
+    }
     if blk.shift_down > 0 {
         for n in &mut s.passes {
             *n = lowered_passes(*n, blk, &ob);
@@ -734,6 +752,31 @@ fn end_at(passes: &mut [u32], most: u32) -> u32 {
         *n = (*n).min(most);
     }
     passes.last().copied().unwrap_or(0)
+}
+
+/// The bit-plane every non-zero coefficient of the block `t1` last decoded
+/// was decoded down to, where they all were to one: each one's half bit,
+/// its lowest, marks it. `None` where they were not, where none is
+/// non-zero, or where the block was held smaller than it is.
+fn decoded_to(t1: &tier1::Decoder, blk: &BlockIn) -> Option<u32> {
+    if t1.dropped_planes() > 0 {
+        return None;
+    }
+    let mut plane = None;
+    for y in 0..blk.height as usize {
+        for x in 0..blk.width as usize {
+            let (m, _) = t1.coefficient(x, y);
+            if m == 0 {
+                continue;
+            }
+            match plane {
+                None => plane = Some(m.trailing_zeros()),
+                Some(p) if p == m.trailing_zeros() => {}
+                Some(_) => return None,
+            }
+        }
+    }
+    plane
 }
 
 /// The output's passes of block `ob`, of `blk`, that decode what `blk`'s

@@ -61,6 +61,14 @@ Notable changes to the pnj2k crates. The format follows
 
 ### Fixed
 
+- A lenient transcode of a code-block under a region-of-interest shift
+  past Mb, whose background bits from 2^Mb a decode cuts, could decode
+  otherwise than its input where the cut left only coefficients a
+  SigProp pass had made significant: their significant neighbours were
+  gone, and the block's HT SigProp pass, which reaches no sample without
+  one, coded nothing. Where every coefficient the cut leaves was decoded
+  to one bit-plane, the block is now coded in a cleanup pass there. The
+  transcode fuzz target found it in a damaged codestream.
 - An HT encode that keeps every pass of an irreversible code-block (one
   layer of every pass, a last layer of every pass, or a size the estimate
   finds takes every pass) wrote the block's last HT set, which leaves
