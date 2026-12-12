@@ -1031,14 +1031,14 @@ fn bits_of(bytes: &[u8], n: usize) -> u64 {
 ///
 /// Where the bytes before the cut leave a pass before the cut contribution
 /// short as well, which a decode reads on regardless as it always has, the
-/// case is passed over; where the cut contribution is of raw passes, it is
-/// left out whole.
+/// cut contribution keeps none of its own passes; where it is of raw
+/// passes, it is left out whole.
 #[test]
 fn a_cut_contribution_decodes_the_passes_its_bytes_decide() {
     let mut rng = Rng(0xC07_B10C_5EED_0001);
     let mut shared = Decoder::default();
     let mut failures = Vec::new();
-    let mut checked = [0u32; 3];
+    let mut checked = [0u32; 4];
     for block in 0..400 {
         let (w, h) = if block % 4 == 0 {
             long_or_wide(&mut rng)
@@ -1091,23 +1091,6 @@ fn a_cut_contribution_decodes_the_passes_its_bytes_decide() {
                 let held = contributions[last].start + cut - seg_start;
                 let bits = bits_of(&seg.bytes, held);
                 let exact = |k: u32| coded.taken[k as usize].is_some_and(|t| t <= bits);
-                let kept = if seg.raw {
-                    if last != from {
-                        continue;
-                    }
-                    before
-                } else {
-                    if (seg.first..before).any(|k| !exact(k)) {
-                        continue;
-                    }
-                    (before..n).find(|&k| !exact(k)).unwrap_or(n)
-                };
-                let kind = if seg.raw {
-                    2
-                } else {
-                    usize::from(kept > before)
-                };
-                checked[kind] += 1;
                 let blk = Block {
                     width: w as u32,
                     height: h as u32,
@@ -1118,6 +1101,39 @@ fn a_cut_contribution_decodes_the_passes_its_bytes_decide() {
                     contributions: &contributions,
                     strict: None,
                 };
+                let kept = if seg.raw {
+                    if last != from {
+                        continue;
+                    }
+                    before
+                } else {
+                    // A pass before the cut contribution that reads past
+                    // the bytes left, as it always has, leaves the cut
+                    // contribution none of its own, and a segmentation
+                    // symbol it decodes wrong ends the block before it:
+                    // the passes a decode keeps of a cut contribution are
+                    // each, with every pass before, what the whole
+                    // codeword decodes.
+                    if (seg.first..before).any(|k| !exact(k)) {
+                        let decided = shared.decided_passes(&data, &blk);
+                        if decided > before {
+                            failures.push(format!(
+                                "{at}, {n} passes, the last of {} cut to {cut} of {len} bytes \
+                                 after a pass read past them: {decided} passes kept, past {before}",
+                                contributions[last].passes
+                            ));
+                        }
+                        checked[3] += 1;
+                        continue;
+                    }
+                    (before..n).find(|&k| !exact(k)).unwrap_or(n)
+                };
+                let kind = if seg.raw {
+                    2
+                } else {
+                    usize::from(kept > before)
+                };
+                checked[kind] += 1;
                 let want = coded.after(kept, planes, w * h);
                 // A strict decode, as of a tile cut short as B.11 allows,
                 // holds the cut segment to no termination.
@@ -1153,8 +1169,8 @@ fn a_cut_contribution_decodes_the_passes_its_bytes_decide() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
-    // Cuts that kept none of their own passes, that kept some, and of raw
-    // passes, each found.
+    // Cuts that kept none of their own passes, that kept some, of raw
+    // passes, and after a pass that read past them, each found.
     assert!(checked.iter().all(|&n| n > 0), "{checked:?}");
 }
 

@@ -187,16 +187,21 @@ A prefix decodes to exactly this:
   code register a bit past those bytes, where the whole codestream's
   next bytes could decide otherwise than the 1 bits the decoder is fed
   (Annex C). That pass is undone and ends the code-block's decode: the
-  passes kept are those a decode of the whole codestream gives, bit for
-  bit. Every later contribution to that code-block is dropped, and a
-  longer prefix reads the cut packet again. A transcode codes the passes
-  kept again, so that its output decodes as its input does. The cut
-  contribution is dropped whole where it is an HT code-block's, whose
-  segments are read from both ends, where its passes are raw (selective
-  arithmetic coding bypass), and where the read takes the cut for
-  damage. A strict decode holds its segment to no termination
-  (**Code-block termination in strict mode** in `compliance.md`), since
-  the cut leaves none, and its last byte to no rule.
+  passes it keeps are those a decode of the whole codestream gives, bit
+  for bit, and so is every pass before them, since the test counts every
+  bit taken since the codeword began. Where a pass before the cut
+  contribution reads past the bytes left, as one may read past those of
+  its own contribution (**The codeword runs on**), the cut contribution
+  keeps none of its own. Every later contribution to that code-block is
+  dropped, and a longer prefix reads the cut packet again. A transcode
+  codes the passes kept again, so that its output decodes as its input
+  does. The cut contribution is dropped whole where it is an HT
+  code-block's, whose segments are read from both ends, where its passes
+  are raw (selective arithmetic coding bypass), and where the read takes
+  the cut for damage. A strict decode holds its segment to no
+  termination (**Code-block termination in strict mode** in
+  `compliance.md`), since the cut leaves none, and its last byte to no
+  rule.
 - **The codeword runs on.** Where a code-block's passes span several
   contributions as one codeword, the last pass a prefix holds is decoded as
   the arithmetic decoder reads past the end of its data, as 1 bits (Annex
@@ -283,9 +288,13 @@ one parse for another.
 
 Adding bytes adds whole packets and the passes of the contribution the
 end of the data cuts that its bytes decide, and a code-block never
-decodes fewer passes from a longer prefix. The image's error against the
-whole file's decode is nevertheless not guaranteed to fall with every
-packet, for any decoder that uses every whole packet:
+decodes fewer passes from a longer prefix, but where the longer one
+brings a later tile-part of the cut packet's tile: B.11 lets only a
+tile's last packet be cut short, so the cut is then damage, and the
+passes the cut contribution gave are dropped (**A tile cut short
+(B.11)** under Packets). The image's error against the whole file's
+decode is nevertheless not guaranteed to fall with every packet, for any
+decoder that uses every whole packet:
 
 - A component's packet can land before those of the components a colour
   transform joins it with. Luminance with no chrominance yet can lie

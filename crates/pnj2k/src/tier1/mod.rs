@@ -955,7 +955,9 @@ impl Decoder {
     /// The passes of `blk`, counted from its first, that a decode keeps
     /// ([`decode`](Self::decode)): where the end of the data cut its last
     /// contribution short, those before it and, of its own, those its
-    /// bytes decide alone; every pass otherwise. Found by the generic
+    /// bytes decide alone; every pass otherwise; and where a wrong
+    /// segmentation symbol ends the decode first, those up to it
+    /// ([`segmented_passes`](Self::segmented_passes)). Found by the generic
     /// decoder, whose coefficients are then the block's as far as the first
     /// pass it undoes.
     pub(crate) fn decided_passes(&mut self, data: &[u8], blk: &Block<'_>) -> u32 {
@@ -964,10 +966,13 @@ impl Decoder {
                 .fold(0u32, |n, c| n.saturating_add(u32::from(c.passes)))
         };
         if let Some(kept) = without_raw_cut(blk) {
-            return all(kept.contributions);
+            return self.decided_passes(data, &kept);
         }
         let watch = watch_from(blk.contributions).unwrap_or(u32::MAX);
-        let (_, exact) = self.decode_generic_upto(data, blk, watch, u32::MAX);
+        let (faults, exact) = self.decode_generic_upto(data, blk, watch, u32::MAX);
+        if faults.segmentation {
+            return self.segmented;
+        }
         exact.unwrap_or_else(|| all(blk.contributions))
     }
 
