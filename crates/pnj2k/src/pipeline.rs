@@ -744,11 +744,14 @@ fn decode_gathered(
 /// end with 0xFF, which T.800 B.10.7 says they must not: a strict decode
 /// alone looks, the bytes decoding as they would without that 0xFF, which
 /// the 0xFF bytes a decoder supplies past a segment's end stand in for
-/// (D.4.1).
+/// (D.4.1). A contribution the end of the data or of its tile cut short
+/// ([`Contribution::cut`]) does not end where the data does.
 #[cold]
 #[inline(never)]
 fn ends_with_ff(data: &[u8], gather: &[Contribution]) -> bool {
-    gather.iter().any(|c| data[c.range()].last() == Some(&0xFF))
+    gather
+        .iter()
+        .any(|c| !c.cut && data[c.range()].last() == Some(&0xFF))
 }
 
 /// Decodes again, as T.800's passes, a code-block of [either](Kind::Either)

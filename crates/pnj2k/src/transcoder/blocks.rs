@@ -556,17 +556,20 @@ impl Sweep<'_> {
 struct Settled(u32);
 
 impl Settled {
-    /// Makes the last of `contributions` one of the passes kept and the
-    /// bytes the data holds, as any other: a transcode codes again the
-    /// passes a decode of its input gives, so that its output decodes as
-    /// the input does. One of no pass kept is left out.
+    /// Makes the last of `contributions` one of the passes kept: a
+    /// transcode codes again the passes a decode of its input gives, so
+    /// that its output decodes as the input does. It keeps the bytes the
+    /// data holds, which the passes before it in its segment read on into
+    /// as a decode's do, even where it keeps no pass of its own, and stays
+    /// cut, so that a strict decode holds it to no termination and its
+    /// last byte to no rule, as one of the input does. One of no pass kept
+    /// that begins a segment, which no pass reads, is left out.
     fn apply(self, contributions: &mut Vec<Contribution>) {
         if let Some(last) = contributions.last_mut() {
-            if self.0 == 0 {
+            if self.0 == 0 && last.new_segment {
                 contributions.pop();
             } else {
                 last.passes = self.0 as u16;
-                last.cut = false;
             }
         }
     }

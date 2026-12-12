@@ -1134,10 +1134,11 @@ impl Reader<'_, '_> {
     /// The contribution of `passes` to `entry`'s code-block, of a packet
     /// of layer `layer` whose bodies the data of its tile-part, ending at
     /// `end`, cuts short at the reader, where the read keeps it ([`Cut`]):
-    /// of a T.800 code-block, under component style
-    /// `style`, that takes more passes, with bytes in the data. Called
-    /// before the cut closes the block, and kept only if the read takes
-    /// the cut for truncation ([`keep_cut`](Self::keep_cut)).
+    /// of a code-block of T.800's passes under component style `style`, of
+    /// its own kind in a tile-component of both ([`CodeBlock::style`]),
+    /// that takes more passes, with bytes in the data. Called before the
+    /// cut closes the block, and kept only if the read takes the cut for
+    /// truncation ([`keep_cut`](Self::keep_cut)).
     fn cut_short(
         &self,
         tile: &Tile,
@@ -1149,7 +1150,8 @@ impl Reader<'_, '_> {
     ) -> Option<Cut> {
         let cb = &tile.blocks[entry.block as usize];
         let takes = !cb.closed && cb.passes < entry.max_passes && layer < self.keep.layers;
-        (style & block_style::HT == 0 && takes && passes > 0 && self.pos < end).then_some(Cut {
+        let part1 = cb.style(style) & block_style::HT == 0;
+        (part1 && takes && passes > 0 && self.pos < end).then_some(Cut {
             block: entry.block,
             passes,
             range: self.pos..end,
@@ -3444,16 +3446,17 @@ mod tests {
     /// Two layers of one code-block, each of one pass of four bytes, in
     /// one tile-part whose length says its data ends `cut` bytes into the
     /// second packet; `scod` 0x02 begins each packet with an SOP marker
-    /// segment and 0x04 ends each header with an EPH marker. Gives the
-    /// codestream, with EOC, and where its tile-part ends.
-    fn cut_in_the_second_packet(scod: u8, cut: usize) -> (Vec<u8>, usize) {
+    /// segment and 0x04 ends each header with an EPH marker, under
+    /// code-block style `style`. Gives the codestream, with EOC, and where
+    /// its tile-part ends.
+    fn cut_in_the_second_packet(scod: u8, cut: usize, style: u8) -> (Vec<u8>, usize) {
         let sop_used = scod & 0x02 != 0;
         let eph: &[u8] = if scod & 0x04 != 0 { &EPH } else { &[] };
         let mark = |n| if sop_used { sop(n) } else { vec![] };
         let first = [mark(0), vec![0xE4], eph.to_vec(), vec![0x11; 4]].concat();
         // The second layer's header: one more pass, of four bytes.
         let second = [mark(1), vec![0xC8], eph.to_vec(), vec![0x22; 4]].concat();
-        let mut b = header(1, scod, 2, 0);
+        let mut b = header(1, scod, 2, style);
         tile_part(
             &mut b,
             0,
@@ -3494,7 +3497,7 @@ mod tests {
             (0x02, 5),
             (0x06, 6),
         ] {
-            let (b, end) = cut_in_the_second_packet(scod, cut);
+            let (b, end) = cut_in_the_second_packet(scod, cut, 0);
             let what = format!("SPcod {scod:#04x}, {cut} bytes of the second packet");
             let (contributions, warnings) = fresh(&b);
             // Cut three bytes in, two of the bodies are held.
@@ -3526,36 +3529,40 @@ mod tests {
     /// every prefix of two packets of one code-block, each one pass of
     /// four bytes, as at none other. Resumed prefix by prefix, the read
     /// gives what a fresh one does: a longer prefix reads the cut packet
-    /// again and puts its cut contribution back.
+    /// again and puts its cut contribution back. So it does in a
+    /// tile-component of both kinds of code-block (T.814 Table A.4), where
+    /// the length of three bits tells the block for one of T.800's passes.
     #[test]
     fn a_contribution_the_data_cuts_is_kept() {
-        let (b, _) = cut_in_the_second_packet(0, 5);
-        let cs = Codestream::parse(&b, Mode::Lenient).unwrap();
-        let first = cs.tile_parts[0].data_start;
-        let (mut tile, mut s, mut resume) =
-            (Tile::default(), Scratch::default(), Resume::default());
-        for len in first..=b.len() {
-            // Each packet a header byte, then its four bytes of bodies.
-            let mut want = Vec::new();
-            for (layer, header) in [(0u16, first), (1, first + 5)] {
-                let bodies = header + 1;
-                if len >= bodies + 4 {
-                    want.push((bodies, 4, 1, layer, false));
-                    continue;
+        for style in [0, block_style::HT | block_style::MIXED] {
+            let (b, _) = cut_in_the_second_packet(0, 5, style);
+            let cs = Codestream::parse(&b, Mode::Lenient).unwrap();
+            let first = cs.tile_parts[0].data_start;
+            let (mut tile, mut s, mut resume) =
+                (Tile::default(), Scratch::default(), Resume::default());
+            for len in first..=b.len() {
+                // Each packet a header byte, then its four bytes of bodies.
+                let mut want = Vec::new();
+                for (layer, header) in [(0u16, first), (1, first + 5)] {
+                    let bodies = header + 1;
+                    if len >= bodies + 4 {
+                        want.push((bodies, 4, 1, layer, false));
+                        continue;
+                    }
+                    if len > bodies {
+                        want.push((bodies, (len - bodies) as u32, 1, layer, true));
+                    }
+                    break;
                 }
-                if len > bodies {
-                    want.push((bodies, (len - bodies) as u32, 1, layer, true));
-                }
-                break;
+                let (kept, warnings) = keeping_cuts(&b[..len], None);
+                assert_eq!(kept, want, "style {style:#x}, {len} bytes");
+                let state = Some((&mut tile, &mut s, &mut resume));
+                assert_eq!(
+                    keeping_cuts(&b[..len], state),
+                    (want, warnings),
+                    "style {style:#x}, {len} bytes, resumed"
+                );
             }
-            let (kept, warnings) = keeping_cuts(&b[..len], None);
-            assert_eq!(kept, want, "{len} bytes");
-            let state = Some((&mut tile, &mut s, &mut resume));
-            assert_eq!(
-                keeping_cuts(&b[..len], state),
-                (want, warnings),
-                "{len} bytes, resumed"
-            );
         }
     }
 
@@ -3567,7 +3574,7 @@ mod tests {
         // The second packet cut one byte into its bodies, after a header
         // of one byte and, with 0x04, an EPH marker.
         for (scod, cut) in [(0, 2), (0x04, 4)] {
-            let (b, end) = cut_in_the_second_packet(scod, cut);
+            let (b, end) = cut_in_the_second_packet(scod, cut, 0);
             let cs = Codestream::parse(&b, Mode::Lenient).unwrap();
             let first = cs.tile_parts[0].data_start;
             let eph = if scod & 0x04 != 0 { 2 } else { 0 };
