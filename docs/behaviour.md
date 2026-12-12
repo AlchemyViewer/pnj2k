@@ -175,12 +175,28 @@ A prefix decodes to exactly this:
   its last tile-part's length cuts short, as T.800 B.11 allows, is read
   the same way in a codestream whole, with no warning at all (**A tile
   cut short (B.11)** under Packets, below).
-- **Packet bodies.** Each code-block takes the contributions whose bytes are
-  wholly present and decodes the passes their headers counted. A
-  contribution cut short is dropped whole, with every later contribution to
-  that code-block. Without termination on every pass, a contribution's
-  bytes hold several passes of one codeword with no boundary between them
-  that a decoder could find, so no part of a cut contribution is decoded.
+- **Packet bodies.** Each code-block takes the contributions whose bytes
+  are wholly present and decodes the passes their headers counted. Of
+  the contribution the end of the data cuts short, a decode keeps the
+  bytes present, which the passes before it in its codeword read on into
+  as they do in the whole codestream, and decodes the passes they decide
+  alone. Without termination on every pass, a contribution's bytes hold
+  several passes of one codeword with no boundary between them that a
+  decoder could find, so each of its passes is decoded in turn, up to
+  the first whose decisions may have taken into the arithmetic decoder's
+  code register a bit past those bytes, where the whole codestream's
+  next bytes could decide otherwise than the 1 bits the decoder is fed
+  (Annex C). That pass is undone and ends the code-block's decode: the
+  passes kept are those a decode of the whole codestream gives, bit for
+  bit. Every later contribution to that code-block is dropped, and a
+  longer prefix reads the cut packet again. A transcode codes the passes
+  kept again, so that its output decodes as its input does. The cut
+  contribution is dropped whole where it is an HT code-block's, whose
+  segments are read from both ends, where its passes are raw (selective
+  arithmetic coding bypass), and where the read takes the cut for
+  damage. A strict decode holds its segment to no termination
+  (**Code-block termination in strict mode** in `compliance.md`), since
+  the cut leaves none, and its last byte to no rule.
 - **The codeword runs on.** Where a code-block's passes span several
   contributions as one codeword, the last pass a prefix holds is decoded as
   the arithmetic decoder reads past the end of its data, as 1 bits (Annex
@@ -265,10 +281,11 @@ one parse for another.
 
 ### Quality as bytes arrive
 
-Adding bytes adds whole packets, and a code-block never decodes fewer
-passes from a longer prefix. The image's error against the whole file's
-decode is nevertheless not guaranteed to fall with every packet, for any
-decoder that uses every whole packet:
+Adding bytes adds whole packets and the passes of the contribution the
+end of the data cuts that its bytes decide, and a code-block never
+decodes fewer passes from a longer prefix. The image's error against the
+whole file's decode is nevertheless not guaranteed to fall with every
+packet, for any decoder that uses every whole packet:
 
 - A component's packet can land before those of the components a colour
   transform joins it with. Luminance with no chrominance yet can lie
@@ -581,20 +598,22 @@ In lenient mode:
   hold that many packets.
 - **A tile cut short (B.11).** T.800 B.11 lets whole packets be dropped
   from the end of a tile, and its last packet be cut short, its
-  tile-part's length (Psot) saying where. Where the data of a tile's last
-  tile-part, as its length gives it, ends inside a packet's SOP marker
-  segment, header, EPH marker or bodies, that packet is the tile's last:
-  the cut is not damage, nothing is warned of for it, and strict mode
-  accepts it. As for a prefix, the packets before it are read, and of the
-  cut packet only the contributions whose bytes are all present; its
-  precinct's layer is not whole, so the decode's reach counts the layers
-  before it and is not complete. While the data ends before the
-  codestream does, the last tile-part it holds of a tile may yet be
-  followed by another, and a longer prefix that brings one reads the cut
-  packet again, as damage. A packet whose header PPM or PPT holds is cut
-  short only where it begins in the data, with its SOP marker segment or
-  bodies; B.11 drops one that lies wholly past the data whole, its header
-  too (see **Packed headers**).
+  tile-part's length (Psot) saying where. Where the data of a tile's
+  last tile-part, as its length gives it, ends inside a packet's SOP
+  marker segment, header, EPH marker or bodies, that packet is the
+  tile's last: the cut is not damage, nothing is warned of for it, and
+  strict mode accepts it. As for a prefix, the packets before it are
+  read, and of the cut packet the contributions whose bytes are all
+  present and the passes of the one it cuts that its bytes decide
+  (**Packet bodies** under Truncation); its precinct's layer is not
+  whole, so the decode's reach counts the layers before it and is not
+  complete. While the data ends before the codestream does, the last
+  tile-part it holds of a tile may yet be followed by another, and a
+  longer prefix that brings one reads the cut packet again, as damage. A
+  packet whose header PPM or PPT holds is cut short only where it begins
+  in the data, with its SOP marker segment or bodies; B.11 drops one
+  that lies wholly past the data whole, its header too (see **Packed
+  headers**).
 - **Packet data left over.** A tile's tile-parts hold its packets
   (B.11). Once a codestream whole has given a tile's packets, or every
   one its data and packed headers hold, the bytes of its tile-parts'
@@ -656,7 +675,8 @@ In lenient mode:
   that byte, which the 0xFF a decoder supplies past a segment's end
   (D.4.1) stands in for, and warned of (`Warning::BadTermination`). So
   is, by a strict decode alone, a packet's bytes for a code-block it
-  decodes that end with 0xFF, which B.10.7 says they must not.
+  decodes that end with 0xFF, which B.10.7 says they must not, but for
+  bytes the end of the data or of their tile cuts short.
   Under predictable termination, a segment that holds its last pass as
   Table D.8 or D.9 ends it, or the code-block's last, and ends otherwise
   than D.4.2's procedure ends an arithmetic one, or D.6's alternating

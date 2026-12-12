@@ -4521,11 +4521,15 @@ fn coded_error(tile: &Tile, c: usize, reduce: u8, layers: u16, roi: u8, cap: f64
                     continue;
                 }
                 // The passes and bytes of the layers kept, as the block's
-                // decode takes them ([`pipeline::taken`]).
+                // decode takes them ([`pipeline::taken`]), but for one the
+                // data's end cut short, whose header counts passes its
+                // bytes may not decide: a prefix is judged by its whole
+                // contributions.
                 let (mut passes, mut bytes) = (0u32, 0u64);
                 for k in tile
                     .block_contributions(block)
                     .take_while(|k| k.layer < layers)
+                    .filter(|k| !k.cut)
                 {
                     passes = passes.saturating_add(u32::from(k.passes));
                     bytes += u64::from(k.len);

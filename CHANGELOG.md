@@ -64,6 +64,32 @@ Notable changes to the pnj2k crates. The format follows
   bytes: the magnitudes handed to the HT coder are halved in a kernel
   dispatched to the machine's instruction set. Transcodes of images of
   32 to 128 px, and at AVX2, take the time they did.
+- Decoder output changes for truncated data: a decode of a prefix, or of
+  a tile whose last packet its tile-part cuts short as T.800 B.11 allows,
+  now takes the passes of the code-block contribution the cut leaves
+  short that its bytes decide alone, where it dropped that contribution
+  whole. Without termination on every pass a contribution's passes are
+  one codeword with no boundary a decoder could find, so each is decoded
+  in turn, up to the first whose decisions may have taken into the
+  arithmetic decoder's code register a bit past the bytes the data
+  holds: the passes kept are those the whole codestream gives, bit for
+  bit, and a longer prefix never keeps fewer. On 472 Second Life textures
+  at the viewer's prefixes, against the whole file's decode, PSNR at 600
+  bytes rises from 14.97 to 16.03 dB at full size and from 16.29 to
+  17.78 dB with five levels discarded, and at 2400 bytes by 0.1 to
+  0.4 dB. Of 10,386 prefix decodes, from 600 bytes up four times as much
+  each step, 4,657 come closer to the whole file's decode and 113 lie
+  further from it, 8 by more than 1 dB, where part of a level's detail
+  lands before the rest (see **Quality as bytes arrive** in
+  `docs/behaviour.md`). On one thread of a Zen 5 machine, a prefix
+  decode that the change reaches takes 1.02 times as long at full size,
+  1.04 to 1.07 with two levels discarded and 1.08 to 1.28 with four (the
+  most at 600 bytes, of 10 us): the cut block's passes are decoded where
+  they were dropped. Whole files take the time they did. A transcode
+  codes the passes kept again, so that its output still decodes as its
+  input does. An HT code-block's cut contribution, and one of raw passes
+  under selective arithmetic coding bypass, are still dropped whole.
+  Whole codestreams decode as before but for a tile B.11 cuts short.
 
 ### Fixed
 

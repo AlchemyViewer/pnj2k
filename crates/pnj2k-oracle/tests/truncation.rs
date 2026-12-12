@@ -190,6 +190,12 @@ fn fixed_and_floating(
     Ok(apart)
 }
 
+/// How far past either end of a component's range of 8 bits, the corpus's,
+/// 16-bit fixed point holds a flat area, in code values. A decode in
+/// floating point that reaches further may saturate in fixed point
+/// (docs/behaviour.md).
+const REACH: f64 = 210.0;
+
 /// How far past its component's range the furthest sample of a decode in
 /// floating point lies, in code values.
 fn past_the_range(decoder: &mut Decoder, cs: &Codestream, data: &[u8], reduce: u8) -> f64 {
@@ -226,9 +232,11 @@ fn past_the_range(decoder: &mut Decoder, cs: &Codestream, data: &[u8], reduce: u
 ///
 /// Fixed point saturates there now, and what saturated is not what
 /// floating point computes: the samples beside a wide area that far out
-/// may lie further than 2 from floating point's (docs/behaviour.md). A
-/// failure says how far past the range floating point's samples reach, to
-/// tell that from a defect.
+/// may lie further than 2 from floating point's (docs/behaviour.md). So a
+/// decode whose floating point samples reach further than [`REACH`] past
+/// the range may differ by more: the test lists those apart and passes
+/// them. A decode that differs and stays within that reach fails, and says
+/// how far past the range its floating point samples reach.
 #[test]
 #[ignore = "needs a corpus sample: set PNJ2K_CORPUS"]
 fn every_prefix_decodes_alike_in_fixed_and_floating_point() {
@@ -238,6 +246,7 @@ fn every_prefix_decodes_alike_in_fixed_and_floating_point() {
         let mut decoder = Decoder::new();
         let allowed = if s.reversible { 0 } else { 2 };
         let mut failures = Vec::new();
+        let mut saturated = Vec::new();
         let mut decodes = 0usize;
         for len in first_lengths(&data) {
             let prefix = &data[..len];
@@ -252,25 +261,40 @@ fn every_prefix_decodes_alike_in_fixed_and_floating_point() {
                 decodes += 1;
                 match fixed_and_floating(&mut decoder, &cs, prefix, reduce, allowed) {
                     Ok(apart) if apart.over == 0 => {}
-                    Ok(apart) => failures.push(format!(
-                        "{} at {len} bytes, discard {reduce}: fixed and floating point are {} \
-                         apart, {} samples over {allowed}; floating point reaches {:.0} past the \
-                         range",
-                        s.name,
-                        apart.most,
-                        apart.over,
-                        past_the_range(&mut decoder, &cs, prefix, reduce)
-                    )),
+                    Ok(apart) => {
+                        let past = past_the_range(&mut decoder, &cs, prefix, reduce);
+                        let line = format!(
+                            "{} at {len} bytes, discard {reduce}: fixed and floating point are {} \
+                             apart, {} samples over {allowed}; floating point reaches {past:.0} \
+                             past the range",
+                            s.name, apart.most, apart.over,
+                        );
+                        if past > REACH {
+                            saturated.push(line);
+                        } else {
+                            failures.push(line);
+                        }
+                    }
                     Err(e) => {
                         failures.push(format!("{} cut at {len}, discard {reduce}: {e}", s.name));
                     }
                 }
             }
         }
-        (failures, decodes)
+        (failures, saturated, decodes)
     });
-    let decodes: usize = results.iter().map(|r| r.1).sum();
+    let decodes: usize = results.iter().map(|r| r.2).sum();
     eprintln!("{decodes} prefixes decoded in fixed and in floating point");
+    let saturated: Vec<&String> = results.iter().flat_map(|r| &r.1).collect();
+    if !saturated.is_empty() {
+        eprintln!(
+            "{} beyond fixed point's reach, which may differ:",
+            saturated.len()
+        );
+        for line in saturated {
+            eprintln!("  {line}");
+        }
+    }
     let failures: Vec<String> = results.into_iter().flat_map(|r| r.0).collect();
     assert!(
         failures.is_empty(),

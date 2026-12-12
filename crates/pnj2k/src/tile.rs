@@ -472,6 +472,11 @@ pub(crate) struct Contribution {
     pub(crate) new_segment: bool,
     /// The code-block's next contribution, or [`NONE`].
     pub(crate) next: u32,
+    /// Whether the end of the data, or of its tile under T.800 B.11, cut
+    /// its bytes short: they are those the data holds, and its passes the
+    /// ones its packet header counts, of which a decode takes those the
+    /// bytes decide alone ([`crate::tier1::Decoder::decode`]).
+    pub(crate) cut: bool,
 }
 
 impl Contribution {
