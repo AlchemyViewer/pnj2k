@@ -964,6 +964,18 @@ fn ht_and_region_inputs() -> Vec<Input> {
         together(&taken_back),
         &["HtNotDeclared"],
     ));
+    // An HTJ2K codestream whose SIZ gives a length six bytes past its own:
+    // a parse warns and reads on, finding the CAP marker segment after
+    // it, so that the input declares itself HTJ2K as it did, and passes
+    // through. A walk by the lengths would not reach the CAP.
+    let mut long_siz = ht.clone();
+    let lsiz = be16(&long_siz, 4) + 6;
+    long_siz[4..6].copy_from_slice(&lsiz.to_be_bytes());
+    out.push(Input::new(
+        "an HTJ2K codestream whose SIZ gives too long a length",
+        long_siz,
+        &["BadSegmentLength FF51"],
+    ));
     out
 }
 

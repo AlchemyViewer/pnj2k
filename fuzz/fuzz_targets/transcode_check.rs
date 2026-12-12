@@ -303,10 +303,12 @@ fn by_design(error: &Error) -> bool {
     )
 }
 
-/// Whether the codestream of `data`, or of its first codestream box, has a
-/// CAP marker segment in its main header, as an HTJ2K codestream does
-/// (T.814 A.2, A.3).
-fn has_cap(data: &[u8]) -> bool {
+/// Whether the codestream of `data`, or of its first codestream box, sets
+/// bit 14 of Rsiz, which says it is HTJ2K (T.814 A.2). SIZ follows SOC
+/// (T.800 A.5.1) and Rsiz is its first field, read where it lies whatever
+/// SIZ's length says: a parse warns of a wrong length and reads on, where
+/// a walk of the main header by its segments' lengths would lose its way.
+fn rsiz_says_ht(data: &[u8]) -> bool {
     let be32 = |at: usize| -> Option<usize> {
         let b = data.get(at..at + 4)?;
         Some(u32::from_be_bytes(b.try_into().ok()?) as usize)
@@ -338,30 +340,21 @@ fn has_cap(data: &[u8]) -> bool {
             at = at.saturating_add(len);
         }
     }
-    // The main header's marker segments, from SIZ to the first SOT.
-    if be16(start) != Some(0xFF4F) {
-        return false;
-    }
-    let mut at = start + 2;
-    while let (Some(marker), Some(len)) = (be16(at), be16(at + 2)) {
-        match marker {
-            0xFF50 => return true,
-            0xFF90 | 0xFFD9 => return false,
-            m if m >> 8 != 0xFF || len < 2 => return false,
-            _ => at += 2 + usize::from(len),
-        }
-    }
-    false
+    // SOC, SIZ's marker and length, then Rsiz.
+    be16(start) == Some(0xFF4F)
+        && be16(start + 2) == Some(0xFF51)
+        && be16(start + 6).is_some_and(|rsiz| rsiz & 0x4000 != 0)
 }
 
 /// Whether `cs`, parsed from `data`, is HTJ2K already, which a transcode
 /// passes through: a JPH file, or a codestream of which a tile-component
-/// codes HT code-blocks and that declares itself HTJ2K, by a CAP marker
-/// segment, or of which the parse warns that it does not. A tile-part
-/// header or a COC may give a tile-component HT code-blocks where the main
-/// header's COD gives Part 1 ones, and Part 1 ones where it gives HT.
+/// codes HT code-blocks and that declares itself HTJ2K by Rsiz's bit 14,
+/// or of which the parse warns that it does not declare itself so, by
+/// that bit and a CAP marker segment both. A tile-part header or a COC may
+/// give a tile-component HT code-blocks where the main header's COD gives
+/// Part 1 ones, and Part 1 ones where it gives HT.
 fn is_htj2k(cs: &Codestream, data: &[u8]) -> bool {
-    let declared = has_cap(data) || cs.warnings().contains(&Warning::HtNotDeclared);
+    let declared = rsiz_says_ht(data) || cs.warnings().contains(&Warning::HtNotDeclared);
     let info = cs.info();
     let ht = (0..info.tiles).any(|t| {
         (0..info.components).any(|c| cs.code_block_style(t, c).is_some_and(|s| s & 0x40 != 0))
