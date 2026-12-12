@@ -537,30 +537,35 @@ fn a_segment_of_raw_and_arithmetic_passes_fails_a_debug_build() {
 
 /// A decoder's buffers, grown block by block, hold no more than
 /// [`Room::buffer_bytes`] counts for the largest block, whichever decoder
-/// each block went to.
+/// each block went to, and whether or not the end of the data cut its
+/// contribution short, which the specialised one copies its magnitudes
+/// for.
 #[test]
 fn buffers_hold_what_the_largest_block_needs() {
-    let contributions = [Contribution {
-        start: 0,
-        len: 3,
-        passes: 4,
-        new_segment: true,
-        ..Contribution::default()
-    }];
     let mut d = Decoder::default();
     for side in [50, 64] {
         for style in [0, block_style::SEGMARK] {
-            let block = Block {
-                width: side,
-                height: side,
-                orient: Orient::Hl,
-                style,
-                planes: 6,
-                top: 6,
-                contributions: &contributions,
-                strict: None,
-            };
-            d.decode(&[0x12, 0x34, 0x56], &block);
+            for cut in [false, true] {
+                let contributions = [Contribution {
+                    start: 0,
+                    len: 3,
+                    passes: 4,
+                    new_segment: true,
+                    cut,
+                    ..Contribution::default()
+                }];
+                let block = Block {
+                    width: side,
+                    height: side,
+                    orient: Orient::Hl,
+                    style,
+                    planes: 6,
+                    top: 6,
+                    contributions: &contributions,
+                    strict: None,
+                };
+                d.decode(&[0x12, 0x34, 0x56], &block);
+            }
         }
     }
     let mut room = Room::default();
@@ -570,9 +575,10 @@ fn buffers_hold_what_the_largest_block_needs() {
 }
 
 /// Blocks of different shapes each grow a buffer of their own: a square
-/// block the specialised decoder's, a long thin one the generic one's
-/// flags, so that the decoder holds more than either block alone counts,
-/// and no more than [`Room`] counts for both.
+/// block the specialised decoder's, its contribution cut short by the end
+/// of the data as [`Room::add_shape`] allows for, and a long thin one the
+/// generic one's flags, so that the decoder holds more than either block
+/// alone counts, and no more than [`Room`] counts for both.
 #[test]
 fn buffers_hold_what_blocks_of_every_shape_need() {
     let contributions = [Contribution {
@@ -580,6 +586,7 @@ fn buffers_hold_what_blocks_of_every_shape_need() {
         len: 3,
         passes: 4,
         new_segment: true,
+        cut: true,
         ..Contribution::default()
     }];
     let mut d = Decoder::default();

@@ -406,11 +406,12 @@ impl Room {
     /// Takes in a block of `width` by `height` samples whose style and
     /// codewords are not known, which may go to either decoder: room in the
     /// generic one's buffers and, where its sides allow, the specialised
-    /// one's.
+    /// one's, with the copy of its magnitudes a cut contribution takes
+    /// ([`Contribution::cut`]).
     pub(crate) fn add_shape(&mut self, width: u32, height: u32) {
         self.add(width, height, 0, 0, false, false);
         if width <= fast::MAX_SIDE && height <= fast::MAX_SIDE {
-            self.add(width, height, 0, 0, true, false);
+            self.add(width, height, 0, 0, true, true);
         }
     }
 
