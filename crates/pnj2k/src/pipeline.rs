@@ -839,6 +839,8 @@ pub(crate) struct Needs {
     segments: usize,
     /// Whether they are all of one codeword segment.
     one_segment: bool,
+    /// Whether the end of the data cut one short ([`Contribution::cut`]).
+    cut: bool,
 }
 
 impl Default for Needs {
@@ -849,6 +851,7 @@ impl Default for Needs {
             bytes: 0,
             segments: 0,
             one_segment: true,
+            cut: false,
         }
     }
 }
@@ -860,6 +863,7 @@ impl Needs {
         self.one_segment &= self.count == 0 || !c.new_segment;
         self.passes += u32::from(c.passes);
         self.count += 1;
+        self.cut |= c.cut;
     }
 
     /// Adds to `room` what decoding code-block `cb`, of `planes` bit-planes
@@ -885,12 +889,12 @@ impl Needs {
             // passes, in one segment and by the generic decoder, where its
             // bytes are no HT code-block's.
             if cb.kind == Kind::Either {
-                room.add(w, h, self.bytes, 1, false);
+                room.add(w, h, self.bytes, 1, false, false);
             }
             return;
         }
         let fast = tier1::goes_fast(w, h, style, planes, self.one_segment, strict);
-        room.add(w, h, self.bytes, self.segments, fast);
+        room.add(w, h, self.bytes, self.segments, fast, self.cut);
     }
 }
 

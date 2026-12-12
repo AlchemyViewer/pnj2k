@@ -128,6 +128,23 @@ impl<'a, const CHECK: bool> Mq<'a, CHECK> {
         mq
     }
 
+    /// Whether every bit the decisions so far can have read is one of the
+    /// segment's own, before the 0xFF 0xFF that ends it: none of the 1
+    /// bits fed past them, the first 0xFF where it was read as a byte and
+    /// those fed after the marker the two make, has been shifted into the
+    /// code register's upper half, which a decision reads alone. Of the
+    /// byte read last, `ct` bits are still below it, and every byte before
+    /// it is in.
+    ///
+    /// The specialised decoder asks the same of its registers
+    /// (`fast::Mq::exact`), and as both shift the same bits into the
+    /// upper half at the same decisions, the two agree pass for pass.
+    pub(crate) fn exact(&self) -> bool {
+        let own = self.data.len() - 2;
+        let fed = self.past + u32::from(self.pos >= own);
+        fed == 0 || fed == 1 && self.ct == 8
+    }
+
     fn byte_in(&mut self) {
         if self.data[self.pos] == 0xFF {
             let next = self.data[self.pos + 1];
@@ -339,6 +356,10 @@ pub(crate) mod encoder {
         /// before it.
         started: bool,
         out: Vec<u8>,
+        /// Renormalisation shifts so far, which a decoder makes at the same
+        /// decisions (C.3.3): each takes one more bit of the codeword into
+        /// its code register's upper half, which holds 15 after INITDEC.
+        shifts: u64,
     }
 
     impl MqEncoder {
@@ -350,7 +371,15 @@ pub(crate) mod encoder {
                 b: 0,
                 started: false,
                 out: Vec::new(),
+                shifts: 0,
             }
+        }
+
+        /// The bits of the codeword a decoder has taken into its code
+        /// register's upper half once it has decoded every decision so far:
+        /// 15 after INITDEC, then one a renormalisation shift.
+        pub(crate) fn taken(&self) -> u64 {
+            15 + self.shifts
         }
 
         fn byte_out(&mut self) {
@@ -393,6 +422,7 @@ pub(crate) mod encoder {
                 self.a <<= 1;
                 self.c <<= 1;
                 self.ct -= 1;
+                self.shifts += 1;
                 if self.ct == 0 {
                     self.byte_out();
                 }

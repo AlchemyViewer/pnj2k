@@ -178,6 +178,7 @@ pub(crate) struct Faults {
 }
 
 /// A code-block to decode.
+#[derive(Clone, Copy)]
 pub(crate) struct Block<'a> {
     pub(crate) width: u32,
     pub(crate) height: u32,
@@ -247,6 +248,33 @@ fn segments(contributions: &[Contribution]) -> impl Iterator<Item = &[Contributi
     })
 }
 
+/// The passes before the last of `contributions`, counted from the
+/// block's first, where the end of the data cut that one short
+/// ([`Contribution::cut`]): its first pass, from which a decoder keeps
+/// only the passes its bytes decide alone ([`Decoder::decode`]). `None`
+/// where none was cut.
+fn watch_from(contributions: &[Contribution]) -> Option<u32> {
+    let (last, before) = contributions.split_last()?;
+    last.cut.then(|| {
+        before
+            .iter()
+            .fold(0u32, |n, c| n.saturating_add(u32::from(c.passes)))
+    })
+}
+
+/// `blk` without its last contribution, where the end of the data cut that
+/// one short and its first pass is raw, under selective arithmetic coding
+/// bypass: whether a raw pass read past the bytes the data holds is not
+/// watched, and the contribution is left out whole, as one cut short was
+/// before a decoder watched any.
+fn without_raw_cut<'a>(blk: &Block<'a>) -> Option<Block<'a>> {
+    let first = watch_from(blk.contributions)?;
+    raw_pass(blk.style & block_style::BYPASS != 0, first).then(|| Block {
+        contributions: &blk.contributions[..blk.contributions.len() - 1],
+        ..*blk
+    })
+}
+
 /// Whether a raw segment of `blk`'s, of selective arithmetic coding bypass,
 /// ends with 0xFF where it holds its last pass as T.800 Table D.9 ends it,
 /// which D.6 forbids. A segment cut short of that pass, as a decode of
@@ -313,6 +341,7 @@ pub(crate) struct Room {
     fast_mags: usize,
     fast_words: usize,
     fast_list: usize,
+    fast_back: usize,
     bytes: usize,
     segments: usize,
 }
@@ -321,7 +350,10 @@ impl Room {
     /// Takes in a block of `width` by `height` samples whose contributions
     /// hold `bytes` bytes in `segments` codeword segments, which goes to the
     /// specialised decoder where `fast` says so and to the generic one
-    /// otherwise.
+    /// otherwise. Where the end of the data `cut` its last contribution
+    /// short ([`Contribution::cut`]), the specialised decoder copies its
+    /// magnitudes before each pass it watches; the generic one decodes the
+    /// block again instead, needing nothing more.
     pub(crate) fn add(
         &mut self,
         width: u32,
@@ -329,12 +361,16 @@ impl Room {
         bytes: usize,
         segments: usize,
         fast: bool,
+        cut: bool,
     ) {
         let (w, h) = (width as usize, height as usize);
         if fast {
             self.fast_mags = self.fast_mags.max(w * h);
             self.fast_words = self.fast_words.max(fast::words(w, h));
             self.fast_list = self.fast_list.max(fast::entries(w, h));
+            if cut {
+                self.fast_back = self.fast_back.max(w * h);
+            }
         } else {
             self.flags = self.flags.max((w + 2) * (h + 2));
             self.mags = self.mags.max(w * h);
@@ -359,7 +395,7 @@ impl Room {
         segments: usize,
         fast: bool,
     ) {
-        self.add(width, height, bytes, segments, false);
+        self.add(width, height, bytes, segments, false, false);
         if fast {
             let (w, h) = (width as usize, height as usize);
             self.fast_mags = self.fast_mags.max(w * h);
@@ -372,9 +408,9 @@ impl Room {
     /// generic one's buffers and, where its sides allow, the specialised
     /// one's.
     pub(crate) fn add_shape(&mut self, width: u32, height: u32) {
-        self.add(width, height, 0, 0, false);
+        self.add(width, height, 0, 0, false, false);
         if width <= fast::MAX_SIDE && height <= fast::MAX_SIDE {
-            self.add(width, height, 0, 0, true);
+            self.add(width, height, 0, 0, true, false);
         }
     }
 
@@ -386,7 +422,7 @@ impl Room {
     pub(crate) fn buffer_bytes(&self) -> u64 {
         (self.flags * 4
             + self.mags * 8
-            + (self.fast_mags + self.fast_words) * 4
+            + (self.fast_mags + self.fast_words + self.fast_back) * 4
             + self.fast_list * 2) as u64
     }
 
@@ -570,15 +606,31 @@ impl Decoder {
         self::room(&mut self.mags, room.mags)?;
         self::room(&mut self.buf, room.bytes)?;
         self::room(&mut self.segments, room.segments)?;
-        self.fast
-            .reserve(room.fast_mags, room.fast_words, room.fast_list)
+        self.fast.reserve(
+            room.fast_mags,
+            room.fast_words,
+            room.fast_list,
+            room.fast_back,
+        )
     }
 
     /// Decodes a code-block's passes. Its coefficients are then read with
     /// [`coefficient`](Self::coefficient).
+    ///
+    /// Of a last contribution that the end of the data cut short
+    /// ([`Contribution::cut`]), it keeps the passes its bytes decide alone:
+    /// each up to the first that may have read past them, where the bytes
+    /// the whole codestream holds there could decide otherwise than the 1
+    /// bits the decoder feeds ([`Mq::exact`]). Those it keeps are the
+    /// passes a decode of the whole codestream gives, bit for bit. A cut
+    /// contribution of raw passes, under selective arithmetic coding
+    /// bypass, is left out whole.
     pub(crate) fn decode(&mut self, data: &[u8], blk: &Block<'_>) -> Faults {
         if blk.style & block_style::HT != 0 {
             return self.decode_ht(data, blk);
+        }
+        if let Some(kept) = without_raw_cut(blk) {
+            return self.decode(data, &kept);
         }
         if Self::fits_fast(blk) {
             self.fast_used = true;
@@ -690,6 +742,9 @@ impl Decoder {
         let mut segments = std::mem::take(&mut self.segments);
         buf.clear();
         segments.clear();
+        // A cut contribution is the last, so that only its segment's
+        // passes reach the first pass watched.
+        let watch = watch_from(blk.contributions).unwrap_or(u32::MAX);
         // Each segment's bytes, then 0xFF 0xFF, which ends its codeword.
         for seg in self::segments(blk.contributions) {
             let start = buf.len();
@@ -703,6 +758,7 @@ impl Decoder {
                 start,
                 end: buf.len(),
                 passes,
+                watch,
             });
         }
         let job = fast::Job {
@@ -732,23 +788,51 @@ impl Decoder {
     /// block's last, past which there is none. A segment that a decode's
     /// layers cut short, or the block's last of fewer passes, which an
     /// encoder may have cut short as well, is not held to it.
+    ///
+    /// It watches a cut contribution's passes as [`decode`](Self::decode)
+    /// says, and where one may have read past the bytes the data holds,
+    /// decodes the block again up to that pass, holding no copy of a
+    /// block's coefficients to undo it with.
     pub(crate) fn decode_generic(&mut self, data: &[u8], blk: &Block<'_>) -> Faults {
-        // The arithmetic decoder that watches for the end is a compiled
-        // decoder of its own, so that no other decode pays for the watch.
-        if blk.strict.is_some() && blk.style & block_style::ERTERM != 0 {
-            self.decode_generic_as::<true>(data, blk)
-        } else {
-            self.decode_generic_as::<false>(data, blk)
+        if let Some(kept) = without_raw_cut(blk) {
+            return self.decode_generic(data, &kept);
+        }
+        let watch = watch_from(blk.contributions).unwrap_or(u32::MAX);
+        match self.decode_generic_upto(data, blk, watch, u32::MAX) {
+            (_, Some(exact)) => self.decode_generic_upto(data, blk, u32::MAX, exact).0,
+            (faults, None) => faults,
         }
     }
 
-    /// [`decode_generic`](Self::decode_generic), holding each segment to
-    /// its predictable end where `PREDICTABLE`.
+    /// [`decode_generic`](Self::decode_generic) of the block's first `upto`
+    /// passes at most, watching those from pass `watch` on, giving with
+    /// the faults the passes before the first watched one that may have
+    /// read past the segment's bytes, which ends the decode.
+    fn decode_generic_upto(
+        &mut self,
+        data: &[u8],
+        blk: &Block<'_>,
+        watch: u32,
+        upto: u32,
+    ) -> (Faults, Option<u32>) {
+        // The arithmetic decoder that watches for the end is a compiled
+        // decoder of its own, so that no other decode pays for the watch.
+        if blk.strict.is_some() && blk.style & block_style::ERTERM != 0 {
+            self.decode_generic_as::<true>(data, blk, watch, upto)
+        } else {
+            self.decode_generic_as::<false>(data, blk, watch, upto)
+        }
+    }
+
+    /// [`decode_generic_upto`](Self::decode_generic_upto), holding each
+    /// segment to its predictable end where `PREDICTABLE`.
     fn decode_generic_as<const PREDICTABLE: bool>(
         &mut self,
         data: &[u8],
         blk: &Block<'_>,
-    ) -> Faults {
+        watch: u32,
+        upto: u32,
+    ) -> (Faults, Option<u32>) {
         self.fast_used = false;
         let planes = blk.planes.min(MAX_PLANES);
         self.dropped = blk.planes - planes;
@@ -766,7 +850,7 @@ impl Decoder {
         };
         let total: u32 = blk.contributions.iter().map(|c| u32::from(c.passes)).sum();
         if blk.planes == 0 || total == 0 || w == 0 || h == 0 {
-            return faults;
+            return (faults, None);
         }
         if total > 3 * blk.planes - 2 {
             faults.too_many_passes = true;
@@ -782,6 +866,9 @@ impl Decoder {
         let vcausal = blk.style & block_style::VCAUSAL != 0;
         let mut cx = INITIAL;
         let mut k = 0u32;
+        // The passes before the first watched one that may have read past
+        // the segment's bytes.
+        let mut exact = None;
         let mut buf = std::mem::take(&mut self.buf);
         'segments: for seg in segments(blk.contributions) {
             buf.clear();
@@ -803,7 +890,7 @@ impl Decoder {
             };
             let (first, end) = (k, k.saturating_add(passes));
             while k < end {
-                if k >= max_passes {
+                if k >= max_passes || k >= upto {
                     break 'segments;
                 }
                 let (kind, plane) = pass(k, planes);
@@ -823,7 +910,10 @@ impl Decoder {
                         if blk.style & block_style::SEGMARK != 0 {
                             let u = &mut cx[CTX_UNIFORM];
                             let symbol = (0..4).fold(0, |v, _| v << 1 | mq.decode(u));
-                            if symbol != 0xA {
+                            // A watched pass that may have read past the
+                            // bytes the data holds is undone below, and its
+                            // symbol is no fault of the block's.
+                            if symbol != 0xA && (k < watch || mq.exact()) {
                                 faults.segmentation = true;
                                 self.segmented = k + 1;
                                 break 'segments;
@@ -841,10 +931,17 @@ impl Decoder {
                 if blk.style & block_style::RESET != 0 {
                     cx = INITIAL;
                 }
+                if k >= watch && !matches!(&coder, Coder::Mq(mq) if mq.exact()) {
+                    exact = Some(k);
+                    break 'segments;
+                }
                 k += 1;
             }
             let terminated = end >= segment_end(blk.style, first) || end == 3 * blk.planes - 2;
-            if PREDICTABLE && terminated {
+            // A segment the end of the data or of its tile cut short (B.11)
+            // holds no termination to hold it to.
+            let cut = seg.last().is_some_and(|c| c.cut);
+            if PREDICTABLE && terminated && !cut {
                 faults.termination |= !match &coder {
                     Coder::Mq(mq) => mq.ends_predictably(),
                     Coder::Raw(raw) => raw.ends_predictably(),
@@ -852,7 +949,26 @@ impl Decoder {
             }
         }
         self.buf = buf;
-        faults
+        (faults, exact)
+    }
+
+    /// The passes of `blk`, counted from its first, that a decode keeps
+    /// ([`decode`](Self::decode)): where the end of the data cut its last
+    /// contribution short, those before it and, of its own, those its
+    /// bytes decide alone; every pass otherwise. Found by the generic
+    /// decoder, whose coefficients are then the block's as far as the first
+    /// pass it undoes.
+    pub(crate) fn decided_passes(&mut self, data: &[u8], blk: &Block<'_>) -> u32 {
+        let all = |c: &[Contribution]| {
+            c.iter()
+                .fold(0u32, |n, c| n.saturating_add(u32::from(c.passes)))
+        };
+        if let Some(kept) = without_raw_cut(blk) {
+            return all(kept.contributions);
+        }
+        let watch = watch_from(blk.contributions).unwrap_or(u32::MAX);
+        let (_, exact) = self.decode_generic_upto(data, blk, watch, u32::MAX);
+        exact.unwrap_or_else(|| all(blk.contributions))
     }
 
     /// Coefficient `(x, y)` of the last block decoded: its magnitude at

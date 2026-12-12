@@ -779,7 +779,10 @@ the alternation "should start with a 0": a recommendation, which pnj2k's
 encoder follows, so strict mode takes either start. A segment that a
 decode's layers cut short, or a code-block's last of fewer passes than
 its bit-planes allow, is not held to it: an encoder may have stopped
-coding there, or cut it short. Lenient mode does not look. The
+coding there, or cut it short. Nor is one whose bytes the end of its
+tile cuts short, as T.800 B.11 allows, of which a decode takes the
+passes those bytes decide (see `behaviour.md`). Lenient mode does not
+look. The
 specialised decoder keeps its coders' state in registers, so a strict
 decode sends a code-block under the flag to the generic one, which looks
 at each segment's end.

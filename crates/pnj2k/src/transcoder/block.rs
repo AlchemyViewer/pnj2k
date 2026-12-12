@@ -812,6 +812,7 @@ fn decodes_as_coded(
         layer: 0,
         new_segment: true,
         next: crate::tile::NONE,
+        cut: false,
     };
     let mut contributions = vec![segment(set.cleanup, 1)];
     match refined {
@@ -839,6 +840,7 @@ fn decodes_as_coded(
         arena.len(),
         contributions.len(),
         tier1::Decoder::fits_fast(&block),
+        false,
     );
     t1.reserve(&room)?;
     let faults = t1.decode(&arena, &block);
@@ -1045,6 +1047,7 @@ fn decode(
         bytes,
         segments.max(1),
         tier1::Decoder::fits_fast(&tb),
+        false,
     );
     t1.reserve(&room)?;
     let mut faults = t1.decode(data, &tb);

@@ -15,7 +15,7 @@ use super::block::{self, BlockIn, Lists, Out};
 use crate::encoder::ht::Coder;
 use crate::executor::Executor;
 use crate::tier1;
-use crate::tile::{Band, Tile};
+use crate::tile::{Band, Contribution, Tile};
 use crate::{Error, Warning, limits};
 
 /// The samples of code-blocks a thread is given a job for, at the least:
@@ -467,20 +467,6 @@ impl Sweep<'_> {
         if s.contributions.is_empty() {
             return Ok(None);
         }
-        s.passes.clear();
-        s.passes.resize(usize::from(self.out_layers), 0);
-        for ct in &s.contributions {
-            let l = match self.layers {
-                Layers::One => 0,
-                _ => usize::from(ct.layer),
-            };
-            if let Some(n) = s.passes.get_mut(l) {
-                *n += u32::from(ct.passes);
-            }
-        }
-        for l in 1..s.passes.len() {
-            s.passes[l] += s.passes[l - 1];
-        }
         let band = &lane.band;
         let planes = band.mb + i32::from(lane.roi_shift) - i32::from(cb.zero_planes);
         // Zero bit-planes that reach Mb and the shift leave the block none,
@@ -496,6 +482,36 @@ impl Sweep<'_> {
                 ..Out::empty()
             }));
         };
+        if s.contributions.last().is_some_and(|c| c.cut) {
+            let blk = tier1::Block {
+                width: cb.rect.width(),
+                height: cb.rect.height(),
+                orient: band.orient,
+                style: lane.style,
+                planes,
+                top: planes + u32::from(cb.zero_planes),
+                contributions: &s.contributions,
+                strict: None,
+            };
+            settle_cut(&mut w.t1, self.data, &blk)?.apply(&mut s.contributions);
+            if s.contributions.is_empty() {
+                return Ok(None);
+            }
+        }
+        s.passes.clear();
+        s.passes.resize(usize::from(self.out_layers), 0);
+        for ct in &s.contributions {
+            let l = match self.layers {
+                Layers::One => 0,
+                _ => usize::from(ct.layer),
+            };
+            if let Some(n) = s.passes.get_mut(l) {
+                *n += u32::from(ct.passes);
+            }
+        }
+        for l in 1..s.passes.len() {
+            s.passes[l] += s.passes[l - 1];
+        }
         let blk = BlockIn {
             width: cb.rect.width(),
             height: cb.rect.height(),
@@ -532,6 +548,48 @@ impl Sweep<'_> {
         w.tally.faulty += u64::from(o.faults != 0);
         Ok(Some(o))
     }
+}
+
+/// What becomes of a code-block's last contribution, which the end of the
+/// data or of its tile cut short ([`Contribution::cut`]): the passes of
+/// its own a decode keeps ([`tier1::Decoder::decided_passes`]).
+struct Settled(u32);
+
+impl Settled {
+    /// Makes the last of `contributions` one of the passes kept and the
+    /// bytes the data holds, as any other: a transcode codes again the
+    /// passes a decode of its input gives, so that its output decodes as
+    /// the input does. One of no pass kept is left out.
+    fn apply(self, contributions: &mut Vec<Contribution>) {
+        if let Some(last) = contributions.last_mut() {
+            if self.0 == 0 {
+                contributions.pop();
+            } else {
+                last.passes = self.0 as u16;
+                last.cut = false;
+            }
+        }
+    }
+}
+
+/// The passes a decode keeps of `blk`'s last contribution, which the end
+/// of the data cut short, decoding `blk` once by `t1`'s generic decoder.
+fn settle_cut(
+    t1: &mut tier1::Decoder,
+    data: &[u8],
+    blk: &tier1::Block<'_>,
+) -> Result<Settled, Error> {
+    let before: u32 = blk.contributions[..blk.contributions.len() - 1]
+        .iter()
+        .map(|c| u32::from(c.passes))
+        .sum();
+    let bytes: usize = blk.contributions.iter().map(|c| c.len as usize).sum();
+    let segments = blk.contributions.iter().filter(|c| c.new_segment).count();
+    let mut room = tier1::Room::default();
+    room.add(blk.width, blk.height, bytes, segments.max(1), false, false);
+    t1.reserve(&room)?;
+    let kept = t1.decided_passes(data, blk);
+    Ok(Settled(kept.saturating_sub(before)))
 }
 
 /// What the jobs of a sweep share.

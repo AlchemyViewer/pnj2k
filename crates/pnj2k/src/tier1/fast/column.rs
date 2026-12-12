@@ -107,10 +107,15 @@ static SIGNS: [u8; 64] = {
 /// of `planes` bit-planes, into `mags`, as [`super::Block::passes`] does
 /// without bypass: giving whether a segment it began holds a marker. `zc`
 /// is the subband's zero coding contexts ([`ZC`]).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a block's magnitudes and their copy that undoes a watched pass, beside its codewords and schedule, as the group path's passes take them"
+)]
 #[inline(always)]
 pub(super) fn one(
     zc: &[u8; 8],
     mags: &mut [u32],
+    back: &mut [u32],
     h: usize,
     data: &[u8],
     segments: &[Segment],
@@ -139,6 +144,10 @@ pub(super) fn one(
             if k >= limit {
                 stopped = true;
                 break;
+            }
+            let watched = k >= seg.watch;
+            if watched {
+                back.copy_from_slice(mags);
             }
             let (kind, plane) = pass(k, planes);
             match kind {
@@ -269,6 +278,11 @@ pub(super) fn one(
                 }
             }
             k += 1;
+            if watched && !mq.exact(&d) {
+                mags.copy_from_slice(back);
+                stopped = true;
+                break;
+            }
         }
         let unread = holds_marker(&own[mq.examined().min(own.len())..]);
         debug_assert_eq!(
@@ -438,10 +452,15 @@ fn mark(cw: &mut [u32; UNITS], i: usize, stride: usize, r: u32, n: u32) {
 /// unit (a stripe's column), laid out as the group path's are, a stripe's
 /// words with one of padding either side, so that a sample's is one load
 /// and a shift.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a block's magnitudes and their copy that undoes a watched pass, beside its codewords and schedule, as the group path's passes take them"
+)]
 #[inline(always)]
 pub(super) fn few<const W: usize>(
     zc: &[Zero; 512],
     mags: &mut [u32],
+    back: &mut [u32],
     h: usize,
     data: &[u8],
     segments: &[Segment],
@@ -488,6 +507,10 @@ pub(super) fn few<const W: usize>(
             if k >= limit {
                 stopped = true;
                 break;
+            }
+            let watched = k >= seg.watch;
+            if watched {
+                back.copy_from_slice(mags);
             }
             let (kind, plane) = pass(k, planes);
             match kind {
@@ -665,6 +688,11 @@ pub(super) fn few<const W: usize>(
                 }
             }
             k += 1;
+            if watched && !mq.exact(&d) {
+                mags.copy_from_slice(back);
+                stopped = true;
+                break;
+            }
         }
         let unread = holds_marker(&own[mq.examined().min(own.len())..]);
         debug_assert_eq!(

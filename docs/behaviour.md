@@ -176,11 +176,25 @@ A prefix decodes to exactly this:
   the same way in a codestream whole, with no warning at all (**A tile
   cut short (B.11)** under Packets, below).
 - **Packet bodies.** Each code-block takes the contributions whose bytes are
-  wholly present and decodes the passes their headers counted. A
-  contribution cut short is dropped whole, with every later contribution to
-  that code-block. Without termination on every pass, a contribution's
-  bytes hold several passes of one codeword with no boundary between them
-  that a decoder could find, so no part of a cut contribution is decoded.
+  wholly present and decodes the passes their headers counted. Of the
+  contribution the end of the data cuts short, a decode keeps the bytes
+  present and decodes the passes they decide alone. Without
+  termination on every pass, a contribution's bytes hold several passes
+  of one codeword with no boundary between them that a decoder could
+  find, so each of its passes is decoded in turn, up to the first whose
+  decisions may have taken into the arithmetic decoder's code register a
+  bit past those bytes, where the whole codestream's next bytes could
+  decide otherwise than the 1 bits the decoder is fed (Annex C). That
+  pass is undone and ends the code-block's decode: the passes kept are
+  those a decode of the whole codestream gives, bit for bit. Every later
+  contribution to that code-block is dropped, and a longer prefix reads
+  the cut packet again. A transcode codes the passes kept again, so that
+  its output decodes as its input does. The cut contribution is dropped
+  whole where it is an HT code-block's, whose segments are read from both
+  ends, where its passes are raw (selective arithmetic coding bypass), and
+  where the read takes the cut for damage. A strict decode holds its
+  segment to no termination (**Code-block termination in strict mode**
+  in `compliance.md`), since the cut leaves none.
 - **The codeword runs on.** Where a code-block's passes span several
   contributions as one codeword, the last pass a prefix holds is decoded as
   the arithmetic decoder reads past the end of its data, as 1 bits (Annex
@@ -265,8 +279,9 @@ one parse for another.
 
 ### Quality as bytes arrive
 
-Adding bytes adds whole packets, and a code-block never decodes fewer
-passes from a longer prefix. The image's error against the whole file's
+Adding bytes adds whole packets and the passes of the contribution the
+end of the data cuts that its bytes decide, and a code-block never
+decodes fewer passes from a longer prefix. The image's error against the whole file's
 decode is nevertheless not guaranteed to fall with every packet, for any
 decoder that uses every whole packet:
 
@@ -586,9 +601,11 @@ In lenient mode:
   segment, header, EPH marker or bodies, that packet is the tile's last:
   the cut is not damage, nothing is warned of for it, and strict mode
   accepts it. As for a prefix, the packets before it are read, and of the
-  cut packet only the contributions whose bytes are all present; its
-  precinct's layer is not whole, so the decode's reach counts the layers
-  before it and is not complete. While the data ends before the
+  cut packet the contributions whose bytes are all present and the
+  passes of the one it cuts that its bytes decide (**Packet bodies**
+  under Truncation); its precinct's layer is not
+  whole, so the decode's reach counts the layers before it and is not
+  complete. While the data ends before the
   codestream does, the last tile-part it holds of a tile may yet be
   followed by another, and a longer prefix that brings one reads the cut
   packet again, as damage. A packet whose header PPM or PPT holds is cut

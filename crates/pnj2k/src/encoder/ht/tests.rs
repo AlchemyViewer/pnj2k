@@ -47,6 +47,7 @@ fn contribution(start: usize, len: u32, passes: u16) -> Contribution {
         layer: 0,
         new_segment: true,
         next: NONE,
+        cut: false,
     }
 }
 

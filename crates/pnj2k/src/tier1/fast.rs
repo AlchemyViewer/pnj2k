@@ -493,6 +493,8 @@ struct Mq<'a> {
     pos: usize,
     /// Whether a marker has been reached, after which 1 bits are fed.
     marker: bool,
+    /// The bytes of 1 bits fed since.
+    fed: u32,
 }
 
 impl<'a> Mq<'a> {
@@ -508,6 +510,7 @@ impl<'a> Mq<'a> {
             data,
             pos: 1,
             marker: false,
+            fed: 0,
         };
         // The first byte is shifted in by 7 before the second is read, so
         // that the second, as BYTEIN reads it during INITDEC, carries into
@@ -538,6 +541,7 @@ impl<'a> Mq<'a> {
             if self.marker {
                 c += 0xFF << (40 - bits);
                 bits += 8;
+                self.fed += 1;
                 continue;
             }
             let next = self.data[self.pos];
@@ -562,6 +566,24 @@ impl<'a> Mq<'a> {
             self.pos += 1;
         }
         c | 1 << (47 - bits)
+    }
+
+    /// Whether every bit the decisions so far can have read is one of the
+    /// codeword's own, before the 0xFF 0xFF that ends it, with the
+    /// registers at `r`: none of the 1 bits fed past it, the first 0xFF
+    /// where it was read as a byte and those after the marker the two
+    /// make, has been shifted into `C`. The bits fed are the last read, so
+    /// they lie among the bits `r` reads ahead, below its sentinel, or
+    /// some are in `C`. A decision reads `C` alone, so that every decision
+    /// before is one the codeword decides, whatever follows it.
+    ///
+    /// The generic decoder asks the same of its code register
+    /// ([`super::mq::Mq::exact`]), and as both shift the same bits into
+    /// `C` at the same decisions, the two agree pass for pass.
+    fn exact(&self, r: &Reg) -> bool {
+        let own = self.data.len() - 2;
+        let fed = 8 * (self.pos.saturating_sub(own) as i64 + i64::from(self.fed));
+        fed == 0 || fed <= 47 - i64::from(r.c.trailing_zeros())
     }
 
     /// The bytes from the codeword's first that hold no marker: each byte
@@ -622,6 +644,14 @@ pub(crate) struct Segment {
     pub(crate) start: usize,
     pub(crate) end: usize,
     pub(crate) passes: u32,
+    /// The block's first pass, counted from its first, that the end of
+    /// the data may have cut short, or `u32::MAX` where none: from it, the
+    /// segment's bytes are those the data holds of its last contribution
+    /// ([`crate::tile::Contribution::cut`]), and each pass is kept only
+    /// where every bit its decisions read is one of them ([`Mq::exact`]).
+    /// The first that may have read past them is undone, and ends the
+    /// block's decode.
+    pub(crate) watch: u32,
 }
 
 /// One code-block for [`Fast::decode`]: a block of `width` by `height`
@@ -647,6 +677,9 @@ pub(crate) struct Fast {
     mags: Vec<u32>,
     /// The samples of a refinement pass ([`Block::listed`]).
     list: Vec<u16>,
+    /// The magnitudes and signs before a watched pass ([`Segment::watch`]),
+    /// which put back undo it.
+    back: Vec<u32>,
     width: usize,
     height: usize,
 }
@@ -680,13 +713,24 @@ pub(crate) fn entries(w: usize, h: usize) -> usize {
 impl Fast {
     /// The bytes its magnitudes, context words and list hold.
     pub(super) fn buffers_held(&self) -> u64 {
-        ((self.mags.capacity() + self.words.capacity()) * 4 + self.list.capacity() * 2) as u64
+        ((self.mags.capacity() + self.words.capacity() + self.back.capacity()) * 4
+            + self.list.capacity() * 2) as u64
     }
 
-    /// Makes room for `mags` magnitudes, `words` context words and a list
-    /// of `list` entries, letting a buffer with less go before taking the
-    /// larger.
-    pub(crate) fn reserve(&mut self, mags: usize, words: usize, list: usize) -> Result<(), Error> {
+    /// Makes room for `mags` magnitudes, `words` context words, a list of
+    /// `list` entries and `back` magnitudes to undo a watched pass with,
+    /// letting a buffer with less go before taking the larger.
+    pub(crate) fn reserve(
+        &mut self,
+        mags: usize,
+        words: usize,
+        list: usize,
+        back: usize,
+    ) -> Result<(), Error> {
+        if self.back.capacity() < back {
+            self.back = Vec::new();
+            self.back.try_reserve_exact(back)?;
+        }
         if self.mags.capacity() < mags {
             self.mags = Vec::new();
             self.mags.try_reserve_exact(mags)?;
@@ -743,6 +787,11 @@ impl Fast {
         grow(&mut self.mags, w * h);
         self.mags[..w * h].fill(0);
         grow(&mut self.list, entries(w, h));
+        let watched = segments.iter().any(|s| s.watch != u32::MAX);
+        if watched {
+            grow(&mut self.back, w * h);
+        }
+        let back = &mut self.back[..if watched { w * h } else { 0 }];
         self.width = w;
         self.height = h;
         let mut faults = Faults::default();
@@ -781,9 +830,9 @@ impl Fast {
             faults.marker = dispatch!(
                 passes_level(level),
                 _ => match w {
-                    1 => column::one(by_column, mags, h, data, segments, planes, max_passes),
-                    2 => column::few::<2>(zc, mags, h, data, segments, planes, max_passes),
-                    _ => column::few::<4>(zc, mags, h, data, segments, planes, max_passes),
+                    1 => column::one(by_column, mags, back, h, data, segments, planes, max_passes),
+                    2 => column::few::<2>(zc, mags, back, h, data, segments, planes, max_passes),
+                    _ => column::few::<4>(zc, mags, back, h, data, segments, planes, max_passes),
                 }
             );
             return faults;
@@ -809,6 +858,7 @@ impl Fast {
         let mut b = Block {
             words: &mut self.words,
             mags: &mut self.mags[..w * h],
+            back,
             list: &mut self.list,
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             best: level,
@@ -922,6 +972,7 @@ fn lone(
                     stopped = true;
                     break;
                 }
+                let (watched, was) = (k >= seg.watch, (m, refined));
                 let (kind, plane) = pass(k, planes);
                 match kind {
                     Kind::Significance => {}
@@ -942,6 +993,11 @@ fn lone(
                     }
                 }
                 k += 1;
+                if watched && !mq.exact(&d) {
+                    (m, refined) = was;
+                    stopped = true;
+                    break;
+                }
             }
             let unread = holds_marker(&own[mq.examined().min(own.len())..]);
             debug_assert_eq!(
@@ -1568,6 +1624,9 @@ impl Listed {
 struct Block<'b> {
     words: &'b mut [u32],
     mags: &'b mut [u32],
+    /// The magnitudes before a watched pass ([`Segment::watch`]), as many
+    /// as `mags` where a segment is watched and none otherwise.
+    back: &'b mut [u32],
     /// The samples of a refinement pass ([`Self::listed`]).
     list: &'b mut [u16],
     /// The machine's best instruction set level, which the passes may run
@@ -1925,6 +1984,10 @@ impl Block<'_> {
                         stopped = true;
                         break;
                     }
+                    let watched = k >= seg.watch;
+                    if watched {
+                        self.back.copy_from_slice(self.mags);
+                    }
                     if SHARED {
                         self.pass_narrow(simd, nw, k, planes, &mut mq, &mut d, &mut cx);
                     } else if small {
@@ -1933,6 +1996,11 @@ impl Block<'_> {
                         self.pass(simd, k, planes, &mut mq, &mut d, &mut cx);
                     }
                     k += 1;
+                    if watched && !mq.exact(&d) {
+                        self.mags.copy_from_slice(self.back);
+                        stopped = true;
+                        break;
+                    }
                 }
                 let unread = holds_marker(&own[mq.examined().min(own.len())..]);
                 debug_assert_eq!(
