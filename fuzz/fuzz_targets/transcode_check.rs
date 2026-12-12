@@ -32,10 +32,17 @@
 //!    layers a prefix holds whole where it holds fewer, whose decode of
 //!    every layer reads the next one's partial packets too. A decode's
 //!    order hangs on what it is asked (a discard of levels can change it),
-//!    so it is held at full resolution alone. And the report says the
-//!    colour transform was carried exactly where the decode warns of it,
-//!    background bits carried only where it warns of them, and the input
-//!    passed through exactly where it is HTJ2K.
+//!    so it is held at full resolution alone. A tile's code-block warnings,
+//!    each kind given the first time a code-block has it, may come in
+//!    another order: the transcode looks at the code-blocks in the order
+//!    the tile lays them out, and a decode in the order its wavelet takes
+//!    their rows (see [`TranscodeReport::warnings`]); and where the
+//!    warnings fill the list, the last tile's may be others of its kinds.
+//!    And the report says the colour transform was carried exactly where
+//!    the decode warns of it, background bits carried only where it warns
+//!    of them, and the input passed through exactly where it is HTJ2K: a
+//!    tile-component of it codes HT code-blocks, whatever the main
+//!    header's COD says.
 //! 6. Parsed strictly, the input transcodes where a strict decode succeeds
 //!    and is refused where one fails, and transcodes to the bytes and the
 //!    report it transcodes to parsed leniently. The one refusal a strict
@@ -89,6 +96,53 @@ impl Default for How {
             most_layers: usize::MAX,
             pixels: true,
         }
+    }
+}
+
+impl How {
+    /// What the transcode fuzz target checks of `input`, and the data it
+    /// checks: `None` where the input is shorter than its two bytes of
+    /// choices.
+    ///
+    /// The first byte chooses the forms written (bits 0-1: one layer, the
+    /// input's layers kept, its layers exact, or all three), a magnitude
+    /// bound (bit 2, from 8 to 36 in fours by bits 3-5) and the threads
+    /// (bits 6-7, one less than their number), and the second where the
+    /// data is cut: 254 keeps it whole, as 255 does. The rest is the
+    /// codestream or JP2 file, checked under limits that keep a run fast.
+    pub(crate) fn of_fuzz_input(input: &[u8]) -> Option<(Self, &[u8])> {
+        let [a, b, data @ ..] = input else {
+            return None;
+        };
+        let forms = match a & 3 {
+            0 => vec![Layers::One],
+            1 => vec![Layers::Kept],
+            2 => vec![Layers::Exact],
+            _ => FORMS.to_vec(),
+        };
+        // A bound from 8 to 36 in fours, or none.
+        let bound = (a & 4 != 0).then_some(8 + ((a >> 3) & 7) * 4);
+        let threads = usize::from(a >> 6) + 1;
+        // Cut the data at a fraction of its length, or not at all.
+        let len = if *b >= 254 {
+            data.len()
+        } else {
+            data.len() * usize::from(*b) / 255
+        };
+        let how = Self {
+            forms,
+            threads,
+            bound,
+            limits: Limits::default()
+                .max_area(1 << 18)
+                .max_components(4)
+                .max_tiles(256)
+                .max_code_blocks(1 << 12)
+                .max_decoded_bytes(16 << 20),
+            most_layers: 4,
+            pixels: false,
+        };
+        Some((how, &data[..len]))
     }
 }
 
@@ -301,12 +355,18 @@ fn has_cap(data: &[u8]) -> bool {
 }
 
 /// Whether `cs`, parsed from `data`, is HTJ2K already, which a transcode
-/// passes through: a JPH file, or a codestream whose main header gives HT
-/// code-blocks and that declares itself HTJ2K, by a CAP marker segment, or
-/// of which the parse warns that it does not.
+/// passes through: a JPH file, or a codestream of which a tile-component
+/// codes HT code-blocks and that declares itself HTJ2K, by a CAP marker
+/// segment, or of which the parse warns that it does not. A tile-part
+/// header or a COC may give a tile-component HT code-blocks where the main
+/// header's COD gives Part 1 ones, and Part 1 ones where it gives HT.
 fn is_htj2k(cs: &Codestream, data: &[u8]) -> bool {
     let declared = has_cap(data) || cs.warnings().contains(&Warning::HtNotDeclared);
-    cs.jp2_header().is_some_and(|h| h.jph) || declared && cs.info().code_block_style & 0x40 != 0
+    let info = cs.info();
+    let ht = (0..info.tiles).any(|t| {
+        (0..info.components).any(|c| cs.code_block_style(t, c).is_some_and(|s| s & 0x40 != 0))
+    });
+    cs.jp2_header().is_some_and(|h| h.jph) || declared && ht
 }
 
 /// What a cell decodes: the planes a decode gives, JP2 channels where the
@@ -417,6 +477,68 @@ fn exact_counts(layers: u16, most: usize) -> Vec<u16> {
 fn subsequence(inner: &[Warning], outer: &[Warning]) -> bool {
     let mut rest = outer.iter();
     inner.iter().all(|w| rest.any(|o| o == w))
+}
+
+/// The most warnings a parse and a decode record, the first they meet
+/// ([`Warning`]'s documentation).
+const MOST_WARNINGS: usize = 256;
+
+/// A code-block's warning: its tile, and its place in the order a decode
+/// gives one code-block's. `None` for any other warning.
+fn block_warning(w: &Warning) -> Option<(u32, u8)> {
+    Some(match *w {
+        Warning::MarkerInCodeBlock { tile } => (tile, 0),
+        Warning::TooManyPasses { tile } => (tile, 1),
+        Warning::BadSegmentationSymbol { tile } => (tile, 2),
+        Warning::BadTermination { tile } => (tile, 3),
+        Warning::BadHtCodeBlock { tile } => (tile, 4),
+        Warning::BackgroundPastMb { tile } => (tile, 5),
+        _ => return None,
+    })
+}
+
+/// `warnings` with each run of one tile's code-block warnings put in the
+/// order a decode gives one code-block's, and where the run that ends the
+/// list begins: the list's length where no such run ends it.
+fn blocks_in_order(warnings: &[Warning]) -> (Vec<Warning>, usize) {
+    let mut out = warnings.to_vec();
+    let mut start = 0;
+    let mut last = out.len();
+    while start < out.len() {
+        let Some((tile, _)) = block_warning(&out[start]) else {
+            start += 1;
+            continue;
+        };
+        let end = start
+            + out[start..]
+                .iter()
+                .take_while(|w| block_warning(w).is_some_and(|(t, _)| t == tile))
+                .count();
+        out[start..end].sort_by_key(|w| block_warning(w).map(|(_, k)| k));
+        if end == out.len() {
+            last = start;
+        }
+        start = end;
+    }
+    (out, last)
+}
+
+/// Whether the report's warnings are a decode's (property 5): alike, but
+/// that each tile's code-block warnings may come in another order, and
+/// that where both lists are full, the run of one tile's code-block
+/// warnings that ends them may hold others of that tile's.
+pub(crate) fn warned_alike(report: &[Warning], decode: &[Warning]) -> bool {
+    let (a, a_last) = blocks_in_order(report);
+    let (b, b_last) = blocks_in_order(decode);
+    if a == b {
+        return true;
+    }
+    let full = a.len() == MOST_WARNINGS && b.len() == MOST_WARNINGS;
+    let tile = |w: &[Warning], at: usize| w.get(at).and_then(block_warning).map(|(t, _)| t);
+    full && a_last == b_last
+        && a[..a_last] == b[..b_last]
+        && tile(&a, a_last).is_some()
+        && tile(&a, a_last) == tile(&b, b_last)
 }
 
 /// Holds `data` to what a lenient transcode of it owes a lenient decode
@@ -540,11 +662,11 @@ fn lenient(data: &[u8], how: &How) -> Result<(Checked, Option<Transcoded>), Fail
         all_repairs |= repairs;
 
         // What the report says: the warnings of a decode at full
-        // resolution of the layers transcoded, in its order, which are
-        // every layer's where the input holds them all and the layers
-        // held's where it is a prefix that holds fewer; the colour
-        // transform carried where the decode warns of it; and the input
-        // passed through where it is HTJ2K.
+        // resolution of the layers transcoded, in its order but for each
+        // tile's code-block warnings, which are every layer's where the
+        // input holds them all and the layers held's where it is a prefix
+        // that holds fewer; the colour transform carried where the decode
+        // warns of it; and the input passed through where it is HTJ2K.
         let held =
             (truncated || report.layers_held < cs.info().layers).then_some(report.layers_held);
         let of_held = match held {
@@ -555,10 +677,14 @@ fn lenient(data: &[u8], how: &How) -> Result<(Checked, Option<Transcoded>), Fail
         };
         let warnings = &report.warnings;
         let wrong = match &of_held {
-            Some(decoded) => warnings != decoded,
+            Some(decoded) => !warned_alike(warnings, decoded),
             // Where a decode of the layers held fails, among every
-            // layer's, in their order.
-            None => !subsequence(warnings, full.warnings()),
+            // layer's, in their order but for each tile's code-block
+            // warnings.
+            None => !subsequence(
+                &blocks_in_order(warnings).0,
+                &blocks_in_order(full.warnings()).0,
+            ),
         };
         if wrong {
             let detail = format!(
