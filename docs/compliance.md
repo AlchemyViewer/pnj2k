@@ -570,7 +570,11 @@ refines, cannot have both layers decode as the input's where such a cut
 makes them differ: T.814 8.8 keeps every pass in its packet, and the
 set's cleanup pass is in the first. The later layer is kept, and with it
 the full quality; Bretagne2's second layer differs so in one code-block,
-75, 37 and 37 samples of its three components.
+75, 37 and 37 samples of its three components. So it is where the end
+of a prefix, or of a tile (B.11), cuts a contribution short that keeps
+no pass of its own, and the passes before it in its segment read on
+into the bytes left: the layer before it takes the set the cut layer's
+decode gives.
 `TranscodeReport::code_blocks_inexact` counts such code-blocks, from the
 set each such earlier layer's own decode would code, compared with the
 one it takes: 1 for Bretagne2, and 0 for every stream of T.803 and every
@@ -779,10 +783,12 @@ the alternation "should start with a 0": a recommendation, which pnj2k's
 encoder follows, so strict mode takes either start. A segment that a
 decode's layers cut short, or a code-block's last of fewer passes than
 its bit-planes allow, is not held to it: an encoder may have stopped
-coding there, or cut it short. Lenient mode does not look. The
-specialised decoder keeps its coders' state in registers, so a strict
-decode sends a code-block under the flag to the generic one, which looks
-at each segment's end.
+coding there, or cut it short. Nor is one whose bytes the end of its
+tile cuts short, as T.800 B.11 allows, of which a decode takes the
+passes those bytes decide (see `behaviour.md`). Lenient mode does not
+look. The specialised decoder keeps its coders' state in registers, so a
+strict decode sends a code-block under the flag to the generic one,
+which looks at each segment's end.
 `a_segment_ending_otherwise_than_predictable_termination_is_a_fault`,
 in `crates/pnj2k/src/tier1/tests.rs`, codes blocks under every style
 with the flag by the reference encoder, and again flushed (C.2.9) and
@@ -867,8 +873,9 @@ of (`a_whole_codestream_missing_a_tiles_tile_parts_is_reported`, in
 holds such bytes and fails strict mode. B.10.7's "must not end in a
 0xFF", of the bytes a packet gives a code-block, is held in strict mode
 too (`Warning::BadTermination`, one warning where a raw segment's last
-byte breaks D.6's rule as well), for each code-block a decode decodes;
-lenient mode does not look, and decodes the bytes as without that 0xFF,
+byte breaks D.6's rule as well), for each code-block a decode decodes,
+but for bytes the end of their tile cuts short (B.11), whose last byte
+held is not their last; lenient mode does not look, and decodes the bytes as without that 0xFF,
 which a decoder supplies past a segment's end. OpenJPEG 1.x wrote such
 bytes: `j2k32.j2k`, `orb-blue10-lin-j2k.j2k` and
 `orb-blue10-win-j2k.j2k` fail strict mode on them, and the two JP2

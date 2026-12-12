@@ -133,6 +133,7 @@ pub(super) fn contributions(given: &[(u32, u16, bool)]) -> Vec<Contribution> {
                 layer: 0,
                 new_segment,
                 next: NONE,
+                cut: false,
             }
         })
         .collect()

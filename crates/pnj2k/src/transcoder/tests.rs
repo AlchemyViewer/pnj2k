@@ -1651,6 +1651,110 @@ fn a_tile_cut_short_as_b11_allows_transcodes_exactly() {
     }
 }
 
+/// A tile cut short as B.11 allows, its code-blocks terminated on every
+/// pass and predictably, decodes and transcodes strictly, cut every few
+/// bytes: each form's output decodes in full as the input does.
+#[test]
+fn a_tile_cut_short_as_b11_allows_transcodes_strictly() {
+    let params = EncodeParams::builder()
+        .levels(1)
+        .code_blocks(16, 16)
+        .layers(&[Layer::Bytes(300), Layer::All])
+        .block_style(BlockStyle::TERMINATE_ALL | BlockStyle::PREDICTABLE)
+        .build()
+        .unwrap();
+    let bytes = encode(params, 32, 32, 1, 4);
+    let sot = segment_at(&bytes, 2, 0xFF90);
+    let data = segment_at(&bytes, sot, 0xFF93) + 2;
+    let eoc = bytes.len() - 2;
+    for end in (data + 1..eoc).step_by(3) {
+        let mut cut = bytes[..end].to_vec();
+        let psot = u32::try_from(end - sot).unwrap();
+        cut[sot + 6..sot + 10].copy_from_slice(&psot.to_be_bytes());
+        cut.extend_from_slice(&[0xFF, 0xD9]);
+        let what = format!("cut at {end} of {eoc}");
+        let cs = Codestream::parse(&cut, Mode::Strict).unwrap();
+        let req = DecodeRequest::new().float_planes(true);
+        Decoder::new()
+            .decode_planes(&cs, &cut, &req)
+            .unwrap_or_else(|e| panic!("{what}: {e}"));
+        let want = planes(&cut, layers_of(&cut));
+        for form in FORMS {
+            let mut out = Vec::new();
+            let report = Transcoder::new(TranscodeParams::new().layers(form))
+                .transcode_into(&cs, &cut, &mut out)
+                .unwrap_or_else(|e| panic!("{what}, {form:?}: {e}"));
+            assert!(
+                planes(&out, report.layers) == want,
+                "{what}, {form:?}: full decode differs"
+            );
+        }
+    }
+}
+
+/// A code-block's first layer one pass of no bytes and its second the
+/// rest of its passes and its codeword, which the tile-part's length cuts
+/// short (B.11): a few bytes in, where the pass before reads on into the
+/// bytes left and no pass of the second layer's is kept; just after a
+/// 0xFF; and a byte or two before the end, where every pass may be kept.
+/// Each form's output decodes in full as the input does, leniently and
+/// strictly: a strict decode holds the cut bytes to no termination and
+/// their last byte to no rule, and a strict transcode takes them as it
+/// does.
+#[test]
+fn a_cut_contribution_transcodes_as_it_decodes() {
+    for (name, style) in [
+        ("no flag", BlockStyle::NONE),
+        ("predictable", BlockStyle::PREDICTABLE),
+    ] {
+        let params = EncodeParams::builder()
+            .reversible(true)
+            .levels(0)
+            .code_blocks(32, 32)
+            .block_style(style)
+            .build()
+            .unwrap();
+        let a = take_apart(&encode(params, 32, 32, 1, 11));
+        let blk = one_block(&a);
+        let n = blk.codeword.len();
+        let whole = in_layers(&a, &blk, &[(1, &[]), (blk.passes - 1, &blk.codeword)]);
+        let sot = segment_at(&whole, 2, 0xFF90);
+        // The codeword ends the tile's data, before EOC.
+        let codeword = whole.len() - 2 - n;
+        let mut cuts = vec![1, 2, 5, n - 2, n - 1];
+        let ff = blk.codeword[..n - 1].iter().position(|&b| b == 0xFF);
+        cuts.extend(ff.map(|i| i + 1));
+        for c in cuts {
+            let end = codeword + c;
+            let mut data = whole[..end].to_vec();
+            let psot = u32::try_from(end - sot).unwrap();
+            data[sot + 6..sot + 10].copy_from_slice(&psot.to_be_bytes());
+            data.extend_from_slice(&[0xFF, 0xD9]);
+            let want = planes(&data, 2);
+            for mode in [Mode::Lenient, Mode::Strict] {
+                let what = format!("{name}, cut {c} of {n} bytes in, {mode:?}");
+                let cs = Codestream::parse(&data, mode).unwrap();
+                Decoder::new()
+                    .decode_planes(&cs, &data, &DecodeRequest::new())
+                    .unwrap_or_else(|e| panic!("{what}: {e}"));
+                for form in FORMS {
+                    let mut out = Vec::new();
+                    let report = Transcoder::new(TranscodeParams::new().layers(form))
+                        .transcode_into(&cs, &data, &mut out)
+                        .unwrap_or_else(|e| panic!("{what}, {form:?}: {e}"));
+                    let ht = Codestream::parse(&out, Mode::Strict)
+                        .unwrap_or_else(|e| panic!("{what}, {form:?}: {e}"));
+                    assert!(ht.warnings().is_empty(), "{what}, {form:?}");
+                    assert!(
+                        planes(&out, report.layers) == want,
+                        "{what}, {form:?}: full decode differs"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// The boxes of a JP2 or JPH file at the top level: each type and its
 /// contents.
 fn top_boxes(bytes: &[u8]) -> Vec<([u8; 4], &[u8])> {

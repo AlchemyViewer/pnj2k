@@ -812,6 +812,7 @@ fn decodes_as_coded(
         layer: 0,
         new_segment: true,
         next: crate::tile::NONE,
+        cut: false,
     };
     let mut contributions = vec![segment(set.cleanup, 1)];
     match refined {
@@ -839,6 +840,7 @@ fn decodes_as_coded(
         arena.len(),
         contributions.len(),
         tier1::Decoder::fits_fast(&block),
+        false,
     );
     t1.reserve(&room)?;
     let faults = t1.decode(&arena, &block);
@@ -1038,6 +1040,10 @@ fn decode(
     };
     let bytes: usize = contributions.iter().map(|c| c.len as usize).sum();
     let segments = contributions.iter().filter(|c| c.new_segment).count();
+    // A contribution the end of the data cut short keeps the passes a
+    // decode of the input keeps (`Settled`), and a decode watches them as
+    // it watched the input's.
+    let cut = contributions.last().is_some_and(|c| c.cut);
     let mut room = tier1::Room::default();
     room.add(
         blk.width,
@@ -1045,13 +1051,14 @@ fn decode(
         bytes,
         segments.max(1),
         tier1::Decoder::fits_fast(&tb),
+        cut,
     );
     t1.reserve(&room)?;
     let mut faults = t1.decode(data, &tb);
     if strict {
         faults.termination |= contributions
             .iter()
-            .any(|c| data[c.range()].last() == Some(&0xFF));
+            .any(|c| !c.cut && data[c.range()].last() == Some(&0xFF));
     }
     // A shift that passes Mb leaves a background coefficient room for bits
     // from 2^Mb. Without one, the compare, once a block, is all it costs.

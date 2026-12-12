@@ -136,6 +136,10 @@ pub(crate) struct Coded {
     /// with the half bit of its lowest decoded plane set, or 0 where it is
     /// not significant.
     pub(crate) held: Vec<Vec<u128>>,
+    /// After pass `k`, where it is arithmetic coded, `taken[k]`: the bits
+    /// of its segment's codeword a decoder has taken into its code
+    /// register's upper half ([`MqEncoder::taken`]).
+    pub(crate) taken: Vec<Option<u64>>,
 }
 
 impl Coded {
@@ -517,6 +521,7 @@ pub(crate) fn encode_padded(c: &Coefficients, style: u8, passes: u32, pad: u32) 
     let predictable = style & block_style::ERTERM != 0;
     let mut segments = Vec::new();
     let mut held = Vec::new();
+    let mut taken = Vec::new();
     let mut open: Option<(Engine, u32)> = None;
     for k in 0..passes {
         // The first pass is a cleanup; then each plane's significance
@@ -550,6 +555,10 @@ pub(crate) fn encode_padded(c: &Coefficients, style: u8, passes: u32, pad: u32) 
             coder.contexts = spec::initial();
         }
         held.push(coder.held());
+        taken.push(match engine {
+            Engine::Mq(mq) => Some(mq.taken()),
+            Engine::Raw(_) => None,
+        });
         // Tables D.8 and D.9: a segment ends at the block's last pass, at
         // every pass under termination on each pass, and under bypass at
         // the tenth pass, at each raw refinement pass and at each cleanup
@@ -566,7 +575,11 @@ pub(crate) fn encode_padded(c: &Coefficients, style: u8, passes: u32, pad: u32) 
             });
         }
     }
-    Coded { segments, held }
+    Coded {
+        segments,
+        held,
+        taken,
+    }
 }
 
 /// The codeword bytes of the first `n` passes of `coded`, each segment cut

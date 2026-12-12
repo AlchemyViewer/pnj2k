@@ -55,6 +55,7 @@ fn contributions(lens: &[u32], passes: usize, style: u8, whole: bool) -> Vec<Con
             layer: 0,
             new_segment: true,
             next: crate::tile::NONE,
+            cut: false,
         });
         k = end;
     }

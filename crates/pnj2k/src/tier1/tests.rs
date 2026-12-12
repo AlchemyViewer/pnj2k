@@ -537,30 +537,35 @@ fn a_segment_of_raw_and_arithmetic_passes_fails_a_debug_build() {
 
 /// A decoder's buffers, grown block by block, hold no more than
 /// [`Room::buffer_bytes`] counts for the largest block, whichever decoder
-/// each block went to.
+/// each block went to, and whether or not the end of the data cut its
+/// contribution short, which the specialised one copies its magnitudes
+/// for.
 #[test]
 fn buffers_hold_what_the_largest_block_needs() {
-    let contributions = [Contribution {
-        start: 0,
-        len: 3,
-        passes: 4,
-        new_segment: true,
-        ..Contribution::default()
-    }];
     let mut d = Decoder::default();
     for side in [50, 64] {
         for style in [0, block_style::SEGMARK] {
-            let block = Block {
-                width: side,
-                height: side,
-                orient: Orient::Hl,
-                style,
-                planes: 6,
-                top: 6,
-                contributions: &contributions,
-                strict: None,
-            };
-            d.decode(&[0x12, 0x34, 0x56], &block);
+            for cut in [false, true] {
+                let contributions = [Contribution {
+                    start: 0,
+                    len: 3,
+                    passes: 4,
+                    new_segment: true,
+                    cut,
+                    ..Contribution::default()
+                }];
+                let block = Block {
+                    width: side,
+                    height: side,
+                    orient: Orient::Hl,
+                    style,
+                    planes: 6,
+                    top: 6,
+                    contributions: &contributions,
+                    strict: None,
+                };
+                d.decode(&[0x12, 0x34, 0x56], &block);
+            }
         }
     }
     let mut room = Room::default();
@@ -570,9 +575,10 @@ fn buffers_hold_what_the_largest_block_needs() {
 }
 
 /// Blocks of different shapes each grow a buffer of their own: a square
-/// block the specialised decoder's, a long thin one the generic one's
-/// flags, so that the decoder holds more than either block alone counts,
-/// and no more than [`Room`] counts for both.
+/// block the specialised decoder's, its contribution cut short by the end
+/// of the data as [`Room::add_shape`] allows for, and a long thin one the
+/// generic one's flags, so that the decoder holds more than either block
+/// alone counts, and no more than [`Room`] counts for both.
 #[test]
 fn buffers_hold_what_blocks_of_every_shape_need() {
     let contributions = [Contribution {
@@ -580,6 +586,7 @@ fn buffers_hold_what_blocks_of_every_shape_need() {
         len: 3,
         passes: 4,
         new_segment: true,
+        cut: true,
         ..Contribution::default()
     }];
     let mut d = Decoder::default();
@@ -1011,6 +1018,167 @@ fn narrow_or_any(r: &mut Rng) -> (usize, usize) {
         _ => 1 + r.below(64) as usize,
     };
     (side(r), side(r))
+}
+
+/// The bits the first `n` bytes of a codeword give a decoder's code
+/// register: eight a byte, but seven after 0xFF (C.3.4).
+fn bits_of(bytes: &[u8], n: usize) -> u64 {
+    (0..n)
+        .map(|i| if i > 0 && bytes[i - 1] == 0xFF { 7 } else { 8 })
+        .sum()
+}
+
+/// A last contribution that the end of the data cuts short, anywhere in its
+/// bytes ([`Contribution::cut`]), decodes to what the reference coded after
+/// the passes before it and, of its own, each pass up to the first whose
+/// decisions take into the code register more bits than the bytes before
+/// the cut give, as the encoder counted them ([`MqEncoder::taken`]): the
+/// passes the whole codeword decodes alike. Both decoders give them, in a
+/// strict decode too, which holds the cut segment to no termination.
+///
+/// Where the bytes before the cut leave a pass before the cut contribution
+/// short as well, which a decode reads on regardless as it always has, the
+/// cut contribution keeps none of its own passes; where it is of raw
+/// passes, it is left out whole.
+#[test]
+fn a_cut_contribution_decodes_the_passes_its_bytes_decide() {
+    let mut rng = Rng(0xC07_B10C_5EED_0001);
+    let mut shared = Decoder::default();
+    let mut failures = Vec::new();
+    let mut checked = [0u32; 4];
+    for block in 0..400 {
+        let (w, h) = if block % 4 == 0 {
+            long_or_wide(&mut rng)
+        } else {
+            narrow_or_any(&mut rng)
+        };
+        let style = if block % 2 == 0 {
+            fast_style(&mut rng)
+        } else {
+            any_style(&mut rng)
+        };
+        let orient = rng.pick(&ORIENTS);
+        let planes = 1 + rng.below(16) as u32;
+        let c = Coefficients::random(&mut rng, w, h, orient, planes);
+        let passes = 3 * planes - 2;
+        let coded = reference::encode(&c, style, passes);
+        let at = format!("block {block}: {w}x{h} {orient:?}, style {style:#04x}, {planes} planes");
+        for n in reference::cuts(&mut rng, passes)
+            .into_iter()
+            .filter(|&n| n > 0)
+        {
+            let (data, mut contributions) = reference::contributions(&coded, n, Some(&mut rng));
+            let last = contributions.len() - 1;
+            let before: u32 = contributions[..last]
+                .iter()
+                .map(|c| u32::from(c.passes))
+                .sum();
+            // The segment the cut contribution lies in, and where its
+            // bytes begin.
+            let seg = coded
+                .segments
+                .iter()
+                .rfind(|s| s.first < n)
+                .expect("a segment of the first pass");
+            let from = contributions[..=last]
+                .iter()
+                .rposition(|c| c.new_segment)
+                .expect("a contribution begins each segment");
+            let seg_start = contributions[from].start;
+            let len = contributions[last].len as usize;
+            let mut lens: Vec<usize> = (1..len).collect();
+            if lens.len() > 12 {
+                lens = (0..12)
+                    .map(|_| 1 + rng.below(len as u64 - 1) as usize)
+                    .collect();
+            }
+            for cut in lens {
+                contributions[last].len = cut as u32;
+                contributions[last].cut = true;
+                let held = contributions[last].start + cut - seg_start;
+                let bits = bits_of(&seg.bytes, held);
+                let exact = |k: u32| coded.taken[k as usize].is_some_and(|t| t <= bits);
+                let blk = Block {
+                    width: w as u32,
+                    height: h as u32,
+                    orient,
+                    style,
+                    planes,
+                    top: planes,
+                    contributions: &contributions,
+                    strict: None,
+                };
+                let kept = if seg.raw {
+                    if last != from {
+                        continue;
+                    }
+                    before
+                } else {
+                    // A pass before the cut contribution that reads past
+                    // the bytes left, as it always has, leaves the cut
+                    // contribution none of its own, and a segmentation
+                    // symbol it decodes wrong ends the block before it:
+                    // the passes a decode keeps of a cut contribution are
+                    // each, with every pass before, what the whole
+                    // codeword decodes.
+                    if (seg.first..before).any(|k| !exact(k)) {
+                        let decided = shared.decided_passes(&data, &blk);
+                        if decided > before {
+                            failures.push(format!(
+                                "{at}, {n} passes, the last of {} cut to {cut} of {len} bytes \
+                                 after a pass read past them: {decided} passes kept, past {before}",
+                                contributions[last].passes
+                            ));
+                        }
+                        checked[3] += 1;
+                        continue;
+                    }
+                    (before..n).find(|&k| !exact(k)).unwrap_or(n)
+                };
+                let kind = if seg.raw {
+                    2
+                } else {
+                    usize::from(kept > before)
+                };
+                checked[kind] += 1;
+                let want = coded.after(kept, planes, w * h);
+                // A strict decode, as of a tile cut short as B.11 allows,
+                // holds the cut segment to no termination.
+                let strict = Block {
+                    strict: Some(Strict { magb: u32::MAX }),
+                    ..blk
+                };
+                for (generic, blk) in [
+                    (false, &blk),
+                    (true, &blk),
+                    (false, &strict),
+                    (true, &strict),
+                ] {
+                    let faults = if generic {
+                        shared.decode_generic(&data, blk)
+                    } else {
+                        shared.decode(&data, blk)
+                    };
+                    let faults = (faults, Faults::default());
+                    if let Some(e) = reference::differs(&shared, faults, &c, &want) {
+                        failures.push(format!(
+                            "{at}, {n} passes, the last of {} cut to {cut} of {len} bytes, \
+                             generic {generic}, strict {}, {kept} passes kept: {e}",
+                            contributions[last].passes,
+                            blk.strict.is_some()
+                        ));
+                    }
+                }
+            }
+        }
+        if failures.len() >= 20 {
+            break;
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    // Cuts that kept none of their own passes, that kept some, of raw
+    // passes, and after a pass that read past them, each found.
+    assert!(checked.iter().all(|&n| n > 0), "{checked:?}");
 }
 
 /// Table D.9's schedule as the reference reads it, against the two pnj2k

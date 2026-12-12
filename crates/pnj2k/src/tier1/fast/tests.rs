@@ -323,6 +323,7 @@ fn in_turn(mq: &Mq<'_>, d: Reg, state: Cx) -> (Reg, bool) {
         data: mq.data,
         pos: mq.pos,
         marker: mq.marker,
+        fed: mq.fed,
     };
     let (mut reg, mut cx) = (d, state);
     let bit = one.decode(&mut reg, &mut cx);
@@ -523,6 +524,7 @@ proptest! {
             let mut b = Block {
                 words: &mut [],
                 mags: &mut [],
+                back: &mut [],
                 list: &mut list,
                 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
                 best: level,
@@ -1164,6 +1166,7 @@ fn block_over<'b>(
     Block {
         words,
         mags,
+        back: &mut [],
         list,
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         best: Level::new(),

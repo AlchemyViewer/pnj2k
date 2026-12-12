@@ -24,9 +24,11 @@
 //!   tile-part's length saying where. In a codestream whole that ends the
 //!   tile's reading; while the codestream is truncated, a longer prefix
 //!   may bring a later tile-part of the tile, and reads the packet again.
-//! - Only contributions whose bytes are all present are retained. The
-//!   first incomplete contribution and every later contribution to that
-//!   block are dropped, as are passes beyond the block's bit-plane limit.
+//! - Contributions whose bytes are all present are retained. Of the first
+//!   incomplete one, the bytes present are kept, marked cut ([`Cut`]),
+//!   where the cut is truncation rather than damage;
+//!   every later contribution to that block is dropped, as are passes
+//!   beyond the block's bit-plane limit.
 //! - Invalid header values, or bodies extending beyond a complete
 //!   tile-part a later one of the tile follows, are treated as damage and
 //!   stop the tile's reading. If SOP markers are enabled and headers are
@@ -123,6 +125,18 @@ pub(crate) struct Keep<'k> {
     /// counted whole. What comes after it is no part of such a decode.
     /// `None` reads every packet, as a resumable read always does.
     pub(crate) stop: Option<u8>,
+}
+
+/// A T.800 code-block's contribution that the end of the data, or of its
+/// tile (B.11), cuts short, which the read keeps, marked
+/// [`Contribution::cut`]: its code-block, the passes its packet header
+/// counts, the bytes the data holds of it, and its layer.
+#[derive(Clone, Debug)]
+struct Cut {
+    block: u32,
+    passes: u32,
+    range: std::ops::Range<usize>,
+    layer: u16,
 }
 
 /// One code-block's entry in a packet header.
@@ -1117,6 +1131,94 @@ impl Reader<'_, '_> {
         ControlFlow::Continue(())
     }
 
+    /// The contribution of `passes` to `entry`'s code-block, of a packet
+    /// of layer `layer` whose bodies the data of its tile-part, ending at
+    /// `end`, cuts short at the reader, where the read keeps it ([`Cut`]):
+    /// of a code-block of T.800's passes under component style `style`, of
+    /// its own kind in a tile-component of both ([`CodeBlock::style`]),
+    /// that takes more passes, with bytes in the data. Called before the
+    /// cut closes the block, and kept only if the read takes the cut for
+    /// truncation ([`keep_cut`](Self::keep_cut)).
+    fn cut_short(
+        &self,
+        tile: &Tile,
+        entry: Entry,
+        style: u8,
+        layer: u16,
+        passes: u32,
+        end: usize,
+    ) -> Option<Cut> {
+        let cb = &tile.blocks[entry.block as usize];
+        let takes = !cb.closed && cb.passes < entry.max_passes && layer < self.keep.layers;
+        let part1 = cb.style(style) & block_style::HT == 0;
+        (part1 && takes && passes > 0 && self.pos < end).then_some(Cut {
+            block: entry.block,
+            passes,
+            range: self.pos..end,
+            layer,
+        })
+    }
+
+    /// Adds `cut`, the contribution the data's end cut short in the packet
+    /// just read, to its code-block, marked as such, where the read takes
+    /// the cut for truncation. Its block was noted before it was closed,
+    /// so that a longer prefix, which reads the packet again, puts both
+    /// back.
+    fn keep_cut(&mut self, tile: &mut Tile, cut: Option<Cut>, style: u8) -> ControlFlow<()> {
+        if let Some(c) = cut {
+            if tile.contributions.len() == tile.contributions.capacity() {
+                self.grow_list(tile)?;
+            }
+            add(tile, c.block, style, c.passes, c.range, c.layer, true);
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// Makes room for more contributions in `tile`'s list, whose capacity
+    /// is used up. The list doubles as it grows, counted with the layout
+    /// before it does, and with the walk the limit counts beside the
+    /// layout as laying it out does, so that a layout kept for the same
+    /// tile again fits as it did.
+    #[cold]
+    #[inline(never)]
+    fn grow_list(&mut self, tile: &mut Tile) -> ControlFlow<()> {
+        let more = tile.contributions.capacity().max(4);
+        let walk = Walk::bytes_for(tile.resolutions.len() as u64);
+        let mut bytes = tile
+            .layout_bytes()
+            .saturating_add(items::<Contribution>(more as u64));
+        let limit = self.cs.limits.max_layout_bytes;
+        let limit = self.s.layout_share.map_or(limit, |s| s.min(limit));
+        // Read resumably, the tile is held beside every other a codestream
+        // keeps, which the limit bounds together as the list grows.
+        let t = self.tile as usize;
+        let others = self.s.others(t);
+        if bytes.saturating_add(others).saturating_add(walk) > limit {
+            tile.shrink_to_fit();
+            bytes = tile
+                .layout_bytes()
+                .saturating_add(items::<Contribution>(more as u64));
+        }
+        let checked = limits::check("layout bytes in a tile", bytes.saturating_add(walk), limit)
+            .and_then(|()| {
+                let total = others.saturating_add(bytes).saturating_add(walk);
+                limits::check("layout bytes across tiles", total, limit)
+            });
+        if let Err(e) = checked {
+            self.error = Some(e);
+            return ControlFlow::Break(());
+        }
+        if let Err(e) = tile.contributions.try_reserve_exact(more) {
+            self.error = Some(e.into());
+            return ControlFlow::Break(());
+        }
+        if let Some(h) = self.s.held.get_mut(t) {
+            *h = bytes;
+            self.s.held_total = others + bytes;
+        }
+        ControlFlow::Continue(())
+    }
+
     /// The data of tile-part `part` ends inside the packet that began at
     /// `start`: truncation, or `None` where it is damage.
     ///
@@ -1554,6 +1656,8 @@ impl Reader<'_, '_> {
         let bodies = self.pos;
         let kept = self.keep.resolutions[c].is_some_and(|max| pkt.res <= max);
         let mut overrun = false;
+        // The contribution the data's end cuts, which truncation keeps.
+        let mut cut = None;
         if nonempty {
             for e in 0..self.s.entries.len() {
                 let entry = self.s.entries[e];
@@ -1562,6 +1666,9 @@ impl Reader<'_, '_> {
                     let (passes, len) = self.s.lens[(entry.lens + k) as usize];
                     let len = len as usize;
                     if overrun || !fits(self.pos, len, part.end) {
+                        if !overrun && kept {
+                            cut = self.cut_short(tile, entry, style, pkt.layer, passes, part.end);
+                        }
                         overrun = true;
                         if !tile.blocks[bi].closed {
                             self.note(Change::Block(entry.block, tile.blocks[bi]));
@@ -1594,54 +1701,11 @@ impl Reader<'_, '_> {
                     if pkt.layer >= self.keep.layers || cb.passes >= entry.max_passes {
                         tile.blocks[bi].closed = true;
                     } else {
-                        // The list doubles as it grows, counted with the
-                        // layout before it does, and with the walk the
-                        // limit counts beside the layout as laying it out
-                        // does, so that a layout kept for the same tile
-                        // again fits as it did.
                         let list = &tile.contributions;
                         if list.len() == list.capacity() {
-                            let more = list.capacity().max(4);
-                            let walk = Walk::bytes_for(tile.resolutions.len() as u64);
-                            let mut bytes = tile
-                                .layout_bytes()
-                                .saturating_add(items::<Contribution>(more as u64));
-                            let limit = self.cs.limits.max_layout_bytes;
-                            let limit = self.s.layout_share.map_or(limit, |s| s.min(limit));
-                            // Read resumably, the tile is held beside every
-                            // other a codestream keeps, which the limit
-                            // bounds together as the list grows.
-                            let t = self.tile as usize;
-                            let others = self.s.others(t);
-                            if bytes.saturating_add(others).saturating_add(walk) > limit {
-                                tile.shrink_to_fit();
-                                bytes = tile
-                                    .layout_bytes()
-                                    .saturating_add(items::<Contribution>(more as u64));
-                            }
-                            let checked = limits::check(
-                                "layout bytes in a tile",
-                                bytes.saturating_add(walk),
-                                limit,
-                            )
-                            .and_then(|()| {
-                                let total = others.saturating_add(bytes).saturating_add(walk);
-                                limits::check("layout bytes across tiles", total, limit)
-                            });
-                            if let Err(e) = checked {
-                                self.error = Some(e);
-                                return ControlFlow::Break(());
-                            }
-                            if let Err(e) = tile.contributions.try_reserve_exact(more) {
-                                self.error = Some(e.into());
-                                return ControlFlow::Break(());
-                            }
-                            if let Some(h) = self.s.held.get_mut(t) {
-                                *h = bytes;
-                                self.s.held_total = others + bytes;
-                            }
+                            self.grow_list(tile)?;
                         }
-                        add(tile, entry.block, style, passes, range, pkt.layer);
+                        add(tile, entry.block, style, passes, range, pkt.layer, false);
                     }
                 }
             }
@@ -1657,11 +1721,13 @@ impl Reader<'_, '_> {
             // too.
             let later = self.headers == Headers::PerTile && start.pos >= part.end;
             if !part.whole || later && self.truncated {
+                self.keep_cut(tile, cut, style)?;
                 return self.cut_data(start);
             }
             if start.pos < part.end
                 && let Some(flow) = self.cut_tile(start, part)
             {
+                self.keep_cut(tile, cut, style)?;
                 return flow;
             }
             return self.damage(tile, pkt, start);
@@ -1987,7 +2053,8 @@ impl Reader<'_, '_> {
     }
 }
 
-/// Adds `passes` coding passes held in `range` to code-block `block`.
+/// Adds `passes` coding passes held in `range` to code-block `block`,
+/// marked [`Contribution::cut`] where `cut`.
 fn add(
     tile: &mut Tile,
     block: u32,
@@ -1995,6 +2062,7 @@ fn add(
     passes: u32,
     range: std::ops::Range<usize>,
     layer: u16,
+    cut: bool,
 ) {
     let cb = &mut tile.blocks[block as usize];
     let start = cb.passes;
@@ -2032,6 +2100,7 @@ fn add(
         layer,
         new_segment,
         next: NONE,
+        cut,
     });
     if last != NONE {
         tile.contributions[last as usize].next = index;
@@ -2252,6 +2321,29 @@ mod tests {
             stop: None,
         };
         read(cs, data, 0, rect, p, tile, &keep, &styles, w, s, resume)
+    }
+
+    /// What a read of tile 0's packets gave: each contribution's
+    /// bytes, passes and layer, and whether the data's end cut it, and the
+    /// warnings.
+    type Kept = (Vec<(usize, u32, u16, u16, bool)>, Vec<Warning>);
+
+    /// Reads tile 0's packets from `data`, resumed in `state` where given,
+    /// and afresh otherwise, keeping whether each contribution was cut.
+    fn keeping_cuts(data: &[u8], state: Option<(&mut Tile, &mut Scratch, &mut Resume)>) -> Kept {
+        let cs = Codestream::parse(data, Mode::Lenient).unwrap();
+        let mut w = Warnings::new(Mode::Lenient);
+        let (mut own, mut s) = (Tile::default(), Scratch::default());
+        let (tile, s, resume) = match state {
+            Some((tile, s, resume)) => (tile, s, Some(resume)),
+            None => (&mut own, &mut s, None),
+        };
+        read_parsed(&cs, data, tile, &mut w, s, resume).unwrap();
+        let c = tile.contributions.iter();
+        let kept = c
+            .map(|c| (c.start, c.len, c.passes, c.layer, c.cut))
+            .collect();
+        (kept, w.into_vec())
     }
 
     /// Reads tile 0's packets from `data` afresh.
@@ -2483,7 +2575,8 @@ mod tests {
 
     /// Where the data ends inside a packet whose later packets' headers PPT
     /// holds, reading resumed goes on through them as a fresh read does:
-    /// here to a contribution of no bytes, which the data holds whole.
+    /// here past the contribution it cuts, whose two bytes are kept, to a
+    /// contribution of no bytes, which the data holds whole.
     #[test]
     fn reading_goes_on_past_a_cut_packet() {
         let mut b = main_header(2, 0);
@@ -2493,7 +2586,8 @@ mod tests {
         segment(&mut ppt, 0xFF61, &[0, 0xE4, 0xE0, 0, 0]);
         tile_part(&mut b, 0, 1, &ppt, &[0x11, 0x22], 100);
         let (resumed, fresh) = resumed_and_fresh(&b, &[b.len() - 1]);
-        assert_eq!(fresh, (vec![(b.len(), 0, 1, 0)], vec![]));
+        let kept = vec![(b.len() - 2, 2, 1, 0), (b.len(), 0, 1, 0)];
+        assert_eq!(fresh, (kept, vec![]));
         assert_eq!(resumed, fresh);
     }
 
@@ -2506,7 +2600,8 @@ mod tests {
         // The first layer's header: one pass of four bytes, and no EPH.
         tile_part(&mut b, 0, 1, &[], &[0xE4, 0x11, 0x22], 100);
         let (resumed, fresh) = resumed_and_fresh(&b, &[b.len() - 1]);
-        assert_eq!(fresh, (vec![], vec![Warning::MissingEph { tile: 0 }]));
+        let cut = vec![(b.len() - 2, 2, 1, 0)];
+        assert_eq!(fresh, (cut, vec![Warning::MissingEph { tile: 0 }]));
         assert_eq!(resumed, fresh);
     }
 
@@ -3093,7 +3188,7 @@ mod tests {
         b.extend_from_slice(&[0xE4, 0x11, 0x22, 0x33, 0x44]);
         let cut = b.len() - 2;
         b.extend_from_slice(&[0xFF, 0xD9]);
-        assert_eq!(fresh(&b[..cut]), (vec![], vec![]));
+        assert_eq!(fresh(&b[..cut]), (vec![(cut - 2, 2, 1, 0)], vec![]));
         let ends: Vec<usize> = [cut, cut + 1]
             .iter()
             .map(|&len| {
@@ -3351,16 +3446,17 @@ mod tests {
     /// Two layers of one code-block, each of one pass of four bytes, in
     /// one tile-part whose length says its data ends `cut` bytes into the
     /// second packet; `scod` 0x02 begins each packet with an SOP marker
-    /// segment and 0x04 ends each header with an EPH marker. Gives the
-    /// codestream, with EOC, and where its tile-part ends.
-    fn cut_in_the_second_packet(scod: u8, cut: usize) -> (Vec<u8>, usize) {
+    /// segment and 0x04 ends each header with an EPH marker, under
+    /// code-block style `style`. Gives the codestream, with EOC, and where
+    /// its tile-part ends.
+    fn cut_in_the_second_packet(scod: u8, cut: usize, style: u8) -> (Vec<u8>, usize) {
         let sop_used = scod & 0x02 != 0;
         let eph: &[u8] = if scod & 0x04 != 0 { &EPH } else { &[] };
         let mark = |n| if sop_used { sop(n) } else { vec![] };
         let first = [mark(0), vec![0xE4], eph.to_vec(), vec![0x11; 4]].concat();
         // The second layer's header: one more pass, of four bytes.
         let second = [mark(1), vec![0xC8], eph.to_vec(), vec![0x22; 4]].concat();
-        let mut b = header(1, scod, 2, 0);
+        let mut b = header(1, scod, 2, style);
         tile_part(
             &mut b,
             0,
@@ -3378,8 +3474,9 @@ mod tests {
     /// length saying where: the data of the tile's last tile-part, whole,
     /// may end inside a packet's SOP marker segment, header, EPH marker or
     /// bodies. That is truncation, not damage. The packets before it are
-    /// read, nothing of the cut one is kept, and nothing is warned of, in
-    /// the codestream whole as in a prefix of it.
+    /// read, of the cut one only the bytes of its bodies the tile-part
+    /// holds, and nothing is warned of, in the codestream whole as in a
+    /// prefix of it.
     #[test]
     fn a_tile_cut_short_as_b11_allows_is_truncation() {
         // A header of two bytes: the block's two more passes, of eight.
@@ -3400,10 +3497,12 @@ mod tests {
             (0x02, 5),
             (0x06, 6),
         ] {
-            let (b, end) = cut_in_the_second_packet(scod, cut);
+            let (b, end) = cut_in_the_second_packet(scod, cut, 0);
             let what = format!("SPcod {scod:#04x}, {cut} bytes of the second packet");
             let (contributions, warnings) = fresh(&b);
-            assert_eq!(contributions.len(), 1, "{what}");
+            // Cut three bytes in, two of the bodies are held.
+            let held = 1 + usize::from((scod, cut) == (0, 3));
+            assert_eq!(contributions.len(), held, "{what}");
             assert_eq!(warnings, [], "{what}");
             assert_eq!(fresh(&b[..end]), (contributions, warnings), "{what}");
             let (resumed, fresh) = resumed_and_fresh(&b, &[end - 1, end]);
@@ -3424,6 +3523,230 @@ mod tests {
         assert_eq!((contributions.len(), warnings), (1, vec![]));
     }
 
+    /// A read keeps the bytes the data holds of a contribution it cuts
+    /// short, marked as cut, where the packet's header is whole and some
+    /// of its bodies are present ([`Cut`]), and no later contribution: at
+    /// every prefix of two packets of one code-block, each one pass of
+    /// four bytes, as at none other. Resumed prefix by prefix, the read
+    /// gives what a fresh one does: a longer prefix reads the cut packet
+    /// again and puts its cut contribution back. So it does in a
+    /// tile-component of both kinds of code-block (T.814 Table A.4), where
+    /// the length of three bits tells the block for one of T.800's passes.
+    #[test]
+    fn a_contribution_the_data_cuts_is_kept() {
+        for style in [0, block_style::HT | block_style::MIXED] {
+            let (b, _) = cut_in_the_second_packet(0, 5, style);
+            let cs = Codestream::parse(&b, Mode::Lenient).unwrap();
+            let first = cs.tile_parts[0].data_start;
+            let (mut tile, mut s, mut resume) =
+                (Tile::default(), Scratch::default(), Resume::default());
+            for len in first..=b.len() {
+                // Each packet a header byte, then its four bytes of bodies.
+                let mut want = Vec::new();
+                for (layer, header) in [(0u16, first), (1, first + 5)] {
+                    let bodies = header + 1;
+                    if len >= bodies + 4 {
+                        want.push((bodies, 4, 1, layer, false));
+                        continue;
+                    }
+                    if len > bodies {
+                        want.push((bodies, (len - bodies) as u32, 1, layer, true));
+                    }
+                    break;
+                }
+                let (kept, warnings) = keeping_cuts(&b[..len], None);
+                assert_eq!(kept, want, "style {style:#x}, {len} bytes");
+                let state = Some((&mut tile, &mut s, &mut resume));
+                assert_eq!(
+                    keeping_cuts(&b[..len], state),
+                    (want, warnings),
+                    "style {style:#x}, {len} bytes, resumed"
+                );
+            }
+        }
+    }
+
+    /// The tile's last packet that its tile-part's length cuts short, as
+    /// T.800 B.11 allows, keeps the bytes of its bodies the tile-part
+    /// holds, in the codestream whole as in a prefix.
+    #[test]
+    fn a_tile_cut_short_as_b11_allows_keeps_its_cut_contribution() {
+        // The second packet cut one byte into its bodies, after a header
+        // of one byte and, with 0x04, an EPH marker.
+        for (scod, cut) in [(0, 2), (0x04, 4)] {
+            let (b, end) = cut_in_the_second_packet(scod, cut, 0);
+            let cs = Codestream::parse(&b, Mode::Lenient).unwrap();
+            let first = cs.tile_parts[0].data_start;
+            let eph = if scod & 0x04 != 0 { 2 } else { 0 };
+            // Each packet's header, EPH and bodies, one after another.
+            let bodies = first + 1 + eph;
+            let want = vec![
+                (bodies, 4, 1, 0, false),
+                (bodies + 4 + 1 + eph, 1, 1, 1, true),
+            ];
+            assert_eq!(
+                keeping_cuts(&b, None),
+                (want.clone(), vec![]),
+                "SPcod {scod:#04x}"
+            );
+            assert_eq!(
+                keeping_cuts(&b[..end], None),
+                (want, vec![]),
+                "SPcod {scod:#04x}"
+            );
+        }
+    }
+
+    /// On real codestreams, a code-block a prefix cuts decodes to the
+    /// coefficients the whole codestream gives it after as many passes:
+    /// those the whole file's decoder makes with the rest of the codeword
+    /// after them, each contribution's bytes whole and every later one's
+    /// following them. Every texture of `PNJ2K_CORPUS` is cut every 32
+    /// bytes of its first 8 KiB after the main header, and at 40 lengths
+    /// spread over the rest; each prefix's first tile cut inside a
+    /// contribution is checked, through both decoders.
+    #[test]
+    #[ignore = "needs a corpus sample: set PNJ2K_CORPUS"]
+    fn cut_blocks_of_real_prefixes_decode_as_the_whole_codestream_does() {
+        use crate::tier1::{self, Faults};
+        let dir = std::path::PathBuf::from(std::env::var_os("PNJ2K_CORPUS").expect("PNJ2K_CORPUS"));
+        let manifest = std::fs::read_to_string(dir.join("manifest.tsv")).unwrap();
+        let files: Vec<&str> = manifest
+            .lines()
+            .skip(1)
+            .filter_map(|l| l.split('\t').next())
+            .collect();
+        let (mut checked, mut failures) = (0usize, Vec::new());
+        for file in files {
+            let data = std::fs::read(dir.join(file)).unwrap();
+            let whole_cs = Codestream::parse(&data, Mode::Lenient).unwrap();
+            let start = whole_cs.tile_parts[0].data_start;
+            let mut whole = Tile::default();
+            let mut w = Warnings::new(Mode::Lenient);
+            read_parsed(
+                &whole_cs,
+                &data,
+                &mut whole,
+                &mut w,
+                &mut Scratch::default(),
+                None,
+            )
+            .unwrap();
+            let p = whole_cs.tile_params(0);
+            let rest = data.len().saturating_sub(start + 8192);
+            let lengths = (start..data.len().min(start + 8192))
+                .step_by(32)
+                .chain((0..40).map(|i| start + 8192 + rest * i / 40));
+            let mut t1 = tier1::Decoder::default();
+            for len in lengths.filter(|&l| l < data.len()) {
+                let prefix = &data[..len];
+                let Ok(cs) = Codestream::parse(prefix, Mode::Lenient) else {
+                    continue;
+                };
+                let mut tile = Tile::default();
+                let mut w = Warnings::new(Mode::Lenient);
+                read_parsed(
+                    &cs,
+                    prefix,
+                    &mut tile,
+                    &mut w,
+                    &mut Scratch::default(),
+                    None,
+                )
+                .unwrap();
+                // The block the prefix cuts, if any, and its subband.
+                let cut = tile
+                    .blocks
+                    .iter()
+                    .position(|cb| cb.last != NONE && tile.contributions[cb.last as usize].cut);
+                let Some(bi) = cut else { continue };
+                let (c, band) = (0..p.comps.len())
+                    .flat_map(|c| {
+                        let tc = &tile.comps[c];
+                        let res = tc.res as usize..=(tc.res + u32::from(tc.levels)) as usize;
+                        tile.resolutions[res]
+                            .iter()
+                            .flat_map(|r| r.bands..r.bands + u32::from(r.band_count))
+                            .map(move |b| (c, b))
+                    })
+                    .map(|(c, b)| (c, tile.bands[b as usize]))
+                    .find(|(_, b)| {
+                        let first = b.blocks as usize;
+                        (first..first + (b.bw * b.bh) as usize).contains(&bi)
+                    })
+                    .unwrap();
+                let cb = tile.blocks[bi];
+                let planes = crate::pipeline::block_planes(&band, &cb, 0).unwrap();
+                let style = p.comps[c].style.block_style;
+                let blk = |contributions| tier1::Block {
+                    width: cb.rect.width(),
+                    height: cb.rect.height(),
+                    orient: band.orient,
+                    style,
+                    planes,
+                    top: planes + u32::from(cb.zero_planes),
+                    contributions,
+                    strict: None,
+                };
+                let held: Vec<_> = tile.block_contributions(&cb).copied().collect();
+                let kept = t1.decided_passes(prefix, &blk(&held));
+                // The whole file's contributions to the block: the same
+                // passes, the rest of the codeword after them.
+                let mut left = kept;
+                let all: Vec<_> = whole
+                    .block_contributions(&whole.blocks[bi])
+                    .map(|&c| {
+                        let passes = u32::from(c.passes).min(left);
+                        left -= passes;
+                        Contribution {
+                            passes: passes as u16,
+                            ..c
+                        }
+                    })
+                    .collect();
+                let want = {
+                    t1.decode(&data, &blk(&all));
+                    let (w, h) = (cb.rect.width() as usize, cb.rect.height() as usize);
+                    (0..h)
+                        .flat_map(|y| (0..w).map(move |x| (x, y)))
+                        .map(|(x, y)| t1.coefficient(x, y))
+                        .collect::<Vec<_>>()
+                };
+                for generic in [false, true] {
+                    let faults = if generic {
+                        t1.decode_generic(prefix, &blk(&held))
+                    } else {
+                        t1.decode(prefix, &blk(&held))
+                    };
+                    let (w, h) = (cb.rect.width() as usize, cb.rect.height() as usize);
+                    let got: Vec<_> = (0..h)
+                        .flat_map(|y| (0..w).map(move |x| (x, y)))
+                        .map(|(x, y)| t1.coefficient(x, y))
+                        .collect();
+                    let alike = |a: &[(u64, bool)], b: &[(u64, bool)]| {
+                        a.iter()
+                            .zip(b)
+                            .all(|(a, b)| a.0 == b.0 && (a.0 == 0 || a.1 == b.1))
+                    };
+                    if !alike(&got, &want) || faults != Faults::default() {
+                        failures.push(format!(
+                            "{file} at {len} bytes, block {bi}, {kept} passes kept, generic {generic}"
+                        ));
+                    }
+                }
+                checked += 1;
+            }
+        }
+        eprintln!("{checked} cut blocks checked");
+        assert!(checked > 0, "no prefix cut a block");
+        assert!(
+            failures.is_empty(),
+            "{} failures:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
+
     /// A packet cut short where a later tile-part of its tile follows is
     /// damage: B.11 lets only the tile's last packet be cut short. While
     /// the data ends before that tile-part, the packet may yet be the last,
@@ -3437,7 +3760,11 @@ mod tests {
         b.extend_from_slice(&[0xFF, 0xD9]);
         let damage = vec![Warning::BadPacketHeader { tile: 0 }];
         assert_eq!(fresh(&b), (vec![], damage));
-        assert_eq!(fresh(&b[..cut]), (vec![], vec![]));
+        // The prefix's packet is truncation, and the bytes it holds of the
+        // contribution it cuts are kept; the damaged one keeps none.
+        let (held, warnings) = keeping_cuts(&b[..cut], None);
+        assert!(matches!(held[..], [(_, 2, 1, 0, true)]), "{held:?}");
+        assert_eq!(warnings, []);
         let (resumed, fresh) = resumed_and_fresh(&b, &[cut]);
         assert_eq!(resumed, fresh);
     }
@@ -4139,10 +4466,10 @@ mod tests {
         let mut tile = Tile::default();
         tile.blocks.push(CodeBlock::default());
         let b = block_style::BYPASS;
-        add(&mut tile, 0, b, 4, 0..3, 0);
-        add(&mut tile, 0, b, 6, 3..9, 1);
-        add(&mut tile, 0, b, 2, 9..10, 2);
-        add(&mut tile, 0, b, 1, 10..12, 3);
+        add(&mut tile, 0, b, 4, 0..3, 0, false);
+        add(&mut tile, 0, b, 6, 3..9, 1, false);
+        add(&mut tile, 0, b, 2, 9..10, 2, false);
+        add(&mut tile, 0, b, 1, 10..12, 3, false);
         let cb = tile.blocks[0];
         let shape: Vec<(u16, bool)> = tile
             .block_contributions(&cb)
