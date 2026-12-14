@@ -6937,6 +6937,14 @@ fn same_size(mut sizes: impl Iterator<Item = (u32, u32)>) -> Result<(u32, u32), 
 /// numbers, being of the 9/7 in some tile or blended by an upsampling that
 /// interpolates (`upsamples`), and they are not a JP2 palette's indices.
 ///
+/// The 9/7's samples are rounded to the component first where the pixels'
+/// most divides the component's, as 255 does 65,535: every half of the
+/// pixels' step then lies halfway between two of the component's values,
+/// which that rounding never crosses, so the plane of integers gives the
+/// nearest. A plane of `f32` holds a 16-bit sample to 1/256 and puts some
+/// exactly on such a half, where rounding to the even can take the far
+/// side.
+///
 /// The 9/7 is looked for in the main header's parameters and each tile's
 /// own: a component the main header gives the 9/7 and every tile the 5/3
 /// takes floating point needlessly, and gives the same pixels.
@@ -6948,7 +6956,8 @@ fn rounds_once(
     upsamples: bool,
 ) -> bool {
     let c = usize::from(c);
-    if u32::from(cs.siz.components[c].precision) <= bits {
+    let precision = u32::from(cs.siz.components[c].precision);
+    if precision <= bits {
         return false;
     }
     // Naming components turns the JP2 component mapping off.
@@ -6963,9 +6972,15 @@ fn rounds_once(
     if indexed {
         return false;
     }
+    if upsamples && req.interpolate {
+        return true;
+    }
+    // Of at most 38 bits.
+    if ((1u64 << precision) - 1).is_multiple_of((1u64 << bits) - 1) {
+        return false;
+    }
     let lossy = |p: &TileParams| c < p.comps.len() && !p.comps[c].style.reversible;
-    (upsamples && req.interpolate)
-        || lossy(&cs.main_params)
+    lossy(&cs.main_params)
         || cs
             .tiles
             .iter()

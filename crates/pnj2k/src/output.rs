@@ -1388,7 +1388,9 @@ impl Rescale {
 /// 12-bit sample of 152.52 is 9.498 in 8 bits, which rounds to 9, where
 /// 153, its nearest in 12, is 9.527, which rounds to 10. Decodes into
 /// pixels shallower than a lossy component take it as floating point for
-/// this ([`Decoder`](crate::Decoder)).
+/// this ([`Decoder`](crate::Decoder)), but where the output's most divides
+/// the component's, and rounding first never crosses a half of the
+/// output's.
 ///
 /// The scaling is one multiply in `f64`, within a few units in the last
 /// place of the exact quotient. A sample of an `f32` or a whole number of
@@ -1396,6 +1398,8 @@ impl Rescale {
 /// unless it is exactly on one, so the nearest is taken; one exactly on a
 /// half goes to either side. A whole number gives what [`scale`] gives
 /// it, since it is never on a half: `2^p - 1` and `2^bits - 1` are odd.
+/// Past 31 bits one can lie nearer a half than the multiply resolves, and
+/// [`apply_f64`](Self::apply_f64) scales it as [`scale`] does.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Narrow {
     /// What makes the samples unsigned, and the component's most.
@@ -1403,6 +1407,9 @@ pub(crate) struct Narrow {
     most: f64,
     /// The output's most over the component's.
     ratio: f64,
+    /// Past 31 bits, the component's depth and sign and the output's, for
+    /// [`scale`] to take a whole number.
+    whole: Option<(u8, bool, u32)>,
 }
 
 impl Narrow {
@@ -1423,7 +1430,27 @@ impl Narrow {
             },
             most,
             ratio: ((1u64 << bits) - 1) as f64 / most,
+            whole: (p > 31).then_some((plane.precision, plane.signed, bits)),
         })
+    }
+
+    /// Sample `v` of a plane of `f64`s as the output's: as
+    /// [`apply`](Self::apply) has it, but a whole number past 31 bits as
+    /// [`scale`] has it. Of 37 bits, 70,936,200,224 is just over 33,824.5
+    /// in 16 bits, and the multiply makes it exactly that.
+    #[inline]
+    pub(crate) fn apply_f64(self, v: f64) -> u32 {
+        if let Some((precision, signed, bits)) = self.whole {
+            // A cast truncates within `i64`'s range and saturates past it,
+            // where `scale` clamps as `apply` would; a NaN is 0, and not
+            // whole.
+            let n = v as i64;
+            #[expect(clippy::float_cmp, reason = "a whole number is exactly its truncation")]
+            if n as f64 == v {
+                return scale(n, precision, signed, bits);
+            }
+        }
+        self.apply(v)
     }
 
     /// Sample `v` as the output's.
@@ -1721,7 +1748,7 @@ impl Rows {
                     }
                     (Samples::F64(samples), _, Some(n)) => {
                         for (px, &v) in pixels.zip(&samples[at..][..self.w]) {
-                            px[c] = narrow(n.apply(v));
+                            px[c] = narrow(n.apply_f64(v));
                         }
                     }
                     _ => {
@@ -2021,20 +2048,24 @@ mod tests {
     }
 
     /// A whole number in floating point narrows as [`scale`] scales it,
-    /// for every depth past the output's that `f32` (to 24 bits) and `f64`
-    /// planes (to 31 here) hold, and both depths of output.
+    /// for every depth past the output's, of planes of `f32` to 24 bits and
+    /// of `f64` past, as each is narrowed, to both depths of output: about
+    /// the range, and either side of each half of the output's.
     #[test]
     fn narrowing_whole_numbers_scales_as_scale() {
-        for precision in 9..=31u8 {
+        // Whole numbers the multiply alone narrows to another value.
+        let mut misses = 0;
+        for precision in 9..=38u8 {
             for bits in [8u32, 16] {
                 if u32::from(precision) <= bits {
                     continue;
                 }
                 for signed in [false, true] {
-                    let samples = if precision <= 24 {
-                        Samples::F32(Vec::new())
-                    } else {
+                    let wide = precision > 24;
+                    let samples = if wide {
                         Samples::F64(Vec::new())
+                    } else {
+                        Samples::F32(Vec::new())
                     };
                     let p = Plane {
                         precision,
@@ -2044,6 +2075,7 @@ mod tests {
                     };
                     let narrow = Narrow::of(&p, bits).unwrap();
                     let max_in = (1i64 << precision) - 1;
+                    let max_out = (1i64 << bits) - 1;
                     let offset = if signed { 1i64 << (precision - 1) } else { 0 };
                     let step = (max_in / 70_001).max(1);
                     let ends = [
@@ -2056,18 +2088,37 @@ mod tests {
                         max_in,
                         max_in + 1,
                     ];
-                    for u in (0..=max_in).step_by(step as usize).chain(ends) {
+                    // The whole numbers either side of each half of the
+                    // output's, (2k + 1) max_in / (2 max_out): of at most
+                    // 17 + 38 bits before the division.
+                    let halves = (0..max_out).flat_map(|k| {
+                        let below = (2 * k + 1) * max_in / (2 * max_out);
+                        [below, below + 1]
+                    });
+                    for u in (0..=max_in)
+                        .step_by(step as usize)
+                        .chain(ends)
+                        .chain(halves)
+                    {
                         let v = u - offset;
-                        let at = format!("{precision} to {bits} bits, signed {signed}, {v}");
+                        let want = scale(v, precision, signed, bits);
+                        let got = if wide {
+                            narrow.apply_f64(v as f64)
+                        } else {
+                            narrow.apply(v as f64)
+                        };
                         assert_eq!(
-                            narrow.apply(v as f64),
-                            scale(v, precision, signed, bits),
-                            "{at}"
+                            got, want,
+                            "{precision} to {bits} bits, signed {signed}, {v}"
                         );
+                        misses += usize::from(narrow.apply(v as f64) != want);
                     }
                 }
             }
         }
+        // Past 31 bits a whole number can lie nearer a half than the
+        // multiply resolves: 70,936,200,224 of 37 bits in 16, for one.
+        assert!(misses > 0, "the multiply alone never misses");
     }
 
     /// Past the range a floating-point sample clamps, infinities too, and
@@ -2157,17 +2208,13 @@ mod tests {
             let format = PixelFormat::from_channels(3, bits).unwrap();
             let want: Vec<u32> = (0..w * h)
                 .flat_map(|i| {
-                    planes.iter().map(move |p| {
-                        let v = match &p.samples {
-                            Samples::F32(s) => f64::from(s[i]),
-                            Samples::F64(s) => s[i],
-                            _ => unreachable!(),
-                        };
-                        match Narrow::of(p, bits) {
-                            Some(n) => n.apply(v),
-                            None => scale(p.samples.int(i), p.precision, p.signed, bits),
-                        }
-                    })
+                    planes
+                        .iter()
+                        .map(move |p| match (Narrow::of(p, bits), &p.samples) {
+                            (Some(n), Samples::F32(s)) => n.apply(f64::from(s[i])),
+                            (Some(n), Samples::F64(s)) => n.apply_f64(s[i]),
+                            _ => scale(p.samples.int(i), p.precision, p.signed, bits),
+                        })
                 })
                 .collect();
             let got: Vec<u32> = if bits == 8 {
