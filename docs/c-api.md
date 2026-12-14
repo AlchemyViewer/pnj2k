@@ -394,7 +394,10 @@ allocated.
 The formats are grey, grey and alpha, RGB and RGBA, each in 8 or 16 bits per
 channel. A format takes as many components as it has channels; with none
 named, one to four components give those, 16 bits deep where any component
-is deeper than 8. Samples are scaled to the format's depth and clamped.
+is deeper than 8. Samples are scaled to the format's depth and clamped; one
+that is not a whole number, of a lossy component deeper than the format or
+one an interpolating upsampling blends, is rounded once, to the format's
+depth, not to its component's first.
 16-bit samples are in native byte order, the buffer aligned to 2 and the
 stride even. Components a colour transform joins to those asked for are
 decoded as well, but not output. A JP2 file decoded with no components named

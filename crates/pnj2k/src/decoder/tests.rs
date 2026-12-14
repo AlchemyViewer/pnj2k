@@ -5538,6 +5538,257 @@ const WORKED_EXAMPLE: [u8; 100] = [
     0xB1, 0x76, 0xFF, 0xD9,
 ];
 
+/// Each pixel of `image`, whatever its depth.
+fn pixel_values(pixels: &crate::decode::Pixels) -> Vec<u32> {
+    match pixels {
+        crate::decode::Pixels::U8(v) => v.iter().map(|&s| u32::from(s)).collect(),
+        crate::decode::Pixels::U16(v) => v.iter().map(|&s| u32::from(s)).collect(),
+    }
+}
+
+/// The planes' samples interleaved, each made a pixel's of `bits` bits by
+/// `f`.
+fn interleaved_by(
+    planes: &[crate::decode::Plane],
+    f: impl Fn(&crate::decode::Plane, usize) -> u32,
+) -> Vec<u32> {
+    let len = planes
+        .first()
+        .map_or(0, |p| (p.width() * p.height()) as usize);
+    (0..len)
+        .flat_map(|i| planes.iter().map(|p| f(p, i)).collect::<Vec<_>>())
+        .collect()
+}
+
+/// A floating-point plane's sample `i` narrowed to `bits` bits, once, as
+/// interleaving narrows it.
+fn narrowed(p: &crate::decode::Plane, i: usize, bits: u32) -> u32 {
+    let plane = crate::output::Plane {
+        precision: p.precision(),
+        signed: p.signed(),
+        samples: Samples::F32(Vec::new()),
+        width: 0,
+        height: 0,
+        x0: 0,
+        y0: 0,
+    };
+    let n = crate::output::Narrow::of(&plane, bits).unwrap();
+    match p.samples() {
+        Samples::F32(s) => n.apply(f64::from(s[i])),
+        Samples::F64(s) => n.apply_f64(s[i]),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Pixels shallower than a lossy component are its 9/7's samples rounded
+/// once, to the pixels' depth: the floating-point planes narrowed, through
+/// `decode` and `decode_into`, on one thread and with tiles at once over
+/// threads, of 10 to 20 bits, signed and not, grey and colour. Rounding to
+/// the component's depth first, as decodes did, gives other pixels, but
+/// from 16 bits to 8, where the pixels are the integer planes' as they
+/// were.
+#[test]
+fn pixels_shallower_than_a_lossy_component_round_once() {
+    use crate::encode::{ComponentRef, Components, Tiles};
+    use crate::{EncodeParams, Encoder};
+
+    let (width, height) = (61u32, 47u32);
+    let threads = crate::decode::ScopedThreads::new(3);
+    // Whether rounding twice gives other pixels of these: not where the
+    // pixels' most divides the component's, as 255 does 65,535, since
+    // every half of the pixels' then lies on a half of the component's,
+    // but the `f32` planes may (an `f32` holds a 16-bit sample to 1/256,
+    // and can put one on such a half); nor, likely, from 20 bits to 8,
+    // where one sample in about 16,500 lies that near a half.
+    for (precision, signed, format, differs) in [
+        (10u8, false, PixelFormat::Gray8, Some(true)),
+        (12, false, PixelFormat::Rgb8, Some(true)),
+        (12, true, PixelFormat::Gray8, Some(true)),
+        (16, false, PixelFormat::Rgba8, None),
+        (20, false, PixelFormat::Gray8, None),
+        (20, true, PixelFormat::Gray16, Some(true)),
+    ] {
+        let channels = format.channels();
+        let low = if signed {
+            -(1i32 << (precision - 1))
+        } else {
+            0
+        };
+        // A ramp's top bits and noise below.
+        let samples: Vec<Vec<i32>> = (0..channels)
+            .map(|c| {
+                busy_image(width, height, 3, c as u32 + 7)
+                    .chunks(3)
+                    .map(|b| {
+                        let v = (i32::from(b[0]) << 16) | (i32::from(b[1]) << 8) | i32::from(b[2]);
+                        low + (v >> (24 - precision))
+                    })
+                    .collect()
+            })
+            .collect();
+        let comps: Vec<_> = samples
+            .iter()
+            .map(|s| {
+                ComponentRef::new(&**s, width, height, width as usize).precision(precision, signed)
+            })
+            .collect();
+        let params = EncodeParams::builder()
+            .reversible(false)
+            .tiles(Tiles::new(32, 32))
+            .build()
+            .unwrap();
+        let bytes = Encoder::new(params)
+            .encode_components(&Components::new(width, height, &comps))
+            .unwrap();
+        let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+        let at = format!("{precision} bits, signed {signed}, {format:?}");
+        let bits = format.bits();
+        let mut decoder = Decoder::new();
+        let floats = decoder
+            .decode_planes(&cs, &bytes, &DecodeRequest::new().float_planes(true))
+            .unwrap();
+        let once = interleaved_by(floats.planes(), |p, i| narrowed(p, i, bits));
+        let ints = decoder
+            .decode_planes(&cs, &bytes, &DecodeRequest::new())
+            .unwrap();
+        let twice = interleaved_by(ints.planes(), |p, i| {
+            crate::output::scale(p.samples().int(i), p.precision(), p.signed(), bits)
+        });
+        if let Some(differs) = differs {
+            assert_eq!(twice != once, differs, "{at}: rounding twice");
+        }
+        // Where the pixels' most divides the component's, rounding to the
+        // component first never crosses a half of the pixels', and the
+        // pixels come of the integer planes.
+        let divides = ((1u64 << precision) - 1).is_multiple_of((1u64 << bits) - 1);
+        let want = if divides { twice } else { once };
+        let req = DecodeRequest::new().format(format);
+        for (how, req) in [
+            ("one thread", req.clone()),
+            ("threads", req.clone().executor(&threads)),
+        ] {
+            let image = decoder.decode(&cs, &bytes, &req).unwrap();
+            assert_eq!(image.format(), format, "{at}, {how}");
+            assert_eq!(pixel_values(image.pixels()), want, "{at}, {how}");
+            let stride = width as usize * channels;
+            let len = stride * height as usize;
+            let got = if bits == 8 {
+                let mut buf = vec![0u8; len];
+                let out = ImageMut::new(&mut buf, width, height, stride);
+                decoder.decode_into(&cs, &bytes, &req, out).unwrap();
+                buf.into_iter().map(u32::from).collect::<Vec<_>>()
+            } else {
+                let mut buf = vec![0u16; len];
+                let out = ImageMut::new_u16(&mut buf, width, height, stride);
+                decoder.decode_into(&cs, &bytes, &req, out).unwrap();
+                buf.into_iter().map(u32::from).collect()
+            };
+            assert_eq!(got, want, "{at}, {how}, into a buffer");
+        }
+    }
+}
+
+/// Pixels shallower than a lossless component that an upsampling blends
+/// are its blended samples rounded once, to the pixels' depth; repeated,
+/// its samples are whole and scale as they did.
+#[test]
+fn blended_pixels_shallower_than_their_component_round_once() {
+    use crate::encode::{ComponentRef, Components};
+    use crate::{EncodeParams, Encoder};
+
+    let (width, height) = (33u32, 29u32);
+    let sizes = [
+        (width, height, 1u8),
+        (width.div_ceil(2), height.div_ceil(2), 2),
+    ];
+    let samples: Vec<Vec<i32>> = sizes
+        .iter()
+        .zip(1..)
+        .map(|(&(w, h, _), seed)| {
+            busy_image(w, h, 2, seed)
+                .chunks(2)
+                .map(|b| ((i32::from(b[0]) << 8) | i32::from(b[1])) >> 4)
+                .collect()
+        })
+        .collect();
+    let comps: Vec<_> = samples
+        .iter()
+        .zip(sizes)
+        .map(|(s, (w, h, d))| {
+            ComponentRef::new(&**s, w, h, w as usize)
+                .precision(12, false)
+                .subsampling(d, d)
+        })
+        .collect();
+    let params = EncodeParams::builder().reversible(true).build().unwrap();
+    let bytes = Encoder::new(params)
+        .encode_components(&Components::new(width, height, &comps))
+        .unwrap();
+    let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+    let mut decoder = Decoder::new();
+    for interpolate in [false, true] {
+        let req = DecodeRequest::new().upsample(true).interpolate(interpolate);
+        let floats = decoder
+            .decode_planes(&cs, &bytes, &req.clone().float_planes(true))
+            .unwrap();
+        let want = interleaved_by(floats.planes(), |p, i| narrowed(p, i, 8));
+        let ints = decoder.decode_planes(&cs, &bytes, &req).unwrap();
+        let twice = interleaved_by(ints.planes(), |p, i| {
+            crate::output::scale(p.samples().int(i), p.precision(), p.signed(), 8)
+        });
+        // Repeated, every sample is whole, and rounds as it did.
+        assert_eq!(twice == want, !interpolate, "interpolate {interpolate}");
+        let image = decoder
+            .decode(&cs, &bytes, &req.clone().format(PixelFormat::GrayAlpha8))
+            .unwrap();
+        assert_eq!(
+            pixel_values(image.pixels()),
+            want,
+            "interpolate {interpolate}"
+        );
+    }
+}
+
+/// A 16-bit lossy sample in 8-bit pixels rounds from its plane of
+/// integers, as it did: 255 divides 65,535, so every half of an 8-bit step
+/// lies halfway between two 16-bit values, and rounding to 16 bits first
+/// never crosses one. A plane of `f32` would: index 511 over a step of
+/// 1 + 8/2^11 is 513.498046875, level shifted 33,281.498046875, which an
+/// `f32` holds as 33,281.5, 129.5 steps of 8 bits exactly; rounded from
+/// there to the even it is 130, where the sample's nearest is 129.
+#[test]
+fn a_16_bit_lossy_sample_in_8_bit_pixels_rounds_from_its_integer() {
+    let data = one_coefficient(16, false, 511, false, 8);
+    let cs = Codestream::parse(&data, Mode::Strict).unwrap();
+    let mut decoder = Decoder::new();
+    let req = DecodeRequest::new().float_planes(true);
+    let planes = decoder.decode_planes(&cs, &data, &req).unwrap();
+    assert_eq!(floats(planes.planes()[0].samples()), [33_281.5]);
+    let (ints, _) = decode_one(&data);
+    assert_eq!(integers(&ints), [33_281]);
+    let req = DecodeRequest::new().format(PixelFormat::Gray8);
+    let image = decoder.decode(&cs, &data, &req).unwrap();
+    assert_eq!(image.as_u8().unwrap(), [129]);
+}
+
+/// A whole sample past 31 bits that an interpolating upsampling takes as
+/// floating point rounds as [`scale`](crate::output::scale) rounds it: of
+/// 37 bits, 70,936,200,224 is just over 33,824.5 in 16 bits, which one
+/// multiply in `f64` makes exactly 33,824.5, and the even 33,824.
+#[test]
+fn a_deep_whole_sample_upsampled_rounds_as_it_scales() {
+    let sample = 70_936_200_224;
+    let data = one_sample(37, false, sample, true);
+    let cs = Codestream::parse(&data, Mode::Strict).unwrap();
+    let req = DecodeRequest::new()
+        .upsample(true)
+        .interpolate(true)
+        .format(PixelFormat::Gray16);
+    let image = Decoder::new().decode(&cs, &data, &req).unwrap();
+    assert_eq!(crate::output::scale(sample, 37, false, 16), 33_825);
+    assert_eq!(image.as_u16().unwrap(), [33_825]);
+}
+
 fn integers(samples: &Samples) -> Vec<i64> {
     match samples {
         Samples::I32(v) => v.iter().map(|&s| i64::from(s)).collect(),

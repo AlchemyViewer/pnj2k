@@ -92,6 +92,31 @@ Notable changes to the pnj2k crates. The format follows
   cut contribution, and one of raw passes under selective arithmetic
   coding bypass, are still dropped whole. Whole codestreams decode as
   before but for a tile B.11 cuts short.
+- Decoder output changes for pixels shallower than a lossy component, a
+  10- or 12-bit lossy image decoded to 8-bit pixels or a 20-bit one to
+  16-bit: each sample is now rounded once, from the 9/7's floating point
+  to the pixels' depth. It was rounded to the component's depth first
+  and that whole number then scaled, which put a sample a step off where
+  the first rounding crossed a half of the pixels' step: one sample in
+  16 of a 10-bit image in 8 bits, one in 64 of a 12-bit one, where their
+  fractions are spread evenly. Samples that an interpolating upsampling
+  blends round once too, lossless ones among them, and a colour
+  conversion to sRGB of such components starts from their unrounded
+  samples. A 16-bit component in 8-bit pixels that no upsampling blends
+  gives what it did, from its plane of integers: every half of an 8-bit
+  step lies halfway between two 16-bit values, which rounding to 16 bits
+  first never crosses. So do pixels as deep as their components or
+  deeper, `decode_planes`, lossless components that are not blended, and
+  whole samples of those that are. A component that rounds once is
+  decoded into a plane of floating point where it took one of integers,
+  of the same size to 16 bits and twice it past 16, which the pixels are
+  narrowed from by one multiply in `f64` a sample, but for a whole one
+  past 31 bits, scaled in integers as before; and the 9/7's lines go
+  into planes of `f32` in `f32` arithmetic, with the same bits. On one
+  thread of a Zen 5 machine, a lossy 12-bit RGB image of 2048x1556
+  decodes into 8-bit pixels in 0.94 of the time it took, and a 10-bit
+  grey one of 1800x1800 in 0.97; lossless ones, and lossy ones into
+  16-bit pixels, take the time they did.
 
 ### Fixed
 

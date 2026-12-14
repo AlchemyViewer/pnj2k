@@ -144,7 +144,10 @@ impl<'a> DecodeRequest<'a> {
     ///
     /// Its channel count must match the selected components or JP2 channels.
     /// Samples are scaled to the format's depth with rounding. Signed samples
-    /// are first offset to unsigned values.
+    /// are first offset to unsigned values. A sample that is not a whole
+    /// number, of a lossy component deeper than the format or one that an
+    /// [interpolating](Self::interpolate) upsampling blends, is rounded
+    /// once, to the format's depth, not to its component's first.
     ///
     /// Without a format, one to four channels select grey, grey and alpha, RGB
     /// or RGBA. Output uses 16 bits per channel if any channel is deeper than 8.
@@ -2090,7 +2093,8 @@ impl Decoder {
                 warnings: run.warnings.into_vec(),
             });
         }
-        let mut out = self.run_planes(cs, data, req, extra, shape.rows)?;
+        let bits = Some(shape.format.bits());
+        let mut out = self.run_planes(cs, data, req, extra, shape.rows, bits)?;
         if shape.rows {
             let (w, h, format) = (shape.width, shape.height, shape.format);
             let mut pixels = if format.bits() == 8 {
@@ -2238,7 +2242,8 @@ impl Decoder {
                 warnings: run.warnings,
             });
         }
-        let mut run = self.run_planes(cs, data, req, extra, shape.rows)?;
+        let bits = Some(shape.format.bits());
+        let mut run = self.run_planes(cs, data, req, extra, shape.rows, bits)?;
         if shape.rows {
             pack_upsampled(cs, req, run.planes, shape.format, out)?;
             return Ok(Decoded {
@@ -2300,7 +2305,7 @@ impl Decoder {
                 "decode_planes gives components, which no colour conversion applies to",
             ));
         }
-        self.cached(req, |d, req| d.run_planes(cs, data, req, 0, false))
+        self.cached(req, |d, req| d.run_planes(cs, data, req, 0, false, None))
     }
 
     /// Decodes into 8-bit pixels from what [`start`] gave, `counted` bytes
@@ -2352,7 +2357,8 @@ impl Decoder {
     }
 
     /// Decodes into planes, counting `extra` bytes beside the planes and the
-    /// lines against the limit: what the caller makes of the planes.
+    /// lines against the limit: what the caller makes of the planes, into
+    /// pixels of `bits` bits where it gives them.
     fn run_planes(
         &mut self,
         cs: &Codestream,
@@ -2360,13 +2366,15 @@ impl Decoder {
         req: &DecodeRequest<'_>,
         extra: u64,
         rows: bool,
+        bits: Option<u32>,
     ) -> Result<Planes, Error> {
-        let (comps, area, mut w, planes, pixels) = self.planned(cs, data, req, extra, rows)?;
+        let (comps, area, mut w, planes, pixels) =
+            self.planned(cs, data, req, extra, rows, bits)?;
         let mut planes: Vec<Plane> = planes
             .into_iter()
-            .map(|(rect, comp, wide)| {
+            .map(|(rect, comp, float, wide)| {
                 let len = usize::try_from(rect.area()).map_err(|_| Error::OutOfMemory)?;
-                let samples = match (req.float_planes, wide) {
+                let samples = match (float, wide) {
                     (false, false) => Samples::I32(output::filled(len, 0)?),
                     (false, true) => Samples::I64(output::filled(len, 0)?),
                     (true, false) => Samples::F32(output::filled(len, 0.0)?),
@@ -2439,11 +2447,11 @@ impl Decoder {
         extra: u64,
         out: impl FnOnce() -> Result<(&'o mut [u16], usize, u32), Error>,
     ) -> Result<Run, Error> {
-        let (comps, area, mut w, planes, _) = self.planned(cs, data, req, extra, false)?;
+        let (comps, area, mut w, planes, _) = self.planned(cs, data, req, extra, false, None)?;
         let (out, stride, height) = out()?;
         let mut kinds = [(0, false, Scale16::Exact(0)); MAX_CHANNELS];
         let mut widest = 0;
-        for (kind, &(rect, comp, _)) in kinds.iter_mut().zip(&planes) {
+        for (kind, &(rect, comp, _, _)) in kinds.iter_mut().zip(&planes) {
             let scale = Scale16::of(comp.precision, comp.signed).ok_or(Error::InvalidRequest(
                 "a component past 16 bits in 16-bit pixels from lines",
             ))?;
@@ -2489,8 +2497,10 @@ impl Decoder {
 
     /// What a decode into planes starts from, `extra` bytes counted beside
     /// the planes and the lines against the limit: the components and the
-    /// area, the warnings so far, each plane's rect, component and whether
-    /// its samples are of 64 bits, and the pixels an upsampling makes.
+    /// area, the warnings so far, each plane's rect, component, whether its
+    /// samples are floating point and whether they are of 64 bits, and the
+    /// pixels an upsampling makes. Planes for pixels of `bits` bits are of
+    /// floating point where the pixels round them once ([`rounds_once`]).
     #[expect(
         clippy::type_complexity,
         reason = "the parts of a decode's start, each taken apart at once"
@@ -2502,12 +2512,13 @@ impl Decoder {
         req: &DecodeRequest<'_>,
         extra: u64,
         rows: bool,
+        bits: Option<u32>,
     ) -> Result<
         (
             Range<u16>,
             Rect,
             Warnings,
-            Vec<(Rect, Component, bool)>,
+            Vec<(Rect, Component, bool, bool)>,
             Option<Rect>,
         ),
         Error,
@@ -2525,7 +2536,9 @@ impl Decoder {
         for c in comps.clone() {
             let comp = siz.components[usize::from(c)];
             let rect = comp_area(siz, usize::from(c), req.reduce, area);
-            let narrowest = if req.float_planes {
+            let float = req.float_planes
+                || bits.is_some_and(|bits| rounds_once(cs, req, c, bits, pixels.is_some()));
+            let narrowest = if float {
                 IRR32_PRECISION
             } else {
                 I32_PRECISION
@@ -2538,7 +2551,7 @@ impl Decoder {
             if let (Some(p), false) = (pixels, rows) {
                 bytes = bytes.saturating_add(p.area().saturating_mul(size));
             }
-            planes.push((rect, comp, wide));
+            planes.push((rect, comp, float, wide));
         }
         // The row of pixels an upsampling makes at a time, and the line
         // of samples an interpolation blends it from, each of the widest
@@ -5796,9 +5809,14 @@ impl<'d> Parts<'d> {
         match (self.paths[c], &mut plane.samples) {
             (_, Samples::I32(s)) => self.plane_ints(&mut s[at], c, plane.precision, (dc, lo, hi)),
             (Path::Irr32, Samples::F32(s)) if plane.precision <= 24 => {
-                let shift = dc as f64;
+                // The sum in `f32` is the `f32` of the sum in `f64`: the
+                // shift, of at most 23 bits, is an `f32` too, and rounding
+                // a sum of two to 53 bits before 24 changes nothing, 53
+                // being at least twice 24 and 2 (S. A. Figueroa, "When is
+                // double rounding innocuous?", 1995).
+                let shift = dc as f32;
                 for (o, &v) in s[at.clone()].iter_mut().zip(&self.lines_f[c][..at.len()]) {
-                    *o = (f64::from(v) + shift) as f32;
+                    *o = v + shift;
                 }
                 true
             }
@@ -6910,6 +6928,64 @@ fn same_size(mut sizes: impl Iterator<Item = (u32, u32)>) -> Result<(u32, u32), 
         ));
     }
     Ok(first)
+}
+
+/// Whether a decode into pixels of `bits` bits takes component `c` as a
+/// plane of floating point, for the pixels to round its samples once, to
+/// their own depth ([`output::Narrow`]), rather than to the component's
+/// first: where the component is the deeper, its samples are not whole
+/// numbers, being of the 9/7 in some tile or blended by an upsampling that
+/// interpolates (`upsamples`), and they are not a JP2 palette's indices.
+///
+/// The 9/7's samples are rounded to the component first where the pixels'
+/// most divides the component's, as 255 does 65,535: every half of the
+/// pixels' step then lies halfway between two of the component's values,
+/// which that rounding never crosses, so the plane of integers gives the
+/// nearest. A plane of `f32` holds a 16-bit sample to 1/256 and puts some
+/// exactly on such a half, where rounding to the even can take the far
+/// side.
+///
+/// The 9/7 is looked for in the main header's parameters and each tile's
+/// own: a component the main header gives the 9/7 and every tile the 5/3
+/// takes floating point needlessly, and gives the same pixels.
+fn rounds_once(
+    cs: &Codestream,
+    req: &DecodeRequest<'_>,
+    c: u16,
+    bits: u32,
+    upsamples: bool,
+) -> bool {
+    let c = usize::from(c);
+    let precision = u32::from(cs.siz.components[c].precision);
+    if precision <= bits {
+        return false;
+    }
+    // Naming components turns the JP2 component mapping off.
+    let indexed = match cs.jp2_header() {
+        Some(h) if req.components.is_none() => h
+            .indexed(cs.siz.components.len())
+            .get(c)
+            .copied()
+            .unwrap_or(false),
+        _ => false,
+    };
+    if indexed {
+        return false;
+    }
+    if upsamples && req.interpolate {
+        return true;
+    }
+    // Of at most 38 bits.
+    if ((1u64 << precision) - 1).is_multiple_of((1u64 << bits) - 1) {
+        return false;
+    }
+    let lossy = |p: &TileParams| c < p.comps.len() && !p.comps[c].style.reversible;
+    lossy(&cs.main_params)
+        || cs
+            .tiles
+            .iter()
+            .flatten()
+            .any(|t| t.own.as_ref().is_some_and(lossy))
 }
 
 /// The DC level shift (T.800 G.1.2) and the range of a component's samples.
