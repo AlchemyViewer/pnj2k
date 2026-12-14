@@ -1379,6 +1379,77 @@ impl Rescale {
     }
 }
 
+/// How a floating-point sample of a component deeper than the output
+/// becomes the output's: made unsigned and clamped to the component's
+/// range as [`scale`] has it, then rounded once, to the nearest of the
+/// output's values.
+///
+/// Rounding to the component's own depth first can land a step off: a
+/// 12-bit sample of 152.52 is 9.498 in 8 bits, which rounds to 9, where
+/// 153, its nearest in 12, is 9.527, which rounds to 10. Decodes into
+/// pixels shallower than a lossy component take it as floating point for
+/// this ([`Decoder`](crate::Decoder)).
+///
+/// The scaling is one multiply in `f64`, within a few units in the last
+/// place of the exact quotient. A sample of an `f32` or a whole number of
+/// up to 31 bits lies farther than that from any half of the output's
+/// unless it is exactly on one, so the nearest is taken; one exactly on a
+/// half goes to either side. A whole number gives what [`scale`] gives
+/// it, since it is never on a half: `2^p - 1` and `2^bits - 1` are odd.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Narrow {
+    /// What makes the samples unsigned, and the component's most.
+    offset: f64,
+    most: f64,
+    /// The output's most over the component's.
+    ratio: f64,
+}
+
+impl Narrow {
+    /// The narrowing of `plane`'s samples to `bits`, where they are
+    /// floating point and the component is of more than `bits` bits.
+    pub(crate) fn of(plane: &Plane, bits: u32) -> Option<Self> {
+        let p = u32::from(plane.precision);
+        if !matches!(plane.samples, Samples::F32(_) | Samples::F64(_)) || p <= bits {
+            return None;
+        }
+        // Of at most 38 bits, so exact in an `f64`.
+        let most = ((1u64 << p) - 1) as f64;
+        Some(Self {
+            offset: if plane.signed {
+                (1u64 << (p - 1)) as f64
+            } else {
+                0.0
+            },
+            most,
+            ratio: ((1u64 << bits) - 1) as f64 / most,
+        })
+    }
+
+    /// Sample `v` as the output's.
+    #[inline]
+    pub(crate) fn apply(self, v: f64) -> u32 {
+        // 1.5 * 2^52, to which a number under 2^51 added is rounded to a
+        // whole one, a half to the even, as `round_ties_even` rounds it
+        // without the call that is on processors before SSE4.1: the sum
+        // lies between 2^52 and 2^53, where the last place is a unit, and
+        // its low bits are the number rounded.
+        const ROUND: f64 = 6_755_399_441_055_744.0;
+        // A NaN is 0, as `Samples::int` has it, before the offset.
+        let v = if v.is_nan() { 0.0 } else { v };
+        // Clamped by comparisons, which `f64::clamp` makes too but checks
+        // its bounds first, on every sample.
+        let mut u = v + self.offset;
+        if u < 0.0 {
+            u = 0.0;
+        }
+        if u > self.most {
+            u = self.most;
+        }
+        (u * self.ratio + ROUND).to_bits() as u32
+    }
+}
+
 /// How an integer sample of a component of up to 16 bits becomes a sample
 /// of 16-bit pixels, as [`interleave`] makes it of the component's plane:
 /// offset and clamped where the component is of 16 bits ([`Rows::pack`]),
@@ -1620,25 +1691,45 @@ impl Rows {
             return;
         }
         // Planes of 32-bit integers of other depths, the rest of most
-        // decodes, rescaled without a division ([`Rescale`]).
+        // decodes, rescaled without a division ([`Rescale`]); and planes
+        // of floating point deeper than the output, rounded once to it
+        // ([`Narrow`]).
         let rescales: [Option<Rescale>; 4] =
             std::array::from_fn(|c| planes.get(c).and_then(|p| Rescale::of(p, self.bits)));
+        let narrows: [Option<Narrow>; 4] =
+            std::array::from_fn(|c| planes.get(c).and_then(|p| Narrow::of(p, self.bits)));
         let channels = planes.len();
         for y in 0..self.h {
             let row = flip_row(y, self.h, self.flip) * self.stride;
             for (c, p) in planes.iter().enumerate() {
-                if let (Samples::I32(samples), Some(Some(r))) = (&p.samples, rescales.get(c)) {
-                    let line = &samples[y * p.width as usize..][..self.w];
-                    let pixels = buf[row..row + self.w * channels].chunks_exact_mut(channels);
-                    for (px, &v) in pixels.zip(line) {
-                        px[c] = narrow(r.apply(v));
+                let at = y * p.width as usize;
+                let pixels = buf[row..row + self.w * channels].chunks_exact_mut(channels);
+                let (r, n) = (
+                    rescales.get(c).copied().flatten(),
+                    narrows.get(c).copied().flatten(),
+                );
+                match (&p.samples, r, n) {
+                    (Samples::I32(samples), Some(r), _) => {
+                        for (px, &v) in pixels.zip(&samples[at..][..self.w]) {
+                            px[c] = narrow(r.apply(v));
+                        }
                     }
-                    continue;
-                }
-                for x in 0..self.w {
-                    let v = p.samples.int(y * p.width as usize + x);
-                    buf[row + x * channels + c] =
-                        narrow(scale(v, p.precision, p.signed, self.bits));
+                    (Samples::F32(samples), _, Some(n)) => {
+                        for (px, &v) in pixels.zip(&samples[at..][..self.w]) {
+                            px[c] = narrow(n.apply(f64::from(v)));
+                        }
+                    }
+                    (Samples::F64(samples), _, Some(n)) => {
+                        for (px, &v) in pixels.zip(&samples[at..][..self.w]) {
+                            px[c] = narrow(n.apply(v));
+                        }
+                    }
+                    _ => {
+                        for (x, px) in pixels.enumerate() {
+                            let v = p.samples.int(at + x);
+                            px[c] = narrow(scale(v, p.precision, p.signed, self.bits));
+                        }
+                    }
                 }
             }
         }
@@ -1823,6 +1914,286 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// The output value nearest `num / 2^s`, a sample of a component whose
+    /// most is `max_in`, clamped to its range, in an output whose most is
+    /// `max_out`, from exact arithmetic; and whether it is exactly a half
+    /// from two, when it is the even one.
+    fn nearest(num: i128, s: u32, max_in: u128, max_out: u128) -> (u32, bool) {
+        let d = max_in << s;
+        let n = num.clamp(0, d as i128) as u128 * max_out;
+        let (q, r) = (n / d, n % d);
+        match (2 * r).cmp(&d) {
+            std::cmp::Ordering::Less => (q as u32, false),
+            std::cmp::Ordering::Greater => (q as u32 + 1, false),
+            std::cmp::Ordering::Equal => ((q + (q & 1)) as u32, true),
+        }
+    }
+
+    /// `v` as `m / 2^s`, a whole `m`, where `v` is 0 or at least 2^-30
+    /// from it.
+    fn fraction(v: f32) -> (i128, u32) {
+        let bits = v.to_bits();
+        let exponent = ((bits >> 23) & 0xFF) as i32;
+        let mantissa = i128::from(bits & 0x7F_FFFF);
+        let (m, e) = match exponent {
+            0 => (mantissa, -149),
+            _ => (mantissa | 1 << 23, exponent - 150),
+        };
+        let m = if v.is_sign_negative() { -m } else { m };
+        if e >= 0 {
+            (m << e, 0)
+        } else {
+            assert!(-e <= 53, "{v} is too near 0");
+            (m, (-e) as u32)
+        }
+    }
+
+    /// A floating-point sample narrowed to a shallower output is the
+    /// nearest output value to its exact quotient, or either of two exactly
+    /// a half from it: about every half of the output's range and at random
+    /// over and past the range, from `f32`s of every depth they take,
+    /// signed and not. Rounded to the component's depth first instead, as
+    /// decodes did, gives other values for some, but where the output's
+    /// most divides the component's, as 255 does 65,535.
+    #[test]
+    fn narrowing_rounds_floating_point_once() {
+        let mut seed = 0x0F1E_2D3C_4B5A_6978u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for precision in 9..=16u8 {
+            let (max_in, max_out) = ((1u128 << precision) - 1, 255u128);
+            let mut twice = 0;
+            for signed in [false, true] {
+                let plane = Plane {
+                    precision,
+                    signed,
+                    samples: Samples::F32(Vec::new()),
+                    ..plane(&[])
+                };
+                let narrow = Narrow::of(&plane, 8).unwrap();
+                let offset = if signed { 1i128 << (precision - 1) } else { 0 };
+                let mut values = Vec::new();
+                // Each half of the output's, as near as an f32 comes, and
+                // the f32s either side.
+                for k in 0..max_out {
+                    let half = (k as f64 + 0.5) * max_in as f64 / max_out as f64;
+                    let v = (half - offset as f64) as f32;
+                    values.extend([v.next_down(), v, v.next_up()]);
+                }
+                // At random, a little past the range either way.
+                let span = 1.2 * max_in as f64;
+                for _ in 0..20_000 {
+                    let u =
+                        (next() >> 11) as f64 / (1u64 << 53) as f64 * span - 0.1 * max_in as f64;
+                    values.push((u - offset as f64) as f32);
+                }
+                for v in values
+                    .into_iter()
+                    .filter(|v| *v == 0.0 || v.abs() >= 2f32.powi(-30))
+                {
+                    let (m, s) = fraction(v);
+                    let (want, tie) = nearest(m + (offset << s), s, max_in, max_out);
+                    let got = narrow.apply(f64::from(v));
+                    let at = format!("{precision} bits, signed {signed}, {v}");
+                    if tie {
+                        assert!(got.abs_diff(want) <= 1, "{at}: {got}, {want}");
+                    } else {
+                        assert_eq!(got, want, "{at}");
+                    }
+                    let first = v.round_ties_even() as i64;
+                    twice += usize::from(scale(first, precision, signed, 8) != want);
+                }
+            }
+            // Where the output's most divides the component's, every half
+            // of the output's lies on a half of the component's, which
+            // rounding to the component first never crosses.
+            if max_in % max_out != 0 {
+                assert!(twice > 0, "{precision} bits: rounding twice never differs");
+            }
+        }
+    }
+
+    /// A whole number in floating point narrows as [`scale`] scales it,
+    /// for every depth past the output's that `f32` (to 24 bits) and `f64`
+    /// planes (to 31 here) hold, and both depths of output.
+    #[test]
+    fn narrowing_whole_numbers_scales_as_scale() {
+        for precision in 9..=31u8 {
+            for bits in [8u32, 16] {
+                if u32::from(precision) <= bits {
+                    continue;
+                }
+                for signed in [false, true] {
+                    let samples = if precision <= 24 {
+                        Samples::F32(Vec::new())
+                    } else {
+                        Samples::F64(Vec::new())
+                    };
+                    let p = Plane {
+                        precision,
+                        signed,
+                        samples,
+                        ..plane(&[])
+                    };
+                    let narrow = Narrow::of(&p, bits).unwrap();
+                    let max_in = (1i64 << precision) - 1;
+                    let offset = if signed { 1i64 << (precision - 1) } else { 0 };
+                    let step = (max_in / 70_001).max(1);
+                    let ends = [
+                        -1,
+                        0,
+                        1,
+                        max_in / 2,
+                        max_in / 2 + 1,
+                        max_in - 1,
+                        max_in,
+                        max_in + 1,
+                    ];
+                    for u in (0..=max_in).step_by(step as usize).chain(ends) {
+                        let v = u - offset;
+                        let at = format!("{precision} to {bits} bits, signed {signed}, {v}");
+                        assert_eq!(
+                            narrow.apply(v as f64),
+                            scale(v, precision, signed, bits),
+                            "{at}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Past the range a floating-point sample clamps, infinities too, and
+    /// a NaN is 0, as [`Samples::int`] makes it; planes of the output's
+    /// depth or shallower, of integers or of floating point, are not
+    /// narrowed.
+    #[test]
+    fn narrowing_clamps_and_takes_a_nan_for_0() {
+        let of = |precision: u8, signed: bool| {
+            let p = Plane {
+                precision,
+                signed,
+                samples: Samples::F32(Vec::new()),
+                ..plane(&[])
+            };
+            Narrow::of(&p, 8).unwrap()
+        };
+        for (precision, signed, v, want) in [
+            (12, false, -0.4, 0),
+            (12, false, 1e9, 255),
+            (12, false, f64::INFINITY, 255),
+            (12, false, f64::NEG_INFINITY, 0),
+            (12, false, f64::NAN, 0),
+            (12, true, f64::NAN, 128),
+            (12, true, -2048.0, 0),
+            (12, true, 2047.0, 255),
+            (12, true, 1e9, 255),
+        ] {
+            assert_eq!(
+                of(precision, signed).apply(v),
+                want,
+                "{precision} {signed} {v}"
+            );
+        }
+        for (precision, samples, bits) in [
+            (8, Samples::F32(Vec::new()), 8),
+            (12, Samples::F32(Vec::new()), 16),
+            (12, Samples::I32(Vec::new()), 8),
+            (40, Samples::I64(Vec::new()), 16),
+        ] {
+            let p = Plane {
+                precision,
+                samples,
+                ..plane(&[])
+            };
+            assert!(Narrow::of(&p, bits).is_none(), "{precision} {bits}");
+        }
+    }
+
+    /// Interleaving narrows floating-point planes deeper than the output,
+    /// sample by sample as [`Narrow`] does, beside planes of integers;
+    /// and rounds those of its depth or shallower first, then scales them.
+    #[test]
+    fn interleaving_narrows_floating_point_planes() {
+        let (w, h) = (7usize, 3usize);
+        let values = |k: usize| -> Vec<f64> {
+            (0..w * h)
+                .map(|i| (i * 977 + k * 331) as f64 * 1.37 - 20.0)
+                .collect()
+        };
+        for bits in [8u32, 16] {
+            let planes = [
+                (
+                    12u8,
+                    false,
+                    Samples::F32(values(0).iter().map(|&v| v as f32).collect()),
+                ),
+                (
+                    20,
+                    true,
+                    Samples::F64(values(1).iter().map(|&v| v * 37.0).collect()),
+                ),
+                (
+                    8,
+                    false,
+                    Samples::F32(values(2).iter().map(|&v| (v / 8.0) as f32).collect()),
+                ),
+            ]
+            .map(|(precision, signed, samples)| Plane {
+                width: w as u32,
+                height: h as u32,
+                precision,
+                signed,
+                samples,
+                ..plane(&[])
+            });
+            let format = PixelFormat::from_channels(3, bits).unwrap();
+            let want: Vec<u32> = (0..w * h)
+                .flat_map(|i| {
+                    planes.iter().map(move |p| {
+                        let v = match &p.samples {
+                            Samples::F32(s) => f64::from(s[i]),
+                            Samples::F64(s) => s[i],
+                            _ => unreachable!(),
+                        };
+                        match Narrow::of(p, bits) {
+                            Some(n) => n.apply(v),
+                            None => scale(p.samples.int(i), p.precision, p.signed, bits),
+                        }
+                    })
+                })
+                .collect();
+            let got: Vec<u32> = if bits == 8 {
+                let mut buf = vec![0u8; w * h * 3];
+                interleave(
+                    &planes,
+                    format,
+                    false,
+                    &mut ImageMut::new(&mut buf, w as u32, h as u32, w * 3),
+                )
+                .unwrap();
+                buf.into_iter().map(u32::from).collect()
+            } else {
+                let mut buf = vec![0u16; w * h * 3];
+                interleave(
+                    &planes,
+                    format,
+                    false,
+                    &mut ImageMut::new_u16(&mut buf, w as u32, h as u32, w * 3),
+                )
+                .unwrap();
+                buf.into_iter().map(u32::from).collect()
+            };
+            assert_eq!(got, want, "{bits} bits");
+            // The 12-bit plane is narrowed at 8 bits, not at 16.
+            assert_eq!(Narrow::of(&planes[0], bits).is_some(), bits == 8);
         }
     }
 
