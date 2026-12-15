@@ -1079,6 +1079,19 @@ fn null_pointers_are_refused() {
             PNJ2K_INVALID_ARGUMENT
         );
         assert_eq!(
+            pnj2k_codestream_parse_again(dec.0, null_mut(), data.as_ptr(), data.len()),
+            PNJ2K_INVALID_ARGUMENT
+        );
+        let valid_cs = Cs::parse(&dec, &data);
+        assert_eq!(
+            pnj2k_codestream_parse_again(null_mut(), valid_cs.0, data.as_ptr(), data.len()),
+            PNJ2K_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            pnj2k_codestream_parse_again(dec.0, valid_cs.0, null(), 10),
+            PNJ2K_INVALID_ARGUMENT
+        );
+        assert_eq!(
             pnj2k_codestream_image_info(dec.0, null(), null(), &raw mut img),
             PNJ2K_INVALID_ARGUMENT
         );
@@ -2385,6 +2398,247 @@ fn codestreams_extend_over_appended_bytes() {
     }
 }
 
+#[test]
+fn codestreams_parse_again_reuses_and_keeps_options() {
+    let encode_rgb = |val: u8| {
+        let px = vec![val; 16 * 16 * 3];
+        let enc = Enc::new();
+        let mut buf = buffer();
+        // SAFETY: valid encoder, source and buffer.
+        let s = unsafe { pnj2k_encode(enc.0, &source(&px, 16, 16, 3), null(), &raw mut buf) };
+        assert_eq!(s, PNJ2K_OK, "{}", enc.error());
+        let out = contents(&buf);
+        // SAFETY: the buffer an encode filled, freed once.
+        unsafe { pnj2k_buffer_free(&raw mut buf) };
+        out
+    };
+    let a = encode_rgb(40);
+    let b = encode_rgb(200);
+    let grey = sample(1);
+    let dec = Dec::new();
+    let cs = Cs::parse(&dec, &a);
+    let mut out = [0u8; 16 * 16 * 3];
+    let mut inf = info();
+    // SAFETY: valid decoder, codestream, data, info and image buffers.
+    unsafe {
+        let mut img = image(&mut out);
+        assert_eq!(
+            pnj2k_codestream_decode(dec.0, cs.0, a.as_ptr(), a.len(), null(), &raw mut img),
+            PNJ2K_OK
+        );
+        assert!(out.iter().all(|&v| v.abs_diff(40) <= 2));
+
+        // Same main header, different pixels.
+        assert_eq!(
+            pnj2k_codestream_parse_again(dec.0, cs.0, b.as_ptr(), b.len()),
+            PNJ2K_OK,
+            "{}",
+            dec.error()
+        );
+        assert_eq!(pnj2k_decoder_warning_count(dec.0), 0);
+        let mut img = image(&mut out);
+        assert_eq!(
+            pnj2k_codestream_decode(dec.0, cs.0, b.as_ptr(), b.len(), null(), &raw mut img),
+            PNJ2K_OK
+        );
+        assert!(out.iter().all(|&v| v.abs_diff(200) <= 2));
+
+        // Prefix records truncation warning on the decoder.
+        let cut = &b[..b.len() - 4];
+        assert_eq!(
+            pnj2k_codestream_parse_again(dec.0, cs.0, cut.as_ptr(), cut.len()),
+            PNJ2K_OK
+        );
+        let n_warn = pnj2k_decoder_warning_count(dec.0);
+        assert!(n_warn >= 1);
+        let mut saw_truncated = false;
+        for i in 0..n_warn {
+            let mut w = warning();
+            assert_eq!(pnj2k_decoder_warning(dec.0, i, &raw mut w), PNJ2K_OK);
+            if w.kind == pnj2k_warning_kind::PNJ2K_WARNING_TRUNCATED as u32 {
+                saw_truncated = true;
+            }
+        }
+        assert!(saw_truncated);
+
+        // Different geometry and comments clear prior warnings.
+        assert_eq!(
+            pnj2k_codestream_parse_again(dec.0, cs.0, grey.as_ptr(), grey.len()),
+            PNJ2K_OK
+        );
+        assert_eq!(pnj2k_decoder_warning_count(dec.0), 0);
+        assert_eq!(pnj2k_codestream_info(cs.0, &raw mut inf), PNJ2K_OK);
+        assert_eq!((inf.width, inf.height, inf.components), (8, 8, 1));
+        assert_eq!(pnj2k_codestream_comment_count(cs.0), 1);
+
+        // Failure leaves the codestream as it was.
+        let bad = b"not jpeg2000";
+        assert_eq!(
+            pnj2k_codestream_parse_again(dec.0, cs.0, bad.as_ptr(), bad.len()),
+            PNJ2K_NOT_JPEG2000
+        );
+        assert_ne!(dec.error(), "");
+        assert_eq!(pnj2k_codestream_info(cs.0, &raw mut inf), PNJ2K_OK);
+        assert_eq!((inf.width, inf.height, inf.components), (8, 8, 1));
+        let mut grey_out = [0u8; 64];
+        let mut img = image(&mut grey_out);
+        assert_eq!(
+            pnj2k_codestream_decode(dec.0, cs.0, grey.as_ptr(), grey.len(), null(), &raw mut img),
+            PNJ2K_OK
+        );
+        assert!(grey_out.iter().all(|&v| v == 128));
+
+        // The original parse's mode and limits hold for parse_again.
+        let mut pp = parse_params();
+        pp.mode = pnj2k_mode::PNJ2K_MODE_STRICT as u32;
+        pp.max_components = 1;
+        let mut strict_ptr = null_mut();
+        assert_eq!(
+            pnj2k_codestream_parse(
+                dec.0,
+                grey.as_ptr(),
+                grey.len(),
+                &raw const pp,
+                &raw mut strict_ptr
+            ),
+            PNJ2K_OK
+        );
+        let strict_cs = Cs(strict_ptr);
+        assert_eq!(
+            pnj2k_codestream_parse_again(dec.0, strict_cs.0, a.as_ptr(), a.len()),
+            PNJ2K_LIMIT_EXCEEDED
+        );
+        let short_grey = &grey[..grey.len() - 4];
+        assert_eq!(
+            pnj2k_codestream_parse_again(dec.0, strict_cs.0, short_grey.as_ptr(), short_grey.len()),
+            PNJ2K_STRICT
+        );
+        assert_eq!(
+            pnj2k_codestream_parse_again(dec.0, strict_cs.0, grey.as_ptr(), grey.len()),
+            PNJ2K_OK
+        );
+    }
+}
+
+#[test]
+fn one_shot_decodes_reuse_codestream() {
+    let encode_rgb = |val: u8| {
+        let px = vec![val; 16 * 16 * 3];
+        let enc = Enc::new();
+        let mut buf = buffer();
+        // SAFETY: valid encoder, source and buffer.
+        let s = unsafe { pnj2k_encode(enc.0, &source(&px, 16, 16, 3), null(), &raw mut buf) };
+        assert_eq!(s, PNJ2K_OK, "{}", enc.error());
+        let out = contents(&buf);
+        // SAFETY: the buffer an encode filled, freed once.
+        unsafe { pnj2k_buffer_free(&raw mut buf) };
+        out
+    };
+    let a = encode_rgb(30);
+    let b = encode_rgb(210);
+    let grey = sample(1);
+    let cut = &b[..b.len() - 4];
+    let dec = Dec::new();
+    let mut out = [0u8; 16 * 16 * 3];
+    // SAFETY: valid decoder, data, params and output buffers.
+    unsafe {
+        // Sequential decodes sharing a main header, then another shape, then a
+        // failure, then back to the first shape.
+        let mut img = image(&mut out);
+        assert_eq!(
+            pnj2k_decode(dec.0, a.as_ptr(), a.len(), null(), &raw mut img),
+            PNJ2K_OK
+        );
+        assert!(out.iter().all(|&v| v.abs_diff(30) <= 2));
+
+        let mut img = image(&mut out);
+        assert_eq!(
+            pnj2k_decode(dec.0, b.as_ptr(), b.len(), null(), &raw mut img),
+            PNJ2K_OK
+        );
+        assert!(out.iter().all(|&v| v.abs_diff(210) <= 2));
+
+        let mut grey_out = [0u8; 64];
+        let mut img = image(&mut grey_out);
+        assert_eq!(
+            pnj2k_decode(dec.0, grey.as_ptr(), grey.len(), null(), &raw mut img),
+            PNJ2K_OK
+        );
+        assert!(grey_out.iter().all(|&v| v == 128));
+
+        let bad = b"not jpeg2000";
+        let mut img = image(&mut out);
+        assert_eq!(
+            pnj2k_decode(dec.0, bad.as_ptr(), bad.len(), null(), &raw mut img),
+            PNJ2K_NOT_JPEG2000
+        );
+
+        // Changed limits and mode are respected rather than taking the kept parse's.
+        let mut pp_limit = parse_params();
+        pp_limit.max_components = 1;
+        let mut dp = params();
+        dp.parse = &raw const pp_limit;
+        let mut img = image(&mut out);
+        assert_eq!(
+            pnj2k_decode(dec.0, b.as_ptr(), b.len(), &raw const dp, &raw mut img),
+            PNJ2K_LIMIT_EXCEEDED
+        );
+        let mut pp_strict = parse_params();
+        pp_strict.mode = pnj2k_mode::PNJ2K_MODE_STRICT as u32;
+        dp.parse = &raw const pp_strict;
+        let mut img = image(&mut out);
+        assert_eq!(
+            pnj2k_decode(dec.0, cut.as_ptr(), cut.len(), &raw const dp, &raw mut img),
+            PNJ2K_STRICT
+        );
+        let mut img = image(&mut out);
+        assert_eq!(
+            pnj2k_decode(dec.0, cut.as_ptr(), cut.len(), null(), &raw mut img),
+            PNJ2K_OK
+        );
+
+        // One-shot plane decodes share the same path.
+        let mut planes = null_mut();
+        assert_eq!(
+            pnj2k_decode_planes(dec.0, a.as_ptr(), a.len(), null(), &raw mut planes),
+            PNJ2K_OK
+        );
+        let mut pl = plane();
+        assert_eq!(pnj2k_planes_get(planes, 0, &raw mut pl), PNJ2K_OK);
+        let samples = std::slice::from_raw_parts(pl.samples.cast::<i32>(), 16 * 16);
+        assert!(samples.iter().all(|&v| (v - 30).abs() <= 2));
+        pnj2k_planes_free(planes);
+
+        assert_eq!(
+            pnj2k_decode_planes(dec.0, b.as_ptr(), b.len(), null(), &raw mut planes),
+            PNJ2K_OK
+        );
+        assert_eq!(pnj2k_planes_get(planes, 0, &raw mut pl), PNJ2K_OK);
+        let samples = std::slice::from_raw_parts(pl.samples.cast::<i32>(), 16 * 16);
+        assert!(samples.iter().all(|&v| (v - 210).abs() <= 2));
+        pnj2k_planes_free(planes);
+
+        // A small raw codestream is retained, whereas a JP2 parse (which can
+        // carry arbitrary ICC metadata) is dropped even when the request fails.
+        assert!((*dec.0).has_cached_codestream());
+        let jp2 = jp2_file(&[], &grey);
+        let mut bad_req = params();
+        bad_req.first_component = 65536;
+        let mut img = image(&mut grey_out);
+        assert_eq!(
+            pnj2k_decode(
+                dec.0,
+                jp2.as_ptr(),
+                jp2.len(),
+                &raw const bad_req,
+                &raw mut img
+            ),
+            PNJ2K_INVALID_REQUEST
+        );
+        assert!(!(*dec.0).has_cached_codestream());
+    }
+}
+
 /// A main header alone, which `pnj2k_codestream_parse` refuses as
 /// truncated, parses alone as a codestream of no tile-part: its image info
 /// and decode are those of the sample's image, mid-grey, with the
@@ -2711,6 +2965,7 @@ fn panics_are_caught_at_the_boundary() {
         pnj2k_codestream_parse_main_header(d, p, n, null(), &raw mut out_cs)
     );
     panics!("extend", pnj2k_codestream_extend(d, c, p, n));
+    panics!("parse_again", pnj2k_codestream_parse_again(d, c, p, n));
     panics!("info", pnj2k_codestream_info(c, &mut info()));
     panics!("component", pnj2k_codestream_component(c, 0, &raw mut comp));
     panics!("comment", pnj2k_codestream_comment(c, 0, &raw mut com));

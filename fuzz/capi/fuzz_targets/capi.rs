@@ -616,13 +616,24 @@ fn decode(p: &mut Pick, data: &[u8]) {
     if refused(holed(said(dec, parsed), missing, false), &[&parse]) == PNJ2K_OK {
         describe(p, dec, cs, &data[..cut]);
         let mut held = cut;
-        if p.bool() {
-            let (at, missing) = data_at(p, data);
-            // SAFETY: valid decoder and codestream; `data` opens with the
-            // bytes it was parsed from.
-            let s = unsafe { pnj2k_codestream_extend(dec, cs, at, data.len()) };
-            if holed(said(dec, s), missing, false) == PNJ2K_OK {
-                held = data.len();
+        match p.int(0u8..=2) {
+            0 => {}
+            1 => {
+                let (at, missing) = data_at(p, data);
+                // SAFETY: valid decoder and codestream; `data` opens with the
+                // bytes it was parsed from.
+                let s = unsafe { pnj2k_codestream_extend(dec, cs, at, data.len()) };
+                if holed(said(dec, s), missing, false) == PNJ2K_OK {
+                    held = data.len();
+                }
+            }
+            _ => {
+                let (at, missing) = data_at(p, data);
+                // SAFETY: valid decoder, codestream and data.
+                let s = unsafe { pnj2k_codestream_parse_again(dec, cs, at, data.len()) };
+                if holed(said(dec, s), missing, false) == PNJ2K_OK {
+                    held = data.len();
+                }
             }
         }
         decode_parsed(p, dec, cs, &data[..held], &parse, token);

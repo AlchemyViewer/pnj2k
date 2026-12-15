@@ -676,6 +676,20 @@ static void test_codestream(const unsigned char *data, size_t len) {
     CHECK_STATUS(dec, pnj2k_codestream_decode(dec, cs, data, len, NULL, &image), PNJ2K_OK);
     CHECK(all_equal(pixels, sizeof pixels, 128));
 
+    /* Parse again in place, over a prefix and then the whole file, and
+     * verify failure leaves the codestream usable. */
+    CHECK_STATUS(dec, pnj2k_codestream_parse_again(dec, cs, data, len - 6), PNJ2K_OK);
+    CHECK_STATUS(dec, pnj2k_codestream_reach(dec, cs, data, len - 6, &reach), PNJ2K_OK);
+    CHECK(!reach.complete);
+    CHECK_STATUS(dec, pnj2k_codestream_parse_again(dec, cs, data, len), PNJ2K_OK);
+    CHECK_STATUS(dec, pnj2k_codestream_reach(dec, cs, data, len, &reach), PNJ2K_OK);
+    CHECK(reach.complete);
+    CHECK_STATUS(dec, pnj2k_codestream_parse_again(dec, cs, data, 4), PNJ2K_TRUNCATED);
+    CHECK_STATUS(dec, pnj2k_codestream_parse_again(dec, cs, (const unsigned char *)"bad!", 4),
+                 PNJ2K_NOT_JPEG2000);
+    CHECK_STATUS(dec, pnj2k_codestream_decode(dec, cs, data, len, NULL, &image), PNJ2K_OK);
+    CHECK(all_equal(pixels, sizeof pixels, 128));
+
     /* Data that is not what the codestream was parsed from. */
     CHECK_STATUS(dec, pnj2k_codestream_decode(dec, cs, data, 8, NULL, &image),
                  PNJ2K_DATA_MISMATCH);

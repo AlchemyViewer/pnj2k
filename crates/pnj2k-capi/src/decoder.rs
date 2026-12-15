@@ -32,6 +32,10 @@ use crate::types::{
 #[derive(Debug)]
 pub struct pnj2k_decoder {
     decoder: Decoder,
+    /// The last one-shot decode's parsed codestream, kept so that
+    /// `pnj2k_decode` and `pnj2k_decode_planes` reuse its storage and main
+    /// header through `Codestream::parse_again` where mode and limits match.
+    codestream: Option<Codestream>,
     threads: Threads,
     alloc: Allocator,
     /// The last call's failure, or empty.
@@ -47,6 +51,49 @@ impl pnj2k_decoder {
     pub(crate) fn record(&mut self, warnings: &[Warning], reach: Option<Reach>) {
         self.warnings = described(warnings);
         self.reach = reach;
+    }
+
+    /// Parses `data` with `mode` and `limits`, reusing the kept codestream
+    /// through [`Codestream::parse_again`] where its mode and limits match.
+    fn parse_one_shot(
+        &mut self,
+        data: &[u8],
+        mode: Mode,
+        limits: Limits,
+    ) -> Result<Codestream, Fail> {
+        if let Some(mut cs) = self
+            .codestream
+            .take_if(|cs| cs.mode() == mode && *cs.limits() == limits)
+        {
+            match cs.parse_again(data) {
+                Ok(()) => return Ok(cs),
+                Err(e) => {
+                    self.codestream = Some(cs);
+                    return Err(e.into());
+                }
+            }
+        }
+        Ok(Codestream::parse_with_limits(data, mode, limits)?)
+    }
+
+    /// Keeps `cs` for the next one-shot decode where it is a small raw
+    /// codestream, so an idle decoder does not retain a large multi-tile parse
+    /// or JP2 metadata such as an ICC profile.
+    fn keep_codestream(&mut self, cs: Codestream) {
+        let info = cs.info();
+        if !info.jp2
+            && info.tiles <= 2
+            && info.components <= 16
+            && cs.comments().len() <= 2
+            && cs.comments().iter().all(|c| c.data.len() <= 256)
+        {
+            self.codestream = Some(cs);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_cached_codestream(&self) -> bool {
+        self.codestream.is_some()
     }
 }
 
@@ -145,6 +192,7 @@ impl Handle for pnj2k_decoder {
 
     fn reset(&mut self) {
         self.decoder = Decoder::new();
+        self.codestream = None;
     }
 
     fn keep(&mut self, message: CString) {
@@ -174,6 +222,7 @@ pub unsafe extern "C" fn pnj2k_decoder_new(alloc: *const pnj2k_allocator) -> *mu
         let alloc = unsafe { Allocator::from_caller(alloc) }.ok()?;
         Some(Box::into_raw(Box::new(pnj2k_decoder {
             decoder: Decoder::new(),
+            codestream: None,
             threads: Threads::default(),
             alloc,
             error: CString::default(),
@@ -989,9 +1038,12 @@ pub unsafe extern "C" fn pnj2k_decode(
             let data = bytes(data, len)?;
             let params = Params::read(params)?;
             let (mode, limits) = params.parse_options()?;
-            let cs = Codestream::parse_with_limits(data, mode, limits)?;
-            let req = params.request()?;
-            decode_image(d, &cs, data, req, params.spread(), out)
+            let cs = d.parse_one_shot(data, mode, limits)?;
+            let res = params
+                .request()
+                .and_then(|req| decode_image(d, &cs, data, req, params.spread(), out));
+            d.keep_codestream(cs);
+            res
         })
     }
 }
@@ -1251,9 +1303,12 @@ pub unsafe extern "C" fn pnj2k_decode_planes(
             let data = bytes(data, len)?;
             let params = Params::read(params)?;
             let (mode, limits) = params.parse_options()?;
-            let cs = Codestream::parse_with_limits(data, mode, limits)?;
-            let req = params.request()?;
-            decode_planes(d, &cs, data, req, params.spread(), out)
+            let cs = d.parse_one_shot(data, mode, limits)?;
+            let res = params
+                .request()
+                .and_then(|req| decode_planes(d, &cs, data, req, params.spread(), out));
+            d.keep_codestream(cs);
+            res
         })
     }
 }
