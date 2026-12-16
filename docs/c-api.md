@@ -207,8 +207,13 @@ tests and the C test program check them.
   Failure there normally aborts, as Rust does. Decode sample and working
   plane allocations use fallible reservations instead, returning
   `PNJ2K_OUT_OF_MEMORY` if refused.
-- **Data is borrowed, never kept.** Each call is handed the bytes it reads;
-  nothing holds on to them after it returns.
+- **Caller pointers are borrowed, never kept.** Each call is handed the bytes
+  it reads; nothing retains a caller pointer after it returns. One-shot
+  `pnj2k_decode` and `pnj2k_decode_planes` copy and keep a small raw
+  codestream parse on the decoder (its comments and, from the second decode
+  on, up to 4 KiB of the input's first bytes for main-header comparison) so
+  later one-shot calls with the same mode and limits can reuse it until
+  replaced or `pnj2k_decoder_free`.
 
 ## Threads
 
@@ -217,7 +222,7 @@ tests and the C test program check them.
 | `pnj2k_decoder` | One thread at a time. A program makes one for each thread that decodes; it keeps its working memory between decodes. |
 | `pnj2k_encoder` | One thread at a time, as a decoder; it keeps its working memory between encodes, a block coder for each thread an encode of its has spread over among it. |
 | `pnj2k_transcoder` | One thread at a time, as an encoder; it keeps its working memory between transcodes of the same parameters, a code-block decoder and an HT block coder for each thread a transcode of its has spread over among it. |
-| `pnj2k_codestream` | Any number of threads may decode from, transcode, ask the reach of, or query (`_info`, `_component`, `_comment`, `_image_info`) one codestream at once. `pnj2k_codestream_extend` and `pnj2k_codestream_free` need it alone. |
+| `pnj2k_codestream` | Any number of threads may decode from, transcode, ask the reach of, or query (`_info`, `_component`, `_comment`, `_image_info`) one codestream at once. `pnj2k_codestream_extend`, `pnj2k_codestream_parse_again` and `pnj2k_codestream_free` need it alone. |
 | `pnj2k_cancel` | Any thread may raise or reset a token while decodes that were given it run. |
 | `pnj2k_pool` | Any number of decoders, encoders and transcoders, each on its own thread, decode, encode and transcode on one pool at once. Freed once no decode, encode or transcode given it runs. |
 | `pnj2k_planes` | An opaque handle: read from any number of threads, freed once, on any thread, which then runs `deallocate`. |
@@ -504,10 +509,25 @@ pnj2k_codestream_free(cs);
   packets. Changed or shorter input gives `PNJ2K_DATA_MISMATCH`, so parse
   a new file afresh when reusing an input buffer. On failure or panic,
   existing headers remain, and later decodes read packets again.
+- `pnj2k_codestream_parse_again` parses new data in place of a codestream's
+  previous parse, keeping its mode and limits and reusing its storage. Where
+  the new data is a raw codestream (not JP2) beginning with the main header
+  that `pnj2k_codestream_parse_again` parsed last, plus the four bytes after
+  it, and that header fit in 4 KiB and was read without warnings or PPM
+  marker segments, the main header is taken again and only what follows it
+  is parsed. `pnj2k_codestream_parse`, `pnj2k_codestream_parse_main_header`
+  and `pnj2k_codestream_extend` keep nothing for this, so the first call
+  after any of them parses the whole header and an extend in between drops
+  what was kept. A program decoding one texture after another can keep one
+  codestream per decoding thread instead of allocating and freeing one for
+  each file. Comments read before the call are no longer valid after it,
+  and on failure the codestream is left as it was. One-shot `pnj2k_decode`
+  and `pnj2k_decode_planes` keep a small raw codestream parse on the decoder
+  and reuse it in the same way when mode and limits match.
 - `pnj2k_codestream_component` and `pnj2k_codestream_comment` describe the
   components and the comment marker segments, numbered in the order they
   appear, the main header's before the tile-parts'. A comment's bytes last
-  until the codestream is extended or freed.
+  until the codestream is extended, parsed again or freed.
 - The parse's mode and limits hold for its decodes (`params.parse` is
   ignored).
 - `pnj2k_codestream_parse` gives `PNJ2K_TRUNCATED` until the data holds
@@ -1033,9 +1053,7 @@ does not reach:
   `corresponding_profile`). `pnj2k_info` has the rest.
 - The component registration offsets read (`Codestream::registration`);
   an encode writes them (`PNJ2K_CS_REGISTRATION`).
-- `Codestream::parse_again`, which parses data again over a codestream's
-  kept main header, and `Codestream::layer_ends`, where each quality layer
-  ends.
+- `Codestream::layer_ends`, where each quality layer ends.
 - An interleaved source's origin on the reference grid
   (`ImageRef::offset`, `ImageRef16::offset`): `pnj2k_source` has none,
   though planar components have `x0` and `y0`.

@@ -616,13 +616,32 @@ fn decode(p: &mut Pick, data: &[u8]) {
     if refused(holed(said(dec, parsed), missing, false), &[&parse]) == PNJ2K_OK {
         describe(p, dec, cs, &data[..cut]);
         let mut held = cut;
-        if p.bool() {
-            let (at, missing) = data_at(p, data);
-            // SAFETY: valid decoder and codestream; `data` opens with the
-            // bytes it was parsed from.
-            let s = unsafe { pnj2k_codestream_extend(dec, cs, at, data.len()) };
-            if holed(said(dec, s), missing, false) == PNJ2K_OK {
-                held = data.len();
+        match p.int(0u8..=2) {
+            0 => {}
+            1 => {
+                let (at, missing) = data_at(p, data);
+                // SAFETY: valid decoder and codestream; `data` opens with the
+                // bytes it was parsed from.
+                let s = unsafe { pnj2k_codestream_extend(dec, cs, at, data.len()) };
+                if holed(said(dec, s), missing, false) == PNJ2K_OK {
+                    held = data.len();
+                }
+            }
+            _ => {
+                // Two parse_again calls on the same codestream so the second
+                // exercises the main-header reuse walk (`parse_past_main_header`).
+                let (at_cut, missing_cut) = data_at(p, &data[..cut]);
+                // SAFETY: valid decoder, codestream and data.
+                let s = unsafe { pnj2k_codestream_parse_again(dec, cs, at_cut, cut) };
+                if holed(said(dec, s), missing_cut, false) == PNJ2K_OK {
+                    held = cut;
+                }
+                let (at, missing) = data_at(p, data);
+                // SAFETY: valid decoder, codestream and data.
+                let s = unsafe { pnj2k_codestream_parse_again(dec, cs, at, data.len()) };
+                if holed(said(dec, s), missing, false) == PNJ2K_OK {
+                    held = data.len();
+                }
             }
         }
         decode_parsed(p, dec, cs, &data[..held], &parse, token);
@@ -632,15 +651,19 @@ fn decode(p: &mut Pick, data: &[u8]) {
         assert!(cs.is_null());
         let params_value = decode_params(p, parse.at(), token);
         let params = versioned(p, &params_value);
-        let (img, _pixels) = image(p, None);
-        let before = img.bytes().to_vec();
-        let (at, missing) = data_at(p, &data[..cut]);
-        // SAFETY: valid decoder, data, params and image.
-        let s = unsafe { pnj2k_decode(dec, at, cut, params.at(), img.at()) };
-        let s = holed(said(dec, s), missing, false);
-        let s = filled::<pnj2k_image>(refused(s, &[&params, &img]), &img, &before);
-        if s == PNJ2K_OK {
-            free_image(&img);
+        // Two one-shot decodes on the same decoder so `parse_one_shot`'s reuse
+        // branch (including restoring a kept codestream after a failure) runs.
+        for slice in [&data[..cut], data] {
+            let (img, _pixels) = image(p, None);
+            let before = img.bytes().to_vec();
+            let (at, missing) = data_at(p, slice);
+            // SAFETY: valid decoder, data, params and image.
+            let s = unsafe { pnj2k_decode(dec, at, slice.len(), params.at(), img.at()) };
+            let s = holed(said(dec, s), missing, false);
+            let s = filled::<pnj2k_image>(refused(s, &[&params, &img]), &img, &before);
+            if s == PNJ2K_OK {
+                free_image(&img);
+            }
         }
     }
     if let Some(token) = cancel {
@@ -732,6 +755,17 @@ fn decode_parsed(
             let s = refused(holed(said(dec, s), missing, false), &[&params, &img]);
             if filled::<pnj2k_image>(s, &img, &before) == PNJ2K_OK {
                 free_image(&img);
+            }
+            if p.bool() {
+                let (img2, _pixels2) = image(p, info.as_ref());
+                let before2 = img2.bytes().to_vec();
+                let (at2, missing2) = data_at(p, data);
+                // SAFETY: valid decoder, data, params and image.
+                let s2 = unsafe { pnj2k_decode(dec, at2, data.len(), params.at(), img2.at()) };
+                let s2 = refused(holed(said(dec, s2), missing2, false), &[&params, &img2]);
+                if filled::<pnj2k_image>(s2, &img2, &before2) == PNJ2K_OK {
+                    free_image(&img2);
+                }
             }
         }
         _ => {
