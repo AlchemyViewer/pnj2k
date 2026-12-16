@@ -1,7 +1,11 @@
 name: CI
 
+# Pushes to main, and pull requests: a branch is tested through its pull
+# request, once, rather than again for the push. Run it by hand for a
+# branch without one.
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -10,7 +14,7 @@ permissions:
 
 # A new push to a pull request cancels the pull request's run before it.
 # Every other run is in a group of its own: a group keeps one run waiting
-# and cancels it for the next, and every push to a branch keeps its run.
+# and cancels it for the next, and every push to main keeps its run.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
   cancel-in-progress: true

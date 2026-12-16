@@ -77,8 +77,11 @@ Beside CI, a pull request's commits are checked for their sign-offs
 and the workflows on `main`, on pull requests and weekly
 ([`codeql.yml`](.github/workflows/codeql.yml)), and each week the lock
 files are checked against the RustSec advisory database
-([`advisories.yml`](.github/workflows/advisories.yml)). A new push to a
-pull request cancels the CI run of the push before it.
+([`advisories.yml`](.github/workflows/advisories.yml)). CI runs on
+pushes to `main` and on pull requests, and a new push to a pull request
+cancels the run of the push before it. A branch without a pull request
+is tested by running CI by hand (`gh workflow run ci.yml --ref
+<branch>`).
 
 ## Lints
 
