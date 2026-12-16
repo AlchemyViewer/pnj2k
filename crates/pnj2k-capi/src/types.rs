@@ -852,8 +852,8 @@ pub struct pnj2k_plane {
 pub struct pnj2k_comment {
     /// `sizeof(pnj2k_comment)`.
     pub struct_size: usize,
-    /// The comment's bytes, valid until the codestream is extended or
-    /// freed; not terminated.
+    /// The comment's bytes, valid until the codestream is extended, parsed
+    /// again or freed; not terminated.
     pub data: *const u8,
     /// The number of bytes.
     pub len: usize,

@@ -29,8 +29,8 @@ Notable changes to the pnj2k crates. The format follows
 - `pnj2k_codestream_parse_again` in `pnj2k-capi`, exposing
   `Codestream::parse_again` so C callers can reuse one `pnj2k_codestream`
   and its kept main header across textures; one-shot `pnj2k_decode` and
-  `pnj2k_decode_planes` also reuse a kept codestream on the decoder when
-  mode and limits match.
+  `pnj2k_decode_planes` also reuse a kept small raw codestream on the
+  decoder when mode and limits match.
 - `Codestream::code_block_style`: the code-block style a tile-component's
   code-blocks are coded with, from the tile's COC and COD marker segments
   and the main header's, as a decode takes it. `Info::code_block_style`

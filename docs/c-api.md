@@ -207,8 +207,13 @@ tests and the C test program check them.
   Failure there normally aborts, as Rust does. Decode sample and working
   plane allocations use fallible reservations instead, returning
   `PNJ2K_OUT_OF_MEMORY` if refused.
-- **Data is borrowed, never kept.** Each call is handed the bytes it reads;
-  nothing holds on to them after it returns.
+- **Caller pointers are borrowed, never kept.** Each call is handed the bytes
+  it reads; nothing retains a caller pointer after it returns. One-shot
+  `pnj2k_decode` and `pnj2k_decode_planes` copy and keep a small raw
+  codestream parse on the decoder (its comments and, from the second decode
+  on, up to 4 KiB of the input's first bytes for main-header comparison) so
+  later one-shot calls with the same mode and limits can reuse it until
+  replaced or `pnj2k_decoder_free`.
 
 ## Threads
 
@@ -505,15 +510,20 @@ pnj2k_codestream_free(cs);
   a new file afresh when reusing an input buffer. On failure or panic,
   existing headers remain, and later decodes read packets again.
 - `pnj2k_codestream_parse_again` parses new data in place of a codestream's
-  previous parse, keeping its mode and limits. It reuses the codestream's
-  storage and, where the new data begins with the same main header as a
-  previous warning-free parse without PPM segments, skips re-parsing the
-  main header. A program decoding one texture after another can keep one
+  previous parse, keeping its mode and limits and reusing its storage. Where
+  the new data is a raw codestream (not JP2) beginning with the main header
+  that `pnj2k_codestream_parse_again` parsed last, plus the four bytes after
+  it, and that header fit in 4 KiB and was read without warnings or PPM
+  marker segments, the main header is taken again and only what follows it
+  is parsed. `pnj2k_codestream_parse`, `pnj2k_codestream_parse_main_header`
+  and `pnj2k_codestream_extend` keep nothing for this, so the first call
+  after any of them parses the whole header and an extend in between drops
+  what was kept. A program decoding one texture after another can keep one
   codestream per decoding thread instead of allocating and freeing one for
   each file. Comments read before the call are no longer valid after it,
   and on failure the codestream is left as it was. One-shot `pnj2k_decode`
-  and `pnj2k_decode_planes` reuse a kept codestream on the decoder in the
-  same way when mode and limits match.
+  and `pnj2k_decode_planes` keep a small raw codestream parse on the decoder
+  and reuse it in the same way when mode and limits match.
 - `pnj2k_codestream_component` and `pnj2k_codestream_comment` describe the
   components and the comment marker segments, numbered in the order they
   appear, the main header's before the tile-parts'. A comment's bytes last

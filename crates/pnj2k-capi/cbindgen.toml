@@ -44,25 +44,26 @@ header = '''
  *   comes from the allocator of the decoder, encoder or transcoder that
  *   made it, outlives it, and is freed with its own function: an image's
  *   pixels with pnj2k_image_free, planes with pnj2k_planes_free, an
- *   encode's or a transcode's bytes with pnj2k_buffer_free. A struct holding such memory must be freed before a
- *   call fills it again, which the call refuses otherwise. A comment's bytes
- *   last until its codestream is extended, parsed again or freed; a plane's samples until
+ *   encode's or a transcode's bytes with pnj2k_buffer_free. A struct
+ *   holding such memory must be freed before a call fills it again, which
+ *   the call refuses otherwise. A comment's bytes last until its
+ *   codestream is extended, parsed again or freed; a plane's samples until
  *   the planes are freed.
  *
  * Threads
  *   A decoder, an encoder or a transcoder is used by one thread at a time:
  *   a program makes one for each thread. Any number of threads may decode
  *   from, transcode, ask the reach of, or query one codestream at once;
- *   extending it or parsing it again needs it alone. Planes are read by any number of threads
- *   at once and freed once. A cancellation token is raised or reset from
- *   any thread. Any number of decoders, encoders and transcoders work on
- *   one pool at once, sharing its threads. Every object may be freed on any
- *   thread; an allocator's allocate runs on the thread of the call that
- *   allocates, and its deallocate on whichever thread frees. Neither may
- *   call a pnj2k function on the decoder, encoder, transcoder or planes
- *   whose call it runs in. Memory a call is handed to read, such
- *   as codestream data or source pixels, must not be written until the call
- *   returns.
+ *   extending it or parsing it again needs it alone. Planes are read by
+ *   any number of threads at once and freed once. A cancellation token is
+ *   raised or reset from any thread. Any number of decoders, encoders and
+ *   transcoders work on one pool at once, sharing its threads. Every object
+ *   may be freed on any thread; an allocator's allocate runs on the thread
+ *   of the call that allocates, and its deallocate on whichever thread
+ *   frees. Neither may call a pnj2k function on the decoder, encoder,
+ *   transcoder or planes whose call it runs in. Memory a call is handed to
+ *   read, such as codestream data or source pixels, must not be written
+ *   until the call returns.
  *
  * Failures
  *   Every pointer is checked for NULL, every struct_size and reserved

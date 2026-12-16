@@ -2517,6 +2517,24 @@ fn codestreams_parse_again_reuses_and_keeps_options() {
             pnj2k_codestream_parse_again(dec.0, strict_cs.0, grey.as_ptr(), grey.len()),
             PNJ2K_OK
         );
+
+        // A codestream opened with parse_main_header can be parsed again too.
+        let mut mh_ptr = null_mut();
+        assert_eq!(
+            pnj2k_codestream_parse_main_header(dec.0, a.as_ptr(), a.len(), null(), &raw mut mh_ptr),
+            PNJ2K_OK
+        );
+        let mh_cs = Cs(mh_ptr);
+        assert_eq!(
+            pnj2k_codestream_parse_again(dec.0, mh_cs.0, b.as_ptr(), b.len()),
+            PNJ2K_OK
+        );
+        let mut img = image(&mut out);
+        assert_eq!(
+            pnj2k_codestream_decode(dec.0, mh_cs.0, b.as_ptr(), b.len(), null(), &raw mut img),
+            PNJ2K_OK
+        );
+        assert!(out.iter().all(|&v| v.abs_diff(200) <= 2));
     }
 }
 
@@ -2550,6 +2568,8 @@ fn one_shot_decodes_reuse_codestream() {
             PNJ2K_OK
         );
         assert!(out.iter().all(|&v| v.abs_diff(30) <= 2));
+        assert_eq!((*dec.0).reuse_count(), 0);
+        assert!((*dec.0).has_cached_codestream());
 
         let mut img = image(&mut out);
         assert_eq!(
@@ -2557,6 +2577,7 @@ fn one_shot_decodes_reuse_codestream() {
             PNJ2K_OK
         );
         assert!(out.iter().all(|&v| v.abs_diff(210) <= 2));
+        assert_eq!((*dec.0).reuse_count(), 1);
 
         let mut grey_out = [0u8; 64];
         let mut img = image(&mut grey_out);
@@ -2565,13 +2586,27 @@ fn one_shot_decodes_reuse_codestream() {
             PNJ2K_OK
         );
         assert!(grey_out.iter().all(|&v| v == 128));
+        assert_eq!((*dec.0).reuse_count(), 2);
 
+        // Non-raw failure does not take or evict the kept codestream.
         let bad = b"not jpeg2000";
         let mut img = image(&mut out);
         assert_eq!(
             pnj2k_decode(dec.0, bad.as_ptr(), bad.len(), null(), &raw mut img),
             PNJ2K_NOT_JPEG2000
         );
+        assert_eq!((*dec.0).reuse_count(), 2);
+        assert!((*dec.0).has_cached_codestream());
+
+        // Truncated raw input enters parse_again, fails, and puts the kept
+        // codestream back for later decodes.
+        let mut img = image(&mut out);
+        assert_eq!(
+            pnj2k_decode(dec.0, a.as_ptr(), 4, null(), &raw mut img),
+            PNJ2K_TRUNCATED
+        );
+        assert_eq!((*dec.0).reuse_count(), 3);
+        assert!((*dec.0).has_cached_codestream());
 
         // Changed limits and mode are respected rather than taking the kept parse's.
         let mut pp_limit = parse_params();
@@ -2583,6 +2618,7 @@ fn one_shot_decodes_reuse_codestream() {
             pnj2k_decode(dec.0, b.as_ptr(), b.len(), &raw const dp, &raw mut img),
             PNJ2K_LIMIT_EXCEEDED
         );
+        assert_eq!((*dec.0).reuse_count(), 3);
         let mut pp_strict = parse_params();
         pp_strict.mode = pnj2k_mode::PNJ2K_MODE_STRICT as u32;
         dp.parse = &raw const pp_strict;
@@ -2591,11 +2627,13 @@ fn one_shot_decodes_reuse_codestream() {
             pnj2k_decode(dec.0, cut.as_ptr(), cut.len(), &raw const dp, &raw mut img),
             PNJ2K_STRICT
         );
+        assert_eq!((*dec.0).reuse_count(), 3);
         let mut img = image(&mut out);
         assert_eq!(
             pnj2k_decode(dec.0, cut.as_ptr(), cut.len(), null(), &raw mut img),
             PNJ2K_OK
         );
+        assert_eq!((*dec.0).reuse_count(), 4);
 
         // One-shot plane decodes share the same path.
         let mut planes = null_mut();
@@ -2603,6 +2641,7 @@ fn one_shot_decodes_reuse_codestream() {
             pnj2k_decode_planes(dec.0, a.as_ptr(), a.len(), null(), &raw mut planes),
             PNJ2K_OK
         );
+        assert_eq!((*dec.0).reuse_count(), 5);
         let mut pl = plane();
         assert_eq!(pnj2k_planes_get(planes, 0, &raw mut pl), PNJ2K_OK);
         let samples = std::slice::from_raw_parts(pl.samples.cast::<i32>(), 16 * 16);
@@ -2613,15 +2652,25 @@ fn one_shot_decodes_reuse_codestream() {
             pnj2k_decode_planes(dec.0, b.as_ptr(), b.len(), null(), &raw mut planes),
             PNJ2K_OK
         );
+        assert_eq!((*dec.0).reuse_count(), 6);
         assert_eq!(pnj2k_planes_get(planes, 0, &raw mut pl), PNJ2K_OK);
         let samples = std::slice::from_raw_parts(pl.samples.cast::<i32>(), 16 * 16);
         assert!(samples.iter().all(|&v| (v - 210).abs() <= 2));
         pnj2k_planes_free(planes);
 
-        // A small raw codestream is retained, whereas a JP2 parse (which can
-        // carry arbitrary ICC metadata) is dropped even when the request fails.
+        // An occasional JP2 decode (valid or failing request) neither evicts a
+        // warm raw codestream nor leaves a JP2 parse cached on a fresh decoder.
         assert!((*dec.0).has_cached_codestream());
         let jp2 = jp2_file(&[], &grey);
+        let mut img = image(&mut grey_out);
+        assert_eq!(
+            pnj2k_decode(dec.0, jp2.as_ptr(), jp2.len(), null(), &raw mut img),
+            PNJ2K_OK
+        );
+        assert!(grey_out.iter().all(|&v| v == 128));
+        assert_eq!((*dec.0).reuse_count(), 6);
+        assert!((*dec.0).has_cached_codestream());
+
         let mut bad_req = params();
         bad_req.first_component = 65536;
         let mut img = image(&mut grey_out);
@@ -2635,7 +2684,36 @@ fn one_shot_decodes_reuse_codestream() {
             ),
             PNJ2K_INVALID_REQUEST
         );
-        assert!(!(*dec.0).has_cached_codestream());
+        assert_eq!((*dec.0).reuse_count(), 6);
+        assert!((*dec.0).has_cached_codestream());
+
+        // The warm raw codestream is still reused after JP2 decodes.
+        let mut img = image(&mut out);
+        assert_eq!(
+            pnj2k_decode(dec.0, a.as_ptr(), a.len(), null(), &raw mut img),
+            PNJ2K_OK
+        );
+        assert_eq!((*dec.0).reuse_count(), 7);
+
+        let fresh = Dec::new();
+        let mut img = image(&mut grey_out);
+        assert_eq!(
+            pnj2k_decode(fresh.0, jp2.as_ptr(), jp2.len(), null(), &raw mut img),
+            PNJ2K_OK
+        );
+        assert!(!(*fresh.0).has_cached_codestream());
+        let mut img = image(&mut grey_out);
+        assert_eq!(
+            pnj2k_decode(
+                fresh.0,
+                jp2.as_ptr(),
+                jp2.len(),
+                &raw const bad_req,
+                &raw mut img
+            ),
+            PNJ2K_INVALID_REQUEST
+        );
+        assert!(!(*fresh.0).has_cached_codestream());
     }
 }
 

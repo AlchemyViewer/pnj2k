@@ -283,11 +283,15 @@ pub unsafe extern "C" fn pnj2k_codestream_extend(
 /// Parses `data` in place of the data `cs` holds, with its mode and limits.
 ///
 /// The codestream becomes what `pnj2k_codestream_parse` gives with the mode
-/// and limits `cs` was parsed with, reusing the codestream's storage and,
-/// where `data` begins with the same main header and the earlier parse read
-/// that header without warnings or PPM segments, its parsed main header. A
-/// program that decodes one texture after another keeps one codestream for
-/// them all.
+/// and limits `cs` was parsed with, reusing its storage. Where `data` is a
+/// raw codestream (not JP2) that begins with the main header this function
+/// parsed last, plus the four bytes after it, and that header fit in 4 KiB
+/// and was read without warnings or PPM marker segments, the main header is
+/// taken again and only what follows it is parsed. `pnj2k_codestream_parse`,
+/// `pnj2k_codestream_parse_main_header` and `pnj2k_codestream_extend` keep
+/// nothing for this, so the first call after any of them parses the whole
+/// header and an extend in between drops what was kept. A program that
+/// decodes one texture after another keeps one codestream for them all.
 ///
 /// Comments read from the codestream before the call are no longer valid
 /// after it. On failure, `cs` is left as it was, and `dec` keeps the
@@ -435,8 +439,8 @@ pub unsafe extern "C" fn pnj2k_codestream_comment(
 /// # Safety
 ///
 /// As `pnj2k_codestream_parse`, `cs` a codestream from it, not yet freed,
-/// that no thread is extending, and `out` NULL or pointing to a
-/// `pnj2k_reach` whose `struct_size` is set.
+/// that no thread is extending or parsing again, and `out` NULL or pointing
+/// to a `pnj2k_reach` whose `struct_size` is set.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pnj2k_codestream_reach(
     dec: *mut pnj2k_decoder,
@@ -499,7 +503,7 @@ pub unsafe extern "C" fn pnj2k_codestream_image_info(
 ///
 /// As `pnj2k_decode`, `cs` a codestream from `pnj2k_codestream_parse` or
 /// `pnj2k_codestream_parse_main_header`, not yet freed, that no thread is
-/// extending.
+/// extending or parsing again.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pnj2k_codestream_decode(
     dec: *mut pnj2k_decoder,
@@ -530,7 +534,8 @@ pub unsafe extern "C" fn pnj2k_codestream_decode(
 /// # Safety
 ///
 /// As `pnj2k_decode_planes`, `cs` a codestream from
-/// `pnj2k_codestream_parse`, not yet freed, that no thread is extending.
+/// `pnj2k_codestream_parse`, not yet freed, that no thread is extending or
+/// parsing again.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pnj2k_codestream_decode_planes(
     dec: *mut pnj2k_decoder,

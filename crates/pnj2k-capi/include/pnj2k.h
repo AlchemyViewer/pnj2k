@@ -42,25 +42,26 @@
  *   comes from the allocator of the decoder, encoder or transcoder that
  *   made it, outlives it, and is freed with its own function: an image's
  *   pixels with pnj2k_image_free, planes with pnj2k_planes_free, an
- *   encode's or a transcode's bytes with pnj2k_buffer_free. A struct holding such memory must be freed before a
- *   call fills it again, which the call refuses otherwise. A comment's bytes
- *   last until its codestream is extended, parsed again or freed; a plane's samples until
+ *   encode's or a transcode's bytes with pnj2k_buffer_free. A struct
+ *   holding such memory must be freed before a call fills it again, which
+ *   the call refuses otherwise. A comment's bytes last until its
+ *   codestream is extended, parsed again or freed; a plane's samples until
  *   the planes are freed.
  *
  * Threads
  *   A decoder, an encoder or a transcoder is used by one thread at a time:
  *   a program makes one for each thread. Any number of threads may decode
  *   from, transcode, ask the reach of, or query one codestream at once;
- *   extending it or parsing it again needs it alone. Planes are read by any number of threads
- *   at once and freed once. A cancellation token is raised or reset from
- *   any thread. Any number of decoders, encoders and transcoders work on
- *   one pool at once, sharing its threads. Every object may be freed on any
- *   thread; an allocator's allocate runs on the thread of the call that
- *   allocates, and its deallocate on whichever thread frees. Neither may
- *   call a pnj2k function on the decoder, encoder, transcoder or planes
- *   whose call it runs in. Memory a call is handed to read, such
- *   as codestream data or source pixels, must not be written until the call
- *   returns.
+ *   extending it or parsing it again needs it alone. Planes are read by
+ *   any number of threads at once and freed once. A cancellation token is
+ *   raised or reset from any thread. Any number of decoders, encoders and
+ *   transcoders work on one pool at once, sharing its threads. Every object
+ *   may be freed on any thread; an allocator's allocate runs on the thread
+ *   of the call that allocates, and its deallocate on whichever thread
+ *   frees. Neither may call a pnj2k function on the decoder, encoder,
+ *   transcoder or planes whose call it runs in. Memory a call is handed to
+ *   read, such as codestream data or source pixels, must not be written
+ *   until the call returns.
  *
  * Failures
  *   Every pointer is checked for NULL, every struct_size and reserved
@@ -1321,7 +1322,11 @@ typedef struct pnj2k_codestream pnj2k_codestream;
  * A decoder: the working memory decodes reuse, and what its last call
  * reported.
  *
- * It also holds the allocator for what it hands out.
+ * It also holds the allocator for what it hands out, and, after a one-shot
+ * `pnj2k_decode` or `pnj2k_decode_planes` of a small raw codestream, that
+ * parsed codestream (including its comments and, from the second parse on,
+ * up to 4 KiB of the input's first bytes for main-header comparison) until
+ * another decode replaces it or the decoder is freed.
  *
  * A program makes one for each thread that decodes. It is used by one
  * thread at a time, and may be freed on any thread.
@@ -1603,8 +1608,8 @@ typedef struct pnj2k_comment {
    */
   size_t struct_size;
   /**
-   * The comment's bytes, valid until the codestream is extended or
-   * freed; not terminated.
+   * The comment's bytes, valid until the codestream is extended, parsed
+   * again or freed; not terminated.
    */
   const uint8_t *data;
   /**
@@ -3206,11 +3211,15 @@ pnj2k_status pnj2k_codestream_extend(struct pnj2k_decoder *dec,
  * Parses `data` in place of the data `cs` holds, with its mode and limits.
  *
  * The codestream becomes what `pnj2k_codestream_parse` gives with the mode
- * and limits `cs` was parsed with, reusing the codestream's storage and,
- * where `data` begins with the same main header and the earlier parse read
- * that header without warnings or PPM segments, its parsed main header. A
- * program that decodes one texture after another keeps one codestream for
- * them all.
+ * and limits `cs` was parsed with, reusing its storage. Where `data` is a
+ * raw codestream (not JP2) that begins with the main header this function
+ * parsed last, plus the four bytes after it, and that header fit in 4 KiB
+ * and was read without warnings or PPM marker segments, the main header is
+ * taken again and only what follows it is parsed. `pnj2k_codestream_parse`,
+ * `pnj2k_codestream_parse_main_header` and `pnj2k_codestream_extend` keep
+ * nothing for this, so the first call after any of them parses the whole
+ * header and an extend in between drops what was kept. A program that
+ * decodes one texture after another keeps one codestream for them all.
  *
  * Comments read from the codestream before the call are no longer valid
  * after it. On failure, `cs` is left as it was, and `dec` keeps the
@@ -3290,8 +3299,8 @@ pnj2k_status pnj2k_codestream_comment(const struct pnj2k_codestream *cs,
  * # Safety
  *
  * As `pnj2k_codestream_parse`, `cs` a codestream from it, not yet freed,
- * that no thread is extending, and `out` NULL or pointing to a
- * `pnj2k_reach` whose `struct_size` is set.
+ * that no thread is extending or parsing again, and `out` NULL or pointing
+ * to a `pnj2k_reach` whose `struct_size` is set.
  */
 pnj2k_status pnj2k_codestream_reach(struct pnj2k_decoder *dec,
                                     const struct pnj2k_codestream *cs,
@@ -3330,7 +3339,7 @@ pnj2k_status pnj2k_codestream_image_info(struct pnj2k_decoder *dec,
  *
  * As `pnj2k_decode`, `cs` a codestream from `pnj2k_codestream_parse` or
  * `pnj2k_codestream_parse_main_header`, not yet freed, that no thread is
- * extending.
+ * extending or parsing again.
  */
 pnj2k_status pnj2k_codestream_decode(struct pnj2k_decoder *dec,
                                      const struct pnj2k_codestream *cs,
@@ -3349,7 +3358,8 @@ pnj2k_status pnj2k_codestream_decode(struct pnj2k_decoder *dec,
  * # Safety
  *
  * As `pnj2k_decode_planes`, `cs` a codestream from
- * `pnj2k_codestream_parse`, not yet freed, that no thread is extending.
+ * `pnj2k_codestream_parse`, not yet freed, that no thread is extending or
+ * parsing again.
  */
 pnj2k_status pnj2k_codestream_decode_planes(struct pnj2k_decoder *dec,
                                             const struct pnj2k_codestream *cs,
@@ -3506,8 +3516,12 @@ void pnj2k_cancel_free(struct pnj2k_cancel *token);
 /**
  * Parses `data` and decodes it into `out` in one call.
  *
- * It does as `pnj2k_codestream_parse` with `params->parse`, then
- * `pnj2k_codestream_decode`.
+ * It gives what `pnj2k_codestream_parse` with `params->parse` followed by
+ * `pnj2k_codestream_decode` gives. For small raw codestreams, `dec` keeps
+ * the parsed codestream (its comments and, from the second decode on, up to
+ * 4 KiB of the input's first bytes) between one-shot calls so subsequent
+ * calls with the same mode and limits reuse it as
+ * `pnj2k_codestream_parse_again` does until replaced or `pnj2k_decoder_free`.
  *
  * `params` may be NULL for the defaults: the whole image, every component,
  * at full resolution, in the format its components suggest.
@@ -3565,6 +3579,11 @@ void pnj2k_image_free(struct pnj2k_image *image);
 
 /**
  * Parses `data` and decodes it into one plane per component.
+ *
+ * As `pnj2k_decode`, `dec` keeps a small raw codestream parse (its comments
+ * and, from the second decode on, up to 4 KiB of the input's first bytes)
+ * between one-shot calls when mode and limits match, until replaced or
+ * `pnj2k_decoder_free`.
  *
  * Each component keeps its precision and signedness, without scaling to a
  * pixel format. Planes use the component's size, or the image's size with
@@ -3911,12 +3930,12 @@ const char *pnj2k_transcoder_last_error(const struct pnj2k_transcoder *tr);
  * `tr` is NULL or a transcoder from `pnj2k_transcoder_new` that no other
  * thread is using; `cs` is NULL or a codestream from
  * `pnj2k_codestream_parse` or `pnj2k_codestream_parse_main_header`, not
- * yet freed, that no thread is extending; `data` points to `len` readable
- * bytes, or is NULL with `len` 0; `params` is NULL or points to a
- * `pnj2k_transcode_params` whose `struct_size` is set and whose `pool` is
- * NULL or a pool from `pnj2k_pool_new`; `out` is NULL or points to a
- * `pnj2k_buffer` whose `struct_size` is set; `report` is NULL or points
- * to a `pnj2k_transcode_report` whose `struct_size` is set.
+ * yet freed, that no thread is extending or parsing again; `data` points
+ * to `len` readable bytes, or is NULL with `len` 0; `params` is NULL or
+ * points to a `pnj2k_transcode_params` whose `struct_size` is set and
+ * whose `pool` is NULL or a pool from `pnj2k_pool_new`; `out` is NULL or
+ * points to a `pnj2k_buffer` whose `struct_size` is set; `report` is NULL
+ * or points to a `pnj2k_transcode_report` whose `struct_size` is set.
  */
 pnj2k_status pnj2k_transcode(struct pnj2k_transcoder *tr,
                              const struct pnj2k_codestream *cs,

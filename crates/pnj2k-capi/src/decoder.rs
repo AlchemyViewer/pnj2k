@@ -25,7 +25,11 @@ use crate::types::{
 /// A decoder: the working memory decodes reuse, and what its last call
 /// reported.
 ///
-/// It also holds the allocator for what it hands out.
+/// It also holds the allocator for what it hands out, and, after a one-shot
+/// `pnj2k_decode` or `pnj2k_decode_planes` of a small raw codestream, that
+/// parsed codestream (including its comments and, from the second parse on,
+/// up to 4 KiB of the input's first bytes for main-header comparison) until
+/// another decode replaces it or the decoder is freed.
 ///
 /// A program makes one for each thread that decodes. It is used by one
 /// thread at a time, and may be freed on any thread.
@@ -36,6 +40,8 @@ pub struct pnj2k_decoder {
     /// `pnj2k_decode` and `pnj2k_decode_planes` reuse its storage and main
     /// header through `Codestream::parse_again` where mode and limits match.
     codestream: Option<Codestream>,
+    #[cfg(test)]
+    reuse_count: usize,
     threads: Threads,
     alloc: Allocator,
     /// The last call's failure, or empty.
@@ -54,17 +60,26 @@ impl pnj2k_decoder {
     }
 
     /// Parses `data` with `mode` and `limits`, reusing the kept codestream
-    /// through [`Codestream::parse_again`] where its mode and limits match.
+    /// through [`Codestream::parse_again`] where `data` opens with a raw
+    /// codestream signature (SOC + SIZ) and the kept codestream's mode and
+    /// limits match.
+    ///
+    /// Checking the raw signature avoids overwriting and then dropping a
+    /// warm raw codestream when an occasional JP2 file passes through the
+    /// same decoder.
     fn parse_one_shot(
         &mut self,
         data: &[u8],
         mode: Mode,
         limits: Limits,
     ) -> Result<Codestream, Fail> {
-        if let Some(mut cs) = self
-            .codestream
-            .take_if(|cs| cs.mode() == mode && *cs.limits() == limits)
+        let is_raw = data.starts_with(&[0xFF, 0x4F, 0xFF, 0x51]);
+        if is_raw
+            && let Some(mut cs) = self
+                .codestream
+                .take_if(|cs| cs.mode() == mode && *cs.limits() == limits)
         {
+            note_reuse(self);
             match cs.parse_again(data) {
                 Ok(()) => return Ok(cs),
                 Err(e) => {
@@ -95,7 +110,28 @@ impl pnj2k_decoder {
     pub(crate) fn has_cached_codestream(&self) -> bool {
         self.codestream.is_some()
     }
+
+    #[cfg(test)]
+    pub(crate) fn reuse_count(&self) -> usize {
+        self.reuse_count
+    }
 }
+
+#[cfg(test)]
+fn note_reuse(d: &mut pnj2k_decoder) {
+    d.reuse_count += 1;
+}
+
+#[cfg(not(test))]
+fn note_reuse(_d: &mut pnj2k_decoder) {}
+
+#[cfg(test)]
+fn reset_reuse(d: &mut pnj2k_decoder) {
+    d.reuse_count = 0;
+}
+
+#[cfg(not(test))]
+fn reset_reuse(_d: &mut pnj2k_decoder) {}
 
 /// `warnings`, each with its message, as a decoder or a transcoder keeps
 /// them for `pnj2k_warning`.
@@ -193,6 +229,7 @@ impl Handle for pnj2k_decoder {
     fn reset(&mut self) {
         self.decoder = Decoder::new();
         self.codestream = None;
+        reset_reuse(self);
     }
 
     fn keep(&mut self, message: CString) {
@@ -223,6 +260,8 @@ pub unsafe extern "C" fn pnj2k_decoder_new(alloc: *const pnj2k_allocator) -> *mu
         Some(Box::into_raw(Box::new(pnj2k_decoder {
             decoder: Decoder::new(),
             codestream: None,
+            #[cfg(test)]
+            reuse_count: 0,
             threads: Threads::default(),
             alloc,
             error: CString::default(),
@@ -994,8 +1033,12 @@ pub(crate) fn refuse_allocated(image: &pnj2k_image) -> Result<(), Fail> {
 
 /// Parses `data` and decodes it into `out` in one call.
 ///
-/// It does as `pnj2k_codestream_parse` with `params->parse`, then
-/// `pnj2k_codestream_decode`.
+/// It gives what `pnj2k_codestream_parse` with `params->parse` followed by
+/// `pnj2k_codestream_decode` gives. For small raw codestreams, `dec` keeps
+/// the parsed codestream (its comments and, from the second decode on, up to
+/// 4 KiB of the input's first bytes) between one-shot calls so subsequent
+/// calls with the same mode and limits reuse it as
+/// `pnj2k_codestream_parse_again` does until replaced or `pnj2k_decoder_free`.
 ///
 /// `params` may be NULL for the defaults: the whole image, every component,
 /// at full resolution, in the format its components suggest.
@@ -1270,6 +1313,11 @@ pub(crate) unsafe fn decode_planes(
 }
 
 /// Parses `data` and decodes it into one plane per component.
+///
+/// As `pnj2k_decode`, `dec` keeps a small raw codestream parse (its comments
+/// and, from the second decode on, up to 4 KiB of the input's first bytes)
+/// between one-shot calls when mode and limits match, until replaced or
+/// `pnj2k_decoder_free`.
 ///
 /// Each component keeps its precision and signedness, without scaling to a
 /// pixel format. Planes use the component's size, or the image's size with

@@ -234,12 +234,12 @@ fn report_out(r: &TranscodeReport) -> pnj2k_transcode_report {
 /// `tr` is NULL or a transcoder from `pnj2k_transcoder_new` that no other
 /// thread is using; `cs` is NULL or a codestream from
 /// `pnj2k_codestream_parse` or `pnj2k_codestream_parse_main_header`, not
-/// yet freed, that no thread is extending; `data` points to `len` readable
-/// bytes, or is NULL with `len` 0; `params` is NULL or points to a
-/// `pnj2k_transcode_params` whose `struct_size` is set and whose `pool` is
-/// NULL or a pool from `pnj2k_pool_new`; `out` is NULL or points to a
-/// `pnj2k_buffer` whose `struct_size` is set; `report` is NULL or points
-/// to a `pnj2k_transcode_report` whose `struct_size` is set.
+/// yet freed, that no thread is extending or parsing again; `data` points
+/// to `len` readable bytes, or is NULL with `len` 0; `params` is NULL or
+/// points to a `pnj2k_transcode_params` whose `struct_size` is set and
+/// whose `pool` is NULL or a pool from `pnj2k_pool_new`; `out` is NULL or
+/// points to a `pnj2k_buffer` whose `struct_size` is set; `report` is NULL
+/// or points to a `pnj2k_transcode_report` whose `struct_size` is set.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pnj2k_transcode(
     tr: *mut pnj2k_transcoder,
