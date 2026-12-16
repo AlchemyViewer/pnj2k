@@ -72,6 +72,14 @@ caches OpenJPH's tools at commit
 and runs `tests/openjph.rs` on them. Tests requiring a private corpus or
 the resilience reference run locally.
 
+Beside CI, a pull request's commits are checked for their sign-offs
+([`dco.yml`](.github/workflows/dco.yml)), CodeQL analyses the Rust code
+and the workflows on `main`, on pull requests and weekly
+([`codeql.yml`](.github/workflows/codeql.yml)), and each week the lock
+files are checked against the RustSec advisory database
+([`advisories.yml`](.github/workflows/advisories.yml)). A new push to a
+pull request cancels the CI run of the push before it.
+
 ## Lints
 
 The lints are the workspace's, in the root `Cargo.toml`, and every crate
@@ -98,6 +106,14 @@ feature the code needs, in a commit of its own and a minor release.
 Dependencies of the shipped crates (`pnj2k`, `pnj2k-capi`, `pnj2k-cli`) carry
 permissive licences only: `deny.toml` lists them and `cargo deny check` holds
 them. `pnj2k-oracle` and `xtask` never ship and are left out of that check.
+
+Dependabot ([`.github/dependabot.yml`](.github/dependabot.yml)) proposes
+newer crates for the three lock files, and newer GitHub Actions, each
+Monday: minor and patch versions together in one pull request, a major
+version alone, each a week after its release. Its pull requests carry no
+sign-off, and the sign-off check leaves them out. CI's MSRV job fails an
+update that needs a newer Rust than the minimum supported version,
+unless only one of `pnj2k-oracle`'s features takes it.
 
 ## Features
 
@@ -526,7 +542,11 @@ release it:
    and then the same without `--dry-run` publish the three crates, `pnj2k`
    first.
 4. Make the GitHub release from the tag, its notes a summary of the
-   CHANGELOG section with a link to it.
+   CHANGELOG section with a link to it. Publishing it starts
+   [`release.yml`](.github/workflows/release.yml), which builds the
+   command-line tool and the C library for Linux, Windows and macOS on
+   x86-64 and AArch64 and attaches them to the release, each archive
+   with a SHA-256 file and a build provenance attestation.
 
 [cargo-fuzz]: https://github.com/rust-fuzz/cargo-fuzz
 [fearless_simd]: https://crates.io/crates/fearless_simd

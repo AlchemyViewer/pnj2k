@@ -1,0 +1,63 @@
+name: Bug report
+description: A file that decodes wrongly or not at all, a wrong encode, or a build that fails.
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for taking the time to report this.
+
+        **A crash, a panic, a hang or a memory error on any input is a security bug.** Please report it privately, as [SECURITY.md](https://github.com/AlchemyViewer/pnj2k/security/policy) explains, not in a public issue.
+
+  - type: input
+    id: version
+    attributes:
+      label: pnj2k version
+      description: The crate's version, or the commit if you built from the repository.
+      placeholder: "0.3.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: interface
+    attributes:
+      label: How do you use pnj2k?
+      multiple: true
+      options:
+        - Rust crate (pnj2k)
+        - C API (pnj2k-capi)
+        - JavaScript / WebAssembly (pnj2k-wasm)
+        - Command-line tool (pnj2k-cli)
+    validations:
+      required: true
+
+  - type: input
+    id: platform
+    attributes:
+      label: Platform
+      description: Operating system and CPU, and the Rust version if you built pnj2k yourself.
+      placeholder: "Windows 11 on x86-64, rustc 1.100.0"
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what happened instead. Include error messages and warnings in full.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: How can we reproduce it?
+      description: |
+        The code or the commands that show the problem. Attach the file if you can: put it in a .zip if GitHub will not take its extension.
+      placeholder: |
+        pnj2k decode image.jp2 -o image.png --reduce 2
+
+  - type: textarea
+    id: info
+    attributes:
+      label: Output of `pnj2k info --json`
+      description: For a file you cannot attach, what the command-line tool reads of its headers.
+      render: json

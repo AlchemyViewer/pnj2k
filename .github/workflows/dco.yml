@@ -1,0 +1,40 @@
+name: DCO
+
+# Every commit of a pull request carries a Signed-off-by line, as
+# CONTRIBUTING.md's Sign-off section asks. Dependabot's pull requests
+# carry none, and are left out.
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  sign-off:
+    name: Sign-off
+    if: github.event.pull_request.user.login != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check each commit for a sign-off
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          missing=0
+          for commit in $(git rev-list --no-merges "$BASE..$HEAD"); do
+            if ! git log -1 --format='%(trailers:key=Signed-off-by,valueonly)' "$commit" | grep -q .; then
+              echo "::error::$(git log -1 --format='%h %s' "$commit") has no Signed-off-by line"
+              missing=1
+            fi
+          done
+          if [ "$missing" = 1 ]; then
+            echo "Sign off each commit, for example with"
+            echo "  git rebase --signoff $BASE"
+            echo "and push again. CONTRIBUTING.md's Sign-off section says what it certifies."
+          fi
+          exit "$missing"

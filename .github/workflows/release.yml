@@ -1,0 +1,105 @@
+name: Release binaries
+
+# Builds the command-line tool and the C library for each platform below
+# when a GitHub release is published, and attaches them to the release:
+# one archive a platform, each with a SHA-256 file and a build provenance
+# attestation (`gh attestation verify <archive> -R AlchemyViewer/pnj2k`).
+# Run it by hand, naming a tag, for a release made before this workflow
+# or to build one again.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The release's tag, such as v0.4.0
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  TAG: ${{ github.event.release.tag_name || inputs.tag }}
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest Ubuntu the runners have, for the oldest glibc.
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04 }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest }
+          - { target: aarch64-pc-windows-msvc, os: windows-11-arm }
+          - { target: aarch64-apple-darwin, os: macos-latest }
+          - { target: x86_64-apple-darwin, os: macos-latest }
+    runs-on: ${{ matrix.os }}
+    permissions:
+      # To upload the archives to the release.
+      contents: write
+      # To sign their attestations.
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      # Built apart: the tool turns on pnj2k's `markers` feature, which the
+      # library leaves off for the speed of its parse.
+      - run: cargo build --release --locked --target ${{ matrix.target }} -p pnj2k-cli
+      - run: cargo build --release --locked --target ${{ matrix.target }} -p pnj2k-capi
+      - name: Package
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          name="pnj2k-${TAG#v}-$TARGET"
+          out="target/$TARGET/release"
+          mkdir -p "dist/$name/bin" "dist/$name/include" "dist/$name/lib"
+          case "$TARGET" in
+            *windows*)
+              cp "$out/pnj2k.exe" "dist/$name/bin/"
+              cp "$out/pnj2k_capi.dll" "$out/pnj2k_capi.dll.lib" "$out/pnj2k_capi.lib" "dist/$name/lib/"
+              ;;
+            *apple*)
+              cp "$out/pnj2k" "dist/$name/bin/"
+              cp "$out/libpnj2k_capi.dylib" "$out/libpnj2k_capi.a" "dist/$name/lib/"
+              ;;
+            *)
+              cp "$out/pnj2k" "dist/$name/bin/"
+              cp "$out/libpnj2k_capi.so" "$out/libpnj2k_capi.a" "dist/$name/lib/"
+              ;;
+          esac
+          cp crates/pnj2k-capi/include/pnj2k.h "dist/$name/include/"
+          cp README.md CHANGELOG.md LICENSE-APACHE LICENSE-MIT "dist/$name/"
+          cd dist
+          case "$TARGET" in
+            *windows*)
+              archive="$name.zip"
+              pwsh -NoProfile -Command "Compress-Archive -Path '$name' -DestinationPath '$archive'"
+              ;;
+            *) archive="$name.tar.gz"; tar -czf "$archive" "$name" ;;
+          esac
+          rm -rf "$name"
+          if command -v sha256sum > /dev/null; then
+            sha256sum "$archive" > "$archive.sha256"
+          else
+            shasum -a 256 "$archive" > "$archive.sha256"
+          fi
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: dist/pnj2k-*
+      - name: Upload to the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"

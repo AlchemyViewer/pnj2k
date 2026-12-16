@@ -6,8 +6,10 @@ one.
 
 ## Reporting
 
-Report a security bug by email to <rye@alchemyviewer.org>, not in a public
-issue. Include, if you can:
+Report a security bug privately, not in a public issue: through GitHub's
+[private vulnerability reporting][report] (the Security tab's "Report a
+vulnerability"), or by email to <rye@alchemyviewer.org>. Include, if you
+can:
 
 - the input that triggers it, or how to make one;
 - the version or commit, the platform and the CPU;
@@ -121,3 +123,5 @@ bound a decode's time sets a smaller `max_area` or `max_decoded_bytes`,
 spreads the decode over threads, or raises its cancellation flag
 (`DecodeRequest::cancel`, or `pnj2k_cancel_raise` in C), which a decode
 checks before each tile and each code-block.
+
+[report]: https://github.com/AlchemyViewer/pnj2k/security/advisories/new

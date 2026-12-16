@@ -3,23 +3,37 @@ name: CI
 on:
   push:
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+# A new push to a pull request cancels the pull request's run before it.
+# Every other run is in a group of its own: a group keeps one run waiting
+# and cancels it for the next, and every push to a branch keeps its run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
 
+# Every Rust cache is saved from main alone. A branch or a pull request
+# restores main's caches, which GitHub lets every branch read, and saves
+# none of its own: those took more than half the repository's 10 GB, and
+# pushed main's out.
 jobs:
   checks:
     name: Checks
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-deny
@@ -54,11 +68,13 @@ jobs:
         os: [windows-latest, ubuntu-latest, ubuntu-24.04-arm, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
@@ -84,11 +100,13 @@ jobs:
     name: Miri
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: miri
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
@@ -99,11 +117,13 @@ jobs:
     name: AddressSanitizer
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: rust-src
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # rustc will not link sanitized crates with unsanitized ones, so build
       # the standard library with the same sanitizer as the crate.
       # Naming the target keeps RUSTFLAGS off build scripts. Set the flags
@@ -122,11 +142,13 @@ jobs:
     name: Test (32-bit)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: i686-unknown-linux-gnu
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: sudo apt-get update && sudo apt-get install -y gcc-multilib
       - run: cargo test -p pnj2k --target i686-unknown-linux-gnu --locked --profile ci --test resize_memory
 
@@ -134,28 +156,36 @@ jobs:
     name: MSRV
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.89"
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo check --workspace --all-targets --locked
 
   wasm:
     name: WebAssembly package
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
           components: clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # wasm-bindgen's CLI must be the version of the crate Cargo.lock
-      # holds. rust-cache keeps ~/.cargo/bin, so it is built once a version.
-      - run: |
+      # holds: a prebuilt one, rather than one built from source.
+      - id: wasm-bindgen
+        run: |
           version=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')
-          cargo install wasm-bindgen-cli --version "$version" --locked
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen@${{ steps.wasm-bindgen.outputs.version }}
       # The workspace's clippy runs build the bindings for the host alone.
       - run: cargo clippy -p pnj2k-wasm --target wasm32-unknown-unknown --locked -- -D warnings
       - run: cargo clippy -p pnj2k-wasm --target wasm32-unknown-unknown --no-default-features --locked -- -D warnings
@@ -169,13 +199,15 @@ jobs:
       PNJ2K_CONFORMANCE: ${{ github.workspace }}/openjpeg-data
       PNJ2K_HTJ2K_CONFORMANCE: ${{ github.workspace }}/htj2k-codestreams
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # Cache OpenJPEG's test data and the HTJ2K test codestreams by the
       # hash of xtask/src/testdata.rs, which pins the commits and selected
       # paths.
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         id: test-data
         with:
           path: |
@@ -206,17 +238,19 @@ jobs:
       # tries is not run at all: the steps after this one take the place
       # in the runner's temporary directory from it.
       - run: echo "PNJ2K_OPENJPEG_DIR=$RUNNER_TEMP/openjpeg-2.5.4" >> "$GITHUB_ENV"
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - uses: actions/cache@v4
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: actions/cache@v6
         id: openjpeg
         with:
           path: ${{ env.PNJ2K_OPENJPEG_DIR }}
           key: openjpeg-ubuntu-24.04-${{ runner.arch }}-${{ env.OPENJPEG_REV }}-static-v1
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         if: steps.openjpeg.outputs.cache-hit != 'true'
         with:
           repository: uclouvain/openjpeg
@@ -241,7 +275,7 @@ jobs:
       # need it and OpenJPEG together: pnj2k's decodes, in floating point
       # and by default, against OpenJPEG's on the conformance and
       # nonregression files, and pnj2k's encodes against OpenJPEG's.
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         id: test-data
         with:
           path: |
@@ -265,15 +299,17 @@ jobs:
       - run: |
           echo "OPENJPH_PREFIX=$RUNNER_TEMP/openjph-0.33.0" >> "$GITHUB_ENV"
           echo "PNJ2K_OPENJPH_DIR=$RUNNER_TEMP/openjph-0.33.0/bin" >> "$GITHUB_ENV"
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - uses: actions/cache@v4
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: actions/cache@v6
         id: openjph
         with:
           path: ${{ env.OPENJPH_PREFIX }}
           key: openjph-ubuntu-24.04-${{ runner.arch }}-${{ env.OPENJPH_REV }}-static-v1
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         if: steps.openjph.outputs.cache-hit != 'true'
         with:
           repository: aous72/OpenJPH
@@ -296,9 +332,11 @@ jobs:
     name: docs.rs
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo doc --package pnj2k --package pnj2k-capi --no-deps --all-features --locked
         env:
           RUSTDOCFLAGS: --cfg docsrs -D warnings
@@ -310,7 +348,7 @@ jobs:
       PNJ2K_CONFORMANCE: ${{ github.workspace }}/openjpeg-data
       PNJ2K_HTJ2K_CONFORMANCE: ${{ github.workspace }}/htj2k-codestreams
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       # The minimal profile it installs has no rustfmt, which the steps
       # below run.
       - uses: dtolnay/rust-toolchain@nightly
@@ -318,6 +356,7 @@ jobs:
           components: rustfmt
       - uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: |
             fuzz
             fuzz/capi
@@ -346,7 +385,7 @@ jobs:
       - run: cargo fuzz build --target "$FUZZ_TARGET" --fuzz-dir fuzz/capi
       # The test data, as the Test data job caches it, seeds the corpora of
       # the targets that read codestreams with every file of it up to 1 MiB.
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         id: test-data
         with:
           path: |
@@ -371,7 +410,7 @@ jobs:
           cargo fuzz run --target "$FUZZ_TARGET" --fuzz-dir fuzz/capi capi -- \
             -max_total_time=45 -seed=1 -timeout=60 -rss_limit_mb=4096 || failed=1
           exit "$failed"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: failure()
         with:
           name: fuzz-artifacts
