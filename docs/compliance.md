@@ -969,8 +969,8 @@ preset. Validation uses the following tests and decoders:
   reader gives.
 - `pnj2k-oracle`'s `encode_quality --check` decodes each encode of a
   sample of Second Life textures in pnj2k's strict mode, in OpenJPEG and
-  in the resilience reference (CONTRIBUTING.md); it runs where such a
-  sample is at hand, not in CI.
+  with the decoder in `PNJ2K_REF_DECODE` (CONTRIBUTING.md); it runs
+  where such a sample is at hand, not in CI.
 
 ### Parameters the standards leave no codestream for
 

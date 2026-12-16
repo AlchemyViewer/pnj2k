@@ -85,7 +85,8 @@ level:
 - heap use per decode, counted from the second decode of each file: Rust
   allocations through a counting global allocator, and OpenJPEG's C heap
   calls where the oracle can count them;
-- how far each decode lies from the resilience reference's (see
+- how far each decode lies from that of the decoder in
+  `PNJ2K_REF_DECODE` (see
   [CONTRIBUTING.md](../CONTRIBUTING.md)), or from OpenJPEG's where none is
   named.
 
@@ -119,8 +120,8 @@ harness keeps between decodes, as it keeps the `Decoder`. OpenJPEG makes
 a pool of that many threads for each decode, as `opj_decompress -threads`
 does, and its calling thread waits for them. hayro-jpeg2000 and j2k are
 timed on one thread alone. Each decode, over however many threads, is
-compared with the first decode of the resilience reference or of
-OpenJPEG. `--pin` then takes a list of cores, one for each thread at
+compared with the first decode of the decoder in `PNJ2K_REF_DECODE`,
+or of OpenJPEG. `--pin` then takes a list of cores, one for each thread at
 least: on a CPU with two hardware threads to a core, one of each core's.
 
 ### Measured
@@ -205,7 +206,8 @@ Decoding them as RGBA plus a fifth channel ran at 2.76 to 2.86 times
 OpenJPEG's speed at discard 0.
 
 pnj2k, in fixed point and in floating point, and OpenJPEG all stayed
-within two code values of the resilience reference on the irreversible
+within two code values of the decoder in `PNJ2K_REF_DECODE` on the
+irreversible
 textures at every discard, and matched it bit for bit on the reversible
 ones, the 69 added among them. Against OpenJPEG, pnj2k lay within two
 code values in fixed point and within one in floating point. pnj2k also
