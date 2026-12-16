@@ -1,0 +1,143 @@
+name: Release binaries
+
+# Builds the command-line tool and the C library for each platform below
+# when a GitHub release is published, and attaches them to the release:
+# one archive a platform, each with a SHA-256 file and a build provenance
+# attestation (`gh attestation verify <archive> -R AlchemyViewer/pnj2k`).
+# Run it by hand, naming a tag, for a release made before this workflow
+# or to build one again.
+#
+# The builds read the repository and nothing more. Only once every one of
+# them has succeeded does the publish job attest the archives and upload
+# them, all in one step, so a release gets every platform or none, and a
+# run again replaces each archive and its SHA-256 file together.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The release's tag, such as v0.4.0
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  TAG: ${{ github.event.release.tag_name || inputs.tag }}
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest Ubuntu the runners have, for the oldest glibc.
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04 }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest }
+          - { target: aarch64-pc-windows-msvc, os: windows-11-arm }
+          - { target: aarch64-apple-darwin, os: macos-latest }
+          - { target: x86_64-apple-darwin, os: macos-latest }
+    runs-on: ${{ matrix.os }}
+    steps:
+      # The tag names the archives and the release, and goes no further
+      # unless it is a version tag.
+      - name: Check the tag
+        shell: bash
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::The tag is not a version tag such as v0.4.0"
+            exit 1
+          fi
+      # A published release builds the commit its tag named when it was
+      # published, the commit its attestation records. A run by hand
+      # builds what the tag names now, a tag and never a branch of the
+      # same name.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'release' && github.sha || format('refs/tags/{0}', env.TAG) }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      # Built apart: the tool turns on pnj2k's `markers` feature, which the
+      # library leaves off for the speed of its parse.
+      - run: cargo build --release --locked --target ${{ matrix.target }} -p pnj2k-cli
+      - run: cargo build --release --locked --target ${{ matrix.target }} -p pnj2k-capi
+      - name: Package
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          name="pnj2k-${TAG#v}-$TARGET"
+          out="target/$TARGET/release"
+          mkdir -p "dist/$name/bin" "dist/$name/include" "dist/$name/lib"
+          case "$TARGET" in
+            *windows*)
+              cp "$out/pnj2k.exe" "dist/$name/bin/"
+              cp "$out/pnj2k_capi.dll" "$out/pnj2k_capi.dll.lib" "$out/pnj2k_capi.lib" "dist/$name/lib/"
+              ;;
+            *apple*)
+              cp "$out/pnj2k" "dist/$name/bin/"
+              cp "$out/libpnj2k_capi.dylib" "$out/libpnj2k_capi.a" "dist/$name/lib/"
+              ;;
+            *)
+              cp "$out/pnj2k" "dist/$name/bin/"
+              cp "$out/libpnj2k_capi.so" "$out/libpnj2k_capi.a" "dist/$name/lib/"
+              ;;
+          esac
+          cp crates/pnj2k-capi/include/pnj2k.h "dist/$name/include/"
+          cp README.md CHANGELOG.md LICENSE-APACHE LICENSE-MIT "dist/$name/"
+          cd dist
+          case "$TARGET" in
+            *windows*)
+              # The names go to PowerShell as data, never as its code.
+              export ARCHIVE_DIR="$name" ARCHIVE="$name.zip"
+              pwsh -NoProfile -Command 'Compress-Archive -Path $env:ARCHIVE_DIR -DestinationPath $env:ARCHIVE'
+              ;;
+            *)
+              ARCHIVE="$name.tar.gz"
+              tar -czf "$ARCHIVE" "$name"
+              ;;
+          esac
+          rm -rf "$name"
+          if command -v sha256sum > /dev/null; then
+            sha256sum "$ARCHIVE" > "$ARCHIVE.sha256"
+          else
+            shasum -a 256 "$ARCHIVE" > "$ARCHIVE.sha256"
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Attest and upload
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      # To upload the archives to the release.
+      contents: write
+      # To sign their attestations.
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.zip
+      - name: Upload to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"

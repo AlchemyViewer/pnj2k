@@ -1,0 +1,43 @@
+# Weekly pull requests for newer crates and actions. Minor and patch
+# updates come grouped, one pull request a week for each place; a new
+# major version comes alone. An update waits a week after its release
+# before it is proposed, so a release that is yanked or found bad in its
+# first days is never offered. Security updates, once Dependabot's
+# security updates are turned on in the repository's settings, skip the
+# wait and the grouping.
+version: 2
+
+updates:
+  # The workspace and the two fuzz workspaces, each with a lock file of
+  # its own.
+  - package-ecosystem: cargo
+    directories:
+      - "/"
+      - "/fuzz"
+      - "/fuzz/capi"
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    groups:
+      crates:
+        update-types:
+          - minor
+          - patch
+    open-pull-requests-limit: 5
+
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch

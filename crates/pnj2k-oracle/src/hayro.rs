@@ -38,7 +38,9 @@ impl Decoder for Hayro {
             width,
             height,
             channels,
-            data: decoded.data_u8(),
+            data: decoded
+                .data_u8()
+                .map_err(|e| Error::new(format!("{e:?}")))?,
         })
     }
 }

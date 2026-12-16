@@ -1,0 +1,11 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a security bug
+    url: https://github.com/AlchemyViewer/pnj2k/security/policy
+    about: Crashes, panics, hangs and memory errors on any input. Please report these privately.
+  - name: Rust API reference
+    url: https://docs.rs/pnj2k
+    about: Every type and function of the pnj2k crate, with examples.
+  - name: Command-line tool reference
+    url: https://github.com/AlchemyViewer/pnj2k/blob/main/crates/pnj2k-cli/README.md
+    about: Every command and option of the pnj2k tool.

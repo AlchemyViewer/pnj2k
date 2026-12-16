@@ -1,0 +1,38 @@
+name: Advisories
+
+# The lock files against the RustSec advisory database each week, so an
+# advisory published between pushes is seen without waiting for the next
+# one: the workspace's, and the fuzz targets', as CI's Checks job reads
+# them.
+
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  advisories:
+    name: Advisories
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        id: tools
+        with:
+          tool: cargo-deny
+      # Each lock file is checked whatever the one before it found, so a
+      # failed run says which of the three have advisories.
+      - run: cargo deny --locked check advisories
+      - if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        run: cargo deny --manifest-path fuzz/Cargo.toml --locked check advisories
+      - if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        run: cargo deny --manifest-path fuzz/capi/Cargo.toml --locked check advisories

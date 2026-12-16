@@ -1,0 +1,34 @@
+name: Feature request
+description: Something pnj2k does not do yet, or could do better.
+labels: ["enhancement", "triage"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: The task or the program you are working on, and where pnj2k falls short of it.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What would help?
+      description: The feature, option or API you have in mind. A sketch of how you would call it is welcome.
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What have you tried instead?
+      description: Workarounds, or other libraries that do this.
+
+  - type: dropdown
+    id: interface
+    attributes:
+      label: Which interface would it be for?
+      multiple: true
+      options:
+        - Rust crate (pnj2k)
+        - C API (pnj2k-capi)
+        - JavaScript / WebAssembly (pnj2k-wasm)
+        - Command-line tool (pnj2k-cli)
