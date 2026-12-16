@@ -222,9 +222,10 @@ the encoder and the transcoder.
 
 `cargo xtask wasm` builds an npm package into `target/wasm/pkg`. The
 package holds the codec compiled to WebAssembly with SIMD. It runs in
-browsers, web workers, bundlers, Deno and Node. It can do everything the
-C API does, transcoding included, and it can decode a stream as the
-stream arrives:
+browsers, web workers, bundlers, Deno and Node. It decodes, encodes,
+resizes and transcodes as the C API does, and it can decode a stream as
+the stream arrives. It runs on one thread, so it has no thread pools and
+no cancellation: spread decodes over workers instead.
 
 ```js
 import init, { Codestream, Decoder } from "pnj2k";

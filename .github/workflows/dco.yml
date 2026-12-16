@@ -2,7 +2,10 @@ name: DCO
 
 # Every commit of a pull request carries a Signed-off-by line, as
 # CONTRIBUTING.md's Sign-off section asks. Dependabot's pull requests
-# carry none, and are left out.
+# carry none, and are left out. So are merge commits, as this
+# repository's own merges of pull requests have always been: a
+# contributor who brings main into a branch, GitHub's "Update branch"
+# button among the ways, is not asked to rebase instead.
 
 on:
   pull_request:

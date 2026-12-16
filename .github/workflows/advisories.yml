@@ -26,8 +26,13 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@v2
+        id: tools
         with:
           tool: cargo-deny
+      # Each lock file is checked whatever the one before it found, so a
+      # failed run says which of the three have advisories.
       - run: cargo deny --locked check advisories
-      - run: cargo deny --manifest-path fuzz/Cargo.toml --locked check advisories
-      - run: cargo deny --manifest-path fuzz/capi/Cargo.toml --locked check advisories
+      - if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        run: cargo deny --manifest-path fuzz/Cargo.toml --locked check advisories
+      - if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        run: cargo deny --manifest-path fuzz/capi/Cargo.toml --locked check advisories
