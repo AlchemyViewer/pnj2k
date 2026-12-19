@@ -1,0 +1,246 @@
+//! The time a decode spends in each stage, with the `timing` feature
+//! ([`Decoder::timings`](crate::Decoder::timings)).
+//!
+//! Each thread that works for a decode keeps a clock: the stage it is in,
+//! and when it last changed. Entering a stage ([`scope`]) charges the time
+//! since the clock's last change to the stage it was in and makes the new
+//! one the clock's; leaving charges the new one and goes back. So each
+//! thread's time in a decode is split between the stages with nothing
+//! counted twice, however the stages nest: a code-block decoded as a line
+//! of the wavelet is pulled through is Tier-1's time, not the wavelet's,
+//! which is how the stages are told apart in a decode that runs them line
+//! by line.
+//!
+//! Without the feature a scope holds nothing and its calls do nothing, so
+//! the decoder's code is what it was.
+
+/// A stage of a decode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stage {
+    /// Whatever no other stage takes: laying a tile out, memory, waiting
+    /// on another thread.
+    Other,
+    /// Packet headers read (Tier-2).
+    Parse,
+    /// Code-blocks decoded (Tier-1).
+    Tier1,
+    /// Dequantisation and the inverse wavelet.
+    Wavelet,
+    /// The colour transform, conversions, and samples put into pixels or
+    /// planes.
+    Pack,
+}
+
+#[cfg(feature = "timing")]
+pub(crate) use on::{Sums, scope, session};
+
+#[cfg(feature = "timing")]
+pub use on::Timings;
+
+#[cfg(not(feature = "timing"))]
+pub(crate) use off::scope;
+
+#[cfg(feature = "timing")]
+mod on {
+    use std::cell::RefCell;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    use super::Stage;
+
+    const STAGES: usize = 5;
+
+    /// What the last decode spent in each stage ([`Decoder::timings`]).
+    ///
+    /// The stages are each the time the decode's threads spent in them,
+    /// summed over the threads: on one thread they add up to
+    /// [`wall`](Self::wall), and over several they may add up to more. A
+    /// decode that runs its stages line by line, as most do, is timed
+    /// inside: each stage's time is charged as the decode enters and leaves
+    /// it, at the cost of reading the clock at each, some 20 to 40 ns.
+    ///
+    /// [`Decoder::timings`]: crate::Decoder::timings
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    #[non_exhaustive]
+    pub struct Timings {
+        /// The decode call, from entry to return.
+        pub wall: Duration,
+        /// Packet headers read (Tier-2). `Codestream::parse` and `extend`
+        /// are the caller's to time.
+        pub parse: Duration,
+        /// Code-blocks decoded (Tier-1).
+        pub tier1: Duration,
+        /// Dequantisation and the inverse wavelet.
+        pub wavelet: Duration,
+        /// The colour transform, colour conversions, and samples put into
+        /// pixels or planes.
+        pub pack: Duration,
+        /// The rest: laying tiles out, memory, a decode's threads waiting
+        /// on one another.
+        pub other: Duration,
+    }
+
+    /// Each stage's nanoseconds, summed over the threads of a decode.
+    #[derive(Debug, Default)]
+    pub(crate) struct Sums([AtomicU64; STAGES]);
+
+    impl Sums {
+        /// Every stage at none.
+        pub(crate) fn clear(&self) {
+            for s in &self.0 {
+                s.store(0, Ordering::Relaxed);
+            }
+        }
+
+        /// The stages, and `wall`.
+        pub(crate) fn timings(&self, wall: Duration) -> Timings {
+            let at = |s: Stage| Duration::from_nanos(self.0[s as usize].load(Ordering::Relaxed));
+            Timings {
+                wall,
+                parse: at(Stage::Parse),
+                tier1: at(Stage::Tier1),
+                wavelet: at(Stage::Wavelet),
+                pack: at(Stage::Pack),
+                other: at(Stage::Other),
+            }
+        }
+    }
+
+    /// A thread's clock while it works for a decode.
+    struct Clock {
+        sums: Arc<Sums>,
+        stage: Stage,
+        since: Instant,
+    }
+
+    impl Clock {
+        /// Charges the time since the last change to the stage, from `now`.
+        fn charge(&mut self, now: Instant) {
+            let ns = now.saturating_duration_since(self.since).as_nanos();
+            self.sums.0[self.stage as usize].fetch_add(ns as u64, Ordering::Relaxed);
+            self.since = now;
+        }
+    }
+
+    thread_local! {
+        static CLOCK: RefCell<Option<Clock>> = const { RefCell::new(None) };
+    }
+
+    /// Makes `stage` the thread's clock's, giving the one it was in, where
+    /// the thread has a clock.
+    fn switch(stage: Stage) -> Option<Stage> {
+        CLOCK.with(|c| {
+            let mut c = c.borrow_mut();
+            let clock = c.as_mut()?;
+            clock.charge(Instant::now());
+            Some(std::mem::replace(&mut clock.stage, stage))
+        })
+    }
+
+    /// A stage entered, left as the scope is dropped.
+    #[must_use]
+    pub(crate) struct Scope(Option<Stage>);
+
+    /// Enters `stage` until the scope is dropped, on a thread that works
+    /// for a timed decode; nothing elsewhere.
+    #[inline]
+    pub(crate) fn scope(stage: Stage) -> Scope {
+        Scope(switch(stage))
+    }
+
+    impl Drop for Scope {
+        #[inline]
+        fn drop(&mut self) {
+            if let Some(stage) = self.0 {
+                switch(stage);
+            }
+        }
+    }
+
+    /// A thread's clock for a decode, from `stage`, until dropped.
+    #[must_use]
+    pub(crate) struct Session {
+        /// The clock the thread had, of another decode's work this one's
+        /// interrupts, given back as this ends.
+        previous: Option<Clock>,
+        /// Whether the thread already worked for this decode, and keeps
+        /// its clock.
+        nested: bool,
+    }
+
+    /// Starts the thread's clock for the decode whose stages `sums` adds
+    /// up, in `stage`: on the decode's own thread, and on each thread as
+    /// it runs one of the decode's jobs. A thread already working for the
+    /// decode, running a job of it, keeps the clock it has.
+    pub(crate) fn session(sums: &Arc<Sums>, stage: Stage) -> Session {
+        CLOCK.with(|c| {
+            let mut c = c.borrow_mut();
+            if c.as_ref()
+                .is_some_and(|clock| Arc::ptr_eq(&clock.sums, sums))
+            {
+                return Session {
+                    previous: None,
+                    nested: true,
+                };
+            }
+            let now = Instant::now();
+            let mut previous = c.replace(Clock {
+                sums: Arc::clone(sums),
+                stage,
+                since: now,
+            });
+            // The interrupted decode's time up to here is its own.
+            if let Some(p) = &mut previous {
+                p.charge(now);
+            }
+            Session {
+                previous,
+                nested: false,
+            }
+        })
+    }
+
+    impl Session {
+        /// Whether the thread already worked for the decode, and this
+        /// session starts nothing.
+        pub(crate) fn nested(&self) -> bool {
+            self.nested
+        }
+    }
+
+    impl Drop for Session {
+        fn drop(&mut self) {
+            if self.nested {
+                return;
+            }
+            CLOCK.with(|c| {
+                let mut c = c.borrow_mut();
+                let now = Instant::now();
+                if let Some(clock) = c.as_mut() {
+                    clock.charge(now);
+                }
+                // The interrupted decode goes on from here: the time this
+                // one took is not its.
+                let mut previous = self.previous.take();
+                if let Some(p) = &mut previous {
+                    p.since = now;
+                }
+                *c = previous;
+            });
+        }
+    }
+}
+
+#[cfg(not(feature = "timing"))]
+mod off {
+    use super::Stage;
+
+    /// Nothing, without the `timing` feature.
+    pub(crate) struct Scope;
+
+    #[inline(always)]
+    pub(crate) fn scope(_: Stage) -> Scope {
+        Scope
+    }
+}

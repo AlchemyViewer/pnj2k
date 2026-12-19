@@ -1,0 +1,114 @@
+//! The time a decode spends in each stage (`Decoder::timings`).
+#![cfg(feature = "timing")]
+
+use std::time::Duration;
+
+use pnj2k::decode::{ImageMut, PixelFormat, ScopedThreads, Timings};
+use pnj2k::{Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, Error, ImageRef, Mode};
+
+/// An RGB texture with edges, gradients and noise, so that every stage has
+/// work.
+fn texture(width: u32, height: u32, channels: u8) -> Vec<u8> {
+    let mut v = Vec::new();
+    let mut seed = 0x7f4a_7c15u32;
+    for y in 0..height {
+        for x in 0..width {
+            for c in 0..u32::from(channels) {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let edge = if (x / 11 + y / 7 + c) % 3 == 0 { 90 } else { 0 };
+                v.push((edge + (x + 2 * y + 30 * c) % 150 + (seed >> 28)) as u8);
+            }
+        }
+    }
+    let stride = width as usize * usize::from(channels);
+    let image = ImageRef::new(&v, width, height, stride, channels);
+    Encoder::new(EncodeParams::second_life())
+        .encode(&image)
+        .unwrap()
+}
+
+fn stages(t: &Timings) -> Duration {
+    t.parse + t.tier1 + t.wavelet + t.pack + t.other
+}
+
+/// On one thread the stages split the call's time between them: they add
+/// up to it, give or take the reading of the clock.
+#[test]
+fn one_threads_stages_add_up_to_the_call() {
+    let data = texture(512, 512, 3);
+    let cs = Codestream::parse(&data, Mode::Lenient).unwrap();
+    let mut decoder = Decoder::new();
+    for req in [
+        DecodeRequest::new(),
+        DecodeRequest::new().fixed_point(false),
+        DecodeRequest::new().reduce(2),
+        DecodeRequest::new().format(PixelFormat::Rgba8),
+    ] {
+        decoder.decode(&cs, &data, &req).unwrap();
+        let t = decoder.timings();
+        let sum = stages(&t);
+        let slack = t.wall / 20 + Duration::from_micros(200);
+        assert!(
+            sum <= t.wall + slack && sum + slack >= t.wall,
+            "{t:?}: the stages {sum:?}"
+        );
+        assert!(t.parse > Duration::ZERO, "{t:?}");
+        assert!(t.tier1 > Duration::ZERO, "{t:?}");
+        assert!(t.wavelet > Duration::ZERO, "{t:?}");
+        assert!(t.pack > Duration::ZERO, "{t:?}");
+        // Tier-1 is most of a texture's decode; the stages are not lumped.
+        assert!(t.tier1 > t.other, "{t:?}");
+    }
+}
+
+/// Decodes into a caller's buffer and into planes are timed, each its own.
+#[test]
+fn every_decode_is_timed_afresh() {
+    let data = texture(256, 256, 3);
+    let cs = Codestream::parse(&data, Mode::Lenient).unwrap();
+    let mut decoder = Decoder::new();
+    let mut px = vec![0u8; 256 * 256 * 3];
+    let out = ImageMut::new(&mut px, 256, 256, 256 * 3);
+    decoder
+        .decode_into(&cs, &data, &DecodeRequest::new(), out)
+        .unwrap();
+    let into = decoder.timings();
+    assert!(into.tier1 > Duration::ZERO && into.pack > Duration::ZERO);
+    decoder
+        .decode_planes(&cs, &data, &DecodeRequest::new())
+        .unwrap();
+    let planes = decoder.timings();
+    assert_ne!(planes, into);
+    assert!(planes.tier1 > Duration::ZERO && planes.pack > Duration::ZERO);
+    // A decode that fails is timed too, up to its failure.
+    let req = DecodeRequest::new().format(PixelFormat::Rgba16);
+    assert!(matches!(
+        decoder.decode(&cs, &data, &req),
+        Err(Error::InvalidRequest(_))
+    ));
+    let failed = decoder.timings();
+    assert_eq!(failed.tier1, Duration::ZERO);
+    assert!(failed.wall < into.wall);
+}
+
+/// Over threads each thread's time in a stage is charged to it: Tier-1,
+/// decoded ahead on the executor's threads, is counted with the rest.
+#[test]
+fn threads_add_their_stages() {
+    let data = texture(1024, 1024, 3);
+    let cs = Codestream::parse(&data, Mode::Lenient).unwrap();
+    let mut decoder = Decoder::new();
+    decoder.decode(&cs, &data, &DecodeRequest::new()).unwrap();
+    let alone = decoder.timings();
+    let threads = ScopedThreads::new(4);
+    let req = DecodeRequest::new().executor(&threads);
+    decoder.decode(&cs, &data, &req).unwrap();
+    let spread = decoder.timings();
+    assert!(spread.tier1 > Duration::ZERO && spread.wavelet > Duration::ZERO);
+    // The same work, wherever it ran: within a factor of two of one
+    // thread's, against a shared machine's noise.
+    assert!(
+        spread.tier1 * 2 > alone.tier1 && spread.tier1 < alone.tier1 * 2,
+        "{alone:?} {spread:?}"
+    );
+}

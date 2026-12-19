@@ -681,6 +681,7 @@ pub(crate) fn read(
     s: &mut Scratch,
     mut resume: Option<&mut Resume>,
 ) -> Result<(), Error> {
+    let _parse = crate::timing::scope(crate::timing::Stage::Parse);
     let Some(ct) = cs.tiles[t as usize].as_deref() else {
         return Ok(());
     };

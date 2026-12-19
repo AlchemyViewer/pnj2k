@@ -1203,6 +1203,7 @@ impl Ahead {
                     // be waiting on this job's thread for the job to
                     // return. Woken for no reason, it sleeps on.
                     sched.idle += 1;
+                    let _waiting = crate::timing::scope(crate::timing::Stage::Other);
                     loop {
                         sched = self
                             .more
@@ -1432,10 +1433,12 @@ impl Ahead {
             self.more.notify_one();
         }
         sched.feeds[feed].awaited[slot] += 1;
-        let mut sched = self
-            .whole
-            .wait(sched)
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut sched = {
+            let _waiting = crate::timing::scope(crate::timing::Stage::Other);
+            self.whole
+                .wait(sched)
+                .unwrap_or_else(PoisonError::into_inner)
+        };
         sched.feeds[feed].awaited[slot] -= 1;
         sched
     }

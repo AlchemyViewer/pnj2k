@@ -30,6 +30,11 @@ markers = []
 # as they are made, with the mip levels below them from the resolutions the
 # decode passes through, and no image of the decode's size.
 rows = []
+# Decoder::timings: the time the last decode spent in each stage. Every
+# decode reads the clock as it enters and leaves each, which costs about
+# 1% (6% on images of 32 by 32 pixels), so it is left out unless asked
+# for.
+timing = []
 
 [dependencies]
 fearless_simd.workspace = true

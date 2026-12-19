@@ -728,6 +728,7 @@ fn decode_gathered(
     planes: u32,
     style: u8,
 ) -> Faults {
+    let _tier1 = crate::timing::scope(crate::timing::Stage::Tier1);
     // The zero bit-planes and those coded: Mb and the shift.
     let top = planes + u32::from(cb.zero_planes);
     let either = cb.kind == Kind::Either;
@@ -1008,6 +1009,7 @@ fn store_block<T: Lane>(
     ops: &Ops<T>,
     level: Isa,
 ) {
+    let _dequantise = crate::timing::scope(crate::timing::Stage::Wavelet);
     if decoded {
         store_decoded(
             samples,

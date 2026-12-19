@@ -80,18 +80,20 @@ impl Decoder {
         mips: &Mips,
         sink: &mut dyn RowSink,
     ) -> Result<Decoded, Error> {
-        // The decode runs unflipped; each level is flipped as it goes out.
-        let how = (req.flip_rows, mips.coverage);
-        let req = &req.clone().flip_rows(false);
-        let shape = rows_shape(cs, req, levels)?;
-        let mut sent = [0u32; MOST_LEVELS];
-        let sent = &mut sent[..usize::from(levels)];
-        if let Some(plans) = passed(cs, req, &shape, levels, mips.filter)? {
-            return self.cached(req, |d, req| {
-                d.rows_fused(cs, data, req, &shape, &plans, how, &mut *sink, &mut *sent)
-            });
-        }
-        self.rows_whole(cs, data, req, &shape, levels, how, sink, sent)
+        self.timed(|d| {
+            // The decode runs unflipped; each level is flipped as it goes out.
+            let how = (req.flip_rows, mips.coverage);
+            let req = &req.clone().flip_rows(false);
+            let shape = rows_shape(cs, req, levels)?;
+            let mut sent = [0u32; MOST_LEVELS];
+            let sent = &mut sent[..usize::from(levels)];
+            if let Some(plans) = passed(cs, req, &shape, levels, mips.filter)? {
+                return d.cached(req, |d, req| {
+                    d.rows_fused(cs, data, req, &shape, &plans, how, &mut *sink, &mut *sent)
+                });
+            }
+            d.rows_whole(cs, data, req, &shape, levels, how, sink, sent)
+        })
     }
 
     /// Decodes into a band of four rows at a time, handed out with the mip
