@@ -342,6 +342,60 @@ codestream's parse and no other. OpenJPEG made 20,000 to 106,000 for
 each decode, about twice as many over threads as on one, and asked for
 144 to 476 MB.
 
+### Partial streams
+
+A viewer holds most textures while they are still arriving. Of the
+18,701 codestreams in one viewer's cache on 2026-12-12, read from their
+main headers and the length of their one tile-part, 25.6% were whole;
+26% held only the first fetch of about 600 bytes, and the rest from 1 to
+99% of theirs, most often 5 to 20% or 30 to 75%. A smaller cache had
+half of its 5,756 whole.
+
+These figures come from `pnj2k bench`, at commit bd36b1b7 with rustc
+1.100.0, on one core of the same AMD Ryzen 9 9950X3D at AVX-512 under
+Windows 11's balanced power plan, the process pinned to logical CPU 12
+with its sibling idle, over the generated corpus (`cargo xtask corpus`):
+160 textures of 32 to 2048 px in that cache's mix of sizes, channel
+counts and wavelets, encoded with the Second Life preset. A decode is
+`Codestream::parse` and `decode_into` into a buffer kept from decode to
+decode, at full size, each file's least time of five after one; two
+passes of every measurement agreed within 0.5% at the median.
+
+```
+pnj2k bench <corpus> --decode --cpu 12 --runs 5 \
+  --prefixes 600,2000,5%,10%,20%,30%,50%,75%,layers --json
+```
+
+The time of a prefix's decode as a share of the whole file's, over the
+textures of each size class (summed), and the whole file's mean time:
+
+| Largest side | 600 B | 2,000 B | 5% | 10% | 20% | 30% | 50% | 75% | Whole |
+|---|---|---|---|---|---|---|---|---|---|
+| 32 | 0.25 | 0.62 | 0.06 | 0.12 | 0.24 | 0.33 | 0.49 | 0.71 | 0.05 ms |
+| 64 | 0.09 | 0.22 | 0.04 | 0.09 | 0.16 | 0.23 | 0.34 | 0.55 | 0.28 ms |
+| 128 | 0.04 | 0.09 | 0.05 | 0.08 | 0.17 | 0.28 | 0.42 | 0.65 | 0.78 ms |
+| 256 | 0.05 | 0.08 | 0.06 | 0.10 | 0.20 | 0.30 | 0.47 | 0.70 | 1.64 ms |
+| 512 | 0.09 | 0.10 | 0.11 | 0.17 | 0.26 | 0.34 | 0.52 | 0.74 | 3.87 ms |
+| 1024 | 0.09 | 0.11 | 0.14 | 0.19 | 0.29 | 0.37 | 0.53 | 0.75 | 9.14 ms |
+| 2048 | 0.10 | 0.08 | 0.14 | 0.19 | 0.29 | 0.38 | 0.55 | 0.76 | 32.11 ms |
+
+A prefix's decode costs roughly its share of the bytes, above a floor: a
+decode at full size synthesises and packs the whole image however little
+of it has arrived, about a tenth of a whole decode at 512 px and up (0.8
+ms at 1024 px, 3.2 ms at 2048). A decode that discards the levels the
+prefix holds nothing of costs less. Weighted by how much each texture
+of the cache held, at the shares of the 1024 px textures, decoding every
+texture of the cache at full size as it stood would take about 45% of
+the time of decoding them whole.
+
+Decoding RGB textures into RGBA8 pixels, widened as the decode packs
+them, against RGB8, over the corpus's 112 RGB textures, paired over five
+rounds on the same core at commit 4cd8ac59: 0.999 in all; 1.005 to 1.014
+of the RGB8 decode's time at 32 to 256 px, and none at 512 px and up.
+The `timing` feature costs every decode 0.9% in all at commit 039bcd5c:
+about 1% at 1024 and 2048 px, 0.3 to 0.6% at 128 to 512 px, and 6% at
+32 px.
+
 ## Build settings and the allocator
 
 The workspace's release profile, which the command-line tool, the C
