@@ -1,0 +1,14 @@
+[package]
+name = "pnj2k-corpus"
+description = "Textures generated in the mix of a Second Life viewer's cache, for pnj2k's golden-output tests and benchmarks"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+pnj2k.workspace = true
+
+[lints]
+workspace = true
