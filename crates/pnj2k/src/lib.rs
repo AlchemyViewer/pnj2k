@@ -58,7 +58,7 @@ pub mod decode {
     #[cfg(feature = "rows")]
     #[cfg_attr(docsrs, doc(cfg(feature = "rows")))]
     #[doc(inline)]
-    pub use crate::rows::{RowSink, Rows};
+    pub use crate::rows::{MipFilter, Mips, RowSink, Rows};
 }
 
 pub mod encode {

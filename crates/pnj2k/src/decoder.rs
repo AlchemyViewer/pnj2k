@@ -2937,6 +2937,7 @@ impl Decoder {
             }
             Transform::Absent => false,
         };
+        target.tap().tile(mct_ok);
         // The budget works out the paths from the headers ([`tile_path`]),
         // and must come to these.
         debug_assert!(
@@ -3136,6 +3137,7 @@ impl Decoder {
         }
         let ahead = (jobs > 1).then_some(&self.ahead);
         let layers = req.layers.unwrap_or(u16::MAX);
+        let rows = target.tap();
         let mut ctx = Ctx {
             data,
             tile,
@@ -3148,6 +3150,7 @@ impl Decoder {
             level: self.level,
             ahead,
             band: 0,
+            rows,
         };
         let paths = &*self.paths;
         let (mut parts, helpers) = self.first.split(self.level, paths, &self.windows);
@@ -3168,6 +3171,7 @@ impl Decoder {
             },
             cancel: req.cancel,
             level: self.level,
+            rows,
         };
         let main = Slot::new(Some((&mut parts, &mut ctx, target)));
         let result = Slot::new(None);
@@ -3408,6 +3412,7 @@ impl Decoder {
             level,
             ahead: Some(ahead),
             band: 0,
+            rows: RowTap::NONE,
         };
         let paths = &*self.paths;
         let (mut above, help0) = self.first.split(level, paths, &lower.above);
@@ -3468,6 +3473,7 @@ impl Decoder {
             },
             cancel,
             level,
+            rows: RowTap::NONE,
         };
         let mode = cs.mode;
         let mut w1 = Warnings::new(mode);
@@ -3517,6 +3523,7 @@ impl Decoder {
                             level,
                             ahead: Some(ahead),
                             band: 1,
+                            rows: RowTap::NONE,
                         };
                         // The second band's error is the decode's only
                         // where the first band has none, so the first goes
@@ -3618,6 +3625,7 @@ impl Decoder {
             level: self.level,
             ahead: None,
             band: 0,
+            rows: target.tap(),
         };
         for (c, slot) in work.iter_mut().enumerate() {
             if self.needed[c] && self.paths[c] == Path::Deep {
@@ -4349,7 +4357,7 @@ fn pull_lines(
             let straight = parts.straight(comps, mct).filter(|_| !copied());
             // Rows handed out a band at a time go into a band of four, a
             // line at a time.
-            let banded = target.tap().on();
+            let banded = ctx.rows.on();
             if let Some(path) = straight
                 && !banded
                 && parts.runs(path, comps, ctx, held)

@@ -169,6 +169,7 @@ fn run<T: Lane>(tile: &Tile, c: &mut Chain<T>, ops: &Ops<T>, mut each: impl FnMu
         level: fearless_simd::Level::new(),
         ahead: None,
         band: 0,
+        rows: crate::rows::RowTap::NONE,
     };
     let rect = c.window();
     for y in rect.y0..rect.y1 {

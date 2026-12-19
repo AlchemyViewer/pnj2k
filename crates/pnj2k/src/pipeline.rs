@@ -39,6 +39,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::codestream::{Rect, block_style};
 use crate::error::Warnings;
 use crate::limits::grow_exact;
+use crate::rows::{ChainTap, RowTap};
 use crate::tier1::{self, Block, Faults};
 use crate::tile::{Band, CodeBlock, Contribution, Kind, Orient, Tile, magnitude_bits, part1_style};
 use crate::transform::kernels::{self, Across, FIX, Groups, K};
@@ -58,6 +59,10 @@ pub(crate) trait Lane: Copy + Default + Debug + Send + Sync + 'static {
     /// The feeds of this sample type's strips in a decode ahead.
     fn feeds(ahead: &Ahead) -> &[Feed<Self>];
     fn feeds_mut(ahead: &mut Ahead) -> &mut Vec<Feed<Self>>;
+    /// A line of samples of this type as a tap gives it, of the 5/3 where
+    /// `reversible`.
+    #[cfg(feature = "rows")]
+    fn tapped(line: &[Self], reversible: bool) -> crate::rows::Tapped<'_>;
 }
 
 impl Lane for i16 {
@@ -67,6 +72,14 @@ impl Lane for i16 {
     }
     fn feeds_mut(ahead: &mut Ahead) -> &mut Vec<Feed<Self>> {
         &mut ahead.feeds16
+    }
+    #[cfg(feature = "rows")]
+    fn tapped(line: &[Self], reversible: bool) -> crate::rows::Tapped<'_> {
+        if reversible {
+            crate::rows::Tapped::Rev16(line)
+        } else {
+            crate::rows::Tapped::Fix(line)
+        }
     }
 }
 
@@ -78,6 +91,10 @@ impl Lane for i32 {
     fn feeds_mut(ahead: &mut Ahead) -> &mut Vec<Feed<Self>> {
         &mut ahead.feeds32
     }
+    #[cfg(feature = "rows")]
+    fn tapped(line: &[Self], _: bool) -> crate::rows::Tapped<'_> {
+        crate::rows::Tapped::Rev32(line)
+    }
 }
 
 impl Lane for f32 {
@@ -87,6 +104,10 @@ impl Lane for f32 {
     }
     fn feeds_mut(ahead: &mut Ahead) -> &mut Vec<Feed<Self>> {
         &mut ahead.feeds_f
+    }
+    #[cfg(feature = "rows")]
+    fn tapped(line: &[Self], _: bool) -> crate::rows::Tapped<'_> {
+        crate::rows::Tapped::Float(line)
     }
 }
 
@@ -528,6 +549,10 @@ pub(crate) struct Ctx<'a> {
     /// claims first where it decodes code-blocks ahead while it waits: the
     /// first, for a tile decoded in one band.
     pub(crate) band: u8,
+    /// Where the lines of the resolutions below the one handed out go as
+    /// each is made final, in a decode that hands out rows
+    /// ([`crate::rows`]).
+    pub(crate) rows: RowTap<'a>,
 }
 
 impl Ctx<'_> {
@@ -2112,6 +2137,8 @@ pub(crate) struct Chain<T: 'static> {
     /// The laying out of the layout's subbands whose steps the strips took
     /// ([`Tile::bands_laid`]).
     stepped: u64,
+    /// What a tap says of the chain's lines ([`crate::rows`]).
+    tap: ChainTap,
 }
 
 /// What a chain is laid out for: the tile's layout ([`Tile::generation`]),
@@ -2254,8 +2281,23 @@ impl<T: Lane> Chain<T> {
                 .sum::<u64>()
     }
 
+    /// Notes for the taps the chain's component and resolution, and the
+    /// factor its lowest resolution's samples carry ([`ChainTap`]).
+    #[cfg(feature = "rows")]
+    fn set_tap(&mut self, s: &Setup<'_>, ops: &Ops<T>) {
+        let res = s.tile.comp_resolutions(s.comp);
+        let first = (s.top >= 1).then(|| &res[1].rect);
+        self.tap = ChainTap::new(s.comp, s.top, lowest_factor(ops, first));
+    }
+
+    /// Nothing, without the `rows` feature.
+    #[cfg(not(feature = "rows"))]
+    #[expect(clippy::unused_self, reason = "the form the `rows` feature's takes")]
+    fn set_tap(&mut self, _: &Setup<'_>, _: &Ops<T>) {}
+
     /// Lays the chain out for a tile-component.
     pub(crate) fn setup(&mut self, s: &Setup<'_>, ops: &Ops<T>, fixed: bool) -> Result<(), Error> {
+        self.set_tap(s, ops);
         let set_for = SetFor {
             generation: s.tile.generation(),
             comp: s.comp,
@@ -2577,6 +2619,7 @@ impl<T: Lane> Chain<T> {
     /// Line `y` of the part of the resolution handed out. Lines must be
     /// asked for in order.
     pub(crate) fn line(&mut self, y: u32, ops: &Ops<T>, ctx: &mut Ctx<'_>) -> Result<&[T], Error> {
+        ctx.rows.at = self.tap;
         let n = self.level_count;
         let at = (self.window.x0 - self.rect.x0) as usize;
         let len = self.window.width() as usize;
@@ -2833,7 +2876,8 @@ fn synthesise_whole<T: Lane>(
         // call a strip, as are most of a small level's.
         let (halves, held) = (levels[j].halves(), !loaded_only());
         for y in rect.y0..rect.y1 {
-            let taken = held && gather_held(levels, strips, j, y, &halves, ops, ctx.level);
+            let taken =
+                held && gather_held(levels, strips, j, y, &halves, ops, ctx.level, &ctx.rows);
             #[cfg(test)]
             TAKEN_HELD.set(TAKEN_HELD.get() + u64::from(taken));
             if !taken {
@@ -2845,7 +2889,7 @@ fn synthesise_whole<T: Lane>(
     } else {
         let (halves, held) = (levels[j].halves(), !loaded_only());
         for y in rect.y0..rect.y1 {
-            let taken = held && load_held(levels, strips, j, y, &halves, ops, ctx.level);
+            let taken = held && load_held(levels, strips, j, y, &halves, ops, ctx.level, &ctx.rows);
             #[cfg(test)]
             TAKEN_HELD.set(TAKEN_HELD.get() + u64::from(taken));
             if !taken {
@@ -2880,9 +2924,12 @@ fn gather<T: Lane>(
     let (strips_low, own) = strips.split_at_mut(1 + 3 * j);
     if y.is_multiple_of(2) {
         if j == 0 {
-            strips_low[0].copy(v, lw, &mut lv.lo_lines[lo], ops, ctx)?;
+            strips_low[0].copy(v, lw, &mut lv.lo_lines[lo.clone()], ops, ctx)?;
+            ctx.rows.line(0, v, &lv.lo_lines[lo], ops.reversible);
         } else {
             let s = pull(below, strips_low, j - 1, v, ops, ctx)?;
+            ctx.rows
+                .line(j, v, &below[j - 1].line(s)[lw.clone()], ops.reversible);
             lv.lo_lines[lo].copy_from_slice(&below[j - 1].line(s)[lw]);
         }
         own[0].copy(v, hw, &mut lv.hi_lines[hi], ops, ctx)?;
@@ -2912,6 +2959,10 @@ fn below_done<T>(below: &[Level<T>], j: usize) -> Option<&Level<T>> {
 /// a line has reached each, so that the lines after take no call a strip
 /// at a time: in a level of lines a sample or two wide such calls took
 /// several times as long as the line.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a line's place, its level's halves, and where its taps lead"
+)]
 fn gather_held<T: Lane>(
     levels: &mut [Level<T>],
     strips: &[Strip<T>],
@@ -2920,6 +2971,7 @@ fn gather_held<T: Lane>(
     (lw, hw): &(Range<usize>, Range<usize>),
     ops: &Ops<T>,
     level: Isa,
+    rows: &RowTap<'_>,
 ) -> bool {
     let (below, rest) = levels.split_at_mut(j);
     let lv = &mut rest[0];
@@ -2936,12 +2988,15 @@ fn gather_held<T: Lane>(
             let Some(l) = strips_low[0].held_index(v) else {
                 return false;
             };
-            strips_low[0].copy_held(l, lw.clone(), &mut lv.lo_lines[lo], ops, level);
+            strips_low[0].copy_held(l, lw.clone(), &mut lv.lo_lines[lo.clone()], ops, level);
+            rows.line(0, v, &lv.lo_lines[lo], ops.reversible);
         } else {
             let Some(b) = below_done(below, j) else {
                 return false;
             };
-            lv.lo_lines[lo].copy_from_slice(&b.line(b.slot(v))[lw.clone()]);
+            let line = &b.line(b.slot(v))[lw.clone()];
+            rows.line(j, v, line, ops.reversible);
+            lv.lo_lines[lo].copy_from_slice(line);
         }
         own[0].copy_held(h, hw.clone(), &mut lv.hi_lines[hi], ops, level);
     } else {
@@ -3048,9 +3103,23 @@ fn fill_direct<T: Lane>(
         for v in first..y1.div_ceil(2) {
             let at = (v - first) as usize * half + lv.pad;
             let line = below.line(below.slot(v));
+            ctx.rows.line(j, v, &line[lw.clone()], ops.reversible);
             copy_short(
                 &mut lv.lo_lines[at + lw.start..at + lw.end],
                 &line[lw.clone()],
+            );
+        }
+    } else if ctx.rows.on() {
+        // The lowest resolution's lines, decoded where they lie.
+        let (lw, _) = lv.halves();
+        let first = y0.div_ceil(2);
+        for v in first..y1.div_ceil(2) {
+            let at = (v - first) as usize * half + lv.pad;
+            ctx.rows.line(
+                0,
+                v,
+                &lv.lo_lines[at + lw.start..at + lw.end],
+                ops.reversible,
             );
         }
     }
@@ -3231,8 +3300,11 @@ fn load<T: Lane>(
     if y.is_multiple_of(2) {
         if j == 0 {
             strips_low[0].copy(v, lw, &mut lv.lo[lo.clone()], ops, ctx)?;
+            ctx.rows.line(0, v, &lv.lo[lo.clone()], ops.reversible);
         } else {
             let s = pull(below, strips_low, j - 1, v, ops, ctx)?;
+            ctx.rows
+                .line(j, v, &below[j - 1].line(s)[lw.clone()], ops.reversible);
             lv.lo[lo.clone()].copy_from_slice(&below[j - 1].line(s)[lw]);
             #[expect(
                 clippy::float_cmp,
@@ -3268,6 +3340,10 @@ fn load<T: Lane>(
 /// nothing and gives false, for `load` to. So are a level's lines of one
 /// sample loaded, which no level synthesises by lines
 /// ([`Level::by_lines`]), as of a texture a few samples wide.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a line's place, its level's halves, and where its taps lead"
+)]
 fn load_held<T: Lane>(
     levels: &mut [Level<T>],
     strips: &[Strip<T>],
@@ -3276,6 +3352,7 @@ fn load_held<T: Lane>(
     (lw, hw): &(Range<usize>, Range<usize>),
     ops: &Ops<T>,
     level: Isa,
+    rows: &RowTap<'_>,
 ) -> bool {
     let (below, rest) = levels.split_at_mut(j);
     let lv = &mut rest[0];
@@ -3292,12 +3369,15 @@ fn load_held<T: Lane>(
             let Some(l) = strips_low[0].held_index(v) else {
                 return false;
             };
-            strips_low[0].copy_held(l, lw.clone(), &mut lv.lo[lo], ops, level);
+            strips_low[0].copy_held(l, lw.clone(), &mut lv.lo[lo.clone()], ops, level);
+            rows.line(0, v, &lv.lo[lo], ops.reversible);
         } else {
             let Some(b) = below_done(below, j) else {
                 return false;
             };
-            lv.lo[lo.clone()].copy_from_slice(&b.line(b.slot(v))[lw.clone()]);
+            let line = &b.line(b.slot(v))[lw.clone()];
+            rows.line(j, v, line, ops.reversible);
+            lv.lo[lo.clone()].copy_from_slice(line);
             #[expect(
                 clippy::float_cmp,
                 reason = "a level with nothing to scale by is given exactly 1.0"

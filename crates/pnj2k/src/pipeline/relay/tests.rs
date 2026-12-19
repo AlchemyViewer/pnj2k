@@ -109,6 +109,7 @@ fn with_ctx<R>(
         level: Isa::new(),
         ahead: Some(ahead),
         band: 0,
+        rows: crate::rows::RowTap::NONE,
     });
     (r, w.into_vec())
 }
@@ -124,6 +125,7 @@ fn help(pipe: &Pipe<i16>, source: &Mutex<Fake>, ahead: &Ahead, tile: &Tile, mode
         },
         cancel: None,
         level: Isa::new(),
+        rows: crate::rows::RowTap::NONE,
     };
     let mut t1 = tier1::Decoder::default();
     let mut gather = Vec::new();

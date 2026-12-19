@@ -10,11 +10,14 @@ Notable changes to the pnj2k crates. The format follows
 
 - `Decoder::decode_rows` (feature `rows`) hands a decode's rows to a
   `RowSink` four at a time as they are made, with the mip levels below
-  them: box mips, each level the rounded 2x2 mean of the one above made
-  from its rows as they come. Where the decode writes lines straight
-  into 8-bit pixels and the image is one tile across, no image of the
-  decode's size is made. `Codestream::mip_size` gives each level's size,
-  rounded down as a GPU's mip chain is.
+  them: box mips by default, each level the rounded 2x2 mean of the one
+  above made from its rows as they come; or, with `MipFilter::Wavelet`,
+  each level the codestream has a resolution for made from the lines a
+  decode of the resolution decoded passes through, with no second
+  decode, and the levels below 2x2 means. Where the decode writes
+  lines straight into 8-bit pixels and the image is one tile across, no
+  image of the decode's size is made. `Codestream::mip_size` gives each
+  level's size, rounded down as a GPU's mip chain is.
 - JavaScript bindings, `crates/pnj2k-wasm`, which `cargo xtask wasm`
   builds into an npm package of the codec compiled to WebAssembly with
   SIMD, for browsers, workers, bundlers, Deno and Node. They do what the

@@ -695,6 +695,8 @@ pub(crate) struct Shared<'a> {
     pub(crate) input: Input<'a>,
     pub(crate) cancel: Option<&'a AtomicBool>,
     pub(crate) level: Isa,
+    /// Where the lines a helper's chain makes go ([`crate::rows`]).
+    pub(crate) rows: crate::rows::RowTap<'a>,
 }
 
 /// The decode ahead of a tile's line-based components, kept by a decoder
@@ -1483,6 +1485,7 @@ impl Ahead {
             },
             cancel: ctx.cancel,
             level: ctx.level,
+            rows: ctx.rows,
         };
         // A row both bands need is taken from the feed that keeps it.
         if k >= fd.edge.0 && k < fd.edge.1 {

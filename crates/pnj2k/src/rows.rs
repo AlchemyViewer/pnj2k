@@ -3,26 +3,64 @@
 //!
 //! The rows of the resolution decoded are written a band of four at a
 //! time into a buffer of four rows, and handed out as each band is done.
-//! Every level below it is the rounded mean of each two by two pixels of
-//! the level above, made from that level's rows as they come.
+//! A full decode makes every lower resolution's lines on its way up, each
+//! once and in order, as the level above takes it: the pipeline's taps
+//! ([`RowTap`]) copy each such line out as it is made final, and the lines of
+//! every channel at a row are put through the colour transform and into
+//! pixels as the resolution decoded is. So the mip chain comes with no
+//! second decode and no image of the decode's size. A level the
+//! codestream has no resolution for is the rounded mean of each two by two
+//! pixels of the level above, made from that level's rows as they come,
+//! and so is every level below the first under box mips, the default
+//! ([`MipFilter`]), whose taps take nothing.
 //!
 //! Without the `rows` feature a [`RowTap`] holds nothing and its calls do
-//! nothing, so the decoder's code is what it was.
+//! nothing, so the pipeline's code is what it was.
 
 #[cfg(not(feature = "rows"))]
 use std::marker::PhantomData;
 
 #[cfg(feature = "rows")]
-pub(crate) use on::{BAND, Outlet, Taps, mip_size};
+pub(crate) use on::{BAND, Outlet, Plan, Source, Tapped, Taps, mip_size};
 #[cfg(feature = "rows")]
-pub use on::{RowSink, Rows};
+pub use on::{MipFilter, Mips, RowSink, Rows};
 
-/// Where a decode's rows go as it writes them: none in a decode that hands
-/// out no rows, and always without the `rows` feature.
+/// The chain a line comes from, which a chain sets as it hands a line out:
+/// the component, the resolution it hands out, and the factor its lowest
+/// resolution's samples carry. Nothing without the `rows` feature.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ChainTap {
+    #[cfg(feature = "rows")]
+    comp: u16,
+    #[cfg(feature = "rows")]
+    top: u8,
+    #[cfg(feature = "rows")]
+    lowest: f32,
+}
+
+impl ChainTap {
+    /// The chain of component `comp` handing out resolution `top`, whose
+    /// lowest resolution's samples carry the factor `lowest`.
+    #[cfg(feature = "rows")]
+    pub(crate) fn new(comp: usize, top: u8, lowest: f64) -> Self {
+        Self {
+            comp: comp as u16,
+            top,
+            lowest: lowest as f32,
+        }
+    }
+}
+
+/// Where a decode's taps lead: the rows of pixels it hands out, and the
+/// lines of the resolutions below the one decoded as each is made final.
+/// None in a decode that hands out no rows, and always without the `rows`
+/// feature.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct RowTap<'a> {
     #[cfg(feature = "rows")]
     to: Option<&'a (dyn Taps + 'a)>,
+    /// The chain whose lines pass ([`ChainTap`]).
+    pub(crate) at: ChainTap,
     #[cfg(not(feature = "rows"))]
     none: PhantomData<&'a ()>,
 }
@@ -46,6 +84,14 @@ impl<'a> RowTap<'a> {
     pub(crate) const NONE: RowTap<'static> = RowTap {
         #[cfg(feature = "rows")]
         to: None,
+        at: ChainTap {
+            #[cfg(feature = "rows")]
+            comp: 0,
+            #[cfg(feature = "rows")]
+            top: 0,
+            #[cfg(feature = "rows")]
+            lowest: 1.0,
+        },
         #[cfg(not(feature = "rows"))]
         none: PhantomData,
     };
@@ -53,7 +99,10 @@ impl<'a> RowTap<'a> {
     /// A tap to `to`.
     #[cfg(feature = "rows")]
     pub(crate) fn to(to: &'a (dyn Taps + 'a)) -> Self {
-        Self { to: Some(to) }
+        Self {
+            to: Some(to),
+            at: ChainTap::default(),
+        }
     }
 
     /// Whether the decode hands out rows.
@@ -63,6 +112,36 @@ impl<'a> RowTap<'a> {
         return self.to.is_some();
         #[cfg(not(feature = "rows"))]
         false
+    }
+
+    /// Line `v` of resolution `res` of the chain at [`at`](Self::at),
+    /// final: its samples of `line`, of the 5/3 where `reversible`.
+    #[inline(always)]
+    pub(crate) fn line<T: crate::pipeline::Lane>(
+        &self,
+        res: usize,
+        v: u32,
+        line: &[T],
+        reversible: bool,
+    ) {
+        #[cfg(feature = "rows")]
+        if let Some(to) = self.to {
+            to.line(self.at, res as u8, v, T::tapped(line, reversible));
+        }
+        #[cfg(not(feature = "rows"))]
+        let _ = (res, v, line, reversible);
+    }
+
+    /// Starts a tile, whose colour transform joins the first three
+    /// channels where `mct`.
+    #[inline(always)]
+    pub(crate) fn tile(&self, mct: bool) {
+        #[cfg(feature = "rows")]
+        if let Some(to) = self.to {
+            to.tile(mct);
+        }
+        #[cfg(not(feature = "rows"))]
+        let _ = mct;
     }
 
     /// Hands out the band of rows of the resolution decoded from `top`,
@@ -91,10 +170,15 @@ mod on {
 
     use crate::Error;
     use crate::output::PixelFormat;
-    use crate::transform::vector;
+    use crate::transform::{kernels, vector};
+
+    use super::ChainTap;
 
     /// The rows of a band: four, but at the end of a level.
     pub(crate) const BAND: u32 = 4;
+
+    /// The most channels a decode hands out rows of.
+    const CHANNELS: usize = 4;
 
     /// Up to four rows of one level of a decode's mip chain, in the
     /// decode's pixel format: what a decode hands a [`RowSink`].
@@ -189,6 +273,56 @@ mod on {
         fn rows(&mut self, rows: Rows<'_>) -> Result<(), Error>;
     }
 
+    /// How the levels of a mip chain below the first are made.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    #[non_exhaustive]
+    pub enum MipFilter {
+        /// From the codestream's resolutions below the one decoded, where
+        /// it has them, made from the lines a decode passes through with no
+        /// second decode; below the codestream's lowest resolution, the
+        /// rounded mean of each two by two pixels of the level above.
+        ///
+        /// A resolution's samples are the wavelet's low band: a sharper
+        /// filter than a box, each sample on a pixel of the level above
+        /// rather than between two. Level `m` therefore sits `(2^m - 1) / 2`
+        /// pixels of the first level up and to the left of a GPU's box mip,
+        /// about half a pixel of its own, which a renderer sampling between
+        /// levels shows as detail moving a little as the level changes.
+        /// It costs what [`MipFilter::Box`] does, within a percent.
+        Wavelet,
+        /// Every level below the first the rounded mean of each two by two
+        /// pixels of the level above, made from its rows as they come: a
+        /// GPU's box mips. The default.
+        #[default]
+        Box,
+    }
+
+    /// How a decode, or an encode of pixels, makes the mip levels below
+    /// the first ([`Decoder::decode_rows`](crate::Decoder::decode_rows)).
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    #[non_exhaustive]
+    pub struct Mips {
+        /// How each level below the first is made.
+        pub filter: MipFilter,
+    }
+
+    impl Mips {
+        /// Box mips.
+        #[must_use]
+        pub const fn new() -> Self {
+            Self {
+                filter: MipFilter::Box,
+            }
+        }
+
+        /// These options with the levels made by `filter`.
+        #[must_use]
+        pub const fn filter(mut self, filter: MipFilter) -> Self {
+            self.filter = filter;
+            self
+        }
+    }
+
     /// The size of mip level `level` of an image of `width` by `height`:
     /// each halved `level` times, rounded down and at least 1.
     pub(crate) fn mip_size(width: u32, height: u32, level: u8) -> (u32, u32) {
@@ -196,11 +330,139 @@ mod on {
         (half(width), half(height))
     }
 
+    /// A line a tap gives, by the arithmetic its chain runs in.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) enum Tapped<'a> {
+        /// The 9/7 in 16-bit fixed point.
+        Fix(&'a [i16]),
+        /// The 5/3 in 16-bit integers.
+        Rev16(&'a [i16]),
+        /// The 5/3 in 32-bit integers.
+        Rev32(&'a [i32]),
+        /// The 9/7 in floating point.
+        Float(&'a [f32]),
+    }
+
     /// What a decode's taps lead to ([`super::RowTap`]).
     pub(crate) trait Taps: Sync {
+        /// Line `v` of resolution `res` of the chain `at`, final.
+        fn line(&self, at: ChainTap, res: u8, v: u32, line: Tapped<'_>);
+
         /// The band of the resolution decoded from row `top`, `count` rows,
         /// the first at the start of `band` and each `stride` bytes on.
         fn base(&self, top: u32, count: u32, band: &[u8], stride: usize) -> Result<(), Error>;
+
+        /// A tile starts, whose colour transform joins the first three
+        /// channels where `mct`.
+        fn tile(&self, mct: bool);
+    }
+
+    /// A line copied out of its chain, waiting for the other channels' at
+    /// its row.
+    #[derive(Debug)]
+    enum Line {
+        Fix(Vec<i16>),
+        Rev16(Vec<i16>),
+        Rev32(Vec<i32>),
+        Float(Vec<f32>),
+    }
+
+    impl Line {
+        /// Whether a line of `tapped`'s kind could be copied into this
+        /// one's buffer.
+        fn holds(&self, tapped: &Tapped<'_>) -> bool {
+            matches!(
+                (self, tapped),
+                (Self::Fix(_), Tapped::Fix(_))
+                    | (Self::Rev16(_), Tapped::Rev16(_))
+                    | (Self::Rev32(_), Tapped::Rev32(_))
+                    | (Self::Float(_), Tapped::Float(_))
+            )
+        }
+
+        /// A line of `tapped`, its samples divided by `factor` where that
+        /// is not 1, in `spare`'s buffer where it has one of the kind.
+        fn of(tapped: Tapped<'_>, factor: f32, spare: Option<Self>) -> Result<Self, Error> {
+            #[expect(clippy::float_cmp, reason = "1.0 is given exactly")]
+            let scaled = factor != 1.0;
+            let spare = spare.filter(|s| s.holds(&tapped));
+            Ok(match tapped {
+                Tapped::Fix(s) => {
+                    let mut v = match spare {
+                        Some(Self::Fix(v)) => v,
+                        _ => Vec::new(),
+                    };
+                    fill(&mut v, s)?;
+                    if scaled {
+                        for x in &mut v {
+                            *x = (f32::from(*x) / factor)
+                                .round()
+                                .clamp(f32::from(i16::MIN), f32::from(i16::MAX))
+                                as i16;
+                        }
+                    }
+                    Self::Fix(v)
+                }
+                Tapped::Rev16(s) => {
+                    let mut v = match spare {
+                        Some(Self::Rev16(v)) => v,
+                        _ => Vec::new(),
+                    };
+                    fill(&mut v, s)?;
+                    Self::Rev16(v)
+                }
+                Tapped::Rev32(s) => {
+                    let mut v = match spare {
+                        Some(Self::Rev32(v)) => v,
+                        _ => Vec::new(),
+                    };
+                    fill(&mut v, s)?;
+                    Self::Rev32(v)
+                }
+                Tapped::Float(s) => {
+                    let mut v = match spare {
+                        Some(Self::Float(v)) => v,
+                        _ => Vec::new(),
+                    };
+                    fill(&mut v, s)?;
+                    if scaled {
+                        for x in &mut v {
+                            *x /= factor;
+                        }
+                    }
+                    Self::Float(v)
+                }
+            })
+        }
+
+        fn len(&self) -> usize {
+            match self {
+                Self::Fix(v) | Self::Rev16(v) => v.len(),
+                Self::Rev32(v) => v.len(),
+                Self::Float(v) => v.len(),
+            }
+        }
+    }
+
+    /// Makes `v` a copy of `from`.
+    fn fill<T: Copy>(v: &mut Vec<T>, from: &[T]) -> Result<(), Error> {
+        v.clear();
+        v.try_reserve(from.len())?;
+        v.extend_from_slice(from);
+        Ok(())
+    }
+
+    /// Where a level's rows come from.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Source {
+        /// The resolution decoded, written by the decode into a band of
+        /// its own.
+        Decoded,
+        /// A lower resolution the decode passes through, whose first row is
+        /// row `y0` of the resolution's grid.
+        Passed { y0: u32 },
+        /// The rounded mean of each two by two pixels of the level above.
+        Halved,
     }
 
     /// One level of the mip chain as it is handed out.
@@ -209,17 +471,25 @@ mod on {
         /// The size handed out.
         width: u32,
         height: u32,
-        /// The band being made, of a level below the first: [`BAND`] rows.
+        /// The pixels a row of the band holds: of a resolution passed, its
+        /// own width, which may be one more than the width handed out.
+        span: usize,
+        source: Source,
+        /// The band being made: [`BAND`] rows of `span` pixels.
         band: Vec<u8>,
         /// The band's first row.
         top: u32,
         /// The rows made so far.
         made: u32,
+        /// Of a resolution passed, each channel's lines waiting for the
+        /// others' at their row, by row, and the buffers of lines done.
+        waiting: [Vec<(u32, Line)>; CHANNELS],
+        spare: [Vec<Line>; CHANNELS],
     }
 
     /// The rows of a decode on their way to its [`RowSink`]: the mip
-    /// levels below the resolution decoded made from the levels above, each
-    /// band handed out as it is done.
+    /// levels below the resolution decoded made from the lines its taps
+    /// give and from the levels above, each band handed out as it is done.
     pub(crate) struct Outlet<'s> {
         sink: &'s mut dyn RowSink,
         /// The rows of each level handed out already, by an earlier
@@ -228,9 +498,13 @@ mod on {
         sent: &'s mut [u32],
         format: PixelFormat,
         channels: usize,
+        /// The first component whose samples are the first channel.
+        first: u16,
+        /// Whether the colour transform joins the first three channels.
+        mct: bool,
         isa: Isa,
         levels: Vec<Level>,
-        /// The first error a sink gave.
+        /// The first error a sink gave, or a level met.
         error: Option<Error>,
     }
 
@@ -243,35 +517,56 @@ mod on {
         }
     }
 
+    /// How a level of an [`Outlet`] is made: its size handed out, the
+    /// width of its rows as made, and where they come from.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct Plan {
+        pub(crate) width: u32,
+        pub(crate) height: u32,
+        pub(crate) span: u32,
+        pub(crate) source: Source,
+    }
+
+    /// A buffer of `len` bytes.
+    fn zeroed(len: usize) -> Result<Vec<u8>, Error> {
+        let mut v = Vec::new();
+        v.try_reserve_exact(len)?;
+        v.resize(len, 0);
+        Ok(v)
+    }
+
     impl<'s> Outlet<'s> {
-        /// An outlet to `sink` for an image of `width` by `height` pixels in
-        /// `format` with `levels` mip levels, the first the image, made with
-        /// the kernels of `isa`.
+        /// An outlet to `sink` for levels as `plans` say, the first the
+        /// resolution decoded, of pixels in `format` whose first channel is
+        /// component `first`, through the colour transform where `mct`,
+        /// with the kernels of `isa`.
         pub(crate) fn new(
             sink: &'s mut dyn RowSink,
             sent: &'s mut [u32],
             format: PixelFormat,
-            (width, height): (u32, u32),
-            levels: u8,
+            (first, mct): (u16, bool),
             isa: Isa,
+            plans: &[Plan],
         ) -> Result<Self, Error> {
             let channels = format.channels();
-            let mut made = Vec::new();
-            made.try_reserve_exact(usize::from(levels))?;
-            for m in 0..levels {
-                let (width, height) = mip_size(width, height, m);
-                let mut band = Vec::new();
-                if m > 0 {
-                    let len = BAND as usize * width as usize * channels;
-                    band.try_reserve_exact(len)?;
-                    band.resize(len, 0);
-                }
-                made.push(Level {
-                    width,
-                    height,
+            let mut levels = Vec::new();
+            levels.try_reserve_exact(plans.len())?;
+            for p in plans {
+                let band = if p.source == Source::Decoded {
+                    Vec::new()
+                } else {
+                    zeroed(BAND as usize * p.span as usize * channels)?
+                };
+                levels.push(Level {
+                    width: p.width,
+                    height: p.height,
+                    span: p.span as usize,
+                    source: p.source,
                     band,
                     top: 0,
                     made: 0,
+                    waiting: Default::default(),
+                    spare: Default::default(),
                 });
             }
             Ok(Self {
@@ -279,8 +574,10 @@ mod on {
                 sent,
                 format,
                 channels,
+                first,
+                mct,
                 isa,
-                levels: made,
+                levels,
                 error: None,
             })
         }
@@ -308,8 +605,8 @@ mod on {
             if let Some(e) = self.error {
                 return Err(e);
             }
-            for (m, level) in self.levels.iter().enumerate().skip(1) {
-                if level.made < level.height {
+            for (m, level) in self.levels.iter().enumerate() {
+                if level.source != Source::Decoded && level.made < level.height {
                     debug_assert!(false, "mip level {m} made to row {}", level.made);
                     return Err(Error::InvalidRequest(
                         "a mip level's rows were not all made",
@@ -321,11 +618,16 @@ mod on {
 
         /// Hands out the band of level `m` from row `top`, `count` rows, the
         /// first at the start of `pixels` and each `stride` bytes on, and
-        /// makes the rows of the level below it from them.
+        /// makes the rows of the level below it from them where they are
+        /// made so.
         fn send(&mut self, m: usize, top: u32, count: u32, pixels: &[u8], stride: usize) {
             let (w, h) = (self.levels[m].width, self.levels[m].height);
             self.emit(m, top, count, pixels, stride);
-            if m + 1 < self.levels.len() {
+            if self
+                .levels
+                .get(m + 1)
+                .is_some_and(|l| l.source == Source::Halved)
+            {
                 self.halve(m + 1, (w, h), top, count, pixels, stride);
             }
         }
@@ -368,7 +670,7 @@ mod on {
         ) {
             let (ch, isa) = (self.channels, self.isa);
             let level = &mut self.levels[m];
-            let span = level.width as usize * ch;
+            let span = level.span * ch;
             let first = top.div_ceil(2);
             let end = (top + count).div_ceil(2).min(level.height);
             let mut done = None;
@@ -383,7 +685,7 @@ mod on {
                     &above[(b - top) as usize * stride..],
                 );
                 let at = (y - level.top) as usize * span;
-                let out = &mut level.band[at..at + span];
+                let out = &mut level.band[at..at + level.width as usize * ch];
                 vector::halve::row(isa, out, ra, rb, above_w as usize, ch);
                 level.made = y + 1;
                 if level.made.is_multiple_of(BAND) || level.made == level.height {
@@ -406,21 +708,188 @@ mod on {
         /// next.
         fn band_done(&mut self, m: usize, made: u32) {
             let level = &mut self.levels[m];
-            let (top, span) = (level.top, level.width as usize * self.channels);
+            let (top, span) = (level.top, level.span * self.channels);
             let band = std::mem::take(&mut level.band);
             self.send(m, top, made - top, &band, span);
             let level = &mut self.levels[m];
             level.band = band;
             level.top = made;
         }
+
+        /// Takes line `v` of resolution `res` of the chain `at`.
+        fn take(&mut self, at: ChainTap, res: u8, v: u32, tapped: Tapped<'_>) -> Result<(), Error> {
+            let Some(m) = usize::from(at.top).checked_sub(usize::from(res)) else {
+                return Ok(());
+            };
+            let Some(k) = (at.comp as usize).checked_sub(usize::from(self.first)) else {
+                return Ok(());
+            };
+            let channels = self.channels;
+            let Some(level) = self.levels.get_mut(m) else {
+                return Ok(());
+            };
+            let Source::Passed { y0 } = level.source else {
+                return Ok(());
+            };
+            if k >= channels || v < y0 {
+                return Ok(());
+            }
+            let row = v - y0;
+            if row >= level.height || row < level.made {
+                return Ok(());
+            }
+            let factor = if res == 0 { at.lowest } else { 1.0 };
+            let line = Line::of(tapped, factor, level.spare[k].pop())?;
+            if line.len() < level.span {
+                return Err(Error::InvalidRequest(
+                    "a resolution's line is narrower than its level",
+                ));
+            }
+            let waiting = &mut level.waiting[k];
+            match waiting.iter().position(|&(r, _)| r >= row) {
+                Some(i) if waiting[i].0 == row => waiting[i].1 = line,
+                Some(i) => waiting.insert(i, (row, line)),
+                None => {
+                    waiting.try_reserve(1)?;
+                    waiting.push((row, line));
+                }
+            }
+            // Each row every channel has, in order.
+            loop {
+                let level = &mut self.levels[m];
+                let next = level.made;
+                let ready = level.waiting[..channels]
+                    .iter()
+                    .all(|w| w.first().is_some_and(|&(r, _)| r == next));
+                if !ready {
+                    return Ok(());
+                }
+                let mut lines: [Option<Line>; CHANNELS] = Default::default();
+                for (l, w) in lines.iter_mut().zip(&mut level.waiting[..channels]) {
+                    *l = Some(w.remove(0).1);
+                }
+                let span = level.span;
+                let at = (next - level.top) as usize * span * channels;
+                let out = &mut level.band[at..at + span * channels];
+                pack(self.isa, self.mct, &mut lines[..channels], span, out);
+                for (k, l) in lines.into_iter().take(channels).enumerate() {
+                    if let Some(l) = l {
+                        level.spare[k].push(l);
+                    }
+                }
+                level.made = next + 1;
+                if level.made.is_multiple_of(BAND) || level.made == level.height {
+                    let made = level.made;
+                    self.band_done(m, made);
+                }
+            }
+        }
     }
 
     impl Taps for Mutex<Outlet<'_>> {
+        fn line(&self, at: ChainTap, res: u8, v: u32, line: Tapped<'_>) {
+            let mut outlet = self
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if outlet.error.is_some() {
+                return;
+            }
+            if let Err(e) = outlet.take(at, res, v, line) {
+                outlet.error = Some(e);
+            }
+        }
+
         fn base(&self, top: u32, count: u32, band: &[u8], stride: usize) -> Result<(), Error> {
             let mut outlet = self
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             outlet.base_band(top, count, band, stride)
+        }
+
+        fn tile(&self, mct: bool) {
+            let mut outlet = self
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            outlet.mct = mct;
+        }
+    }
+
+    /// Packs one row of each channel's lines into `out`, `width` pixels,
+    /// through the colour transform where `mct`, as the decode packs the
+    /// resolution decoded: the same kernels, where the channels allow them.
+    /// Every one of `lines` is a line.
+    fn pack(isa: Isa, mct: bool, lines: &mut [Option<Line>], width: usize, out: &mut [u8]) {
+        let ch = lines.len();
+        let is = |k: usize, f: fn(&Line) -> bool| lines[k].as_ref().is_some_and(f);
+        let fix = (0..ch).all(|k| is(k, |l| matches!(l, Line::Fix(_) | Line::Float(_))))
+            && (0..ch).any(|k| is(k, |l| matches!(l, Line::Fix(_))));
+        let joined_fix = !mct || (0..3).all(|k| is(k, |l| matches!(l, Line::Fix(_))));
+        if fix && joined_fix {
+            let mut rows = [vector::Line::Fix(&[]); CHANNELS];
+            for (r, l) in rows.iter_mut().zip(lines.iter()) {
+                *r = match l {
+                    Some(Line::Fix(v)) => vector::Line::Fix(v),
+                    Some(Line::Float(v)) => vector::Line::Float(v),
+                    _ => unreachable!("lines in fixed or floating point"),
+                };
+            }
+            vector::pack_fix_floats(isa, mct, out, &rows[..ch], width);
+            return;
+        }
+        if (0..ch).all(|k| is(k, |l| matches!(l, Line::Float(_)))) {
+            let mut rows: [&[f32]; CHANNELS] = [&[]; CHANNELS];
+            for (r, l) in rows.iter_mut().zip(lines.iter()) {
+                if let Some(Line::Float(v)) = l {
+                    *r = v;
+                }
+            }
+            if mct {
+                vector::ict_pack_f32(isa, out, &rows[..ch], width);
+            } else {
+                vector::pack_f32(isa, out, &rows[..ch], width);
+            }
+            return;
+        }
+        if (0..ch).all(|k| is(k, |l| matches!(l, Line::Rev16(_)))) {
+            let mut rows: [&[i16]; CHANNELS] = [&[]; CHANNELS];
+            for (r, l) in rows.iter_mut().zip(lines.iter()) {
+                if let Some(Line::Rev16(v)) = l {
+                    *r = v;
+                }
+            }
+            if mct {
+                vector::rct_pack_i16(isa, out, &rows[..ch], width);
+            } else {
+                vector::pack_i16(isa, out, &rows[..ch], width);
+            }
+            return;
+        }
+        // Mixed: the colour transform on the first three, which share a
+        // kind, then each channel to bytes.
+        if mct && let [Some(a), Some(b), Some(c), ..] = lines {
+            match (a, b, c) {
+                (Line::Fix(a), Line::Fix(b), Line::Fix(c)) => vector::ict_i16(isa, a, b, c),
+                (Line::Rev16(a), Line::Rev16(b), Line::Rev16(c)) => vector::rct_i16(isa, a, b, c),
+                (Line::Rev32(a), Line::Rev32(b), Line::Rev32(c)) => {
+                    vector::rev32::rct_i32(isa, a, b, c);
+                }
+                (Line::Float(a), Line::Float(b), Line::Float(c)) => vector::ict_f32(isa, a, b, c),
+                _ => debug_assert!(false, "the colour transform's three of one kind"),
+            }
+        }
+        for (k, l) in lines.iter().enumerate() {
+            let px = out.chunks_exact_mut(ch).take(width).map(|p| &mut p[k]);
+            match l {
+                Some(Line::Fix(v)) => px.zip(v).for_each(|(p, &s)| *p = kernels::fix_to_u8(s)),
+                Some(Line::Rev16(v)) => px
+                    .zip(v)
+                    .for_each(|(p, &s)| *p = (i32::from(s) + 128).clamp(0, 255) as u8),
+                Some(Line::Rev32(v)) => px
+                    .zip(v)
+                    .for_each(|(p, &s)| *p = s.saturating_add(128).clamp(0, 255) as u8),
+                Some(Line::Float(v)) => px.zip(v).for_each(|(p, &s)| *p = kernels::f32_to_u8(s)),
+                None => {}
+            }
         }
     }
 }

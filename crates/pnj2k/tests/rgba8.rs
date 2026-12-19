@@ -278,7 +278,7 @@ fn other_widenings_are_refused() {
 #[cfg(feature = "rows")]
 #[test]
 fn rows_are_not_widened() {
-    use pnj2k::decode::{RowSink, Rows};
+    use pnj2k::decode::{Mips, RowSink, Rows};
     struct Nothing;
     impl RowSink for Nothing {
         fn rows(&mut self, _: Rows<'_>) -> Result<(), Error> {
@@ -289,7 +289,7 @@ fn rows_are_not_widened() {
     let cs = Codestream::parse(&grey, Mode::Lenient).unwrap();
     let req = DecodeRequest::new().format(PixelFormat::Rgba8);
     assert!(matches!(
-        Decoder::new().decode_rows(&cs, &grey, &req, 1, &mut Nothing),
+        Decoder::new().decode_rows(&cs, &grey, &req, 1, &Mips::new(), &mut Nothing),
         Err(Error::InvalidRequest(_))
     ));
 }
