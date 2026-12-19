@@ -1335,10 +1335,9 @@ impl Working {
                 psnr,
                 executor,
             )?;
-            let at = out.len() as u64;
             let done = self.alloc.run_tile(&self.coded, t, &tile_targets, 0, out)?;
             if t == 0 {
-                header_bytes = at + done.header_bytes;
+                header_bytes = done.header_bytes;
             }
             // Each tile is allocated as though alone and written whole, so
             // a layer's end sums every tile's bytes through that layer

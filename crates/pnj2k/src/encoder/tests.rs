@@ -1150,6 +1150,40 @@ fn a_stride_past_any_buffer_is_refused() {
     }
 }
 
+/// A report counts the bytes before the first packet, those of the main
+/// header and of the first tile-part's, once each, whether bytes are
+/// allocated over every tile or to each in turn, and wherever packet
+/// lengths and packet headers lie.
+#[test]
+fn a_report_counts_the_bytes_before_the_first_packet() {
+    let px = texture(256, 256, 3, 1);
+    let image = ImageRef::new(&px, 256, 256, 256 * 3, 3);
+    for markers in [
+        Markers::NONE,
+        Markers::TLM | Markers::PLT | Markers::PPT,
+        Markers::PLM | Markers::PPM,
+    ] {
+        for size in [256, 128, 64] {
+            for allocation in [TileAllocation::Global, TileAllocation::PerTile] {
+                let params = EncodeParams::builder()
+                    .tiles(Tiles::new(size, size))
+                    .tile_allocation(allocation)
+                    .layers(&[Layer::Bytes(20_000)])
+                    .markers(markers)
+                    .build()
+                    .unwrap();
+                let mut enc = Encoder::new(params);
+                let bytes = enc.encode(&image).unwrap();
+                let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+                assert_eq!(
+                    enc.working.report.header_bytes, cs.tile_parts[0].data_start as u64,
+                    "{markers:?}, {size}, {allocation:?}"
+                );
+            }
+        }
+    }
+}
+
 /// Each layer ends within its size, or, where even its empty packets
 /// overshoot it, takes nothing past them: one byte per packet (one
 /// precinct per resolution), and the end of codestream marker after the

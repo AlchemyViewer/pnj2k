@@ -165,6 +165,9 @@ Notable changes to the pnj2k crates. The format follows
   for carried bits at or above the lower shift: such a block is coded
   cut, as before. The transcode fuzz target found the first case in a
   damaged codestream.
+- `Report::header_bytes`, behind the `unstable-measure` feature, counted
+  the main header twice under `TileAllocation::PerTile` with more than one
+  tile. The codestreams are as they were.
 - An HT encode that keeps every pass of an irreversible code-block (one
   layer of every pass, a last layer of every pass, or a size the estimate
   finds takes every pass) wrote the block's last HT set, which leaves
