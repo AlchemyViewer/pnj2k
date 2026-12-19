@@ -2242,15 +2242,16 @@ impl Decoder {
     /// [`Limits::max_decoded_bytes`](crate::Limits::max_decoded_bytes) as the
     /// output [`decode`](Self::decode) would allocate.
     ///
-    /// Where the format is 8-bit and the pixels are the components, each of
-    /// 8 bits, unsigned and not subsampled, with no JP2 palette or channel
-    /// definitions to apply, the lines go straight into the buffer; decoding
-    /// the same parsed codestream and its parsed data again with the same
-    /// request then allocates nothing unless a tile-component is
-    /// decoded whole, the decode warns, or it is spread over threads and
-    /// takes the image's tiles at once; an image of more than five tiles
-    /// may allocate in the four decodes after the first too, as its tiles'
-    /// layouts take turns in the five the decoder keeps ([`Decoder`]).
+    /// Where the format is 8-bit and the pixels are the components, or RGBA
+    /// made of one to three, each of 8 bits, unsigned and not subsampled,
+    /// with no JP2 palette or channel definitions to apply, the lines go
+    /// straight into the buffer; decoding the same parsed codestream and its
+    /// parsed data again with the same request then allocates nothing unless
+    /// a tile-component is decoded whole, the decode warns, or it is spread
+    /// over threads and takes the image's tiles at once; an image of more
+    /// than five tiles may allocate in the four decodes after the first too,
+    /// as its tiles' layouts take turns in the five the decoder keeps
+    /// ([`Decoder`]).
     /// Where the format is 16-bit and the pixels are the components, each
     /// of up to 16 bits and not subsampled, with no JP2 palette or channel
     /// definitions to apply, and the decode does not take tiles at once
