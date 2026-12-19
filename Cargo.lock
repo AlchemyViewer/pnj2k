@@ -645,6 +645,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "pnj2k-corpus"
+version = "0.3.0"
+dependencies = [
+ "pnj2k",
+]
+
+[[package]]
 name = "pnj2k-oracle"
 version = "0.3.0"
 dependencies = [

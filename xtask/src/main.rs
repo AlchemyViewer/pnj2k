@@ -59,6 +59,12 @@ tasks:
                     target add wasm32-unknown-unknown) and wasm-bindgen-cli
                     at the version Cargo.lock holds; with --test, run the
                     package's Node tests on it (Node 20 or later)
+  corpus [--scale small|full] [--out <dir>]
+                    generate textures in the mix of a Second Life viewer's
+                    cache, encoded as codestreams with a manifest
+                    (manifest.tsv, manifest.json): small is the golden
+                    tests' 40, full the benchmarks' 160 (default: full,
+                    into target/corpus/<scale>)
   baseline <sample dir> [options]
                     time pnj2k and the reference decoders on a sample, in
                     release, on one thread or with --threads <n,...> over
@@ -81,6 +87,7 @@ fn main() -> ExitCode {
         ["seed", rest @ ..] => seed::run(rest, &workspace_root()),
         ["wasm", rest @ ..] => wasm::run(rest, &workspace_root()),
         ["baseline", rest @ ..] => baseline(rest),
+        ["corpus", rest @ ..] => corpus(rest),
         [] | ["help" | "--help" | "-h"] => {
             print!("{USAGE}");
             Ok(())
@@ -117,6 +124,43 @@ fn baseline(args: &[&str]) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("baseline: {status}"))
+    }
+}
+
+/// Runs the corpus generator in release, writing into
+/// `target/corpus/<scale>` unless `args` name a directory.
+fn corpus(args: &[&str]) -> Result<(), String> {
+    let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let root = workspace_root();
+    let mut command = Command::new(cargo);
+    command
+        .current_dir(&root)
+        .args([
+            "run",
+            "--quiet",
+            "--release",
+            "--package",
+            "pnj2k-corpus",
+            "--",
+        ])
+        .args(args);
+    if !args.contains(&"--out") {
+        // The last `--scale` is the one the generator takes.
+        let scale = args
+            .iter()
+            .rposition(|a| *a == "--scale")
+            .and_then(|i| args.get(i + 1))
+            .copied()
+            .unwrap_or("full");
+        command
+            .arg("--out")
+            .arg(root.join("target").join("corpus").join(scale));
+    }
+    let status = command.status().map_err(|e| format!("cargo: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("corpus: {status}"))
     }
 }
 
