@@ -287,10 +287,10 @@ pub unsafe extern "C" fn pnj2k_codestream_extend(
 /// raw codestream (not JP2) that begins with the main header this function
 /// parsed last, plus the four bytes after it, and that header fit in 4 KiB
 /// and was read without warnings or PPM marker segments, the main header is
-/// taken again and only what follows it is parsed. `pnj2k_codestream_parse`,
-/// `pnj2k_codestream_parse_main_header` and `pnj2k_codestream_extend` keep
-/// nothing for this, so the first call after any of them parses the whole
-/// header and an extend in between drops what was kept. A program that
+/// taken again and only what follows it is parsed. `pnj2k_codestream_parse`
+/// and `pnj2k_codestream_parse_main_header` keep nothing for this, so the
+/// first call after either parses the whole header.
+/// `pnj2k_codestream_extend` in between leaves what was kept. A program that
 /// decodes one texture after another keeps one codestream for them all.
 ///
 /// Comments read from the codestream before the call are no longer valid

@@ -6279,6 +6279,16 @@ fn a_panic_inside_extend_keeps_the_headers_it_had() {
     assert!(cs.packets.is_none());
     assert_ne!(cs.cache_identity(half.len()), identity);
     assert_eq!(decoder.decode(&cs, half, &req).unwrap(), image);
+    // What it kept for a parse again holds for them still.
+    let mut kept = lenient(half);
+    kept.parse_again(half).unwrap();
+    PANIC_IN_READ.set(true);
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| kept.extend(&a)));
+    assert!(caught.is_err(), "{caught:?}");
+    let taken = HEADERS_TAKEN.get();
+    kept.parse_again(half).unwrap();
+    assert_eq!(HEADERS_TAKEN.get() - taken, 1);
+    assert_eq!(shown(&kept), shown(&lenient(half)));
     cs.extend(&a).unwrap();
     let whole = crate::Decoder::new()
         .decode(&lenient(&a), &a, &req)
@@ -6305,15 +6315,90 @@ fn a_parse_again_is_a_parse_of_its_own() {
         assert_eq!(cs.cache_identity(data.len() + 1), None);
     }
     assert_eq!(HEADERS_TAKEN.get() - taken, 3);
-    // A clone keeps nothing for parses again, and an extension takes the
-    // codestream's main header for no parse again.
+    // A clone keeps nothing for parses again, and an extension keeps what
+    // the parse before it did.
     let mut clone = cs.clone();
     clone.parse_again(&a).unwrap();
+    assert_eq!(HEADERS_TAKEN.get() - taken, 3);
     cs.extend(&a).unwrap();
     cs.parse_again(&a).unwrap();
-    assert_eq!(HEADERS_TAKEN.get() - taken, 3);
-    cs.parse_again(&a).unwrap();
     assert_eq!(HEADERS_TAKEN.get() - taken, 4);
+}
+
+/// Parses the first of each input's `cuts` in place of the input before,
+/// and extends over the rest, checking that each step gives what a parse of
+/// its own gives, and that one that fails leaves what the codestream held.
+/// Gives how many main headers were taken again.
+fn stream_each(inputs: &[(&[u8], &[usize])], mode: Mode) -> u32 {
+    // But for the packets an extension reads, which a parse does not.
+    let headers = |cs: &Codestream| {
+        let mut cs = cs.clone();
+        cs.packets = None;
+        shown(&cs)
+    };
+    let taken = HEADERS_TAKEN.get();
+    let mut cs = Codestream::parse(&tiny_codestream(), mode).unwrap();
+    for (i, (file, cuts)) in inputs.iter().enumerate() {
+        let mut begun = false;
+        for &cut in *cuts {
+            let data = &file[..cut.min(file.len())];
+            let before = headers(&cs);
+            let got = if begun {
+                cs.extend(data)
+            } else {
+                cs.parse_again(data)
+            };
+            let anew = Codestream::parse(data, mode);
+            let case = format!("input {i}, cut at {cut}, {mode:?}");
+            match got {
+                Ok(()) => {
+                    let anew = anew.unwrap();
+                    begun = true;
+                    assert_eq!(cs.reach(data), anew.reach(data), "{case}");
+                    assert_eq!(headers(&cs), shown(&anew), "{case}");
+                }
+                Err(e) => {
+                    // Strict mode fails for a damaged packet too, which an
+                    // extension reads and a parse does not.
+                    let want = anew.and_then(|anew| anew.reach(data).map(|_| ()));
+                    assert_eq!(want, Err(e), "{case}");
+                    assert_eq!(headers(&cs), before, "{case}");
+                }
+            }
+        }
+    }
+    HEADERS_TAKEN.get() - taken
+}
+
+/// Textures that come in pieces, one after another through one codestream,
+/// parse as each would on its own, and each takes the main header of the one
+/// before again where the two are the same: however often that one was
+/// extended. One whose main header differs does not, nor does the one after
+/// it. Where the parse kept no header, as its data ended too near the
+/// header's end, an extension keeps none either.
+#[test]
+fn an_extension_keeps_the_main_header() {
+    let (a, b) = (texture(0), texture(200));
+    let grey = vec![77u8; 40 * 24];
+    let other = crate::Encoder::new(crate::EncodeParams::second_life())
+        .encode(&crate::ImageRef::new(&grey, 40, 24, 40, 1))
+        .unwrap();
+    let end = past_main_header(&a);
+    assert_eq!(a[..end], b[..end]);
+    let whole = usize::MAX;
+    let pieces = [end, end + 40, 300, whole];
+    let lenient = |inputs: &[(&[u8], &[usize])]| stream_each(inputs, Mode::Lenient);
+    assert_eq!(lenient(&[(&a, &pieces), (&b, &pieces), (&a, &[whole])]), 2);
+    assert_eq!(lenient(&[(&a, &[whole, whole]), (&b, &[whole])]), 1);
+    assert_eq!(
+        lenient(&[(&a, &pieces), (&other, &[whole]), (&b, &pieces)]),
+        0
+    );
+    let near = [end - 1, 300, whole];
+    assert_eq!(lenient(&[(&a, &near), (&b, &[whole]), (&a, &[whole])]), 1);
+    // Strict mode takes whole files alone.
+    let strict = |inputs: &[(&[u8], &[usize])]| stream_each(inputs, Mode::Strict);
+    assert_eq!(strict(&[(&a, &[whole, whole]), (&b, &[whole])]), 1);
 }
 
 /// A codestream parsed again for each input decodes as a parse of each
@@ -6421,6 +6506,19 @@ proptest::proptest! {
             .collect();
         let inputs: Vec<&[u8]> = inputs.iter().map(Vec::as_slice).collect();
         parse_each_again(&inputs);
+        // The same, each in pieces, extended from one to the next.
+        for mode in [Mode::Lenient, Mode::Strict] {
+            let cuts: Vec<[usize; 3]> = inputs
+                .iter()
+                .map(|s| [s.len() / 3, s.len() * 2 / 3, s.len()])
+                .collect();
+            let pieces: Vec<(&[u8], &[usize])> = inputs
+                .iter()
+                .zip(&cuts)
+                .map(|(&s, cuts)| (s, &cuts[..]))
+                .collect();
+            stream_each(&pieces, mode);
+        }
     }
 }
 

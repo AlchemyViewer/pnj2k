@@ -132,6 +132,8 @@ the storage of its tiles.
   them has the same header. A later parse compares them and walks only
   the tile-parts, keeping the parsed main header and its tile
   parameters.
+- `Codestream::extend` carries the kept header over, once it has compared
+  those bytes with the longer data's.
 
 ### A file as it arrives
 
