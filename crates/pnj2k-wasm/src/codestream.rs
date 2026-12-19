@@ -1,6 +1,6 @@
 //! A codestream that holds its file's bytes and is parsed as they arrive.
 
-use pnj2k::{Error, Limits, Mode, Warning};
+use pnj2k::{Error, Stream, StreamState};
 use wasm_bindgen::prelude::*;
 
 use crate::decode;
@@ -24,90 +24,20 @@ use crate::types::{
 #[derive(Debug)]
 pub struct Codestream {
     data: Vec<u8>,
-    mode: Mode,
-    limits: Limits,
-    state: State,
-    /// An earlier parse, of another file or of this one's main header, that
-    /// the next whole parse is made from.
-    spare: Option<pnj2k::Codestream>,
-}
-
-#[derive(Debug)]
-enum State {
-    /// The main header has not come whole.
-    Waiting,
-    /// The main header alone: decodes give every tile missing.
-    Header(pnj2k::Codestream),
-    /// Parsed up to the first tile-part or further, and extended as the
-    /// data grows.
-    Parsed(pnj2k::Codestream),
-}
-
-/// Whether `e` says only that the data ends too soon, as a stream's does
-/// before the rest has come.
-fn wants_more(e: &Error) -> bool {
-    matches!(e, Error::Truncated | Error::Strict(Warning::Truncated))
+    stream: Stream,
 }
 
 impl Codestream {
-    /// Parses the data held, as far as it goes.
-    fn parse(&mut self) -> Result<(), Error> {
-        if let State::Parsed(cs) = &mut self.state {
-            return cs.extend(&self.data);
-        }
-        let header = match std::mem::replace(&mut self.state, State::Waiting) {
-            State::Header(cs) => Some(cs),
-            _ => None,
-        };
-        let parsed = match self.spare.take().or(header) {
-            Some(mut cs) => match cs.parse_again(&self.data) {
-                Ok(()) => Ok(cs),
-                Err(e) => {
-                    self.spare = Some(cs);
-                    Err(e)
-                }
-            },
-            None => pnj2k::Codestream::parse_with_limits(&self.data, self.mode, self.limits),
-        };
-        match parsed {
-            Ok(cs) => {
-                self.state = State::Parsed(cs);
-                Ok(())
-            }
-            Err(e) if wants_more(&e) => {
-                match pnj2k::Codestream::parse_main_header_with_limits(
-                    &self.data,
-                    self.mode,
-                    self.limits,
-                ) {
-                    Ok(cs) => self.state = State::Header(cs),
-                    Err(e) if wants_more(&e) => {}
-                    Err(e) => return Err(e),
-                }
-                Ok(())
-            }
-            // Too few bytes to tell a codestream's or a JP2 file's
-            // signature: wait for more.
-            Err(Error::NotJpeg2000) if self.could_begin_a_file() => Ok(()),
-            Err(e) => Err(e),
-        }
-    }
-
-    /// Whether the data held is a prefix of a codestream's or a JP2 file's
-    /// signature, too short to tell.
-    fn could_begin_a_file(&self) -> bool {
-        const SOC: &[u8] = &[0xFF, 0x4F, 0xFF, 0x51];
-        const JP2: &[u8] = &[0, 0, 0, 12, b'j', b'P', b' ', b' ', 0x0D, 0x0A, 0x87, 0x0A];
-        let d = self.data.as_slice();
-        (d.len() < SOC.len() && SOC.starts_with(d)) || (d.len() < JP2.len() && JP2.starts_with(d))
+    /// Parses the data held, as far as it goes, and returns `ready`.
+    fn parse(&mut self) -> Result<bool, JsValue> {
+        self.stream.update(&self.data).map_err(js::thrown)?;
+        Ok(self.ready())
     }
 
     /// The parse, and the data it was made from or a longer prefix.
     pub(crate) fn parsed(&self) -> Result<(&pnj2k::Codestream, &[u8]), Error> {
-        match &self.state {
-            State::Header(cs) | State::Parsed(cs) => Ok((cs, &self.data)),
-            State::Waiting => Err(Error::Truncated),
-        }
+        let cs = self.stream.codestream().ok_or(Error::Truncated)?;
+        Ok((cs, &self.data))
     }
 }
 
@@ -132,16 +62,10 @@ impl Codestream {
         )?;
         let (mode, limits) = js::parse_options(&options)?;
         let mut cs = Self {
-            data: Vec::new(),
-            mode,
-            limits,
-            state: State::Waiting,
-            spare: None,
+            data: data.unwrap_or_default(),
+            stream: Stream::new(mode, limits),
         };
-        if let Some(data) = data {
-            cs.data = data;
-            cs.parse().map_err(js::thrown)?;
-        }
+        cs.parse()?;
         Ok(cs)
     }
 
@@ -151,12 +75,11 @@ impl Codestream {
     /// # Errors
     ///
     /// Throws a `Pnj2kError` where the data is not a JPEG 2000 file, breaks
-    /// the limits, or, in strict mode, is damaged; the bytes are kept all
-    /// the same.
+    /// the limits, or, in strict mode, is damaged. The bytes are kept all
+    /// the same, and the codestream decodes what it did before.
     pub fn append(&mut self, chunk: &[u8]) -> Result<bool, JsValue> {
         self.data.extend_from_slice(chunk);
-        self.parse().map_err(js::thrown)?;
-        Ok(self.ready())
+        self.parse()
     }
 
     /// Starts another file, from its first bytes if any have come, with the
@@ -171,17 +94,15 @@ impl Codestream {
     ///
     /// Throws as `append` does.
     pub fn reset(&mut self, data: Option<Vec<u8>>) -> Result<bool, JsValue> {
-        if let State::Header(cs) | State::Parsed(cs) =
-            std::mem::replace(&mut self.state, State::Waiting)
-        {
-            self.spare = Some(cs);
-        }
+        self.stream.reset();
         self.data.clear();
-        if let Some(data) = data {
-            self.data = data;
-            self.parse().map_err(js::thrown)?;
+        match data {
+            Some(data) => {
+                self.data = data;
+                self.parse()
+            }
+            None => Ok(false),
         }
-        Ok(self.ready())
     }
 
     /// Whether the main header has come whole, so that a decode can be
@@ -189,7 +110,7 @@ impl Codestream {
     #[wasm_bindgen(getter)]
     #[must_use]
     pub fn ready(&self) -> bool {
-        !matches!(self.state, State::Waiting)
+        self.stream.state() != StreamState::Waiting
     }
 
     /// Whether the data holds the main header and no tile-part yet: a
@@ -198,7 +119,7 @@ impl Codestream {
     #[wasm_bindgen(getter, js_name = headerOnly)]
     #[must_use]
     pub fn header_only(&self) -> bool {
-        matches!(self.state, State::Header(_))
+        self.stream.state() == StreamState::HeaderOnly
     }
 
     /// The bytes held.

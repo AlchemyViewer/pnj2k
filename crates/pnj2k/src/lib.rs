@@ -25,6 +25,7 @@ mod latin9;
 mod limits;
 mod output;
 mod pipeline;
+mod stream;
 mod tier1;
 mod tier2;
 mod tile;
@@ -44,6 +45,8 @@ pub use encoder::{EncodeParams, Encoder, ImageRef};
 pub use error::{Error, Mode, Warning};
 #[doc(inline)]
 pub use limits::Limits;
+#[doc(inline)]
+pub use stream::{Stream, StreamState};
 
 pub mod decode {
     #![doc = include_str!("decode.md")]

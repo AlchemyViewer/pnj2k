@@ -23,6 +23,7 @@ const fn send_sync<T: Send + Sync>() {}
 
 const _: () = {
     send_sync::<pnj2k::Codestream>();
+    send_sync::<pnj2k::Stream>();
     send::<pnj2k::Decoder>();
     send::<pnj2k::Encoder>();
 
