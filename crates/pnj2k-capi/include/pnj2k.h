@@ -2910,8 +2910,10 @@ typedef struct pnj2k_transcode_report {
   /**
    * The quality layers the input held whole: as many as it has, unless
    * it is a prefix; of a codestream whose tiles have layers of their
-   * own, the most a tile has. 0 only for a prefix of an HTJ2K input that
-   * holds none whole, which passes through all the same
+   * own, the most a tile has. A prefix holds a layer whole where every
+   * tile that has it does: a tile of fewer layers, all whole, takes none
+   * from the others. 0 only for a prefix of an HTJ2K input that holds
+   * none whole, which passes through all the same
    * (`PNJ2K_TRANSCODE_PASSED_THROUGH`).
    */
   uint32_t layers_held;

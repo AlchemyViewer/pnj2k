@@ -1992,6 +1992,92 @@ fn a_report_counts_the_layers_tiles_have_of_their_own() {
     }
 }
 
+/// Four tiles of 32 by 32 samples of three layers, a tile-part a layer.
+fn three_layers(style: BlockStyle) -> crate::encode::EncodeParamsBuilder {
+    EncodeParams::builder()
+        .block_style(style)
+        .tiles(Tiles::new(32, 32))
+        .layers(&[Layer::Bytes(900), Layer::Bytes(2400), Layer::All])
+        .tile_parts(TileParts::Layers)
+}
+
+/// An image of 64 by 64 samples in [`three_layers`]'s tiles, but for tile
+/// 1, which comes first and whose own COD gives it one layer.
+fn mixed_layers(style: BlockStyle) -> Apart {
+    let three = three_layers(style).build().unwrap();
+    let mut mixed = take_apart(&encode(three, 64, 64, 3, 52));
+    let one = three_layers(style).layers(&[Layer::All]).build().unwrap();
+    let one = take_apart(&encode(one, 64, 64, 3, 52));
+    let mut alone = one.parts.iter().find(|p| p.tile == 1).unwrap().clone();
+    alone.header.insert(0, tile_cod(&one, 1));
+    mixed.parts.retain(|p| p.tile != 1);
+    mixed.parts.insert(0, alone);
+    mixed
+}
+
+/// A prefix of tiles that have layers of their own keeps each layer that
+/// every tile with it holds whole: a tile that has all of its own, fewer
+/// than the others', takes none from them. Here one tile of one layer, whole,
+/// beside three of three layers: all three where the EOC marker alone is
+/// missing, and as many as the last tile holds where the cut lies in it;
+/// and none where the one layer of that tile is what the cut falls in. A
+/// Part 1 prefix decodes as the layers kept of the input do, and an HTJ2K
+/// one, which passes through, counts the same.
+#[test]
+fn a_tile_whole_in_fewer_layers_takes_none_from_the_others() {
+    let len = |p: &PartBytes| 14 + p.header.concat().len() + p.body.len();
+    for style in [BlockStyle::NONE, BlockStyle::HT] {
+        let ht = style == BlockStyle::HT;
+        let mut a = mixed_layers(style);
+        let whole = put_together(&a);
+        let mut cuts = vec![
+            (whole.clone(), whole.len(), 3),
+            (whole.clone(), whole.len() - 2, 3),
+        ];
+        // Each tile-part of the last tile, its last byte missing.
+        let last = a.parts.last().unwrap().tile;
+        let (mut at, mut layer) = (a.main.concat().len(), 0);
+        for p in &a.parts {
+            assert_eq!(marker_of(&whole[at..]), 0xFF90);
+            at += len(p);
+            if p.tile == last {
+                cuts.push((whole.clone(), at - 1, layer));
+                layer += 1;
+            }
+        }
+        assert_eq!((at + 2, layer), (whole.len(), 3));
+        // The tile of one layer last, and its last byte missing.
+        a.parts.rotate_left(1);
+        let turned = put_together(&a);
+        cuts.push((turned.clone(), turned.len() - 2, 3));
+        cuts.push((turned.clone(), turned.len() - 3, 0));
+
+        for (bytes, cut, held) in cuts {
+            let data = &bytes[..cut];
+            for form in FORMS {
+                let what = format!("HT {ht}, {form:?}, {cut} of {} bytes", bytes.len());
+                let got = transcode(data, TranscodeParams::new().layers(form));
+                if !ht && held == 0 {
+                    let e = got.unwrap_err();
+                    assert!(matches!(e, Error::InvalidRequest(_)), "{what}: {e}");
+                    continue;
+                }
+                let (out, report) = got.unwrap();
+                assert_eq!(report.layers_held, held, "{what}");
+                if ht {
+                    assert!(out == data, "{what}");
+                    continue;
+                }
+                let written = if form == Layers::One { 1 } else { held };
+                assert_eq!(report.layers, written, "{what}");
+                assert!(planes(&out, written) == planes(data, held), "{what}");
+                let strict = Codestream::parse(&out, Mode::Strict).unwrap();
+                assert!(strict.warnings().is_empty(), "{what}");
+            }
+        }
+    }
+}
+
 /// A report counts the layers an HTJ2K input held whole as it counts a
 /// Part 1 one's: of a prefix those [`Codestream::reach`] finds at full
 /// size, and of a whole codestream, damaged or not, the most a tile has.
@@ -2002,13 +2088,6 @@ fn a_report_counts_the_layers_tiles_have_of_their_own() {
 fn a_prefix_passed_through_counts_the_layers_it_holds_whole() {
     use crate::jp2::Jp2;
     let styles = [BlockStyle::NONE, BlockStyle::HT];
-    let three = |style| {
-        EncodeParams::builder()
-            .block_style(style)
-            .tiles(Tiles::new(32, 32))
-            .layers(&[Layer::Bytes(900), Layer::Bytes(2400), Layer::All])
-            .tile_parts(TileParts::Layers)
-    };
     for style in styles {
         let ht = style == BlockStyle::HT;
         // The most layers a tile has, of each codestream or file.
@@ -2022,7 +2101,7 @@ fn a_prefix_passed_through_counts_the_layers_it_holds_whole() {
         let boxed = encode(boxed, 64, 64, 4, 51);
         // Three layers in each tile's own COD, where the main header's
         // gives two.
-        let tiled = encode(three(style).build().unwrap(), 64, 64, 3, 52);
+        let tiled = encode(three_layers(style).build().unwrap(), 64, 64, 3, 52);
         let mut own = take_apart(&tiled);
         let cod = tile_cod(&own, 1);
         let mut begun = Vec::new();
@@ -2084,13 +2163,7 @@ fn a_prefix_passed_through_counts_the_layers_it_holds_whole() {
         // tile-parts missing: whole codestreams, of which the count is the
         // most a tile has, whatever the fewest, or the missing tile's none,
         // that `reach` finds.
-        let mut mixed = take_apart(&tiled);
-        let one = three(style).layers(&[Layer::All]).build().unwrap();
-        let one = take_apart(&encode(one, 64, 64, 3, 52));
-        let mut alone = one.parts.iter().find(|p| p.tile == 1).unwrap().clone();
-        alone.header.insert(0, tile_cod(&one, 1));
-        mixed.parts.retain(|p| p.tile != 1);
-        mixed.parts.push(alone);
+        let mixed = mixed_layers(style);
         let mut missing = take_apart(&tiled);
         missing.parts.retain(|p| p.tile != 2);
         for (what, a, fewest) in [("mixed", &mixed, 1), ("missing", &missing, 0)] {

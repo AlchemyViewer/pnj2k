@@ -133,8 +133,10 @@ impl TranscodeParams {
 pub struct TranscodeReport {
     /// The quality layers the input held whole: as many as it has, unless
     /// it is a prefix; of a codestream whose tiles have layers of their
-    /// own, the most a tile has. 0 only for a prefix of an HTJ2K input that
-    /// holds none whole, which passes through all the same
+    /// own, the most a tile has. A prefix holds a layer whole where every
+    /// tile that has it does: a tile of fewer layers, all whole, takes none
+    /// from the others. 0 only for a prefix of an HTJ2K input that holds
+    /// none whole, which passes through all the same
     /// ([`Repairs::PASSED_THROUGH`]).
     pub layers_held: u16,
     /// The quality layers written: of the most any tile has. Of an input
@@ -600,7 +602,7 @@ fn is_htj2k(cs: &Codestream) -> bool {
 /// warnings the report gives.
 ///
 /// The report counts the layers held as a Part 1 input's are: of a prefix,
-/// those the decode found whole at full size, which may be none; of a whole
+/// those it holds whole at full size, which may be none; of a whole
 /// codestream, all it has, damaged or not. The layers written are those the
 /// headers copied give.
 fn pass_through(cs: &Codestream, data: &[u8], out: &mut Vec<u8>) -> Result<TranscodeReport, Error> {
@@ -612,7 +614,7 @@ fn pass_through(cs: &Codestream, data: &[u8], out: &mut Vec<u8>) -> Result<Trans
         .max()
         .unwrap_or(cs.main_params.layers);
     let held = if cs.truncated {
-        decoded.reach().layers(0).unwrap_or(0)
+        crate::decoder::layers_held(cs, data)?
     } else {
         u16::MAX
     };
@@ -1183,13 +1185,13 @@ impl Transcoder {
             return Err(Error::Unsupported(ROI_PAST_37));
         }
         let held = if cs.truncated {
-            match cs.reach(data)?.layers(0) {
-                Some(n) if n > 0 => n,
-                _ => {
+            match crate::decoder::layers_held(cs, data)? {
+                0 => {
                     return Err(Error::InvalidRequest(
                         "a transcode of a prefix that holds no quality layer whole",
                     ));
                 }
+                n => n,
             }
         } else {
             u16::MAX

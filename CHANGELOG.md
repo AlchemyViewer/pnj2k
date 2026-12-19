@@ -213,10 +213,14 @@ Notable changes to the pnj2k crates. The format follows
 - The report of a transcode that passes a prefix of an HTJ2K codestream or
   JPH file through gave every layer its headers declare as held whole. Its
   `layers_held` (`layersHeld` in JavaScript) now counts those the prefix
-  holds, 0 where it holds none, as `Codestream::reach` does; `layers`
-  stays the headers' count, and the output the input's bytes. The
-  command-line tool says how many of the layers it copied a prefix holds
-  whole.
+  holds, 0 where it holds none; `layers` stays the headers' count, and the
+  output the input's bytes. The command-line tool says how many of the
+  layers it copied a prefix holds whole.
+- A transcode of a prefix whose tiles have layers of their own kept no more
+  of any tile than the fewest layers a tile has, though the prefix held
+  more whole: of three tiles of three layers beside a tile of one, without
+  the EOC marker alone, it kept one layer. A tile that holds all of its own
+  layers no longer bounds the others.
 
 ## [0.3.0] - 2026-12-06
 

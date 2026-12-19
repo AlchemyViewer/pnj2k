@@ -4073,35 +4073,75 @@ fn packed_headers(cs: &Codestream, t: usize) -> impl Iterator<Item = &[Range<usi
 
 /// What `data` holds of every tile's packets, without decoding.
 pub(crate) fn reach(cs: &Codestream, data: &[u8]) -> Result<Reach, Error> {
-    cs.check_data(data)?;
     let mut acc = ReachAcc::new(cs.min_levels(), 0);
+    each_tile(cs, data, |tile, layers| match tile {
+        Some(tile) => acc.add(tile, layers),
+        None => acc.missing(),
+    })?;
+    Ok(acc.finish())
+}
+
+/// The quality layers `data` holds whole at full size, as a transcode of a
+/// prefix keeps them: the fewest whole of the tiles that lack any of their
+/// own, and [`u16::MAX`] where no tile does.
+///
+/// [`reach`] counts the fewest layers a tile has whole, so that a tile with
+/// fewer of its own than the others bounds it though it has them all; here
+/// such a tile bounds nothing. The two are one where each tile has as many
+/// layers, but for a prefix that holds every one.
+pub(crate) fn layers_held(cs: &Codestream, data: &[u8]) -> Result<u16, Error> {
+    let levels = cs.min_levels();
+    let mut held = u16::MAX;
+    each_tile(cs, data, |tile, layers| {
+        let mut acc = ReachAcc::new(levels, 0);
+        match tile {
+            Some(tile) => acc.add(tile, layers),
+            None => acc.missing(),
+        }
+        let whole = acc.finish().layers(0).unwrap_or(0);
+        if whole < layers {
+            held = held.min(whole);
+        }
+    })?;
+    Ok(held)
+}
+
+/// Gives `f` each tile of `cs` in turn with its packets' headers read from
+/// `data`, or kept from the last read of them, and the layers it has; no
+/// tile where the codestream holds no tile-part of it.
+fn each_tile(
+    cs: &Codestream,
+    data: &[u8],
+    mut f: impl FnMut(Option<&Tile>, u16),
+) -> Result<(), Error> {
+    cs.check_data(data)?;
     let kept = cs.packets_for(data);
     let mut tile = Tile::default();
     let mut scratch = tier2::Scratch::default();
     let mut w = Warnings::new(cs.mode);
     for t in 0..cs.siz.tiles() {
+        let layers = cs.tile_params(t).layers;
         if !has_parts(cs, t) {
-            acc.missing();
+            f(None, layers);
             continue;
         }
-        let p = cs.tile_params(t);
         if let Some(k) = kept
             .and_then(|k| k.tiles.get(t as usize))
             .and_then(|k| k.as_deref())
         {
-            acc.add(&k.tile, p.layers);
+            f(Some(&k.tile), layers);
             continue;
         }
         read_headers(cs, data, t, &mut tile, &mut scratch, &mut w)?;
-        acc.add(&tile, p.layers);
+        f(Some(&tile), layers);
     }
-    Ok(acc.finish())
+    Ok(())
 }
 
 /// Lays tile `t` out in `tile` and reads its packets' headers from `data`,
-/// and none of its code-blocks' data: all that [`reach`] and [`layer_ends`]
-/// take of a tile, how many layers each precinct has whole and where each
-/// packet ends.
+/// and none of its code-blocks' data: all that [`each_tile`] and
+/// [`layer_ends`] take of a tile, how many layers each precinct has whole
+/// and where each packet ends.
 fn read_headers(
     cs: &Codestream,
     data: &[u8],

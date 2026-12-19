@@ -32,9 +32,11 @@
 //!    layers a prefix holds whole where it holds fewer, whose decode of
 //!    every layer reads the next one's partial packets too. An input
 //!    passed through is written as it is, so its warnings are every
-//!    layer's, and the report counts those a prefix of it holds whole, as
-//!    the decode's reach gives them, none included. A decode's
-//!    order hangs on what it is asked (a discard of levels can change it),
+//!    layer's, and the report counts those a prefix of it holds whole,
+//!    none included: what the decode's reach gives, or more where a tile
+//!    has layers of its own, as the reach is the fewest a tile has and the
+//!    report's count leaves out the tiles that have all of theirs. A
+//!    decode's order hangs on what it is asked (a discard of levels can change it),
 //!    so it is held at full resolution alone. A tile's code-block warnings,
 //!    each kind given the first time a code-block has it, may come in
 //!    another order: the transcode looks at the code-blocks in the order
@@ -722,7 +724,11 @@ fn lenient(data: &[u8], how: &How) -> Result<(Checked, Option<Transcoded>), Fail
                 return Err(Failure::new(Kind::Conforms, f, detail));
             }
             let whole = full.reach().layers(0).unwrap_or(0);
-            if cs.warnings().contains(&Warning::Truncated) && report.layers_held != whole {
+            // A second COD marker, or bytes like one, may give a tile its
+            // own layers.
+            let own = data.windows(2).filter(|w| *w == [0xFF, 0x52]).count() > 1;
+            let wrong = report.layers_held < whole || !own && report.layers_held > whole;
+            if cs.warnings().contains(&Warning::Truncated) && wrong {
                 let detail = format!(
                     "a prefix passed through that holds {whole} layers whole, and the \
                      report's {}",
