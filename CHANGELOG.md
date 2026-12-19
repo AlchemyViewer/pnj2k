@@ -40,6 +40,14 @@ Notable changes to the pnj2k crates. The format follows
 
 ### Changed
 
+- **Breaking, C API:** ABI 7. `pnj2k_sample_type` names the sample types
+  of decoded planes and of components to encode alike:
+  `PNJ2K_SAMPLES_U8` 0, `PNJ2K_SAMPLES_U16` 1, `PNJ2K_SAMPLES_I32` 2,
+  `PNJ2K_SAMPLES_I64` 3, `PNJ2K_SAMPLES_F32` 4 and `PNJ2K_SAMPLES_F64` 5.
+  `pnj2k_source_samples` and its `PNJ2K_SOURCE_` values, which are those of
+  the first four, are gone. A program that reads planes is built again
+  against the new header; `docs/c-api.md` lists the old values beside the
+  new.
 - Encodes are faster, with the same bytes. On one thread of a Zen 5
   machine, at AVX-512 and held to AVX2 alike, as a fraction of the time
   they took before:
@@ -133,6 +141,12 @@ Notable changes to the pnj2k crates. The format follows
   TLM marker segment too short for its Stlm, refused a codestream with a
   marker segment of a wrong length or of HT code-blocks it did not
   declare, or wrote one that does not conform or decodes to other samples.
+- C API: a plane of `pnj2k_decode_planes` whose fields were copied into a
+  `pnj2k_component_source` was encoded as another picture, with success:
+  the two numbered the types of their samples apart, so that the plane's
+  `int32_t` was read as `uint8_t`. They now share one enumeration (see
+  ABI 7 above), and `pnj2k_encode_components` refuses the floating-point
+  types by name.
 - A lenient transcode of a code-block under a region-of-interest shift
   past Mb, whose background bits from 2^Mb a decode cuts, could decode
   otherwise than its input where the cut left only coefficients a

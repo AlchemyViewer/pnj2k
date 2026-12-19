@@ -37,7 +37,7 @@ fast at that job, and it handles JPEG 2000 images in general too.
 
 > [!NOTE]
 > Version 0.3 is a beta: the Rust API may change in 0.4. The C API has a
-> separate ABI version, currently 6.
+> separate ABI version, currently 7.
 
 ## Contents
 

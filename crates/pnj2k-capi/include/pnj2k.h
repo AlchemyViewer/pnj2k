@@ -92,7 +92,7 @@
  * a status, or a field in a struct's `reserved` bytes or at its end, which
  * `struct_size` tells apart, does not.
  */
-#define PNJ2K_ABI_VERSION 6
+#define PNJ2K_ABI_VERSION 7
 
 /**
  * `pnj2k_decode_params.flags`: writes the last row first, as images
@@ -751,27 +751,47 @@ typedef enum pnj2k_progression {
 } pnj2k_progression;
 
 /**
- * The type of a plane's samples, for `pnj2k_plane.sample_type`.
+ * The type of a component's samples, for `pnj2k_plane.sample_type` and
+ * `pnj2k_component_source.sample_type`.
+ *
+ * A type has one value in both, so a decoded plane's integer samples are
+ * encoded again by copying its fields.
  */
 typedef enum pnj2k_sample_type {
   /**
-   * `int32_t`: integer samples of components up to 31 bits.
+   * `uint8_t`: source samples of unsigned components of up to 8 bits.
+   *
+   * No decode gives it.
    */
-  PNJ2K_SAMPLES_I32 = 0,
+  PNJ2K_SAMPLES_U8 = 0,
   /**
-   * `int64_t`: integer samples of deeper components.
+   * `uint16_t`: source samples of unsigned components of up to 16 bits.
+   *
+   * No decode gives it.
    */
-  PNJ2K_SAMPLES_I64 = 1,
+  PNJ2K_SAMPLES_U16 = 1,
+  /**
+   * `int32_t`: a decode's integer samples of components up to 31 bits,
+   * and source samples of components of up to 32 bits, signed or not.
+   */
+  PNJ2K_SAMPLES_I32 = 2,
+  /**
+   * `int64_t`: a decode's integer samples of deeper components, and
+   * source samples of any component.
+   */
+  PNJ2K_SAMPLES_I64 = 3,
   /**
    * `float`: unrounded, unclamped samples of components up to 16 bits.
    *
-   * Given where the request asked for `PNJ2K_FLOAT_PLANES`.
+   * Given where the request asked for `PNJ2K_FLOAT_PLANES`. No encode
+   * takes it.
    */
-  PNJ2K_SAMPLES_F32 = 2,
+  PNJ2K_SAMPLES_F32 = 4,
   /**
-   * `double`: unrounded, unclamped samples of deeper components.
+   * `double`: unrounded, unclamped samples of deeper components, given
+   * as `float` is.
    */
-  PNJ2K_SAMPLES_F64 = 3,
+  PNJ2K_SAMPLES_F64 = 5,
 } pnj2k_sample_type;
 
 /**
@@ -1237,29 +1257,6 @@ typedef enum pnj2k_layer_kind {
    */
   PNJ2K_LAYER_PSNR = 3,
 } pnj2k_layer_kind;
-
-/**
- * The type of a planar component's samples, for
- * `pnj2k_component_source.sample_type`.
- */
-typedef enum pnj2k_source_samples {
-  /**
-   * `uint8_t`, for unsigned components of up to 8 bits.
-   */
-  PNJ2K_SOURCE_U8 = 0,
-  /**
-   * `uint16_t`, for unsigned components of up to 16 bits.
-   */
-  PNJ2K_SOURCE_U16 = 1,
-  /**
-   * `int32_t`, for components of up to 32 bits, signed or not.
-   */
-  PNJ2K_SOURCE_I32 = 2,
-  /**
-   * `int64_t`, for any component.
-   */
-  PNJ2K_SOURCE_I64 = 3,
-} pnj2k_source_samples;
 
 /**
  * Which quality layers a transcode writes, and how a code-block's passes
@@ -2734,7 +2731,7 @@ typedef struct pnj2k_component_source {
    */
   size_t stride;
   /**
-   * A `pnj2k_source_samples`.
+   * A `pnj2k_sample_type` of integers.
    */
   uint32_t sample_type;
   /**

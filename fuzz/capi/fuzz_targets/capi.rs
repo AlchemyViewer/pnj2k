@@ -1466,7 +1466,9 @@ fn encode_components(p: &mut Pick, data: &[u8]) {
         .map(|_| {
             // SAFETY: as in `out`.
             let mut c: pnj2k_component_source = unsafe { zeroed() };
-            c.sample_type = p.int(0..=3) + p.rarely(1..=1);
+            // The integer types, and now and then the floating-point ones,
+            // which are refused, or none.
+            c.sample_type = p.int(0..=3) + p.rarely(1..=3);
             c.dx = p.rarely(1..=4);
             c.dy = p.rarely(1..=4);
             let (dx, dy) = (c.dx.max(1), c.dy.max(1));
@@ -1475,12 +1477,12 @@ fn encode_components(p: &mut Pick, data: &[u8]) {
             c.precision = p.int(1..=16) + p.rarely(1..=24);
             c.is_signed = u32::from(p.bool());
             // A sample's bytes, so that the buffer ends where the last
-            // row's last sample does: `uint8_t`, `uint16_t`, `int32_t` or
-            // `int64_t`, and 8 for a type that is none of them.
+            // row's last sample does: `uint8_t`, `uint16_t`, `int32_t`,
+            // `int64_t`, `float` or `double`, and 8 for none of them.
             let size = match c.sample_type {
                 0 => 1,
                 1 => 2,
-                2 => 4,
+                2 | 4 => 4,
                 _ => 8,
             };
             let row = c.width as usize * size;
