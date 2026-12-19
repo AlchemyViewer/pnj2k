@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use pnj2k::decode::{ImageMut, PixelFormat, ScopedThreads, Timings};
+use pnj2k::decode::{Executor, ImageMut, PixelFormat, ScopedThreads, Timings};
 use pnj2k::{Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, Error, ImageRef, Mode};
 
 /// An RGB texture with edges, gradients and noise, so that every stage has
@@ -91,24 +91,49 @@ fn every_decode_is_timed_afresh() {
     assert!(failed.wall < into.wall);
 }
 
-/// Over threads each thread's time in a stage is charged to it: Tier-1,
-/// decoded ahead on the executor's threads, is counted with the rest.
+/// Runs each job on a thread of its own, while the caller's only waits.
+struct Elsewhere;
+
+impl Executor for Elsewhere {
+    fn threads(&self) -> usize {
+        4
+    }
+
+    fn run(&self, count: usize, job: &(dyn Fn(usize) + Sync)) {
+        std::thread::scope(|s| {
+            for i in 0..count {
+                s.spawn(move || job(i));
+            }
+        });
+    }
+}
+
+/// Over threads each thread's time in a stage is charged to it, also where
+/// no job runs on the caller's thread and the stages are all the others'.
+/// No time is charged twice, so the stages take at most the call's time on
+/// each thread.
+///
+/// They are not held to what they take on one thread: a clock runs on while
+/// its thread waits for a core, and on a busy machine Tier-1 over four
+/// threads has taken 2.7 times as long.
 #[test]
 fn threads_add_their_stages() {
     let data = texture(1024, 1024, 3);
     let cs = Codestream::parse(&data, Mode::Lenient).unwrap();
     let mut decoder = Decoder::new();
-    decoder.decode(&cs, &data, &DecodeRequest::new()).unwrap();
-    let alone = decoder.timings();
-    let threads = ScopedThreads::new(4);
-    let req = DecodeRequest::new().executor(&threads);
-    decoder.decode(&cs, &data, &req).unwrap();
-    let spread = decoder.timings();
-    assert!(spread.tier1 > Duration::ZERO && spread.wavelet > Duration::ZERO);
-    // The same work, wherever it ran: within a factor of two of one
-    // thread's, against a shared machine's noise.
-    assert!(
-        spread.tier1 * 2 > alone.tier1 && spread.tier1 < alone.tier1 * 2,
-        "{alone:?} {spread:?}"
-    );
+    let scoped = ScopedThreads::new(4);
+    for (executor, threads) in [(&scoped as &dyn Executor, 4), (&Elsewhere, 5)] {
+        let req = DecodeRequest::new().executor(executor);
+        decoder.decode(&cs, &data, &req).unwrap();
+        let t = decoder.timings();
+        assert!(t.tier1 > Duration::ZERO, "{t:?}");
+        assert!(t.wavelet > Duration::ZERO, "{t:?}");
+        assert!(t.pack > Duration::ZERO, "{t:?}");
+        let slack = t.wall / 20 + Duration::from_micros(200);
+        let sum = stages(&t);
+        assert!(
+            sum + slack >= t.wall && sum <= t.wall * threads + slack,
+            "{t:?}: the stages {sum:?} on {threads} threads"
+        );
+    }
 }
