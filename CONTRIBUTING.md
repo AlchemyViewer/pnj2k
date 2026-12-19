@@ -847,6 +847,17 @@ A corpus sample contains codestreams (`.j2c`), and a tab-separated
   longer than the data.
 - `encode_quality` uses the first column as the file name.
 
+`cargo xtask corpus` writes such a sample, generated, into
+`target/corpus/full`:
+
+- It holds 160 textures in the mix of a Second Life viewer's cache
+  (sizes, channel counts and wavelets), encoded with the Second Life
+  preset. Each row is weighted by the share of the cache it stands for.
+- The same pnj2k makes the same bytes on any machine.
+- The manifest gives each file's SHA-256, kind, size, layers and the
+  bytes at each layer's end.
+- `--scale small` writes 40 textures of 8 to 512 pixels, of every kind.
+
 ### Timing decoders
 
 `cargo xtask baseline <dir> --pin <core>` times pnj2k, OpenJPEG,

@@ -10,5 +10,10 @@ publish = false
 [dependencies]
 pnj2k.workspace = true
 
+[[bin]]
+name = "pnj2k-corpus"
+path = "src/main.rs"
+doc = false
+
 [lints]
 workspace = true

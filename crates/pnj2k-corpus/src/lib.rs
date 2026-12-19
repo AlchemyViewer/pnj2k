@@ -15,6 +15,9 @@
 //! the share of the cache it stands for. [`Scale::Small`] is a few dozen
 //! small textures of every kind and channel count, for tests that run on
 //! every push.
+//!
+//! The `pnj2k-corpus` program writes a corpus as files with a manifest:
+//! `cargo xtask corpus`.
 
 #![forbid(unsafe_code)]
 
