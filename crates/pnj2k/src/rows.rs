@@ -87,9 +87,11 @@ impl<'a> RowTap<'a> {
 mod on {
     use std::sync::Mutex;
 
+    use fearless_simd::Level as Isa;
+
     use crate::Error;
     use crate::output::PixelFormat;
-    use crate::transform::kernels;
+    use crate::transform::vector;
 
     /// The rows of a band: four, but at the end of a level.
     pub(crate) const BAND: u32 = 4;
@@ -226,6 +228,7 @@ mod on {
         sent: &'s mut [u32],
         format: PixelFormat,
         channels: usize,
+        isa: Isa,
         levels: Vec<Level>,
         /// The first error a sink gave.
         error: Option<Error>,
@@ -242,13 +245,15 @@ mod on {
 
     impl<'s> Outlet<'s> {
         /// An outlet to `sink` for an image of `width` by `height` pixels in
-        /// `format` with `levels` mip levels, the first the image.
+        /// `format` with `levels` mip levels, the first the image, made with
+        /// the kernels of `isa`.
         pub(crate) fn new(
             sink: &'s mut dyn RowSink,
             sent: &'s mut [u32],
             format: PixelFormat,
             (width, height): (u32, u32),
             levels: u8,
+            isa: Isa,
         ) -> Result<Self, Error> {
             let channels = format.channels();
             let mut made = Vec::new();
@@ -274,6 +279,7 @@ mod on {
                 sent,
                 format,
                 channels,
+                isa,
                 levels: made,
                 error: None,
             })
@@ -360,7 +366,7 @@ mod on {
             above: &[u8],
             stride: usize,
         ) {
-            let ch = self.channels;
+            let (ch, isa) = (self.channels, self.isa);
             let level = &mut self.levels[m];
             let span = level.width as usize * ch;
             let first = top.div_ceil(2);
@@ -378,7 +384,7 @@ mod on {
                 );
                 let at = (y - level.top) as usize * span;
                 let out = &mut level.band[at..at + span];
-                kernels::halve_row(out, ra, rb, above_w as usize, ch);
+                vector::halve::row(isa, out, ra, rb, above_w as usize, ch);
                 level.made = y + 1;
                 if level.made.is_multiple_of(BAND) || level.made == level.height {
                     done = Some(level.made);

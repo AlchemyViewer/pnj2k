@@ -820,13 +820,13 @@ pub(crate) fn rgba_of(p: [u8; 4], n: usize) -> [u8; 4] {
 }
 
 /// A row of a mip level from rows `a` and `b` of the level above it,
-/// `above` pixels wide, of `ch` channels: each pixel the rounded mean of
-/// the two by two above it, or of those the level above has where it is one
-/// pixel wide. Where the level above is one row high, `a` and `b` are that
-/// row.
+/// `above` pixels wide, of `ch` channels, from pixel `from` of `out` on:
+/// each pixel the rounded mean of the two by two above it, or of those the
+/// level above has where it is one pixel wide. Where the level above is
+/// one row high, `a` and `b` are that row.
 #[cfg(feature = "rows")]
-pub(crate) fn halve_row(out: &mut [u8], a: &[u8], b: &[u8], above: usize, ch: usize) {
-    for (x, px) in out.chunks_exact_mut(ch).enumerate() {
+pub(crate) fn halve_row(out: &mut [u8], a: &[u8], b: &[u8], above: usize, ch: usize, from: usize) {
+    for (x, px) in out.chunks_exact_mut(ch).enumerate().skip(from) {
         let l = 2 * x;
         let r = if l + 1 < above { l + 1 } else { l };
         for (k, v) in px.iter_mut().enumerate() {

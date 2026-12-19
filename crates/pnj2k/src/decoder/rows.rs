@@ -101,7 +101,14 @@ impl Decoder {
         let mut band = Vec::new();
         band.try_reserve_exact(len)?;
         band.resize(len, 0);
-        let outlet = Outlet::new(sink, sent, shape.format, (width, height), levels)?;
+        let outlet = Outlet::new(
+            sink,
+            sent,
+            shape.format,
+            (width, height),
+            levels,
+            self.level,
+        )?;
         let outlet = Mutex::new(outlet);
         let run = self.run_pixels(
             cs,
@@ -151,7 +158,14 @@ impl Decoder {
         let req = req.clone().format(shape.format);
         let out = ImageMut::new(&mut image, width, height, stride);
         let decoded = self.decode_into(cs, data, &req, out)?;
-        let mut outlet = Outlet::new(sink, sent, shape.format, (width, height), levels)?;
+        let mut outlet = Outlet::new(
+            sink,
+            sent,
+            shape.format,
+            (width, height),
+            levels,
+            self.level,
+        )?;
         for top in (0..height).step_by(BAND as usize) {
             let count = BAND.min(height - top);
             outlet.base_band(top, count, &image[top as usize * stride..], stride)?;
