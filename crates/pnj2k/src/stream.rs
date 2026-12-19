@@ -11,8 +11,10 @@ use crate::{Codestream, Error, Limits, Mode, Warning};
 /// whole, then mid-grey at the image's size, then the image, sharper with
 /// each update. [`reset`](Self::reset) begins the next file.
 ///
-/// Like a [`Codestream`], a stream holds no reference to the data and keeps
-/// none of it. The buffer may be reallocated between calls.
+/// Like a [`Codestream`], a stream holds no reference to the data, so the
+/// buffer may be reallocated between calls. It does not keep the file: only
+/// a copy of the main header, of up to 4 KiB, to compare the next file's
+/// with.
 ///
 /// # When the fetch ends
 ///

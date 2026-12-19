@@ -177,6 +177,28 @@ test("an append that throws leaves the codestream as it was", () => {
   assert.equal(strict.append(secondLife.subarray(1000)), true);
 });
 
+test("after an append that throws, a decode reads none of the bytes refused", () => {
+  const at = (file, code, from = 0) =>
+    file.findIndex((b, i) => i >= from && b === 0xff && file[i + 1] === code);
+  const file = encode(rgba, W, H, { lossless: true, tiles: { width: W / 2, height: H } });
+  // The second tile's header gains a COD marker segment of a level more than
+  // the quantisation the main header gives has steps for.
+  const second = at(file, 0x90, at(file, 0x90) + 2);
+  const cod = file.slice(at(file, 0x52), at(file, 0x52) + 14);
+  cod[9] += 1;
+  const bad = Uint8Array.of(...file.subarray(0, second + 12), ...cod, ...file.subarray(second + 12));
+  const psot = new DataView(bad.buffer, second + 6);
+  psot.setUint32(0, psot.getUint32(0) + cod.length);
+  // The data refused completes the first tile too.
+  const cut = second >> 1;
+  const cs = new Codestream(bad.subarray(0, cut));
+  const before = new Decoder().decode(cs).data;
+  assert.notDeepEqual(before, decode(bad.subarray(0, second)).data);
+  assert.throws(() => cs.append(bad.subarray(cut)), { code: "invalid" });
+  assert.equal(cs.byteLength, bad.length);
+  assert.deepEqual(new Decoder().decode(cs).data, before);
+});
+
 test("layerEnds gives the prefixes that hold each layer", () => {
   const cs = new Codestream(secondLife);
   const ends = cs.layerEnds();
