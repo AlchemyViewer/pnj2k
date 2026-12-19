@@ -125,6 +125,14 @@ Notable changes to the pnj2k crates. The format follows
 
 ### Fixed
 
+- A lenient transcode repairs the headers of a file of more than 256
+  distinct warnings, where it copied them as though they were sound. A
+  parse keeps the first 256 and drops the rest, and the transcoder looked
+  for damage among those kept: 256 spare boxes before the codestream of a
+  JP2 file hid every warning after them. The transcode then panicked on a
+  TLM marker segment too short for its Stlm, refused a codestream with a
+  marker segment of a wrong length or of HT code-blocks it did not
+  declare, or wrote one that does not conform or decodes to other samples.
 - A lenient transcode of a code-block under a region-of-interest shift
   past Mb, whose background bits from 2^Mb a decode cuts, could decode
   otherwise than its input where the cut left only coefficients a

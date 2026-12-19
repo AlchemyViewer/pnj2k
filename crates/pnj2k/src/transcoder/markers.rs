@@ -489,7 +489,9 @@ pub(super) fn prepare(
             }
             COD | COC => put_coding_style(out, bytes, seg.marker, h, h.mct_off),
             POC => put_poc(out, bytes, h),
-            TLM if !std::mem::replace(&mut tlm, true) => {
+            // One too short for its Stlm, at which a strict parse fails and
+            // a lenient one has the headers made again, lists nothing.
+            TLM if bytes.len() > 5 && !std::mem::replace(&mut tlm, true) => {
                 write_tlm(out, bytes[5] >> 4 & 3, scan, parts, &s.psots)?;
             }
             PLM if !std::mem::replace(&mut plm, true) => write_plm(out, parts, &mut s.units)?,
@@ -683,6 +685,36 @@ mod tests {
         assert_eq!(bytes(128), [0x81, 0x00]);
         assert_eq!(bytes(16_383), [0xFF, 0x7F]);
         assert_eq!(bytes(16_384), [0x81, 0x80, 0x00]);
+    }
+
+    /// A TLM marker segment too short to hold its Stlm, which no parse lets
+    /// through to here unrepaired, is left out, and not read past its end.
+    #[test]
+    fn a_tlm_too_short_for_its_stlm_is_left_out() {
+        for tlm in [&[][..], &[0]] {
+            let mut d = SOC.to_be_bytes().to_vec();
+            put_segment(&mut d, SIZ, &[0; 38]);
+            put_segment(&mut d, TLM, tlm);
+            d.extend_from_slice(&EOC.to_be_bytes());
+            let mut found = Scan::default();
+            scan(&d, 0, &mut found).unwrap();
+            assert!(found.main_has(TLM));
+            let h = Header {
+                ccap15: 0,
+                cpf: None,
+                one_layer: true,
+                held: 1,
+                wide: false,
+                mct_off: false,
+            };
+            let mut s = Scratch::default();
+            let len = prepare(&d, &found, &[], &h, &mut s).unwrap();
+            let mut out = Vec::new();
+            put(&d, &found, &[], &s, &mut out);
+            assert_eq!(out.len(), len);
+            scan(&out, 0, &mut found).unwrap();
+            assert!(found.main_has(CAP) && !found.main_has(TLM));
+        }
     }
 
     /// A series ends each segment with a whole unit and numbers them.

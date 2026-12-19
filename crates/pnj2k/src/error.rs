@@ -876,6 +876,96 @@ fn box_name(kind: &[u8; 4]) -> String {
         .collect()
 }
 
+/// Makes [`Kind`] of the variants of [`Warning`], which the match holds to
+/// be every one.
+macro_rules! kinds {
+    ($($kind:ident,)*) => {
+        /// Which [`Warning`] a warning is, whatever place it names.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(crate) enum Kind {
+            $($kind,)*
+        }
+
+        impl Kind {
+            /// Every kind, each at the place its number gives.
+            const ALL: &[Self] = &[$(Self::$kind,)*];
+        }
+
+        impl Warning {
+            /// The warning's kind.
+            pub(crate) fn kind(&self) -> Kind {
+                match self {
+                    $(Self::$kind { .. } => Kind::$kind,)*
+                }
+            }
+        }
+    };
+}
+
+kinds! {
+    Truncated,
+    TrailingData,
+    LengthPastEnd,
+    LengthMismatch,
+    UnknownMarker,
+    SegmentOverrun,
+    BadSegmentLength,
+    InvalidSegment,
+    PackedHeaderSplit,
+    MisplacedMarker,
+    DuplicateSegment,
+    NoTileParts,
+    MissingTile,
+    TilePartOrder,
+    BadTileIndex,
+    BadPacketHeader,
+    TrailingPacketData,
+    MissingEph,
+    MarkerInCodeBlock,
+    TooManyPasses,
+    BackgroundPastMb,
+    BadSegmentationSymbol,
+    BadTermination,
+    BadHtCodeBlock,
+    ColourTransformSkipped,
+    ColourTransformDepth,
+    TooManyVolumes,
+    ProgressionSampling,
+    HtNotDeclared,
+    ProfileRestriction,
+    HtRestriction,
+    MissingBox,
+    MisplacedBox,
+    InvalidBox,
+}
+
+/// The kinds of warning a parse or decode met, a bit for each: those of the
+/// warnings dropped past [`MAX_WARNINGS`] among them, so that what is
+/// decided from what was met is decided from these, never from the list.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Kinds(u64);
+
+const _: () = assert!(Kind::ALL.len() < 64, "a bit for each kind");
+
+impl Kinds {
+    fn insert(&mut self, kind: Kind) {
+        self.0 |= 1 << kind as u32;
+    }
+
+    pub(crate) fn contains(self, kind: Kind) -> bool {
+        self.0 & 1 << kind as u32 != 0
+    }
+
+    pub(crate) fn iter(self) -> impl Iterator<Item = Kind> {
+        let mut left = self.0;
+        std::iter::from_fn(move || {
+            let kind = *Kind::ALL.get(left.trailing_zeros() as usize)?;
+            left &= left - 1;
+            Some(kind)
+        })
+    }
+}
+
 /// How a parse or decode treats input that departs from the standard.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -902,7 +992,7 @@ const LISTED: usize = 16;
 
 /// Collects warnings, failing at the first in strict mode. It records each
 /// distinct warning once, in the order met, and no more than
-/// [`MAX_WARNINGS`] of them.
+/// [`MAX_WARNINGS`] of them; and the kinds of them all.
 #[derive(Debug)]
 pub(crate) struct Warnings {
     mode: Mode,
@@ -910,6 +1000,15 @@ pub(crate) struct Warnings {
     /// The warnings in `list`, once it holds [`LISTED`] or more; empty
     /// while it holds fewer.
     seen: HashSet<Warning>,
+    /// The kinds met, of the warnings `list` had no room for too.
+    kinds: Kinds,
+}
+
+/// Where [`Warnings`] stood at some time, to take them back to.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Mark {
+    len: usize,
+    kinds: Kinds,
 }
 
 impl Warnings {
@@ -918,6 +1017,7 @@ impl Warnings {
             mode,
             list: Few::default(),
             seen: HashSet::new(),
+            kinds: Kinds::default(),
         }
     }
 
@@ -931,6 +1031,7 @@ impl Warnings {
     }
 
     fn record(&mut self, warning: Warning) {
+        self.kinds.insert(warning.kind());
         let n = self.list.len();
         if n >= MAX_WARNINGS {
             return;
@@ -956,13 +1057,29 @@ impl Warnings {
         self.list.len()
     }
 
+    /// The kinds of warning met so far, of those dropped too.
+    pub(crate) fn kinds(&self) -> Kinds {
+        self.kinds
+    }
+
+    /// Where the warnings stand, for [`truncate`](Self::truncate) to take
+    /// them back to.
+    pub(crate) fn mark(&self) -> Mark {
+        Mark {
+            len: self.list.len(),
+            kinds: self.kinds,
+        }
+    }
+
     /// The warnings recorded after the first `len`.
     pub(crate) fn since(&self, len: usize) -> &[Warning] {
         &self.list[len.min(self.list.len())..]
     }
 
-    /// Drops the warnings recorded after the first `len`.
-    pub(crate) fn truncate(&mut self, len: usize) {
+    /// Drops the warnings met since `mark`, and their kinds.
+    pub(crate) fn truncate(&mut self, mark: Mark) {
+        let len = mark.len;
+        self.kinds = mark.kinds;
         if len >= self.list.len() {
             return;
         }
@@ -1004,9 +1121,10 @@ mod tests {
         let b = Warning::BadTileIndex { offset: 2 };
         w.push(a.clone()).unwrap();
         w.push(a.clone()).unwrap();
+        let mark = w.mark();
         w.push(b.clone()).unwrap();
         assert_eq!(w.len(), 2);
-        w.truncate(1);
+        w.truncate(mark);
         w.extend_from(&[b.clone(), a.clone(), b.clone()]);
         assert_eq!(w.into_vec(), [a, b]);
     }
@@ -1018,40 +1136,86 @@ mod tests {
             .map(|offset| Warning::BadTileIndex { offset })
             .collect();
         w.extend_from(&many[..10]);
+        let mut mark = w.mark();
         for x in &many {
+            if w.len() < MAX_WARNINGS {
+                mark = w.mark();
+            }
             w.push(x.clone()).unwrap();
         }
         assert_eq!(w.len(), MAX_WARNINGS);
         // Dropping some makes room for others again.
-        w.truncate(MAX_WARNINGS - 1);
+        w.truncate(mark);
         w.push(many[MAX_WARNINGS + 5].clone()).unwrap();
         let list = w.into_vec();
         assert_eq!(list[..MAX_WARNINGS - 1], many[..MAX_WARNINGS - 1]);
         assert_eq!(list[MAX_WARNINGS - 1], many[MAX_WARNINGS + 5]);
     }
 
+    /// The kinds met are known past the cap, and go with the warnings
+    /// dropped, from a list that is full too.
+    #[test]
+    fn the_kinds_met_are_known_past_the_cap() {
+        let mut w = Warnings::new(Mode::Lenient);
+        assert_eq!(w.kinds().iter().next(), None);
+        for offset in 0..MAX_WARNINGS {
+            w.push(Warning::BadTileIndex { offset }).unwrap();
+        }
+        let full = w.mark();
+        w.push(Warning::HtNotDeclared).unwrap();
+        w.push(Warning::Truncated).unwrap();
+        assert_eq!(w.len(), MAX_WARNINGS);
+        assert!(w.kinds().contains(Kind::HtNotDeclared));
+        assert!(!w.kinds().contains(Kind::MissingTile));
+        let kinds: Vec<Kind> = w.kinds().iter().collect();
+        assert_eq!(
+            kinds,
+            [Kind::Truncated, Kind::BadTileIndex, Kind::HtNotDeclared]
+        );
+        w.truncate(full);
+        assert_eq!(w.kinds().iter().collect::<Vec<_>>(), [Kind::BadTileIndex]);
+        assert_eq!(w.len(), MAX_WARNINGS);
+        w.truncate(Mark::default());
+        assert_eq!(w.kinds(), Kinds::default());
+        assert_eq!(w.into_vec(), []);
+    }
+
     proptest::proptest! {
         /// Whether it looks through its list or keeps a set, and across
         /// the change between them both ways, it records what a list kept
-        /// without repeats does.
+        /// without repeats does, and the kinds that list holds.
         #[test]
         fn warnings_are_those_of_a_list_without_repeats(
             ops in proptest::collection::vec((proptest::bool::weighted(0.85), 0usize..3 * LISTED), 0..300),
         ) {
             let mut w = Warnings::new(Mode::Lenient);
             let mut model: Vec<Warning> = Vec::new();
+            // Where it stood at each length of the list.
+            let mut marks = vec![w.mark()];
             for (push, n) in ops {
                 if push {
-                    let x = Warning::BadTileIndex { offset: n };
+                    let x = if n % 8 == 0 {
+                        Warning::TilePartOrder { offset: n }
+                    } else {
+                        Warning::BadTileIndex { offset: n }
+                    };
                     w.push(x.clone()).unwrap();
                     if model.len() < MAX_WARNINGS && !model.contains(&x) {
                         model.push(x);
+                        marks.push(w.mark());
                     }
                 } else {
-                    w.truncate(n);
+                    let n = n.min(model.len());
+                    w.truncate(marks[n]);
                     model.truncate(n);
+                    marks.truncate(n + 1);
                 }
                 proptest::prop_assert_eq!(w.since(0), &*model);
+                let mut kinds = Kinds::default();
+                for w in &model {
+                    kinds.insert(w.kind());
+                }
+                proptest::prop_assert_eq!(w.kinds(), kinds);
             }
         }
     }
