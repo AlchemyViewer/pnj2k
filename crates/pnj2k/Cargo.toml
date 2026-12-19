@@ -27,7 +27,8 @@ parallel = ["dep:rayon"]
 # left out unless asked for.
 markers = []
 # Decoder::decode_rows: a decode's rows handed to a RowSink four at a time
-# as they are made, and no image of the decode's size.
+# as they are made, with no image of the decode's size where it writes lines
+# straight into 8-bit pixels and the image is one tile across.
 rows = []
 
 [dependencies]

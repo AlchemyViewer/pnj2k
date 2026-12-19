@@ -11,9 +11,9 @@ use crate::{DecodeRequest, Error};
 
 impl Decoder {
     /// Decodes as [`decode_into`](Self::decode_into) does, handing the
-    /// image's rows to `sink` four at a time, top to bottom: no image of the
-    /// decode's size is made where the decode writes lines straight into
-    /// pixels.
+    /// image's rows to `sink` four at a time, top to bottom. Most decodes
+    /// into 8-bit pixels hold four rows at a time and make no image of the
+    /// decode's size; the others, listed below, make it first.
     ///
     /// Every row comes once, a band of four rows from a row that is a
     /// multiple of four. The sink is called on one thread at a time, in that
@@ -29,9 +29,10 @@ impl Decoder {
     /// rows is all the decode holds of it. Otherwise the image is decoded
     /// first and handed out from there.
     ///
-    /// Tiles are not decoded at once over threads, nor rows in two bands;
-    /// with an executor, code-blocks are decoded ahead and components
-    /// synthesised on its threads as on one thread's decode.
+    /// A decode that holds four rows does not decode tiles at once over
+    /// threads, nor rows in two bands; with an executor, code-blocks are
+    /// decoded ahead and components synthesised on its threads. An image
+    /// made first is decoded over threads as [`decode`](Self::decode) does.
     ///
     /// # Errors
     ///
