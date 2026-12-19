@@ -17,7 +17,8 @@ impl Decoder {
     ///
     /// Every row comes once, a band of four rows from a row that is a
     /// multiple of four. The sink is called on one thread at a time, in that
-    /// order: with an executor, maybe one of its threads.
+    /// order: with an executor, maybe one of its threads. The request's
+    /// [cancel flag](DecodeRequest::cancel) is checked before each band too.
     ///
     /// The rows are 8-bit pixels of the format the request asks for or its
     /// components give ([`Codestream::decoded_shape`]). Where the decode
@@ -46,7 +47,11 @@ impl Decoder {
         sink: &mut dyn RowSink,
     ) -> Result<Decoded, Error> {
         let shape = rows_shape(cs, req)?;
-        let mut sink = Guarded { sink, error: None };
+        let mut sink = Guarded {
+            sink,
+            error: None,
+            req,
+        };
         let mut sent = 0;
         let decoded = if banded(cs, req, &shape)? {
             self.cached(req, |d, req| {
@@ -126,7 +131,8 @@ impl Decoder {
     }
 }
 
-/// A caller's sink, called no more once it gives an error.
+/// A caller's sink, called no more once it gives an error or the decode is
+/// cancelled.
 ///
 /// The sink's error is kept here, and the decode ends as a cancelled one
 /// does. Given to the decode as it is, one that reads as the decoder's own
@@ -135,10 +141,12 @@ impl Decoder {
 struct Guarded<'s> {
     sink: &'s mut dyn RowSink,
     error: Option<Error>,
+    req: &'s DecodeRequest<'s>,
 }
 
 impl RowSink for Guarded<'_> {
     fn rows(&mut self, rows: Rows<'_>) -> Result<(), Error> {
+        self.req.cancelled()?;
         if self.error.is_none() {
             self.error = self.sink.rows(rows).err();
         }

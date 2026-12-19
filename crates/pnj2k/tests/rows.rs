@@ -2,6 +2,8 @@
 //! ([`Decoder::decode_rows`]).
 #![cfg(feature = "rows")]
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use pnj2k::decode::{ImageMut, PixelFormat, RowSink, Rows, ScopedThreads};
 use pnj2k::encode::Tiles;
 use pnj2k::{Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, Error, ImageRef, Mode};
@@ -233,6 +235,33 @@ fn a_sinks_refusal_is_not_tried_again() {
     let r = Decoder::new().decode_rows(&cs, &data, &req, &mut sink);
     assert_eq!(r.unwrap_err(), REFUSAL);
     assert_eq!(sink.0, 1, "no band after the error");
+}
+
+/// A cancelled decode hands out no more rows, also where the image is
+/// decoded before the first of them: here the sink raises the flag as it
+/// takes one.
+#[test]
+fn a_cancelled_decode_hands_out_no_more_rows() {
+    struct Cancel<'f>(&'f AtomicBool, u32);
+    impl RowSink for Cancel<'_> {
+        fn rows(&mut self, _: Rows<'_>) -> Result<(), Error> {
+            self.0.store(true, Ordering::Relaxed);
+            self.1 += 1;
+            Ok(())
+        }
+    }
+    for side in [32, 128] {
+        let tiles = Tiles::new(side, side);
+        let params = EncodeParams::builder().tiles(tiles).build().unwrap();
+        let data = encode(128, 128, 3, params);
+        let cs = Codestream::parse(&data, Mode::Lenient).unwrap();
+        let flag = AtomicBool::new(false);
+        let mut sink = Cancel(&flag, 0);
+        let req = DecodeRequest::new().cancel(&flag);
+        let r = Decoder::new().decode_rows(&cs, &data, &req, &mut sink);
+        assert_eq!(r.unwrap_err(), Error::Cancelled, "tiles of {side}");
+        assert_eq!(sink.1, 1, "tiles of {side}");
+    }
 }
 
 /// What rows are not handed out of is refused before anything is decoded;
