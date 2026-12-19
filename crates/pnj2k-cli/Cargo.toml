@@ -17,6 +17,11 @@ path = "src/main.rs"
 # both to doc/pnj2k (cargo#6313); the README documents the tool.
 doc = false
 
+[features]
+# `bench --stages`: each stage's share of a decode. Every decode the tool
+# makes reads the clock as it enters and leaves each stage.
+timing = ["pnj2k/timing"]
+
 [dependencies]
 clap = { workspace = true, features = ["default", "derive"] }
 pnj2k = { workspace = true, features = ["markers"] }

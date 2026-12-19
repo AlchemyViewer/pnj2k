@@ -564,6 +564,9 @@ Options:
 - `--runs N` times each file N times after one untimed run; 5 by default.
 - `--reduce N` discards N resolution levels in every decode.
 - `--json` writes the machine, every file's times and the tables as JSON.
+- `--stages` adds each stage's share of the least decode, by size class:
+  packet headers, code-blocks, the wavelet, packing and the rest (the tool
+  built with its `timing` feature, which slows every decode a little).
 
 The power plan is the active Windows power scheme, the CPU governor,
 energy preference and platform profile on Linux, or the low-power mode

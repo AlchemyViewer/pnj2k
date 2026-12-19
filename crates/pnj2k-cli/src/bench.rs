@@ -66,6 +66,10 @@ pub(crate) struct BenchArgs {
     /// Write a JSON report: the machine, every file, and every table.
     #[arg(long)]
     json: bool,
+    /// Report each stage's share of the decodes (the tool built with its
+    /// `timing` feature).
+    #[arg(long)]
+    stages: bool,
 }
 
 /// A prefix to decode: a share of a file's bytes, a byte count, or the
@@ -102,6 +106,8 @@ struct Row {
     decode: Option<(Duration, bool)>,
     encode: Option<(Duration, bool)>,
     prefixes: Vec<(Prefix, usize, Duration, bool)>,
+    /// The stages of the least decode, as fractions of its time.
+    stages: Option<[f64; 5]>,
     error: Option<String>,
 }
 
@@ -122,6 +128,11 @@ pub(crate) fn run(args: &BenchArgs) -> Result<(), Failure> {
     }
     let all = !(args.decode || args.encode);
     let (decode, encode) = (all || args.decode, all || args.encode);
+    if args.stages && !cfg!(feature = "timing") {
+        return Err(Failure::usage(
+            "--stages needs the tool built with its `timing` feature",
+        ));
+    }
     let prefixes = parse_prefixes(&args.prefixes)?;
     let files = collect(&args.paths)?;
     if files.is_empty() {
@@ -151,6 +162,7 @@ pub(crate) fn run(args: &BenchArgs) -> Result<(), Failure> {
             runs: args.runs,
             decode,
             encode,
+            stages: args.stages,
         };
         let executor = threads.as_ref().map(|t| t as &dyn pnj2k::decode::Executor);
         if let Err(e) = measure(
@@ -188,6 +200,7 @@ struct Opts {
     runs: u32,
     decode: bool,
     encode: bool,
+    stages: bool,
 }
 
 fn parse_prefixes(list: &[String]) -> Result<Vec<Prefix>, Failure> {
@@ -383,6 +396,27 @@ fn measure(
     };
     if opts.decode {
         row.decode = Some(guard.time(opts.runs, || decode_into(data, decoder, pixels))?);
+        #[cfg(feature = "timing")]
+        if opts.stages {
+            let mut best: Option<pnj2k::decode::Timings> = None;
+            for _ in 0..opts.runs {
+                decode_into(data, decoder, pixels)?;
+                let t = decoder.timings();
+                if best.is_none_or(|b| t.wall < b.wall) {
+                    best = Some(t);
+                }
+            }
+            if let Some(t) = best {
+                let total = [t.parse, t.tier1, t.wavelet, t.pack, t.other]
+                    .iter()
+                    .map(Duration::as_secs_f64)
+                    .sum::<f64>()
+                    .max(f64::MIN_POSITIVE);
+                row.stages = Some(
+                    [t.parse, t.tier1, t.wavelet, t.pack, t.other].map(|d| d.as_secs_f64() / total),
+                );
+            }
+        }
     }
     for p in prefixes {
         let ends: Vec<(Prefix, usize)> = match *p {
@@ -421,6 +455,8 @@ fn measure(
             None => guard.time(opts.runs, || encoder.encode(&image).map(|_| ()))?,
         });
     }
+    #[cfg(not(feature = "timing"))]
+    let _ = opts.stages;
     Ok(())
 }
 
@@ -798,6 +834,8 @@ fn pin(cpus: &[usize]) -> String {
     }
 }
 
+const STAGE_NAMES: [&str; 5] = ["parse", "tier1", "wavelet", "pack", "other"];
+
 /// Megapixels a second of the rows each measurement of `get` gives, from
 /// each file's least time.
 fn rate(rows: &[&Row], get: impl Fn(&Row) -> Option<Duration>) -> Option<f64> {
@@ -917,6 +955,31 @@ fn text(m: &Machine, rows: &[Row], prefixes: &[Prefix], args: &BenchArgs) -> Str
             let _ = writeln!(s, " {:>16}", prefix_cell(rs, |r| r.decode.map(|d| d.0)));
         }
     }
+    if rows.iter().any(|r| r.stages.is_some()) {
+        let _ = writeln!(
+            s,
+            "\nStages, share of the least decode's time, by largest side:"
+        );
+        let _ = write!(s, "{:<10}", "side");
+        for n in STAGE_NAMES {
+            let _ = write!(s, " {n:>8}");
+        }
+        s.push('\n');
+        let mut by_class: BTreeMap<u32, Vec<[f64; 5]>> = BTreeMap::new();
+        for r in &all {
+            if let Some(st) = r.stages {
+                by_class.entry(r.class()).or_default().push(st);
+            }
+        }
+        for (class, v) in &by_class {
+            let _ = write!(s, "{:<10}", class_name(*class));
+            for k in 0..5 {
+                let mean = v.iter().map(|st| st[k]).sum::<f64>() / v.len() as f64;
+                let _ = write!(s, " {:>7.1}%", mean * 100.0);
+            }
+            s.push('\n');
+        }
+    }
     s
 }
 
@@ -983,6 +1046,18 @@ fn json(m: &Machine, rows: &[Row], prefixes: &[Prefix]) -> Value {
                     ),
                 ),
             ];
+            if let Some(st) = r.stages {
+                fields.push((
+                    "stages",
+                    Value::Object(
+                        STAGE_NAMES
+                            .iter()
+                            .zip(st)
+                            .map(|(&n, v)| (n, Value::Real(v)))
+                            .collect(),
+                    ),
+                ));
+            }
             if let Some(e) = &r.error {
                 fields.push(("error", Value::String(e.clone())));
             }
