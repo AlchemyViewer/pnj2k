@@ -199,8 +199,10 @@ fn banded(cs: &Codestream, req: &DecodeRequest<'_>, shape: &Shape) -> Result<boo
         if p.mct && n >= 3 && (comps.start != 0 || comps.end < 3) {
             return Ok(false);
         }
+        // All that the decode needs: the colour transform's components are
+        // among them, or it returned above.
         let mut joined = Joined::default();
-        for c in 0..p.comps.len() {
+        for c in usize::from(comps.start)..usize::from(comps.end) {
             if tile_path(cs, t, p, req, &wanted, c, &mut joined) == Some(Path::Deep) {
                 return Ok(false);
             }
