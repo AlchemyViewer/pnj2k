@@ -492,7 +492,7 @@ impl<'a> DecodeRequest<'a> {
     /// ];
     /// let params = pnj2k::EncodeParams::builder().reversible(true).build()?;
     /// let bytes = pnj2k::Encoder::new(params)
-    ///     .encode_components(&pnj2k::encode::Components::new(4, 4, &planes))?;
+    ///     .encode(&pnj2k::encode::Components::new(4, 4, &planes))?;
     /// let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Strict)?;
     /// let second = |req: &pnj2k::DecodeRequest<'_>| {
     ///     let image = pnj2k::Decoder::new().decode(&cs, &bytes, req)?;

@@ -842,7 +842,7 @@ impl Encoder {
                         if let Some(bits) = precision {
                             image = image.precision(bits as u8);
                         }
-                        encoder.encode16(&image)
+                        encoder.encode(&image)
                     }
                     Samples::U8(v) => {
                         encoder.encode(&ImageRef::new(v, width, height, stride, channels as u8))
@@ -880,7 +880,7 @@ impl Encoder {
                     })
                     .collect();
                 let image = Components::new(width, height, &refs).offset(x0, y0);
-                self.with(params).encode_components(&image)
+                self.with(params).encode(&image)
             }
         };
         encoded.map_err(js::thrown)

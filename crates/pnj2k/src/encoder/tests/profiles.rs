@@ -122,7 +122,7 @@ fn what_breaks_a_profile_is_refused() {
         ComponentRef::new(&b[..], 8, 8, 8).subsampling(8, 8),
     ];
     let err = Encoder::new(zero().build().unwrap())
-        .encode_components(&Components::new(64, 64, &comps))
+        .encode(&Components::new(64, 64, &comps))
         .unwrap_err();
     assert!(
         matches!(err, Error::InvalidParameter(ref m) if m.contains("sampled")),
@@ -130,7 +130,7 @@ fn what_breaks_a_profile_is_refused() {
     );
     let comps = [ComponentRef::new(&*a, 64, 64, 64)];
     let err = Encoder::new(zero().build().unwrap())
-        .encode_components(&Components::new(64, 64, &comps).offset(1, 0))
+        .encode(&Components::new(64, 64, &comps).offset(1, 0))
         .unwrap_err();
     assert!(
         matches!(err, Error::InvalidParameter(ref m) if m.contains("origin")),
@@ -160,7 +160,7 @@ fn profile_1_bounds_its_tiles_by_the_finest_sample_separation() {
         ComponentRef::new(&samples[..(w * h) as usize], w, h, w as usize).subsampling(dx, dy)
     };
     let encode = |comps: &[ComponentRef<'_>]| {
-        Encoder::new(params.clone()).encode_components(&Components::new(2049, 4, comps))
+        Encoder::new(params.clone()).encode(&Components::new(2049, 4, comps))
     };
     let bytes = encode(&[every(2, 2), every(2, 4)]).unwrap();
     assert_eq!(rsiz(&bytes), 2);
@@ -187,7 +187,7 @@ fn profile_1_bounds_its_tiles_by_the_finest_sample_separation() {
         .build()
         .unwrap();
     let bytes = Encoder::new(one)
-        .encode_components(&Components::new(2049, 4, &[every(1, 1)]))
+        .encode(&Components::new(2049, 4, &[every(1, 1)]))
         .unwrap();
     assert_eq!(rsiz(&bytes), 2);
     Codestream::parse(&bytes, Mode::Strict).unwrap();

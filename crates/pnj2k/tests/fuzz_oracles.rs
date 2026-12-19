@@ -76,7 +76,7 @@ fn region_oracle_checks_empty_subsampled_regions() {
             .build()
             .unwrap(),
     )
-    .encode_components(&Components::new(8, 8, &components).offset(1, 1))
+    .encode(&Components::new(8, 8, &components).offset(1, 1))
     .unwrap();
     check(&bytes);
 }

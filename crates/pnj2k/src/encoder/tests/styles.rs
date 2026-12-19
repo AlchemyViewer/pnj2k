@@ -183,9 +183,7 @@ fn progression_changes_fill_one_poc_segment_and_no_more() {
                 .levels(1)
                 .progression_changes(&vec![all; changes])
                 .build()
-                .and_then(|params| {
-                    Encoder::new(params).encode_components(&Components::new(4, 4, &comps))
-                })
+                .and_then(|params| Encoder::new(params).encode(&Components::new(4, 4, &comps)))
         };
         let bytes = with(most).unwrap();
         let pocs = main_segments(&bytes, 0xFF5F);
@@ -242,7 +240,7 @@ fn coc_names_its_component_in_16_bits_from_257_components() {
             .build()
             .unwrap();
         let bytes = Encoder::new(params)
-            .encode_components(&Components::new(4, 4, &comps))
+            .encode(&Components::new(4, 4, &comps))
             .unwrap();
         let cocs = main_segments(&bytes, 0xFF53);
         assert_eq!(cocs.len(), 1, "{count} components");

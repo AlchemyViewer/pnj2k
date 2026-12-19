@@ -156,7 +156,7 @@ mod tests {
             .build()
             .unwrap();
         let bytes = Encoder::new(params)
-            .encode_components(&Components::new(2, 1, &components))
+            .encode(&Components::new(2, 1, &components))
             .unwrap();
         assert_eq!(
             written("sycc", &bytes),

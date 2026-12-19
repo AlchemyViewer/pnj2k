@@ -84,7 +84,7 @@ fn input(case: &str) -> (Vec<u8>, usize, usize) {
         let samples: Vec<u16> = pixels.iter().map(|&v| u16::from(v) * 257).collect();
         let component = ComponentRef::new(&*samples, WIDTH, HEIGHT, WIDTH as usize);
         let bytes = Encoder::new(EncodeParams::builder().reversible(true).build().unwrap())
-            .encode_components(&Components::new(WIDTH, HEIGHT, &[component]))
+            .encode(&Components::new(WIDTH, HEIGHT, &[component]))
             .unwrap();
         let size = match case {
             "plane32" => SAMPLES * size_of::<i32>(),

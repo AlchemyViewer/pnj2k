@@ -261,7 +261,7 @@ fn part1(input: &[u8]) {
         Err(e) => panic!("{e}"),
     };
     let mut encoder = Encoder::new(params);
-    let bytes = match encoder.encode_components(&image) {
+    let bytes = match encoder.encode(&image) {
         Ok(bytes) => bytes,
         // Skip parameter combinations rejected by the encoder.
         Err(Error::InvalidParameter(_)) => return,

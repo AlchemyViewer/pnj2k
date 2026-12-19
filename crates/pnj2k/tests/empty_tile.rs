@@ -22,7 +22,7 @@ fn a_tile_of_no_packets_writes_no_plt_or_ppt() {
             .markers(markers)
             .build()
             .unwrap();
-        let bytes = Encoder::new(params).encode_components(&image).unwrap();
+        let bytes = Encoder::new(params).encode(&image).unwrap();
         let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
         assert_eq!(cs.info().tiles, 2);
         let planes = Decoder::new()

@@ -740,7 +740,7 @@ fn a_magnitude_bound_drops_the_fewest_passes() {
         .collect();
     let image = ImageRef16::new(&px, w, h, w as usize, 1).precision(12);
     let params = EncodeParams::builder().reversible(true).build().unwrap();
-    let bytes = Encoder::new(params).encode16(&image).unwrap();
+    let bytes = Encoder::new(params).encode(&image).unwrap();
     let (free, report) = transcode(&bytes, TranscodeParams::new()).unwrap();
     assert_eq!((report.passes_dropped, report.code_blocks_dropping), (0, 0));
     assert_eq!(planes(&free, 1), planes(&bytes, 1));
@@ -795,7 +795,7 @@ fn magnitudes_in_a_subbands_top_bit_plane_keep_to_the_bound_declared() {
             .quantisation(Quantisation::new().guard_bits(0).step(2f64.powi(-16)))
             .build()
             .unwrap();
-        let bytes = Encoder::new(params).encode16(&image).unwrap();
+        let bytes = Encoder::new(params).encode(&image).unwrap();
         let (free, report) = transcode(&bytes, TranscodeParams::new()).unwrap();
         assert_eq!(report.passes_dropped, 0, "{levels} levels");
         assert_eq!(planes(&free, 1), planes(&bytes, 1), "{levels} levels");
@@ -1039,9 +1039,7 @@ fn a_colour_transform_a_decode_skips_is_written_as_none() {
         ComponentRef::new(&*planes_of[2], w, h, w as usize),
     ];
     let mut encoder = Encoder::new(lossless().build().unwrap());
-    let sampled = encoder
-        .encode_components(&Components::new(w, h, &comps))
-        .unwrap();
+    let sampled = encoder.encode(&Components::new(w, h, &comps)).unwrap();
     let mut sampled = take_apart(&sampled);
     main_mct(&mut sampled, 1);
     // One component in four tiles, two of them with a COD of their own,
@@ -1428,7 +1426,7 @@ fn threads_transcode_to_one_threads_bytes() {
         .collect();
     let image = ImageRef16::new(&px, w, h, w as usize, 1).precision(12);
     let params = EncodeParams::builder().reversible(true).build().unwrap();
-    let bytes = Encoder::new(params).encode16(&image).unwrap();
+    let bytes = Encoder::new(params).encode(&image).unwrap();
     let bound = TranscodeParams::new().magnitude_bound(Some(8));
     let one = transcode(&bytes, bound).unwrap();
     assert!(one.1.passes_dropped > 0);
@@ -1851,7 +1849,7 @@ fn a_jp2_file_transcodes_to_a_jph_file() {
             .build()
             .unwrap(),
     )
-    .encode_components(&Components::new(
+    .encode(&Components::new(
         40,
         24,
         &[ComponentRef::new(&*idx, 40, 24, 40).precision(3, false)],

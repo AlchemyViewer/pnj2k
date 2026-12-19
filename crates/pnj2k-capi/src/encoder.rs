@@ -301,8 +301,8 @@ pub unsafe extern "C" fn pnj2k_encode(
             let img = ImageRef16::new(&samples, src.width, src.height, stride, channels)
                 .precision(src.bits as u8);
             encode_with(e, params, over, out, |enc, on, bytes| match on {
-                Some(on) => enc.on(on).encode16_into(&img, bytes),
-                None => enc.encode16_into(&img, bytes),
+                Some(on) => enc.on(on).encode_into(&img, bytes),
+                None => enc.encode_into(&img, bytes),
             })
         })
     }
@@ -418,8 +418,8 @@ pub unsafe extern "C" fn pnj2k_encode_components(
                 .collect::<Result<Vec<_>, Fail>>()?;
             let image = Components::new(img.width, img.height, &refs).offset(img.x0, img.y0);
             encode_with(e, params, over, out, |enc, on, bytes| match on {
-                Some(on) => enc.on(on).encode_components_into(&image, bytes),
-                None => enc.encode_components_into(&image, bytes),
+                Some(on) => enc.on(on).encode_into(&image, bytes),
+                None => enc.encode_into(&image, bytes),
             })
         })
     }

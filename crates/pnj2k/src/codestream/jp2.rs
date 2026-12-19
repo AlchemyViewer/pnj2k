@@ -2945,7 +2945,7 @@ mod tests {
             .build()
             .unwrap();
         let cs = crate::Encoder::new(params)
-            .encode_components(&crate::encode::Components::new(8, 8, &comps))
+            .encode(&crate::encode::Components::new(8, 8, &comps))
             .unwrap();
         let f = jp2(
             &[
@@ -3035,7 +3035,7 @@ mod tests {
             .build()
             .unwrap();
         let mixed = crate::Encoder::new(params)
-            .encode_components(&crate::encode::Components::new(8, 8, &comps))
+            .encode(&crate::encode::Components::new(8, 8, &comps))
             .unwrap();
         let ihdr_of =
             |nc: u8, bpc: u8| boxed(b"ihdr", &[0, 0, 0, 8, 0, 0, 0, 8, 0, nc, bpc, 7, 0, 0]);
@@ -3111,7 +3111,7 @@ mod tests {
             .build()
             .unwrap();
         crate::Encoder::new(params)
-            .encode_components(&crate::encode::Components::new(8, 8, &comps))
+            .encode(&crate::encode::Components::new(8, 8, &comps))
             .unwrap()
     }
 
@@ -3201,7 +3201,7 @@ mod tests {
                 .build()
                 .unwrap();
             crate::Encoder::new(params)
-                .encode_components(&crate::encode::Components::new(8, 8, &comps))
+                .encode(&crate::encode::Components::new(8, 8, &comps))
                 .unwrap()
         };
         let file = |signed: bool, kind: u16, association: u16| {
@@ -3910,9 +3910,7 @@ mod tests {
                 .build()
                 .unwrap();
             let image = Components::new(8, 8, comps).offset(x0, y0);
-            crate::Encoder::new(params)
-                .encode_components(&image)
-                .unwrap()
+            crate::Encoder::new(params).encode(&image).unwrap()
         };
         let decode = |f: &[u8], req: &crate::DecodeRequest<'_>| {
             let cs = strict(f);
@@ -4049,7 +4047,7 @@ mod tests {
             .build()
             .unwrap();
         let cs = crate::Encoder::new(params)
-            .encode_components(&crate::encode::Components::new(4, 2, &comps))
+            .encode(&crate::encode::Components::new(4, 2, &comps))
             .unwrap();
         let mut pclr = vec![0, 7, 3, 7, 7, 7];
         for entry in [

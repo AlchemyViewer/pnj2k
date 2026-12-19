@@ -78,6 +78,13 @@ Notable changes to the pnj2k crates. The format follows
 
 ### Changed
 
+- **Breaking.** `Encoder::encode` and `encode_into` take every kind of
+  image: a reference to an `ImageRef`, an `ImageRef16` or `Components`
+  (`encode::ImageSource`). `encode16`, `encode16_into`,
+  `encode_components` and `encode_components_into` are gone, from the
+  encoder and from what `Encoder::on` gives: call `encode` and
+  `encode_into` with the same image. A variable that holds a reference is
+  passed as it is, `encode(image)`, not `encode(&image)`.
 - **Breaking, C API:** ABI 7. `pnj2k_sample_type` names the sample types
   of decoded planes and of components to encode alike:
   `PNJ2K_SAMPLES_U8` 0, `PNJ2K_SAMPLES_U16` 1, `PNJ2K_SAMPLES_I32` 2,

@@ -78,9 +78,9 @@ pub mod encode {
     #[doc(inline)]
     pub use crate::encoder::{
         BlockStyle, ComponentParams, ComponentRef, ComponentSamples, Components, Content,
-        EncodeParamsBuilder, HtSets, ImageRef16, Layer, Markers, Profile, ProgressionChange,
-        Quantisation, QuantisationStyle, Roi, Threaded, TileAllocation, TileParts, Tiles,
-        Weighting, resize,
+        EncodeParamsBuilder, HtSets, ImageRef16, ImageSource, Layer, Markers, Profile,
+        ProgressionChange, Quantisation, QuantisationStyle, Roi, Threaded, TileAllocation,
+        TileParts, Tiles, Weighting, resize,
     };
     #[doc(inline)]
     pub use crate::executor::{Executor, ScopedThreads};

@@ -276,13 +276,13 @@ fn a_normal_map_is_refused_before_its_estimates() {
         .tiles(Tiles::new(1, 1))
         .build()
         .unwrap();
-    let message = refusal(Encoder::new(params).encode_components(&image));
+    let message = refusal(Encoder::new(params).encode(&image));
     assert!(
         message.contains("resolutions and subbands laid out"),
         "{message}"
     );
     // Parameters it allows reach the sample.
-    let read = Encoder::new(normal.build().unwrap()).encode_components(&image);
+    let read = Encoder::new(normal.build().unwrap()).encode(&image);
     assert_eq!(
         read,
         Err(Error::InvalidRequest(

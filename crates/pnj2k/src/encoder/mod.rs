@@ -35,7 +35,7 @@ pub use params::{
     Layer, Markers, Profile, ProgressionChange, Quantisation, QuantisationStyle, Roi,
     TileAllocation, TileParts, Tiles, Weighting,
 };
-pub use source::{ComponentRef, ComponentSamples, Components, ImageRef16};
+pub use source::{ComponentRef, ComponentSamples, Components, ImageRef16, ImageSource};
 
 use std::ops::ControlFlow;
 use std::sync::Mutex;
@@ -54,6 +54,7 @@ use blocks::{Crew, Lane, Mode, Sink, Sweep};
 use forward::{Forward, band_scale};
 use plan::{Plan, Shape};
 use samples::{Planes, Source};
+use source::Given;
 use weights::{Gains, ICT_ENERGY, RCT_ENERGY};
 
 /// The most samples per side the encoder takes from an interleaved image.
@@ -516,20 +517,37 @@ impl Encoder {
 
     /// Encodes `image` as a codestream.
     ///
+    /// The image is an [`ImageRef`] of 8-bit pixels, an [`ImageRef16`] of
+    /// deeper ones, or [`Components`], a plane for each component, at a
+    /// size, a depth and a sign of its own. The channels of an
+    /// [`ImageRef16`] are coded as the components of a planar image are.
+    ///
+    /// Only 8-bit pixels are resized, filled under their alpha or left
+    /// without an opaque alpha. For the other two,
+    /// [`EncodeParamsBuilder::resize`] and
+    /// [`EncodeParamsBuilder::fill_transparent`] are refused with
+    /// [`Error::InvalidParameter`], and
+    /// [`EncodeParamsBuilder::drop_opaque_alpha`] does nothing.
+    ///
     /// # Errors
     ///
     /// [`Error::InvalidRequest`] for:
     ///
-    /// - an image of no samples, of more than 32,768 per side, or of no or
-    ///   more than 16 channels;
-    /// - a buffer too short for the image's rows, or a stride whose rows no
-    ///   buffer can hold;
+    /// - an image of no samples, interleaved pixels of no or more than 16
+    ///   channels, or 8-bit ones of more than 32,768 per side;
+    /// - a buffer too short for the image's rows, a stride shorter than a
+    ///   row, or one whose rows no buffer can hold;
+    /// - a sample outside its image's or its component's precision;
     /// - a size to resize to of no samples, of more than 32,768 per side,
     ///   or of more pixels than 64 times the image's and 2048 by 2048
     ///   together, or whose working buffer the address space cannot hold;
     /// - coded data longer than one tile-part can hold, 4 GiB.
     ///
-    /// [`Error::InvalidParameter`] for parameters that pass Part 1's limits
+    /// [`Error::InvalidParameter`] for a planar image of no or more than
+    /// 16,384 components, or of a component whose precision, subsampling or
+    /// size does not fit it, and for an [`ImageRef16`] of a precision that is
+    /// not 1 to 16 bits;
+    /// for parameters that pass Part 1's limits
     /// with this image or do not fit it, the message naming which (each
     /// parameter's own range is [`EncodeParamsBuilder::build`]'s to check);
     /// for parameters that ask more memory or work than the image allows:
@@ -544,7 +562,7 @@ impl Encoder {
     /// of a code-block or a packet by the layers' allocation past 16 for
     /// each sample and 2^24 more, or a region of interest's rectangles,
     /// over the tile-components it applies to, past as many;
-    /// or for an image placed by [`ImageRef::offset`] whose far corner,
+    /// or for an image placed by its offset whose far corner,
     /// after any resize, is past 2^32 - 1 (T.800 Table A.9).
     ///
     /// [`Error::OutOfMemory`] where the system refuses the memory of the
@@ -552,7 +570,7 @@ impl Encoder {
     /// than a 32-bit address space holds, of its transform or a resize,
     /// of a region of interest's masks, of its tiles' layouts or of the
     /// magnitudes of a tile's largest code-block.
-    pub fn encode(&mut self, image: &ImageRef<'_>) -> Result<Vec<u8>, Error> {
+    pub fn encode<'i>(&mut self, image: impl Into<ImageSource<'i>>) -> Result<Vec<u8>, Error> {
         let mut out = Vec::new();
         self.encode_into(image, &mut out)?;
         Ok(out)
@@ -564,12 +582,30 @@ impl Encoder {
     /// # Errors
     ///
     /// As [`encode`](Self::encode), leaving `out` empty.
-    pub fn encode_into(&mut self, image: &ImageRef<'_>, out: &mut Vec<u8>) -> Result<(), Error> {
-        self.interleaved(image, None, out)
+    pub fn encode_into<'i>(
+        &mut self,
+        image: impl Into<ImageSource<'i>>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        self.source(image.into(), None, out)
     }
 
     /// [`encode_into`](Self::encode_into), spread over `executor`'s threads
     /// where one is given.
+    fn source(
+        &mut self,
+        image: ImageSource<'_>,
+        executor: Option<&dyn Executor>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        match image.0 {
+            Given::Interleaved(image) => self.interleaved(&image, executor, out),
+            Given::Interleaved16(image) => self.sixteen(&image, executor, out),
+            Given::Planar(image) => self.planar(&image, executor, out),
+        }
+    }
+
+    /// Encodes interleaved 8-bit pixels.
     fn interleaved(
         &mut self,
         image: &ImageRef<'_>,
@@ -614,73 +650,7 @@ impl Encoder {
         result
     }
 
-    /// Encodes the planar image `image` as a codestream.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use pnj2k::encode::{ComponentRef, Components};
-    /// use pnj2k::{EncodeParams, Encoder};
-    ///
-    /// // A 12-bit image with a chroma-like second component at half the
-    /// // first's resolution across and down.
-    /// let full: Vec<u16> = (0..16 * 16).map(|i| (i * 13 % 4096) as u16).collect();
-    /// let half: Vec<u16> = (0..8 * 8).map(|i| (i * 51 % 4096) as u16).collect();
-    /// let comps = [
-    ///     ComponentRef::new(&full[..], 16, 16, 16).precision(12, false),
-    ///     ComponentRef::new(&half[..], 8, 8, 8)
-    ///         .precision(12, false)
-    ///         .subsampling(2, 2),
-    /// ];
-    /// let image = Components::new(16, 16, &comps);
-    /// let params = EncodeParams::builder().reversible(true).build()?;
-    /// let bytes = Encoder::new(params).encode_components(&image)?;
-    /// let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Strict)?;
-    /// assert_eq!(cs.components()[1].dx, 2);
-    /// # Ok::<(), pnj2k::Error>(())
-    /// ```
-    ///
-    /// # Errors
-    ///
-    /// [`Error::InvalidRequest`] for an image of no samples, a buffer too
-    /// short for its component, a stride shorter than a row or whose rows
-    /// no buffer can hold, a sample outside its component's precision, or
-    /// coded data longer than one tile-part can hold, 4 GiB.
-    /// [`Error::InvalidParameter`] for no or more than 16,384 components,
-    /// invalid component precision, subsampling or dimensions, an image's
-    /// far corner past 2^32 - 1, or encoding parameters outside
-    /// Part 1's limits or that do not fit the image.
-    /// Planar images do not have the interleaved input's limits of 16
-    /// channels and 32,768 samples per side.
-    ///
-    /// An encode of a planar image cannot resize it, fill under its alpha or
-    /// drop an opaque alpha: [`EncodeParamsBuilder::resize`] and
-    /// [`EncodeParamsBuilder::fill_transparent`] are refused with
-    /// [`Error::InvalidParameter`], and
-    /// [`EncodeParamsBuilder::drop_opaque_alpha`] does nothing.
-    pub fn encode_components(&mut self, image: &Components<'_>) -> Result<Vec<u8>, Error> {
-        let mut out = Vec::new();
-        self.encode_components_into(image, &mut out)?;
-        Ok(out)
-    }
-
-    /// Encodes the planar image `image` into `out`, replacing what it holds
-    /// and reusing its allocation.
-    ///
-    /// # Errors
-    ///
-    /// As [`encode_components`](Self::encode_components), leaving `out`
-    /// empty.
-    pub fn encode_components_into(
-        &mut self,
-        image: &Components<'_>,
-        out: &mut Vec<u8>,
-    ) -> Result<(), Error> {
-        self.planar(image, None, out)
-    }
-
-    /// [`encode_components_into`](Self::encode_components_into), spread
-    /// over `executor`'s threads where one is given.
+    /// Encodes a planar image.
     fn planar(
         &mut self,
         image: &Components<'_>,
@@ -731,47 +701,7 @@ impl Encoder {
         result
     }
 
-    /// Encodes `image`, rows of interleaved 16-bit samples, as a codestream.
-    ///
-    /// Each channel is one component, coded as
-    /// [`encode_components`](Self::encode_components) codes a planar image's.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::InvalidRequest`] for an image of no samples, of no or more
-    /// than 16 channels, a buffer too short for its rows, a stride shorter
-    /// than a row or whose rows no buffer can hold, a sample outside the
-    /// image's precision, or coded data longer than one tile-part can hold,
-    /// 4 GiB. [`Error::InvalidParameter`] for a precision that is not 1 to
-    /// 16 bits, an image's far corner past 2^32 - 1, or encoding
-    /// parameters outside Part 1's limits or that do not fit the image.
-    ///
-    /// As with a planar image, [`EncodeParamsBuilder::resize`] and
-    /// [`EncodeParamsBuilder::fill_transparent`] are refused with
-    /// [`Error::InvalidParameter`], and
-    /// [`EncodeParamsBuilder::drop_opaque_alpha`] does nothing.
-    pub fn encode16(&mut self, image: &ImageRef16<'_>) -> Result<Vec<u8>, Error> {
-        let mut out = Vec::new();
-        self.encode16_into(image, &mut out)?;
-        Ok(out)
-    }
-
-    /// Encodes `image` into `out`, replacing what it holds and reusing its
-    /// allocation.
-    ///
-    /// # Errors
-    ///
-    /// As [`encode16`](Self::encode16), leaving `out` empty.
-    pub fn encode16_into(
-        &mut self,
-        image: &ImageRef16<'_>,
-        out: &mut Vec<u8>,
-    ) -> Result<(), Error> {
-        self.sixteen(image, None, out)
-    }
-
-    /// [`encode16_into`](Self::encode16_into), spread over `executor`'s
-    /// threads where one is given.
+    /// Encodes interleaved 16-bit pixels, each channel as one component.
     fn sixteen(
         &mut self,
         image: &ImageRef16<'_>,
@@ -883,7 +813,7 @@ impl Threaded<'_> {
     /// [`Error::OutOfMemory`] where the system refuses a thread the
     /// memory it reserves, or [`Error::InvalidRequest`] where the executor
     /// returns with a job not run to its end.
-    pub fn encode(&mut self, image: &ImageRef<'_>) -> Result<Vec<u8>, Error> {
+    pub fn encode<'i>(&mut self, image: impl Into<ImageSource<'i>>) -> Result<Vec<u8>, Error> {
         let mut out = Vec::new();
         self.encode_into(image, &mut out)?;
         Ok(out)
@@ -894,61 +824,12 @@ impl Threaded<'_> {
     /// # Errors
     ///
     /// As [`encode`](Self::encode), leaving `out` empty.
-    pub fn encode_into(&mut self, image: &ImageRef<'_>, out: &mut Vec<u8>) -> Result<(), Error> {
-        self.encoder.interleaved(image, Some(self.executor), out)
-    }
-
-    /// Encodes the planar image `image` as a codestream, as
-    /// [`Encoder::encode_components`] does.
-    ///
-    /// # Errors
-    ///
-    /// As [`Encoder::encode_components`], and as [`encode`](Self::encode)
-    /// adds.
-    pub fn encode_components(&mut self, image: &Components<'_>) -> Result<Vec<u8>, Error> {
-        let mut out = Vec::new();
-        self.encode_components_into(image, &mut out)?;
-        Ok(out)
-    }
-
-    /// Encodes the planar image `image` into `out`, as
-    /// [`Encoder::encode_components_into`] does.
-    ///
-    /// # Errors
-    ///
-    /// As [`encode_components`](Self::encode_components), leaving `out`
-    /// empty.
-    pub fn encode_components_into(
+    pub fn encode_into<'i>(
         &mut self,
-        image: &Components<'_>,
+        image: impl Into<ImageSource<'i>>,
         out: &mut Vec<u8>,
     ) -> Result<(), Error> {
-        self.encoder.planar(image, Some(self.executor), out)
-    }
-
-    /// Encodes `image`, rows of interleaved 16-bit samples, as a
-    /// codestream, as [`Encoder::encode16`] does.
-    ///
-    /// # Errors
-    ///
-    /// As [`Encoder::encode16`], and as [`encode`](Self::encode) adds.
-    pub fn encode16(&mut self, image: &ImageRef16<'_>) -> Result<Vec<u8>, Error> {
-        let mut out = Vec::new();
-        self.encode16_into(image, &mut out)?;
-        Ok(out)
-    }
-
-    /// Encodes `image` into `out`, as [`Encoder::encode16_into`] does.
-    ///
-    /// # Errors
-    ///
-    /// As [`encode16`](Self::encode16), leaving `out` empty.
-    pub fn encode16_into(
-        &mut self,
-        image: &ImageRef16<'_>,
-        out: &mut Vec<u8>,
-    ) -> Result<(), Error> {
-        self.encoder.sixteen(image, Some(self.executor), out)
+        self.encoder.source(image.into(), Some(self.executor), out)
     }
 }
 

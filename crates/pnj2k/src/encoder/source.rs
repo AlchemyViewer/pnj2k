@@ -1,7 +1,7 @@
 //! Planar images to encode: components of any precision, signedness and
 //! sample separation, placed on the reference grid.
 
-use crate::Error;
+use crate::{Error, ImageRef};
 
 /// A component's samples, row after row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -170,7 +170,7 @@ pub(crate) const MAX_CHANNELS: usize = 16;
 /// // Two pixels of 12-bit RGB.
 /// let pixels = [0u16, 2048, 4095, 4095, 2048, 0];
 /// let image = ImageRef16::new(&pixels, 2, 1, 6, 3).precision(12);
-/// let bytes = Encoder::new(EncodeParams::new()).encode16(&image)?;
+/// let bytes = Encoder::new(EncodeParams::new()).encode(&image)?;
 /// let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Strict)?;
 /// assert_eq!(cs.components().len(), 3);
 /// assert_eq!(cs.components()[0].precision, 12);
@@ -285,6 +285,30 @@ pub(crate) fn far(x0: u32, y0: u32, width: u32, height: u32) -> Result<(u32, u32
 /// The area is `width` by `height` points from `(x0, y0)`. Each component's
 /// size is the number of its samples the area holds (T.800 B.2): for a
 /// separation of `dx`, `ceil((x0 + width) / dx) - ceil(x0 / dx)` across.
+///
+/// # Examples
+///
+/// ```
+/// use pnj2k::encode::{ComponentRef, Components};
+/// use pnj2k::{EncodeParams, Encoder};
+///
+/// // A 12-bit image with a chroma-like second component at half the
+/// // first's resolution across and down.
+/// let full: Vec<u16> = (0..16 * 16).map(|i| (i * 13 % 4096) as u16).collect();
+/// let half: Vec<u16> = (0..8 * 8).map(|i| (i * 51 % 4096) as u16).collect();
+/// let comps = [
+///     ComponentRef::new(&full[..], 16, 16, 16).precision(12, false),
+///     ComponentRef::new(&half[..], 8, 8, 8)
+///         .precision(12, false)
+///         .subsampling(2, 2),
+/// ];
+/// let image = Components::new(16, 16, &comps);
+/// let params = EncodeParams::builder().reversible(true).build()?;
+/// let bytes = Encoder::new(params).encode(&image)?;
+/// let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Strict)?;
+/// assert_eq!(cs.components()[1].dx, 2);
+/// # Ok::<(), pnj2k::Error>(())
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Components<'a> {
     pub(crate) comps: &'a [ComponentRef<'a>],
@@ -382,5 +406,58 @@ impl<'a> Components<'a> {
             }
         }
         Ok(())
+    }
+}
+
+/// An image to encode, of any kind [`Encoder::encode`] takes.
+///
+/// It is made from a reference to an [`ImageRef`], an [`ImageRef16`] or
+/// [`Components`], so an encode is handed any of them alike. A program
+/// names it to write a function that takes them all, as below, or to choose
+/// between them as it runs.
+///
+/// # Examples
+///
+/// ```
+/// use pnj2k::encode::{ImageRef16, ImageSource};
+/// use pnj2k::{EncodeParams, Encoder, ImageRef};
+///
+/// fn encode<'a>(image: impl Into<ImageSource<'a>>) -> Result<Vec<u8>, pnj2k::Error> {
+///     Encoder::new(EncodeParams::new()).encode(image)
+/// }
+///
+/// let (shallow, deep) = ([7u8; 16], [700u16; 16]);
+/// encode(&ImageRef::new(&shallow, 4, 4, 4, 1))?;
+/// encode(&ImageRef16::new(&deep, 4, 4, 4, 1).precision(12))?;
+/// # Ok::<(), pnj2k::Error>(())
+/// ```
+///
+/// [`Encoder::encode`]: crate::Encoder::encode
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ImageSource<'a>(pub(crate) Given<'a>);
+
+/// What an [`ImageSource`] was made from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Given<'a> {
+    Interleaved(ImageRef<'a>),
+    Interleaved16(ImageRef16<'a>),
+    Planar(Components<'a>),
+}
+
+impl<'a> From<&ImageRef<'a>> for ImageSource<'a> {
+    fn from(image: &ImageRef<'a>) -> Self {
+        Self(Given::Interleaved(*image))
+    }
+}
+
+impl<'a> From<&ImageRef16<'a>> for ImageSource<'a> {
+    fn from(image: &ImageRef16<'a>) -> Self {
+        Self(Given::Interleaved16(*image))
+    }
+}
+
+impl<'a> From<&Components<'a>> for ImageSource<'a> {
+    fn from(image: &Components<'a>) -> Self {
+        Self(Given::Planar(*image))
     }
 }

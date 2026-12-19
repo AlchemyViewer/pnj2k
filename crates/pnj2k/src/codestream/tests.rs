@@ -4021,7 +4021,7 @@ fn layer_ends_are_the_shortest_prefixes_holding_each_layer() {
             .build()
             .unwrap();
         let bytes = Encoder::new(params)
-            .encode_components(&Components::new(w, h, &comps))
+            .encode(&Components::new(w, h, &comps))
             .unwrap();
         let held = |n: usize| {
             let prefix = &bytes[..n];

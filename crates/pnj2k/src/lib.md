@@ -257,14 +257,14 @@ dimensions. To limit that work, reduce [`Limits::max_area`] or
 # Encoding
 
 An [`Encoder`] writes a codestream, or a JP2 file
-([`EncodeParamsBuilder::jp2`], [`Jp2`]), from one of three kinds of
-input:
+([`EncodeParamsBuilder::jp2`], [`Jp2`]). [`Encoder::encode`] takes any
+of three kinds of input:
 
-| Input | Method |
+| Input | Type |
 |---|---|
-| Interleaved 8-bit pixels | [`Encoder::encode`] |
-| Interleaved 16-bit pixels ([`ImageRef16`]) | [`Encoder::encode16`] |
-| Planar components of 1 to 38 bits | [`Encoder::encode_components`] |
+| Interleaved 8-bit pixels | [`ImageRef`] |
+| Interleaved 16-bit pixels | [`ImageRef16`] |
+| Planar components of 1 to 38 bits | [`Components`](encode::Components) |
 
 [`EncodeParams::new`] gives Part 1's usual parameters:
 
@@ -496,8 +496,8 @@ over again. So quality layers cost HTJ2K what they do not cost Part 1.
 ## Writing
 
 - **Inputs.** Interleaved encoding accepts 8-bit pixels with 1 to 16
-  channels, up to 32,768 samples per side. [`Encoder::encode_components`]
-  accepts planar components of 1 to 38 bits, signed or unsigned,
+  channels, up to 32,768 samples per side, and 16-bit pixels. Planar
+  encoding accepts components of 1 to 38 bits, signed or unsigned,
   subsampled and offset on the reference grid.
 - **JP2 files.** [`Jp2`] writes JP2 header boxes, without XML, UUID or
   intellectual property boxes.

@@ -949,7 +949,7 @@ fn a_colour_transform_joins_reversible_components_on_any_path() {
         .build()
         .unwrap();
     let bytes = Encoder::new(params)
-        .encode_components(&Components::new(w, h, &comps))
+        .encode(&Components::new(w, h, &comps))
         .unwrap();
     let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
     let planes = Decoder::new()
@@ -1025,7 +1025,7 @@ fn a_component_decodes_alike_beside_one_decoded_whole() {
                 .build()
                 .unwrap();
             let bytes = Encoder::new(params)
-                .encode_components(&Components::new(w, h, &comps))
+                .encode(&Components::new(w, h, &comps))
                 .unwrap();
             let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
             let req = DecodeRequest::new().fixed_point(fixed);
@@ -1320,7 +1320,7 @@ fn planes_written_a_line_at_a_time_are_those_written_a_sample_at_a_time() {
             .build()
             .unwrap();
         let bytes = Encoder::new(params)
-            .encode_components(&Components::new(w, h, &comps))
+            .encode(&Components::new(w, h, &comps))
             .unwrap();
         for share in [1, 2, 3, 6] {
             let cut = &bytes[..bytes.len() * share / 6];
@@ -1404,7 +1404,7 @@ fn sixteen_bit_pixels_from_lines_are_those_of_planes() {
             params = params.rate(2.0);
         }
         let bytes = Encoder::new(params.build().unwrap())
-            .encode_components(&Components::new(w, h, &comps))
+            .encode(&Components::new(w, h, &comps))
             .unwrap();
         let format = (bits == 8).then(|| crate::decode::PixelFormat::from_channels(n, 16).unwrap());
         for share in [2, 5, 6] {
@@ -2645,7 +2645,7 @@ fn tiles_start_the_threads_their_blocks_repay() {
             .build()
             .unwrap();
         let bytes = Encoder::new(params)
-            .encode_components(&Components::new(width, side, &comps))
+            .encode(&Components::new(width, side, &comps))
             .unwrap();
         let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
         let counting = Counting {
@@ -3629,7 +3629,7 @@ fn a_decode_is_in_fixed_point_unless_asked_for_floating_point() {
     let component = ComponentRef::new(&samples[..(width * height) as usize], width, height, 96);
     let lossy = EncodeParams::builder().reversible(false).build().unwrap();
     let deep = Encoder::new(lossy)
-        .encode_components(&Components::new(width, height, &[component]))
+        .encode(&Components::new(width, height, &[component]))
         .unwrap();
     let cs = Codestream::parse(&deep, Mode::Strict).unwrap();
     assert_eq!(
@@ -5229,7 +5229,7 @@ fn interpolated_components_blend_the_samples_about_each_pixel() {
             .build()
             .unwrap();
         Encoder::new(params)
-            .encode_components(&Components::new(width, height, &comps).offset(x0, y0))
+            .encode(&Components::new(width, height, &comps).offset(x0, y0))
             .unwrap()
     };
     // The blend at grid point (x, y) of a component's samples, `dx` and
@@ -5401,7 +5401,7 @@ fn offset_components_at_every_point_are_interpolated_into_pixels() {
         .build()
         .unwrap();
     let bytes = Encoder::new(params)
-        .encode_components(&Components::new(width, height, &comps))
+        .encode(&Components::new(width, height, &comps))
         .unwrap();
     let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
     assert_eq!(cs.registration(), offsets);
@@ -5497,7 +5497,7 @@ fn upsampled_pixels_scale_the_planes_at_any_depth() {
             .collect();
         let params = EncodeParams::builder().reversible(true).build().unwrap();
         let bytes = Encoder::new(params)
-            .encode_components(&Components::new(width, height, &comps))
+            .encode(&Components::new(width, height, &comps))
             .unwrap();
         let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
         let bits = if depths.iter().any(|d| d.0 > 8) {
@@ -5638,7 +5638,7 @@ fn pixels_shallower_than_a_lossy_component_round_once() {
             .build()
             .unwrap();
         let bytes = Encoder::new(params)
-            .encode_components(&Components::new(width, height, &comps))
+            .encode(&Components::new(width, height, &comps))
             .unwrap();
         let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
         let at = format!("{precision} bits, signed {signed}, {format:?}");
@@ -5722,7 +5722,7 @@ fn blended_pixels_shallower_than_their_component_round_once() {
         .collect();
     let params = EncodeParams::builder().reversible(true).build().unwrap();
     let bytes = Encoder::new(params)
-        .encode_components(&Components::new(width, height, &comps))
+        .encode(&Components::new(width, height, &comps))
         .unwrap();
     let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
     let mut decoder = Decoder::new();
@@ -6745,7 +6745,7 @@ fn region_over_a_flat_background(
         .build()
         .unwrap();
     let bytes = Encoder::new(params)
-        .encode_components(&Components::new(w, h, &comps))
+        .encode(&Components::new(w, h, &comps))
         .unwrap();
     let find = |marker: u8| {
         (0..bytes.len() - 1)
@@ -7343,7 +7343,7 @@ fn the_rows_of_tiles_decoded_at_once_count_against_the_limit() {
         .build()
         .unwrap();
     let bytes = Encoder::new(params)
-        .encode_components(&Components::new(width, height, &comps))
+        .encode(&Components::new(width, height, &comps))
         .unwrap();
     let threads = crate::decode::ScopedThreads::new(4);
     let req = DecodeRequest::new().executor(&threads);
@@ -7579,7 +7579,7 @@ fn subsampled_tiles_decoded_at_once_match_one_thread() {
             .build()
             .unwrap();
         let bytes = Encoder::new(params)
-            .encode_components(&Components::new(width, height, &comps))
+            .encode(&Components::new(width, height, &comps))
             .unwrap();
         let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
         for req in [
@@ -8662,7 +8662,7 @@ mod counted_chains {
             prop_assume!(!empty, "a component with no samples");
             let image = Components::new(width, height, &comps).offset(x0, y0);
             let mut bytes = Encoder::new(params.build().unwrap())
-                .encode_components(&image)
+                .encode(&image)
                 .unwrap();
             let segments: Vec<_> = splices.iter().map(|s| (s.tile, s.segment(channels))).collect();
             if let Some(with) = spliced_into(&bytes, &segments) {

@@ -621,7 +621,7 @@ fn a_colour_transform_over_other_bit_depths_is_carried() {
     let lossless = || EncodeParams::builder().reversible(true).levels(2);
     let encode_depths = |params: EncodeParams| {
         Encoder::new(params)
-            .encode_components(&Components::new(w, h, &comps))
+            .encode(&Components::new(w, h, &comps))
             .unwrap()
     };
     let mut one = take_apart(&encode_depths(lossless().build().unwrap()));
@@ -1262,7 +1262,7 @@ fn a_jp2_header_the_writer_refuses_is_written_without_what_it_refuses() {
             .build()
             .unwrap(),
     )
-    .encode_components(&Components::new(
+    .encode(&Components::new(
         32,
         24,
         &[ComponentRef::new(&*idx, 32, 24, 32).precision(3, false)],
@@ -1348,7 +1348,7 @@ fn a_progression_over_other_sampling_is_written_in_cprl() {
             .build()
             .unwrap();
         let mut data = Encoder::new(params)
-            .encode_components(&Components::new(w, h, &comps))
+            .encode(&Components::new(w, h, &comps))
             .unwrap();
         let cod = data.windows(2).position(|w| w == [0xFF, 0x52]).unwrap();
         assert_eq!(data[cod + 5], 4, "CPRL");

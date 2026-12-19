@@ -58,7 +58,7 @@ fn psnr_targets_weigh_every_precision_against_its_peak() {
         .layers(&[Layer::Psnr(40.0)])
         .build()
         .unwrap();
-    let bytes = Encoder::new(params).encode_components(&image).unwrap();
+    let bytes = Encoder::new(params).encode(&image).unwrap();
     let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
     let planes = Decoder::new()
         .decode_planes(&cs, &bytes, &request())

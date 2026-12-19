@@ -128,8 +128,8 @@ impl Case {
                     .collect();
                 let image = Components::new(p.width, p.height, &refs).offset(p.x0, p.y0);
                 match executor {
-                    Some(executor) => enc.on(executor).encode_components(&image),
-                    None => enc.encode_components(&image),
+                    Some(executor) => enc.on(executor).encode(&image),
+                    None => enc.encode(&image),
                 }
             }
         }

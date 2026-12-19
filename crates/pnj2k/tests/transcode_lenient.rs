@@ -850,7 +850,7 @@ fn colour_inputs() -> Vec<Input> {
         ("tiles", lossless().tiles(Tiles::new(16, 16).offset(0, 0))),
     ] {
         let bytes = Encoder::new(params.build().unwrap())
-            .encode_components(&Components::new(w, h, &comps))
+            .encode(&Components::new(w, h, &comps))
             .unwrap();
         let mut depths = apart(&bytes);
         seg_mut(&mut depths.main, 0xFF52)[8] = 1;
@@ -894,7 +894,7 @@ fn colour_inputs() -> Vec<Input> {
         ComponentRef::new(&*third, w / 3, h / 3, (w / 3) as usize).subsampling(3, 3),
     ];
     let lrcp = Encoder::new(lossless().build().unwrap())
-        .encode_components(&Components::new(w, h, &comps))
+        .encode(&Components::new(w, h, &comps))
         .unwrap();
     let mut rpcl = apart(&lrcp);
     // Lcod, Scod, then SGcod's progression.

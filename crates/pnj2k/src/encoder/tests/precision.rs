@@ -29,7 +29,7 @@ fn round_trip(
     data: &[i64],
 ) -> Result<(Vec<u8>, Vec<i64>), Error> {
     let comps = [ComponentRef::new(data, w, h, w as usize).precision(bits, signed)];
-    let bytes = Encoder::new(params).encode_components(&Components::new(w, h, &comps))?;
+    let bytes = Encoder::new(params).encode(&Components::new(w, h, &comps))?;
     let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
     assert_eq!(cs.components()[0].precision, bits);
     assert_eq!(cs.components()[0].signed, signed);

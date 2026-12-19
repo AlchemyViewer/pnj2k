@@ -581,7 +581,7 @@ fn a_reused_decoder_counts_buffers_of_previous_sample_types() {
         .collect();
     let component = ComponentRef::new(&*samples, 2048, 64, 2048);
     let wide = Encoder::new(EncodeParams::builder().reversible(true).build().unwrap())
-        .encode_components(&Components::new(2048, 64, &[component]))
+        .encode(&Components::new(2048, 64, &[component]))
         .unwrap();
 
     // The 9/7 in floating point, which fixed point, a decode's default,
@@ -915,7 +915,7 @@ fn rejected_encodes_do_not_copy_large_parameters() {
         let mut out = vec![99; 16];
         let (result, held) = peak(|| {
             if planar {
-                encoder.encode_components_into(&planes, &mut out)
+                encoder.encode_into(&planes, &mut out)
             } else {
                 encoder.encode_into(&image, &mut out)
             }
@@ -1436,7 +1436,7 @@ fn subsampled(bits: u8, offsets: &[(u16, u16)]) -> Vec<u8> {
         .build()
         .unwrap();
     Encoder::new(params)
-        .encode_components(&Components::new(w, h, &comps))
+        .encode(&Components::new(w, h, &comps))
         .unwrap()
 }
 
@@ -1496,7 +1496,7 @@ fn planar_in(channels: u8, bits: u8, signed: bool, colour: Option<Colour>) -> Ve
         params = params.jp2(Jp2::new().colour(colour));
     }
     Encoder::new(params.build().unwrap())
-        .encode_components(&Components::new(w, h, &comps))
+        .encode(&Components::new(w, h, &comps))
         .unwrap()
 }
 
