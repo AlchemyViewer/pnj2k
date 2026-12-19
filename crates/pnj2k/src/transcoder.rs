@@ -1538,15 +1538,12 @@ impl Transcoder {
         // CPF names the input's profile where the output is its T.814 8.8
         // transcoding, packet for packet; one layer is not. Of an input that
         // breaks the profile it declares, none: Rsiz 0's, of Part 1 alone.
-        let profile = if rewrite {
-            let breaks = cs.kinds.contains(Kind::ProfileRestriction);
-            match u32::from(cs.siz.rsiz & 0x0FFF) {
-                _ if breaks => 0,
-                4095 => cs.info().profile_number.unwrap_or(4095),
-                n => n,
-            }
-        } else {
-            markers::corresponding_profile(data, scan, cs.siz.rsiz)
+        // Where Rsiz says 4095, PRF's as the parse read it (A.5.3).
+        let breaks = cs.kinds.contains(Kind::ProfileRestriction);
+        let profile = match u32::from(cs.siz.rsiz & 0x0FFF) {
+            _ if breaks => 0,
+            4095 => cs.info().profile_number.unwrap_or(4095),
+            n => n,
         };
         let cpf = match layers {
             Layers::One => None,

@@ -165,6 +165,10 @@ Notable changes to the pnj2k crates. The format follows
   for carried bits at or above the lower shift: such a block is coded
   cut, as before. The transcode fuzz target found the first case in a
   damaged codestream.
+- A transcode that keeps its input's layers, of a codestream whose PRF
+  marker segment names a profile in three words or more, wrote a CPF
+  marker segment naming another: that of the first two words. It writes
+  none, as for any profile whose number passes 65,534.
 - `Report::header_bytes`, behind the `unstable-measure` feature, counted
   the main header twice under `TileAllocation::PerTile` with more than one
   tile. The codestreams are as they were.

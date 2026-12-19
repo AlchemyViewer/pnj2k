@@ -351,29 +351,6 @@ fn put_poc(out: &mut Vec<u8>, seg: &[u8], h: &Header) {
     }
 }
 
-/// The PRF marker segment's profile number (T.800 A.5.3), where the main
-/// header has one.
-fn profile_number(d: &[u8], main: &[Seg]) -> Option<u32> {
-    let seg = main.iter().find(|s| s.marker == PRF)?;
-    let (words, _) = d[seg.at.start + 4..seg.at.end].as_chunks::<2>();
-    let mut num = 4095u32;
-    for (i, w) in words.iter().enumerate().take(2) {
-        num = num.saturating_add(u32::from(u16::from_be_bytes(*w)) << (16 * i));
-    }
-    Some(num)
-}
-
-/// The CPFnum of a codestream transcoded from the one of Rsiz `rsiz`
-/// (T.814 A.6): its profile, from PRF where Rsiz says 4095.
-pub(super) fn corresponding_profile(d: &[u8], scan: &Scan, rsiz: u16) -> u32 {
-    let num = u32::from(rsiz & 0x0FFF);
-    if num == 4095 {
-        profile_number(d, &scan.main).unwrap_or(num)
-    } else {
-        num
-    }
-}
-
 /// What writing the output's marker segments keeps from transcode to
 /// transcode, so that it takes no allocation where the codestreams are
 /// alike.
