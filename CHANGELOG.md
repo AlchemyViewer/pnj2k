@@ -33,7 +33,9 @@ Notable changes to the pnj2k crates. The format follows
   decoder when mode and limits match.
 - `PixelFormat::Rgba8` is taken for images of one to three channels,
   where it was refused: grey is put into red, green and blue, and alpha
-  is 255 where there is none.
+  is 255 where there is none. The channels are widened as the decode
+  packs them into the pixels, so a decode into a caller's buffer still
+  allocates nothing once warm.
 - `Codestream::code_block_style`: the code-block style a tile-component's
   code-blocks are coded with, from the tile's COC and COD marker segments
   and the main header's, as a decode takes it. `Info::code_block_style`

@@ -24,7 +24,7 @@ use std::sync::{Mutex, PoisonError};
 
 use super::{
     DECODED_BYTES, DecodeRequest, Decoder, Exec, ReachAcc, Target, Walked, check_levels, grow,
-    has_parts, line_bytes, lock, own, pixel_row, tile_window,
+    has_parts, line_bytes, lock, own, pixel_row, tile_window, widens,
 };
 use crate::codestream::{Codestream, Rect};
 use crate::error::Warnings;
@@ -476,6 +476,7 @@ impl Decoder {
                 x0,
                 y0,
                 flip,
+                rgba,
                 ..
             } => {
                 let mut rest: &mut [u8] = out;
@@ -507,6 +508,7 @@ impl Decoder {
                         y0: if rect.is_empty() { 0 } else { rect.y0 },
                         flip: *flip,
                         skip: 0,
+                        rgba: *rgba,
                     })));
                 }
                 // By row of tiles, the first first.
@@ -657,7 +659,10 @@ impl Decoder {
         if kinds.is_empty() {
             let channels = comps.len();
             let window = window(cs, req, area, t, first);
-            let row = window.width() as usize * channels;
+            // The pixels as the band's: RGBA where they are widened.
+            let rgba = widens(req, comps);
+            let size = if rgba { 4 } else { channels };
+            let row = window.width() as usize * size;
             let len = row * window.height() as usize;
             let mut staged = std::mem::take(&mut self.staged);
             let decoded = grow_exact(&mut staged, len, 0).and_then(|()| {
@@ -669,6 +674,7 @@ impl Decoder {
                     y0: window.y0,
                     flip: false,
                     skip: 0,
+                    rgba,
                 };
                 self.tile(
                     cs,
