@@ -270,10 +270,10 @@ passes it to every kernel, which runs at that level through
 `pnj2k-corpus`'s golden test holds the codec's output to the SHA-256
 digests in `crates/pnj2k-corpus/tests/golden/digests.tsv`:
 
-- the encoder's and the decoder's, on a corpus it generates: 40 textures
-  of 8 to 512 pixels;
-- the decoder's, on the copy of those codestreams frozen in
-  `tests/golden/frozen`.
+- the encoder's, and the pixels it is given, on 40 textures of 8 to 512
+  pixels, generated each time the test runs;
+- the decoder's, on 39 codestreams frozen in `tests/golden/frozen`: those
+  textures as encoded once, less the 512 by 512 cut-out.
 
 It covers every codestream, and its decodes whole, cut short, at
 discards and as RGBA. A change to either's output fails it. It lists the
