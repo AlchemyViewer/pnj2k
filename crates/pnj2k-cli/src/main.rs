@@ -46,8 +46,9 @@ enum Command {
     /// JPH file, without decoding to pixels: the output decodes to the same
     /// samples.
     Transcode(transcode::TranscodeArgs),
-    /// Time decodes and encodes of a folder of codestreams, by image size,
-    /// pinned to a core, with the machine's power plan or governor and load.
+    /// Time decodes and encodes of a folder of codestreams, by image size
+    /// and of prefixes of them, pinned to a core, with the machine's power
+    /// plan or governor and load.
     Bench(Box<bench::BenchArgs>),
 }
 

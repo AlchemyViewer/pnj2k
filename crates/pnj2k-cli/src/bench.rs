@@ -1,5 +1,6 @@
 //! `pnj2k bench`: decode and encode throughput over a folder of
-//! codestreams, by image size, with what the machine was doing.
+//! codestreams, by image size, and of prefixes of them, with what the
+//! machine was doing.
 //!
 //! Every measurement is a file's least time over its runs, after one run
 //! that is not timed, and is guarded: a fixed piece of arithmetic is timed
@@ -46,6 +47,11 @@ pub(crate) struct BenchArgs {
     /// Discard N resolution levels in every decode.
     #[arg(long, value_name = "N", default_value_t = 0)]
     reduce: u8,
+    /// Decode prefixes of each file too: percentages of its bytes
+    /// (25%), byte counts (600), or `layers`, the end of each quality
+    /// layer. Comma-separated.
+    #[arg(long, value_name = "LIST", value_delimiter = ',')]
+    prefixes: Vec<String>,
     /// Pin the tool to logical CPU N, or to several (0,2,4), or `none`.
     /// The default is the last CPU.
     #[arg(long, value_name = "CPU")]
@@ -56,6 +62,26 @@ pub(crate) struct BenchArgs {
     /// Timed runs of each file, after one that is not timed.
     #[arg(long, value_name = "N", default_value_t = 5)]
     runs: u32,
+}
+
+/// A prefix to decode: a share of a file's bytes, a byte count, or the
+/// end of a quality layer.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Prefix {
+    Bytes(usize),
+    Percent(u32),
+    Layer(u16),
+}
+
+impl Prefix {
+    fn name(&self) -> String {
+        match self {
+            Prefix::Percent(p) => format!("{p}%"),
+            Prefix::Bytes(n) => format!("{n} B"),
+            Prefix::Layer(0) => "layers".into(),
+            Prefix::Layer(l) => format!("layer {l}"),
+        }
+    }
 }
 
 /// What one file gave.
@@ -69,6 +95,7 @@ struct Row {
     /// disturbed.
     decode: Option<(Duration, bool)>,
     encode: Option<(Duration, bool)>,
+    prefixes: Vec<(Prefix, usize, Duration, bool)>,
     error: Option<String>,
 }
 
@@ -89,6 +116,7 @@ pub(crate) fn run(args: &BenchArgs) -> Result<(), Failure> {
     }
     let all = !(args.decode || args.encode);
     let (decode, encode) = (all || args.decode, all || args.encode);
+    let prefixes = parse_prefixes(&args.prefixes)?;
     let files = collect(&args.paths)?;
     if files.is_empty() {
         return Err(Failure::usage("no codestream found in the paths given"));
@@ -121,6 +149,7 @@ pub(crate) fn run(args: &BenchArgs) -> Result<(), Failure> {
             &req,
             executor,
             &opts,
+            &prefixes,
             &mut decoder,
             &mut pixels,
             &mut guard,
@@ -135,7 +164,7 @@ pub(crate) fn run(args: &BenchArgs) -> Result<(), Failure> {
     machine.disturbed = guard.disturbed;
     machine.guard = guard.least;
     machine.settled = guard.baseline();
-    failure::print(text(&machine, &rows, args))
+    failure::print(text(&machine, &rows, &prefixes, args))
 }
 
 /// The options each file's measurement takes.
@@ -143,6 +172,33 @@ struct Opts {
     runs: u32,
     decode: bool,
     encode: bool,
+}
+
+fn parse_prefixes(list: &[String]) -> Result<Vec<Prefix>, Failure> {
+    let mut out = Vec::new();
+    for item in list {
+        let item = item.trim();
+        if item == "layers" {
+            out.push(Prefix::Layer(0));
+        } else if let Some(p) = item.strip_suffix('%') {
+            match p.parse::<u32>() {
+                Ok(p) if (1..100).contains(&p) => out.push(Prefix::Percent(p)),
+                _ => return Err(Failure::usage(format!("a prefix of {item}: 1% to 99%"))),
+            }
+        } else {
+            match item.parse::<usize>() {
+                Ok(n) if n > 0 => out.push(Prefix::Bytes(n)),
+                _ => {
+                    return Err(Failure::usage(format!(
+                        "a prefix of {item}: a percentage, a byte count or `layers`"
+                    )));
+                }
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
 }
 
 /// Every codestream in `paths`, folders searched throughout, in order.
@@ -281,6 +337,7 @@ fn measure(
     req: &DecodeRequest<'_>,
     threads: Option<&dyn pnj2k::decode::Executor>,
     opts: &Opts,
+    prefixes: &[Prefix],
     decoder: &mut Decoder,
     pixels: &mut Vec<u8>,
     guard: &mut Guard,
@@ -310,6 +367,28 @@ fn measure(
     if opts.decode {
         row.decode = Some(guard.time(opts.runs, || decode_into(data, decoder, pixels))?);
     }
+    for p in prefixes {
+        let ends: Vec<(Prefix, usize)> = match *p {
+            Prefix::Percent(q) => vec![(p.clone(), data.len() * q as usize / 100)],
+            Prefix::Bytes(n) => vec![(p.clone(), n)],
+            Prefix::Layer(_) => (1..=info.layers)
+                .map(|l| (Prefix::Layer(l), layer_end(data, l)))
+                .collect(),
+        };
+        for (p, n) in ends {
+            if n == 0 || n >= data.len() {
+                continue;
+            }
+            let prefix = &data[..n];
+            // A prefix that ends inside the main header is truncated, by
+            // design, and has nothing to time.
+            if Codestream::parse(prefix, Mode::Lenient).is_err() {
+                continue;
+            }
+            let (t, d) = guard.time(opts.runs, || decode_into(prefix, decoder, pixels))?;
+            row.prefixes.push((p, n, t, d));
+        }
+    }
     if opts.encode {
         decode_into(data, decoder, pixels)?;
         let channels = shape.format.channels() as u8;
@@ -332,6 +411,26 @@ fn measure(
 fn eight_bits(cs: &Codestream, req: &DecodeRequest<'_>) -> Result<PixelFormat, pnj2k::Error> {
     let shape = cs.decoded_shape(req)?;
     Ok(PixelFormat::from_channels(shape.format.channels(), 8).unwrap_or(shape.format))
+}
+
+/// The shortest prefix of `data` that holds `layer` layers whole at full
+/// size.
+fn layer_end(data: &[u8], layer: u16) -> usize {
+    let holds = |n: usize| {
+        Codestream::parse(&data[..n], Mode::Lenient)
+            .and_then(|cs| cs.reach(&data[..n]))
+            .is_ok_and(|r| r.layers(0).is_some_and(|l| l >= layer))
+    };
+    let (mut lo, mut hi) = (0, data.len());
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if holds(mid) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    lo
 }
 
 /// What the machine was and was doing.
@@ -716,7 +815,7 @@ fn mps(v: Option<f64>) -> String {
     v.map_or_else(|| "-".into(), |v| format!("{v:.1}"))
 }
 
-fn text(m: &Machine, rows: &[Row], args: &BenchArgs) -> String {
+fn text(m: &Machine, rows: &[Row], prefixes: &[Prefix], args: &BenchArgs) -> String {
     let mut s = String::new();
     let _ = writeln!(s, "pnj2k {} bench", env!("CARGO_PKG_VERSION"));
     let _ = writeln!(
@@ -775,5 +874,57 @@ fn text(m: &Machine, rows: &[Row], args: &BenchArgs) -> String {
         mps(rate(&all, |r| r.decode.map(|d| d.0))),
         mps(rate(&all, |r| r.encode.map(|d| d.0))),
     );
+    if !prefixes.is_empty() {
+        let names = prefix_names(rows);
+        let _ = writeln!(
+            s,
+            "\nPrefixes: mean milliseconds a decode (megapixels a second), by largest side:"
+        );
+        let _ = write!(s, "{:<10}", "side");
+        for n in &names {
+            let _ = write!(s, " {n:>16}");
+        }
+        let _ = writeln!(s, " {:>16}", "whole");
+        let mut by_class: BTreeMap<u32, Vec<&Row>> = BTreeMap::new();
+        for r in &all {
+            by_class.entry(r.class()).or_default().push(r);
+        }
+        for (class, rs) in &by_class {
+            let _ = write!(s, "{:<10}", class_name(*class));
+            for n in &names {
+                let cell = prefix_cell(rs, |r| {
+                    r.prefixes.iter().find(|p| &p.0.name() == n).map(|p| p.2)
+                });
+                let _ = write!(s, " {cell:>16}");
+            }
+            let _ = writeln!(s, " {:>16}", prefix_cell(rs, |r| r.decode.map(|d| d.0)));
+        }
+    }
     s
+}
+
+/// Every prefix's name the rows hold, in order.
+fn prefix_names(rows: &[Row]) -> Vec<String> {
+    let mut all: Vec<&Prefix> = rows
+        .iter()
+        .flat_map(|r| r.prefixes.iter().map(|p| &p.0))
+        .collect();
+    all.sort();
+    all.dedup();
+    all.into_iter().map(Prefix::name).collect()
+}
+
+/// The mean time of the rows `get` gives a time for, and their megapixels
+/// a second.
+fn prefix_cell(rows: &[&Row], get: impl Fn(&Row) -> Option<Duration>) -> String {
+    let times: Vec<(f64, f64)> = rows
+        .iter()
+        .filter_map(|r| get(r).map(|t| (t.as_secs_f64(), r.megapixels())))
+        .collect();
+    if times.is_empty() {
+        return "-".into();
+    }
+    let secs: f64 = times.iter().map(|t| t.0).sum();
+    let mp: f64 = times.iter().map(|t| t.1).sum();
+    format!("{:.2} ({:.0})", secs * 1e3 / times.len() as f64, mp / secs)
 }

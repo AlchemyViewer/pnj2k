@@ -2146,8 +2146,8 @@ fn encode_reads_one_bit_pngs_and_refuses_sides_past_the_encoders() {
     assert!(stderr(&out).contains("32768"), "{}", stderr(&out));
 }
 
-/// `bench` times every codestream of a folder, by size, and says what the
-/// machine was doing.
+/// `bench` times every codestream of a folder, by size, with prefixes,
+/// and says what the machine was doing.
 #[test]
 fn bench_times_a_folder_of_codestreams() {
     let dir = scratch("bench");
@@ -2176,10 +2176,18 @@ fn bench_times_a_folder_of_codestreams() {
         "none",
         "--decode",
         "--encode",
+        "--prefixes",
+        "600,50%,layers",
     ]);
     assert_exit(&out, 0);
     let text = stdout(&out);
-    for field in ["not pinned", "before: ", "3 read, 0 failed"] {
+    for field in [
+        "not pinned",
+        "before: ",
+        "3 read, 0 failed",
+        "50%",
+        "layer 1",
+    ] {
         assert!(text.contains(field), "{field} in {text}");
     }
     let out = pnj2k([
@@ -2197,6 +2205,8 @@ fn bench_times_a_folder_of_codestreams() {
         "{}",
         stdout(&out)
     );
+    let out = pnj2k(["bench", path_str(&dir), "--prefixes", "0%"]);
+    assert_exit(&out, 2);
     let out = pnj2k(["bench", path_str(&dir), "--cpu", "100000"]);
     assert_exit(&out, 2);
 }

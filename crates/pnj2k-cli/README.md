@@ -514,9 +514,9 @@ check: the output decodes to the input's samples
 ### `pnj2k bench <path>...`
 
 Times decodes and encodes of every codestream, JP2 or JPH file in the
-paths given (folders searched throughout), and reports megapixels a
-second by size class and channel count, with what the machine was and was
-doing:
+paths given (folders searched throughout), and of prefixes of them, and
+reports megapixels a second by size class and channel count, with what
+the machine was and was doing:
 
     $ pnj2k bench corpus --cpu 12 --runs 3
     pnj2k 0.3.0 bench
@@ -552,6 +552,10 @@ Options:
 - `--decode`, `--encode` say what to time; with neither, both. An encode
   is of each decoded image, with Second Life's preset, lossless where the
   file is.
+- `--prefixes LIST` decodes prefixes of each file too: percentages of its
+  bytes (`25%`), byte counts (`600`, `2000`, the first fetches a viewer
+  makes), or `layers`, where each quality layer ends. A prefix that ends
+  inside the main header is not timed, since it does not decode.
 - `--cpu N` pins the tool to logical CPU N, or to a list (`0,2,4`), with
   the system's own tool (PowerShell on Windows, `taskset` on Linux; macOS
   has no CPU affinity); `--cpu none` does not pin. The last CPU by
