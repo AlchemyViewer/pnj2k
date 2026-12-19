@@ -479,7 +479,8 @@ data gives.
 - Where the data begins with the main header it parsed last, byte for
   byte, and the four bytes after it, and that parse warned of nothing in
   the main header, the main header is taken again and only the
-  tile-parts are walked.
+  tile-parts are walked. Extending the codestream in between changes
+  none of this.
 - Every parse again has a cache identity of its own, so no decoder takes
   what it kept for one parse for another.
 

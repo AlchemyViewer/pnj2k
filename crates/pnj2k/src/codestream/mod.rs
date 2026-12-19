@@ -451,9 +451,9 @@ const SPARE_COMMENT_BYTES: usize = 256;
 /// What [`Codestream::parse_again`] keeps of the parse before it.
 #[derive(Default)]
 struct Again {
-    /// The parse it was kept for ([`Codestream::cache_identity`]): a parse
-    /// in any other way, as [`extend`](Codestream::extend) makes, is not
-    /// taken for it.
+    /// The parse it was kept for ([`Codestream::cache_identity`]), or that
+    /// parse's extension ([`Codestream::extend`]), which has the same main
+    /// header: a parse made in any other way is not taken for it.
     identity: u64,
     /// The first bytes of the data parsed, through the length field of the
     /// SOT marker segment that ends the main header, where the main header
@@ -847,7 +847,9 @@ impl Codestream {
     /// decode discards.
     ///
     /// Beside the packets, the codestream keeps the working memory of their
-    /// reading for the next extension; a clone takes none of it.
+    /// reading for the next extension; a clone takes none of it. It keeps
+    /// what [`parse_again`](Self::parse_again) kept too, so a file that comes
+    /// in pieces does not cost the next one its main header.
     ///
     /// # Examples
     ///
@@ -872,14 +874,25 @@ impl Codestream {
     pub fn extend(&mut self, data: &[u8]) -> Result<(), Error> {
         self.check_data(data)?;
         let mut next = Self::parse_with_limits(data, self.mode, self.limits)?;
+        // The longer data begins with the bytes a main header was kept for,
+        // compared here and not by the digest alone: so `next` read the same
+        // header from them, and what was kept for `self` holds for both.
+        let kept = self.again.0.as_ref().is_some_and(|a| a.takes(self, data));
         // Until the read ends, `self` keeps its headers, with a new
         // identity and no packets: so a failure, or a panic that the C API
         // catches, leaves a codestream whose decodes read its packets again
         // (`tests::a_panic_inside_extend_keeps_the_headers_it_had`).
         self.cache_identity = new_identity();
+        if kept && let Some(again) = &mut self.again.0 {
+            again.identity = self.cache_identity;
+        }
         let mut packets = self.packets.take().unwrap_or_default();
         crate::decoder::read_packets(&next, data, self, &mut packets)?;
         next.packets = Some(packets);
+        next.again = std::mem::take(&mut self.again);
+        if kept && let Some(again) = &mut next.again.0 {
+            again.identity = next.cache_identity;
+        }
         *self = next;
         Ok(())
     }
@@ -896,10 +909,11 @@ impl Codestream {
     /// from its own bytes, warning of nothing, the main header is taken
     /// again and only what follows it is parsed: so it is for the longer
     /// prefixes of a texture as they arrive, and for textures that share
-    /// their main header. The bytes themselves are compared, never a
-    /// digest of them. As after any parse, decodes are handed `data` or a
-    /// longer prefix of it, and nothing a decoder keeps for one parse is
-    /// taken for another.
+    /// their main header, whether or not the last was
+    /// [extended](Self::extend) in between. The bytes themselves are
+    /// compared, never a digest of them. As after any parse, decodes are
+    /// handed `data` or a longer prefix of it, and nothing a decoder keeps
+    /// for one parse is taken for another.
     ///
     /// Beside the parse, the codestream keeps those bytes, up to 4 KiB, and
     /// the storage of a tile or two for the next parse.

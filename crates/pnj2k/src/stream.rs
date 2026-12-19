@@ -462,7 +462,8 @@ mod tests {
 
     /// A file's first whole parse takes the main header of the file before
     /// again, where that was parsed in place of another: at once, after its
-    /// own header alone, and after a file of which only the header came.
+    /// own header alone, after a file of which only the header came, and
+    /// after one that came in pieces.
     #[test]
     fn a_reset_keeps_the_main_header() {
         let files = [raw(0), raw(1)];
@@ -485,5 +486,12 @@ mod tests {
         assert_eq!(s.update(&files[1][..end]), Ok(StreamState::HeaderOnly));
         assert_eq!(s.update(&files[1]), Ok(StreamState::Parsed));
         assert_eq!(HEADERS_TAKEN.get() - taken, 2);
+        for file in [&files[0], &files[1], &files[0]] {
+            s.reset();
+            for cut in [end, end + 40, end + 80, file.len()] {
+                s.update(&file[..cut]).unwrap();
+            }
+        }
+        assert_eq!(HEADERS_TAKEN.get() - taken, 5);
     }
 }

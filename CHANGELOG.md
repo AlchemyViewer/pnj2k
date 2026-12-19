@@ -47,6 +47,9 @@ Notable changes to the pnj2k crates. The format follows
 
 ### Changed
 
+- `Codestream::extend` keeps the main header that `parse_again` kept, so
+  the next file can take it again after one that came in pieces. An
+  extension used to drop it.
 - Encodes are faster, with the same bytes. On one thread of a Zen 5
   machine, at AVX-512 and held to AVX2 alike, as a fraction of the time
   they took before:
