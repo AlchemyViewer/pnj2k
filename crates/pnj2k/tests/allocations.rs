@@ -1064,6 +1064,35 @@ fn a_decode_of_many_components_holds_no_more_than_its_limit() {
     holds_within_limits("64 components", &data, &decodes, four_threads_running());
 }
 
+/// An image decoded whole to hand out its rows, as one of tiles side by
+/// side is, is held to the limit before it is allocated.
+#[cfg(feature = "rows")]
+#[test]
+fn a_refused_decode_of_rows_allocates_no_image() {
+    struct Never;
+    impl pnj2k::decode::RowSink for Never {
+        fn rows(&mut self, _: pnj2k::decode::Rows<'_>) -> Result<(), Error> {
+            panic!("a refused decode hands out no rows");
+        }
+    }
+    let _turn = turn();
+    let (side, channels) = (512, 3);
+    let pixels = picture(side, side, channels, 5);
+    let stride = side as usize * usize::from(channels);
+    let image = ImageRef::new(&pixels, side, side, stride, channels);
+    let params = EncodeParams::builder()
+        .tiles(pnj2k::encode::Tiles::new(256, 256))
+        .build()
+        .unwrap();
+    let data = Encoder::new(params).encode(&image).unwrap();
+    let limits = Limits::default().max_decoded_bytes(1 << 10);
+    let cs = Codestream::parse_with_limits(&data, Mode::Lenient, limits).unwrap();
+    let mut decoder = Decoder::new();
+    let (r, held) = peak(|| decoder.decode_rows(&cs, &data, &DecodeRequest::new(), &mut Never));
+    assert!(matches!(r, Err(Error::LimitExceeded { .. })), "{r:?}");
+    assert!(held < pixels.len() / 4, "held {held} bytes");
+}
+
 /// A conversion to sRGB counts the planes it makes and the tables of its
 /// channels' values: here from sYCC, from matrix and grey ICC profiles,
 /// with tables of 8, 12 and 16-bit channels, and from signed greyscale,

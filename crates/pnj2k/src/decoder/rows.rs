@@ -5,7 +5,7 @@ use std::sync::Mutex;
 
 use super::{Decoder, Joined, Path, Shape, has_parts, requested, shape, start, tile_path};
 use crate::codestream::Codestream;
-use crate::output::{Decoded, ImageMut};
+use crate::output::{Decoded, Pixels};
 use crate::rows::{BAND, Outlet, RowSink, RowTap};
 use crate::{DecodeRequest, Error};
 
@@ -104,23 +104,22 @@ impl Decoder {
         sent: &mut u32,
     ) -> Result<Decoded, Error> {
         let (width, height) = (shape.width, shape.height);
-        let channels = shape.format.channels();
-        let stride = width as usize * channels;
-        let len = stride
-            .checked_mul(height as usize)
-            .ok_or(Error::OutOfMemory)?;
-        let mut image = Vec::new();
-        image.try_reserve_exact(len)?;
-        image.resize(len, 0);
-        let req = req.clone().format(shape.format);
-        let out = ImageMut::new(&mut image, width, height, stride);
-        let decoded = self.decode_into(cs, data, &req, out)?;
+        // The image counts against the limit before it is allocated.
+        let image = self.decode(cs, data, &req.clone().format(shape.format))?;
+        let Pixels::U8(pixels) = &image.pixels else {
+            unreachable!("the format was checked to be of 8 bits");
+        };
+        let stride = width as usize * shape.format.channels();
         let mut outlet = Outlet::new(sink, sent, shape.format, width);
         for top in (0..height).step_by(BAND as usize) {
             let count = BAND.min(height - top);
-            outlet.base_band(top, count, &image[top as usize * stride..], stride)?;
+            outlet.base_band(top, count, &pixels[top as usize * stride..], stride)?;
         }
-        Ok(decoded)
+        Ok(Decoded {
+            format: image.format,
+            reach: image.reach,
+            warnings: image.warnings.into(),
+        })
     }
 }
 
