@@ -600,10 +600,9 @@ It takes the main header again, and parses only what follows it, when:
 
 Also:
 
-- `pnj2k_codestream_parse`, `pnj2k_codestream_parse_main_header` and
-  `pnj2k_codestream_extend` keep nothing for this. So the first call
-  after any of them parses the whole header, and an extend in between
-  drops what was kept.
+- `pnj2k_codestream_parse` and `pnj2k_codestream_parse_main_header` keep
+  nothing for this, so the first call after either parses the whole
+  header. `pnj2k_codestream_extend` in between leaves what was kept.
 - Comments read before the call are no longer valid after it.
 - On failure the codestream is left as it was.
 - The one-shot `pnj2k_decode` and `pnj2k_decode_planes` keep a small raw

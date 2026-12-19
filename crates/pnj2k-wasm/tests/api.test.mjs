@@ -154,6 +154,51 @@ test("a stream waits, rather than throws, before its main header is whole", () =
   assert.throws(() => new Codestream(Uint8Array.of(1, 2, 3)), { code: "notJpeg2000" });
 });
 
+test("an append that throws leaves the codestream as it was", () => {
+  const sot = secondLife.findIndex((b, i) => b === 0xff && secondLife[i + 1] === 0x90);
+  const cs = new Codestream(secondLife.subarray(0, sot));
+  assert.ok(cs.headerOnly);
+  // A COC marker segment of a component the image does not have.
+  const coc = Uint8Array.of(0xff, 0x53, 0, 9, 200, 0, 5, 4, 4, 0, 1);
+  for (const chunk of [coc, secondLife.subarray(sot)]) {
+    const before = cs.byteLength;
+    assert.throws(() => cs.append(chunk), { name: "Pnj2kError", code: "invalid" });
+    assert.equal(cs.byteLength, before + chunk.length);
+    assert.ok(cs.ready && cs.headerOnly);
+    assert.equal(cs.info.width, W);
+    assert.ok(new Decoder().decode(cs).data.every((v) => v === 128));
+  }
+  assert.equal(cs.reset(secondLife), true);
+  assert.equal(cs.headerOnly, false);
+  // A strict parse fails on a tile-part cut short, and takes it once whole.
+  const strict = new Codestream(undefined, { strict: true });
+  assert.throws(() => strict.append(secondLife.subarray(0, 1000)), { code: "strict" });
+  assert.equal(strict.ready, false);
+  assert.equal(strict.append(secondLife.subarray(1000)), true);
+});
+
+test("after an append that throws, a decode reads none of the bytes refused", () => {
+  const at = (file, code, from = 0) =>
+    file.findIndex((b, i) => i >= from && b === 0xff && file[i + 1] === code);
+  const file = encode(rgba, W, H, { lossless: true, tiles: { width: W / 2, height: H } });
+  // The second tile's header gains a COD marker segment of a level more than
+  // the quantisation the main header gives has steps for.
+  const second = at(file, 0x90, at(file, 0x90) + 2);
+  const cod = file.slice(at(file, 0x52), at(file, 0x52) + 14);
+  cod[9] += 1;
+  const bad = Uint8Array.of(...file.subarray(0, second + 12), ...cod, ...file.subarray(second + 12));
+  const psot = new DataView(bad.buffer, second + 6);
+  psot.setUint32(0, psot.getUint32(0) + cod.length);
+  // The data refused completes the first tile too.
+  const cut = second >> 1;
+  const cs = new Codestream(bad.subarray(0, cut));
+  const before = new Decoder().decode(cs).data;
+  assert.notDeepEqual(before, decode(bad.subarray(0, second)).data);
+  assert.throws(() => cs.append(bad.subarray(cut)), { code: "invalid" });
+  assert.equal(cs.byteLength, bad.length);
+  assert.deepEqual(new Decoder().decode(cs).data, before);
+});
+
 test("layerEnds gives the prefixes that hold each layer", () => {
   const cs = new Codestream(secondLife);
   const ends = cs.layerEnds();

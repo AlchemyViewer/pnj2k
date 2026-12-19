@@ -77,3 +77,16 @@ test("a Transcoder transcodes the layers a stream's prefix holds whole", () => {
   });
   transcoder.free();
 });
+
+test("after an append that throws, a transcode copies none of the bytes refused", () => {
+  const ht = encode(rgba, W, H, { preset: "secondLife", ht: true });
+  const header = ht.subarray(
+    0,
+    ht.findIndex((b, i) => b === 0xff && ht[i + 1] === 0x90),
+  );
+  const cs = new Codestream(header);
+  // A COC marker segment of a component the image does not have.
+  const coc = Uint8Array.of(0xff, 0x53, 0, 9, 200, 0, 5, 4, 4, 0, 1);
+  assert.throws(() => cs.append(coc), { code: "invalid" });
+  assert.deepEqual(new Transcoder().transcode(cs).data, Uint8Array.from(header));
+});

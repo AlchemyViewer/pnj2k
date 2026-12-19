@@ -21,7 +21,7 @@ adds components, code-blocks, passes, precincts and packets.
 
 | Module | What it holds |
 |---|---|
-| crate root | What a decode or an encode begins with: the [`Decoder`] and its [`DecodeRequest`], the [`Encoder`] with its [`EncodeParams`] and [`ImageRef`], a parsed [`Codestream`], and the [`Error`], [`Warning`]s, [`Mode`] and [`Limits`] they share |
+| crate root | What a decode or an encode begins with: the [`Decoder`] and its [`DecodeRequest`], the [`Encoder`] with its [`EncodeParams`] and [`ImageRef`], a parsed [`Codestream`], a [`Stream`] that parses a file as it arrives, and the [`Error`], [`Warning`]s, [`Mode`] and [`Limits`] they share |
 | [`decode`] | What a decode gives |
 | [`encode`] | What else an encode takes |
 | [`transcode`] | The transcoder from Part 1 to HTJ2K |
@@ -165,6 +165,10 @@ layouts of five tiles, and the image's tiles take turns in them.
 A *prefix* is the start of a file: the bytes that have arrived so far.
 In lenient mode, a prefix decodes as soon as it holds the whole main
 header.
+
+A [`Stream`] handles such a file. Give it everything that has come, each
+time more does, and decode the codestream it holds; its documentation has
+an example. These are the rules it follows, and the calls it makes:
 
 - The decode uses every complete contribution the prefix holds.
 - The result's [`Reach`] reports the complete quality layers for each
@@ -380,6 +384,7 @@ Other options:
 | Object | Rule |
 |---|---|
 | A parsed [`Codestream`] | `Send` and `Sync`: one parse serves decodes on any number of threads at once. |
+| A [`Stream`] | `Send` and `Sync`: decodes share its codestream as they share any, and an update needs it alone. |
 | [`Decoder`], [`Encoder`] | `Send`, and used by one thread at a time: make one for each thread. |
 | Requests, parameters, results, errors and warnings | `Send` and `Sync`. |
 
