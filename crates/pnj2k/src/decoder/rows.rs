@@ -37,10 +37,14 @@ impl Decoder {
     /// the codestream's lowest resolution a level is the rounded mean of
     /// each two by two pixels of the level above either way.
     ///
-    /// Each level's rows come top to bottom, every row once, a band of four
-    /// rows from a row that is a multiple of four, and the levels' bands in
-    /// the order they are made. The sink is called on one thread at a time,
-    /// in that order: with an executor, maybe one of its threads.
+    /// Each level's rows come every row once, a band of four rows from a
+    /// row that is a multiple of four, and the levels' bands in the order
+    /// they are made. Where the request [flips rows](DecodeRequest::flip_rows)
+    /// each level is flipped, its last row first: its bands then come from
+    /// the flipped level's last band to its first, and a band that takes
+    /// rows from two of the image's waits for the second. The sink is
+    /// called on one thread at a time, in that order: with an executor,
+    /// maybe one of its threads.
     ///
     /// The rows are 8-bit pixels of the format the request asks for or its
     /// components give ([`Codestream::decoded_shape`]). Where the decode
@@ -59,11 +63,11 @@ impl Decoder {
     /// # Errors
     ///
     /// As [`decode_into`](Self::decode_into); [`Error::InvalidRequest`]
-    /// where the request flips rows, asks for a format of 16-bit samples or
-    /// RGBA of fewer channels than four, gives an image with no pixels,
-    /// asks for no level, for more levels than the image's size has, or for
-    /// more than one where it asks for a region; and the error the sink
-    /// gives, which ends the decode.
+    /// where the request asks for a format of 16-bit samples or RGBA of
+    /// fewer channels than four, gives an image with no pixels, asks for no
+    /// level, for more levels than the image's size has, or for more than
+    /// one where it asks for a region; and the error the sink gives, which
+    /// ends the decode.
     pub fn decode_rows(
         &mut self,
         cs: &Codestream,
@@ -73,15 +77,18 @@ impl Decoder {
         mips: &Mips,
         sink: &mut dyn RowSink,
     ) -> Result<Decoded, Error> {
+        // The decode runs unflipped; each level is flipped as it goes out.
+        let flip = req.flip_rows;
+        let req = &req.clone().flip_rows(false);
         let shape = rows_shape(cs, req, levels)?;
         let mut sent = [0u32; MOST_LEVELS];
         let sent = &mut sent[..usize::from(levels)];
         if let Some(plans) = passed(cs, req, &shape, levels, mips.filter)? {
             return self.cached(req, |d, req| {
-                d.rows_fused(cs, data, req, &shape, &plans, &mut *sink, &mut *sent)
+                d.rows_fused(cs, data, req, &shape, &plans, flip, &mut *sink, &mut *sent)
             });
         }
-        self.rows_whole(cs, data, req, &shape, levels, sink, sent)
+        self.rows_whole(cs, data, req, &shape, levels, flip, sink, sent)
     }
 
     /// Decodes into a band of four rows at a time, handed out with the mip
@@ -97,6 +104,7 @@ impl Decoder {
         req: &DecodeRequest<'_>,
         shape: &Shape,
         plans: &[Plan],
+        flip: bool,
         sink: &mut dyn RowSink,
         sent: &mut [u32],
     ) -> Result<Decoded, Error> {
@@ -126,6 +134,7 @@ impl Decoder {
             (comps.start, false),
             self.level,
             plans,
+            flip,
         )?;
         let outlet = Mutex::new(outlet);
         let run = self.run_pixels(
@@ -161,6 +170,7 @@ impl Decoder {
         req: &DecodeRequest<'_>,
         shape: &Shape,
         levels: u8,
+        flip: bool,
         sink: &mut dyn RowSink,
         sent: &mut [u32],
     ) -> Result<Decoded, Error> {
@@ -185,6 +195,7 @@ impl Decoder {
             (comps.start, false),
             self.level,
             &plans,
+            flip,
         )?;
         for top in (0..height).step_by(BAND as usize) {
             let count = BAND.min(height - top);
@@ -212,9 +223,6 @@ pub(crate) fn mip_size_of(
 /// The shape of a decode of `req` whose rows are handed out with `levels`
 /// mip levels, checked.
 fn rows_shape(cs: &Codestream, req: &DecodeRequest<'_>, levels: u8) -> Result<Shape, Error> {
-    if req.flip_rows {
-        return Err(Error::InvalidRequest("rows handed out are not flipped"));
-    }
     if levels == 0 {
         return Err(Error::InvalidRequest("a mip chain has at least one level"));
     }

@@ -485,6 +485,13 @@ mod on {
         /// others' at their row, by row, and the buffers of lines done.
         waiting: [Vec<(u32, Line)>; CHANNELS],
         spare: [Vec<Line>; CHANNELS],
+        /// Where the level goes out flipped: its last eight rows fed, by
+        /// row mod 8, a band of them reversed, the rows fed, and the
+        /// flipped band to hand out next, by its first row.
+        ring: Vec<u8>,
+        reversed: Vec<u8>,
+        fed: u32,
+        next: Option<u32>,
     }
 
     /// The rows of a decode on their way to its [`RowSink`]: the mip
@@ -506,6 +513,12 @@ mod on {
         levels: Vec<Level>,
         /// The first error a sink gave, or a level met.
         error: Option<Error>,
+        /// The rows of each level an earlier attempt handed out: a band of
+        /// rows from the image's first to its last below this is not handed
+        /// out again.
+        before: Vec<u32>,
+        /// Whether each level goes out flipped, its last row first.
+        flip: bool,
     }
 
     impl std::fmt::Debug for Outlet<'_> {
@@ -539,7 +552,7 @@ mod on {
         /// An outlet to `sink` for levels as `plans` say, the first the
         /// resolution decoded, of pixels in `format` whose first channel is
         /// component `first`, through the colour transform where `mct`,
-        /// with the kernels of `isa`.
+        /// with the kernels of `isa`; each level flipped where `flip`.
         pub(crate) fn new(
             sink: &'s mut dyn RowSink,
             sent: &'s mut [u32],
@@ -547,15 +560,25 @@ mod on {
             (first, mct): (u16, bool),
             isa: Isa,
             plans: &[Plan],
+            flip: bool,
         ) -> Result<Self, Error> {
             let channels = format.channels();
             let mut levels = Vec::new();
             levels.try_reserve_exact(plans.len())?;
             for p in plans {
+                let row = p.width as usize * channels;
                 let band = if p.source == Source::Decoded {
                     Vec::new()
                 } else {
                     zeroed(BAND as usize * p.span as usize * channels)?
+                };
+                let (ring, reversed) = if flip {
+                    (
+                        zeroed(2 * BAND as usize * row)?,
+                        zeroed(BAND as usize * row)?,
+                    )
+                } else {
+                    (Vec::new(), Vec::new())
                 };
                 levels.push(Level {
                     width: p.width,
@@ -567,8 +590,15 @@ mod on {
                     made: 0,
                     waiting: Default::default(),
                     spare: Default::default(),
+                    ring,
+                    reversed,
+                    fed: 0,
+                    next: Some((p.height - 1) / BAND * BAND),
                 });
             }
+            let mut before = Vec::new();
+            before.try_reserve_exact(sent.len())?;
+            before.extend_from_slice(sent);
             Ok(Self {
                 sink,
                 sent,
@@ -579,6 +609,8 @@ mod on {
                 isa,
                 levels,
                 error: None,
+                before,
+                flip,
             })
         }
 
@@ -622,7 +654,7 @@ mod on {
         /// made so.
         fn send(&mut self, m: usize, top: u32, count: u32, pixels: &[u8], stride: usize) {
             let (w, h) = (self.levels[m].width, self.levels[m].height);
-            self.emit(m, top, count, pixels, stride);
+            self.hand_out(m, top, count, pixels, stride);
             if self
                 .levels
                 .get(m + 1)
@@ -632,10 +664,51 @@ mod on {
             }
         }
 
+        /// Hands out level `m`'s rows from `top`, `count` of them, the
+        /// first at the start of `pixels` and each `stride` bytes on: as
+        /// they are, or where the level goes out flipped, into its ring,
+        /// each flipped band handed out once its rows are in.
+        fn hand_out(&mut self, m: usize, top: u32, count: u32, pixels: &[u8], stride: usize) {
+            if !self.flip {
+                self.emit(m, top, count, pixels, stride, top + count);
+                return;
+            }
+            let row = self.levels[m].width as usize * self.channels;
+            let level = &mut self.levels[m];
+            for k in 0..count {
+                let at = ((top + k) % (2 * BAND)) as usize * row;
+                let from = k as usize * stride;
+                level.ring[at..at + row].copy_from_slice(&pixels[from..from + row]);
+            }
+            level.fed = top + count;
+            let height = level.height;
+            // A flipped band from row `f` of the flipped level is the
+            // image's rows below `height - f`, reversed.
+            while let Some(f) = self.levels[m].next {
+                let level = &mut self.levels[m];
+                let n = BAND.min(height - f);
+                let hi = height - f;
+                if hi > level.fed {
+                    break;
+                }
+                for t in 0..n {
+                    let y = height - 1 - f - t;
+                    let from = (y % (2 * BAND)) as usize * row;
+                    let to = t as usize * row;
+                    level.reversed[to..to + row].copy_from_slice(&level.ring[from..from + row]);
+                }
+                level.next = f.checked_sub(BAND);
+                let reversed = std::mem::take(&mut level.reversed);
+                self.emit(m, f, n, &reversed, row, hi);
+                self.levels[m].reversed = reversed;
+            }
+        }
+
         /// Hands level `m`'s rows from `top`, `count` of them, to the sink,
-        /// where an earlier attempt did not.
-        fn emit(&mut self, m: usize, top: u32, count: u32, pixels: &[u8], stride: usize) {
-            if self.error.is_some() || top < self.sent[m] {
+        /// where they hold rows of the image below `hi` not handed out by an
+        /// earlier attempt.
+        fn emit(&mut self, m: usize, top: u32, count: u32, pixels: &[u8], stride: usize, hi: u32) {
+            if self.error.is_some() || hi <= self.before[m] {
                 return;
             }
             let level = &self.levels[m];
@@ -650,7 +723,7 @@ mod on {
                 pixels: &pixels[..len],
             };
             match self.sink.rows(rows) {
-                Ok(()) => self.sent[m] = top + count,
+                Ok(()) => self.sent[m] = hi,
                 Err(e) => self.error = Some(e),
             }
         }

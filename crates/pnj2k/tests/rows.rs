@@ -330,7 +330,6 @@ fn requests_a_chain_cannot_take_are_refused() {
             "nothing handed out"
         );
     };
-    refused(&DecodeRequest::new().flip_rows(true), 1);
     refused(&DecodeRequest::new(), 0);
     refused(&DecodeRequest::new(), 8);
     refused(&DecodeRequest::new().region(8, 8, 16, 16), 2);
@@ -342,6 +341,112 @@ fn requests_a_chain_cannot_take_are_refused() {
         .unwrap();
     assert_eq!((sink.levels[0].width, sink.levels[0].height), (w, h));
     assert!(sink.levels[0].pixels == px);
+}
+
+/// Every band handed out, in order: its level, first row, and rows.
+#[derive(Default)]
+struct Bands(Vec<(u8, u32, u32, Vec<u8>)>);
+
+impl RowSink for Bands {
+    fn rows(&mut self, rows: Rows<'_>) -> Result<(), Error> {
+        let row = rows.width() as usize * rows.format().channels();
+        let mut px = Vec::new();
+        for k in 0..rows.height() {
+            px.extend_from_slice(&rows.row(k)[..row]);
+        }
+        self.0.push((rows.level(), rows.top(), rows.height(), px));
+        Ok(())
+    }
+}
+
+impl Bands {
+    /// Each level's pixels, checking every band of a level comes once, of
+    /// four rows from a multiple of four but for the level's last, and
+    /// first row to last or, where `flipped`, last to first.
+    fn levels(&self, sizes: &[(u32, u32)], channels: usize, flipped: bool) -> Vec<Vec<u8>> {
+        let mut out: Vec<Vec<u8>> = sizes
+            .iter()
+            .map(|&(w, h)| vec![0; w as usize * h as usize * channels])
+            .collect();
+        let mut next: Vec<Option<u32>> = sizes
+            .iter()
+            .map(|&(_, h)| Some(if flipped { (h - 1) / 4 * 4 } else { 0 }))
+            .collect();
+        for (m, top, rows, px) in &self.0 {
+            let m = usize::from(*m);
+            let (w, h) = sizes[m];
+            assert_eq!(Some(*top), next[m], "level {m}'s bands in order");
+            assert_eq!(*rows, 4.min(h - top), "level {m}'s band at {top}");
+            let row = w as usize * channels;
+            out[m][*top as usize * row..][..px.len()].copy_from_slice(px);
+            next[m] = if flipped {
+                top.checked_sub(4)
+            } else {
+                Some(top + rows).filter(|&t| t < h)
+            };
+        }
+        assert!(next.iter().all(Option::is_none), "every band handed out");
+        out
+    }
+}
+
+/// `pixels`, rows of `row` bytes, last row first.
+fn upside_down(pixels: &[u8], row: usize) -> Vec<u8> {
+    pixels.rchunks_exact(row).flatten().copied().collect()
+}
+
+/// Each level's size and the decode's channels.
+fn sizes(cs: &Codestream, req: &DecodeRequest<'_>, levels: u8) -> (Vec<(u32, u32)>, usize) {
+    let channels = cs.decoded_shape(req).unwrap().format.channels();
+    let sizes = (0..levels).map(|m| cs.mip_size(req, m).unwrap()).collect();
+    (sizes, channels)
+}
+
+/// Decodes into bands as `mips` says, flipped where `flip`.
+fn bands(data: &[u8], req: &DecodeRequest<'_>, levels: u8, mips: &Mips) -> Bands {
+    let cs = Codestream::parse(data, Mode::Lenient).unwrap();
+    let mut sink = Bands::default();
+    Decoder::new()
+        .decode_rows(&cs, data, req, levels, mips, &mut sink)
+        .unwrap();
+    sink
+}
+
+/// A flipped decode hands each level out as the unflipped one's upside
+/// down, from its last band to its first, as the bands' rows are made:
+/// with the decode writing into a band of rows and decoding whole, at
+/// heights a multiple of four and not, with each kind of mip.
+#[test]
+fn flipped_levels_are_the_levels_upside_down() {
+    let across = EncodeParams::builder()
+        .tiles(Tiles::new(64, 64))
+        .build()
+        .unwrap();
+    for (w, h, n, params) in [
+        (64, 64, 3, EncodeParams::second_life()),
+        (37, 23, 4, EncodeParams::second_life()),
+        (17, 3, 1, EncodeParams::second_life()),
+        (1, 7, 2, EncodeParams::second_life()),
+        (130, 90, 3, across),
+    ] {
+        let data = encode(w, h, n, params);
+        let cs = Codestream::parse(&data, Mode::Lenient).unwrap();
+        let req = DecodeRequest::new();
+        let levels = most(w, h);
+        let (sizes, ch) = sizes(&cs, &req, levels);
+        for mips in [Mips::new(), Mips::new().filter(MipFilter::Wavelet)] {
+            let down = bands(&data, &req, levels, &mips).levels(&sizes, ch, false);
+            let flipped = bands(&data, &req.clone().flip_rows(true), levels, &mips);
+            let up = flipped.levels(&sizes, ch, true);
+            for (m, (a, b)) in down.iter().zip(&up).enumerate() {
+                let row = sizes[m].0 as usize * ch;
+                assert!(
+                    upside_down(a, row) == *b,
+                    "{w}x{h}x{n} {mips:?} level {m} upside down"
+                );
+            }
+        }
+    }
 }
 
 /// Box mips, the default, make every level below the first the mean of
