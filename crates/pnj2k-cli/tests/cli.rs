@@ -2146,7 +2146,8 @@ fn encode_reads_one_bit_pngs_and_refuses_sides_past_the_encoders() {
     assert!(stderr(&out).contains("32768"), "{}", stderr(&out));
 }
 
-/// `bench` times every codestream of a folder, by size.
+/// `bench` times every codestream of a folder, by size, and says what the
+/// machine was doing.
 #[test]
 fn bench_times_a_folder_of_codestreams() {
     let dir = scratch("bench");
@@ -2171,21 +2172,31 @@ fn bench_times_a_folder_of_codestreams() {
         path_str(&dir),
         "--runs",
         "1",
+        "--cpu",
+        "none",
         "--decode",
         "--encode",
     ]);
     assert_exit(&out, 0);
     let text = stdout(&out);
-    for field in ["1 thread(s)", "3 read, 0 failed"] {
+    for field in ["not pinned", "before: ", "3 read, 0 failed"] {
         assert!(text.contains(field), "{field} in {text}");
     }
-    let out = pnj2k(["bench", path_str(&dir), "--runs", "1", "--decode"]);
+    let out = pnj2k([
+        "bench",
+        path_str(&dir),
+        "--runs",
+        "1",
+        "--cpu",
+        "none",
+        "--decode",
+    ]);
     assert_exit(&out, 0);
     assert!(
         stdout(&out).contains("Megapixels a second"),
         "{}",
         stdout(&out)
     );
-    let out = pnj2k(["bench", path_str(&dir), "--runs", "0"]);
+    let out = pnj2k(["bench", path_str(&dir), "--cpu", "100000"]);
     assert_exit(&out, 2);
 }

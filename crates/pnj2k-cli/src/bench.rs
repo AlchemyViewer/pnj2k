@@ -1,5 +1,5 @@
 //! `pnj2k bench`: decode and encode throughput over a folder of
-//! codestreams, by image size.
+//! codestreams, by image size, with what the machine was doing.
 //!
 //! Every measurement is a file's least time over its runs, after one run
 //! that is not timed, and is guarded: a fixed piece of arithmetic is timed
@@ -14,6 +14,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use clap::Args;
@@ -45,6 +46,10 @@ pub(crate) struct BenchArgs {
     /// Discard N resolution levels in every decode.
     #[arg(long, value_name = "N", default_value_t = 0)]
     reduce: u8,
+    /// Pin the tool to logical CPU N, or to several (0,2,4), or `none`.
+    /// The default is the last CPU.
+    #[arg(long, value_name = "CPU")]
+    cpu: Option<String>,
     /// Decode and encode threads.
     #[arg(long, value_name = "N", default_value_t = 1)]
     threads: usize,
@@ -88,6 +93,7 @@ pub(crate) fn run(args: &BenchArgs) -> Result<(), Failure> {
     if files.is_empty() {
         return Err(Failure::usage("no codestream found in the paths given"));
     }
+    let mut machine = Machine::before(args.cpu.as_deref())?;
     let threads = (args.threads > 1).then(|| pnj2k::decode::ScopedThreads::new(args.threads));
     let mut guard = Guard::new();
     let mut rows = Vec::with_capacity(files.len());
@@ -125,7 +131,11 @@ pub(crate) fn run(args: &BenchArgs) -> Result<(), Failure> {
         rows.push(row);
     }
     eprintln!();
-    failure::print(text(&guard, &rows, args))
+    machine.after();
+    machine.disturbed = guard.disturbed;
+    machine.guard = guard.least;
+    machine.settled = guard.baseline();
+    failure::print(text(&machine, &rows, args))
 }
 
 /// The options each file's measurement takes.
@@ -324,6 +334,354 @@ fn eight_bits(cs: &Codestream, req: &DecodeRequest<'_>) -> Result<PixelFormat, p
     Ok(PixelFormat::from_channels(shape.format.channels(), 8).unwrap_or(shape.format))
 }
 
+/// What the machine was and was doing.
+#[derive(Debug, Default)]
+struct Machine {
+    cpu: String,
+    logical: usize,
+    os: String,
+    simd: &'static str,
+    /// The CPUs pinned to, and whether pinning took.
+    pinned: Vec<usize>,
+    pin: String,
+    power: String,
+    load_before: String,
+    load_after: String,
+    guard: Duration,
+    /// The guard's recent least at the end.
+    settled: Duration,
+    disturbed: u32,
+}
+
+impl Machine {
+    fn before(cpu: Option<&str>) -> Result<Self, Failure> {
+        let logical = std::thread::available_parallelism().map_or(1, usize::from);
+        let pinned = match cpu {
+            Some("none") => Vec::new(),
+            None => vec![logical - 1],
+            Some(list) => list
+                .split(',')
+                .map(|c| {
+                    c.trim()
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|&c| c < logical)
+                        .ok_or_else(|| {
+                            Failure::usage(format!("--cpu {list}: CPUs 0 to {}", logical - 1))
+                        })
+                })
+                .collect::<Result<_, _>>()?,
+        };
+        let mut m = Self {
+            cpu: cpu_name(),
+            logical,
+            os: os_name(),
+            simd: simd(),
+            power: power(&pinned),
+            load_before: load(&pinned),
+            ..Self::default()
+        };
+        m.pin = if pinned.is_empty() {
+            "not pinned".into()
+        } else {
+            pin(&pinned)
+        };
+        m.pinned = pinned;
+        Ok(m)
+    }
+
+    fn after(&mut self) {
+        self.load_after = load(&self.pinned);
+    }
+}
+
+/// A command's standard output, trimmed, where it runs and succeeds.
+fn output(program: &str, args: &[&str]) -> Option<String> {
+    let out = Command::new(program).args(args).output().ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+fn read(path: &str) -> Option<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_string())
+}
+
+fn cpu_name() -> String {
+    let name = if cfg!(windows) {
+        output(
+            "reg",
+            &[
+                "query",
+                r"HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0",
+                "/v",
+                "ProcessorNameString",
+            ],
+        )
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.split("REG_SZ").nth(1).map(|v| v.trim().to_string()))
+        })
+    } else if cfg!(target_os = "macos") {
+        output("sysctl", &["-n", "machdep.cpu.brand_string"])
+    } else {
+        read("/proc/cpuinfo").and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("model name"))
+                .and_then(|l| l.split(':').nth(1))
+                .map(|v| v.trim().to_string())
+        })
+    };
+    name.unwrap_or_else(|| "unknown".into())
+}
+
+fn os_name() -> String {
+    let version = if cfg!(windows) {
+        output("cmd", &["/c", "ver"])
+    } else if cfg!(target_os = "macos") {
+        output("sw_vers", &["-productVersion"]).map(|v| format!("macOS {v}"))
+    } else {
+        read("/etc/os-release").and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("PRETTY_NAME="))
+                .map(|v| v.trim_matches('"').to_string())
+        })
+    };
+    version.unwrap_or_else(|| std::env::consts::OS.into())
+}
+
+/// The widest vector instructions the decoder can use here.
+fn simd() -> &'static str {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512bw") {
+            return "AVX-512";
+        }
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            return "AVX2";
+        }
+        if std::is_x86_feature_detected!("sse4.2") {
+            return "SSE4.2";
+        }
+        "SSE2"
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        "NEON"
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        "simd128"
+    }
+    #[cfg(not(any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "wasm32"
+    )))]
+    {
+        "scalar"
+    }
+}
+
+/// The power plan, or the pinned CPUs' governor and energy preference.
+fn power(cpus: &[usize]) -> String {
+    if cfg!(windows) {
+        return output("powercfg", &["/getactivescheme"])
+            .and_then(|s| {
+                let (_, name) = s.split_once('(')?;
+                Some(name.trim_end_matches(')').to_string())
+            })
+            .map_or_else(|| "unknown".into(), |n| format!("power plan {n}"));
+    }
+    if cfg!(target_os = "macos") {
+        return output("pmset", &["-g"])
+            .and_then(|s| {
+                s.lines()
+                    .find(|l| l.trim_start().starts_with("lowpowermode"))
+                    .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+            })
+            .unwrap_or_else(|| "unknown".into());
+    }
+    let cpu = cpus.first().copied().unwrap_or(0);
+    let at = |f: &str| read(&format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/{f}"));
+    let mut parts = Vec::new();
+    if let Some(g) = at("scaling_governor") {
+        parts.push(format!("governor {g}"));
+    }
+    if let Some(e) = at("energy_performance_preference") {
+        parts.push(format!("energy preference {e}"));
+    }
+    if let Some(p) = read("/sys/firmware/acpi/platform_profile") {
+        parts.push(format!("platform profile {p}"));
+    }
+    if parts.is_empty() {
+        "unknown".into()
+    } else {
+        parts.join(", ")
+    }
+}
+
+/// The CPUs that share a core with `cpu`: its SMT siblings.
+fn siblings(cpu: usize, logical: usize) -> Vec<usize> {
+    if let Some(list) = read(&format!(
+        "/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list"
+    )) {
+        return list
+            .split(',')
+            .flat_map(|r| match r.split_once('-') {
+                Some((a, b)) => {
+                    (a.parse().unwrap_or(0)..=b.parse().unwrap_or(0)).collect::<Vec<usize>>()
+                }
+                None => r.parse().into_iter().collect(),
+            })
+            .filter(|&c| c != cpu)
+            .collect();
+    }
+    // Windows numbers a core's two threads one after the other.
+    if cfg!(windows) && (cpu ^ 1) < logical {
+        return vec![cpu ^ 1];
+    }
+    Vec::new()
+}
+
+/// The system's load, and how busy the pinned CPUs and their siblings
+/// were over a second.
+fn load(cpus: &[usize]) -> String {
+    let logical = std::thread::available_parallelism().map_or(1, usize::from);
+    let mut watched: Vec<usize> = cpus.to_vec();
+    for &c in cpus {
+        watched.extend(siblings(c, logical));
+    }
+    watched.sort_unstable();
+    watched.dedup();
+    let mut parts = Vec::new();
+    if cfg!(windows) {
+        let mut counters = vec![r"\Processor(_Total)\% Processor Time".to_string()];
+        counters.extend(
+            watched
+                .iter()
+                .map(|c| format!(r"\Processor({c})\% Processor Time")),
+        );
+        let mut args: Vec<&str> = counters.iter().map(String::as_str).collect();
+        args.extend(["-si", "1", "-sc", "1"]);
+        if let Some(out) = output("typeperf", &args) {
+            // The header line names the counters, the next holds a sample.
+            let lines: Vec<&str> = out.lines().filter(|l| l.starts_with('"')).collect();
+            if let Some(sample) = lines.get(1) {
+                let values: Vec<String> = sample
+                    .split(',')
+                    .skip(1)
+                    .map(|v| {
+                        v.trim_matches('"')
+                            .parse::<f64>()
+                            .map_or("?".into(), |v| format!("{v:.0}%"))
+                    })
+                    .collect();
+                if let Some((total, each)) = values.split_first() {
+                    parts.push(format!("all CPUs {total} busy"));
+                    for (c, v) in watched.iter().zip(each) {
+                        parts.push(format!("CPU {c} {v}"));
+                    }
+                }
+            }
+        }
+    } else {
+        let avg = if cfg!(target_os = "macos") {
+            output("sysctl", &["-n", "vm.loadavg"])
+                .map(|s| s.trim_matches(|c| c == '{' || c == '}').trim().to_string())
+        } else {
+            read("/proc/loadavg")
+                .map(|s| s.split_whitespace().take(3).collect::<Vec<_>>().join(" "))
+        };
+        if let Some(a) = avg {
+            parts.push(format!("load average {a}"));
+        }
+        if let (Some(a), true) = (read("/proc/stat"), !watched.is_empty()) {
+            std::thread::sleep(Duration::from_secs(1));
+            if let Some(b) = read("/proc/stat") {
+                for &c in &watched {
+                    if let Some(busy) = busy_share(&a, &b, c) {
+                        parts.push(format!("CPU {c} {busy:.0}%"));
+                    }
+                }
+            }
+        }
+    }
+    if parts.is_empty() {
+        "unknown".into()
+    } else {
+        parts.join(", ")
+    }
+}
+
+/// CPU `cpu`'s busy share between two readings of /proc/stat, in per cent.
+fn busy_share(a: &str, b: &str, cpu: usize) -> Option<f64> {
+    let times = |s: &str| -> Option<(u64, u64)> {
+        let line = s.lines().find(|l| l.starts_with(&format!("cpu{cpu} ")))?;
+        let v: Vec<u64> = line
+            .split_whitespace()
+            .skip(1)
+            .filter_map(|x| x.parse().ok())
+            .collect();
+        let idle = v.get(3)? + v.get(4).copied().unwrap_or(0);
+        Some((v.iter().sum(), idle))
+    };
+    let ((ta, ia), (tb, ib)) = (times(a)?, times(b)?);
+    let total = tb.checked_sub(ta)?.max(1);
+    Some(100.0 * (total - ib.saturating_sub(ia)) as f64 / total as f64)
+}
+
+/// Pins the tool's process to `cpus` with the system's own tool, and says
+/// whether it took.
+fn pin(cpus: &[usize]) -> String {
+    let pid = std::process::id().to_string();
+    let list: Vec<String> = cpus.iter().map(usize::to_string).collect();
+    let list = list.join(",");
+    if cfg!(windows) {
+        if cpus.iter().any(|&c| c >= 64) {
+            return format!("not pinned: CPUs past 63 are in another processor group ({list})");
+        }
+        let mask: u64 = cpus.iter().fold(0, |m, &c| m | 1 << c);
+        let script = format!(
+            "$p = Get-Process -Id {pid}; $p.ProcessorAffinity = [IntPtr]{mask}; $p.Refresh(); [int64]$p.ProcessorAffinity"
+        );
+        let shells = ["pwsh", "powershell"];
+        for shell in shells {
+            if let Some(out) = output(
+                shell,
+                &["-NoProfile", "-NonInteractive", "-Command", &script],
+            ) {
+                return if out.trim().parse::<u64>() == Ok(mask) {
+                    format!("pinned to CPU {list}")
+                } else {
+                    format!("not pinned: the affinity reads {out}")
+                };
+            }
+        }
+        return "not pinned: PowerShell did not run".into();
+    }
+    if cfg!(target_os = "macos") {
+        return "not pinned: macOS has no CPU affinity".into();
+    }
+    match output("taskset", &["-a", "-p", "-c", &list, &pid]) {
+        Some(_) => {
+            let allowed = read("/proc/self/status").and_then(|s| {
+                s.lines()
+                    .find_map(|l| l.strip_prefix("Cpus_allowed_list:"))
+                    .map(|v| v.trim().to_string())
+            });
+            match allowed {
+                Some(a) => format!("pinned to CPU {a}"),
+                None => format!("pinned to CPU {list}"),
+            }
+        }
+        None => "not pinned: taskset did not run".into(),
+    }
+}
+
 /// Megapixels a second of the rows each measurement of `get` gives, from
 /// each file's least time.
 fn rate(rows: &[&Row], get: impl Fn(&Row) -> Option<Duration>) -> Option<f64> {
@@ -358,18 +716,28 @@ fn mps(v: Option<f64>) -> String {
     v.map_or_else(|| "-".into(), |v| format!("{v:.1}"))
 }
 
-fn text(guard: &Guard, rows: &[Row], args: &BenchArgs) -> String {
+fn text(m: &Machine, rows: &[Row], args: &BenchArgs) -> String {
     let mut s = String::new();
     let _ = writeln!(s, "pnj2k {} bench", env!("CARGO_PKG_VERSION"));
+    let _ = writeln!(
+        s,
+        "CPU        {} ({} logical), {}",
+        m.cpu, m.logical, m.simd
+    );
+    let _ = writeln!(s, "System     {}", m.os);
+    let _ = writeln!(s, "Pinning    {}", m.pin);
+    let _ = writeln!(s, "Power      {}", m.power);
+    let _ = writeln!(s, "Load       before: {}", m.load_before);
+    let _ = writeln!(s, "           after:  {}", m.load_after);
     let _ = writeln!(
         s,
         "Runs       least of {} after one, {} thread(s), reduce {}; guard {:.0} us at least, {:.0} at the end; {} measurement(s) stayed disturbed",
         args.runs,
         args.threads,
         args.reduce,
-        guard.least.as_secs_f64() * 1e6,
-        guard.baseline().as_secs_f64() * 1e6,
-        guard.disturbed
+        m.guard.as_secs_f64() * 1e6,
+        m.settled.as_secs_f64() * 1e6,
+        m.disturbed
     );
     let failed: Vec<&Row> = rows.iter().filter(|r| r.error.is_some()).collect();
     let _ = writeln!(s, "Files      {} read, {} failed", rows.len(), failed.len());

@@ -515,10 +515,17 @@ check: the output decodes to the input's samples
 
 Times decodes and encodes of every codestream, JP2 or JPH file in the
 paths given (folders searched throughout), and reports megapixels a
-second by size class and channel count:
+second by size class and channel count, with what the machine was and was
+doing:
 
-    $ pnj2k bench corpus --runs 3
+    $ pnj2k bench corpus --cpu 12 --runs 3
     pnj2k 0.3.0 bench
+    CPU        AMD Ryzen 9 9950X3D 16-Core Processor (32 logical), AVX-512
+    System     Microsoft Windows [Version 10.0.26200.9974]
+    Pinning    pinned to CPU 12
+    Power      power plan Balanced
+    Load       before: all CPUs 7% busy, CPU 12 0%, CPU 13 0%
+               after:  all CPUs 10% busy, CPU 12 0%, CPU 13 1%
     Runs       least of 3 after one, 1 thread(s), reduce 0; guard 432 us at least, 436 at the end; 219 measurement(s) stayed disturbed
     Files      160 read, 0 failed
 
@@ -538,16 +545,26 @@ next, as a viewer does. Each measurement is guarded: a fixed piece of
 arithmetic is timed before and after it, and a measurement taken while
 that reads more than 5% over the least of its last 512 readings is
 taken again, up to three times; the report counts those that stayed
-disturbed, as a busy SMT sibling of the CPU the tool runs on leaves them.
+disturbed, as a busy SMT sibling of the CPU pinned to leaves them.
 
 Options:
 
 - `--decode`, `--encode` say what to time; with neither, both. An encode
   is of each decoded image, with Second Life's preset, lossless where the
   file is.
+- `--cpu N` pins the tool to logical CPU N, or to a list (`0,2,4`), with
+  the system's own tool (PowerShell on Windows, `taskset` on Linux; macOS
+  has no CPU affinity); `--cpu none` does not pin. The last CPU by
+  default.
 - `--threads N` decodes and encodes on N threads; one by default.
 - `--runs N` times each file N times after one untimed run; 5 by default.
 - `--reduce N` discards N resolution levels in every decode.
+
+The power plan is the active Windows power scheme, the CPU governor,
+energy preference and platform profile on Linux, or the low-power mode
+on macOS. The load is the share of every CPU and of the CPUs pinned to
+and their SMT siblings that was busy over a second, on Windows and
+Linux, and the load averages on Linux and macOS.
 
 ## Image formats
 
