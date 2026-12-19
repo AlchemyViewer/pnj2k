@@ -854,6 +854,29 @@ fn decodes_with_discard_components_format_flip_and_stride() {
     assert!(wide.iter().all(|&v| v == 128 * 257));
 }
 
+/// RGBA8 of one to three components: grey put into red, green and blue,
+/// and alpha 255 where there is none.
+#[test]
+fn one_to_three_components_decode_as_rgba8() {
+    for (components, alpha) in [(1, 255), (2, 128), (3, 255)] {
+        let data = sample(components);
+        let dec = Dec::new();
+        let mut p = params();
+        p.format = pnj2k_pixel_format::PNJ2K_FORMAT_RGBA8 as u32;
+        let mut buf = [7u8; 8 * 8 * 4];
+        let mut img = image(&mut buf);
+        // SAFETY: valid decoder, data, params and image.
+        let s =
+            unsafe { pnj2k_decode(dec.0, data.as_ptr(), data.len(), &raw const p, &raw mut img) };
+        assert_eq!(s, PNJ2K_OK, "{}", dec.error());
+        assert_eq!((img.width, img.height, img.stride), (8, 8, 32));
+        assert_eq!(img.format, pnj2k_pixel_format::PNJ2K_FORMAT_RGBA8 as u32);
+        for px in buf.as_chunks::<4>().0 {
+            assert_eq!(*px, [128, 128, 128, alpha], "{components} components");
+        }
+    }
+}
+
 fn bytemuck(v: &mut [u16]) -> &mut [u8] {
     // SAFETY: the bytes of the same memory; u8 has no alignment.
     unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr().cast(), size_of_val(v)) }
@@ -941,7 +964,9 @@ fn bad_requests_are_refused() {
     p.format = 9;
     assert_eq!(call(&p, &mut buf), PNJ2K_INVALID_ARGUMENT);
     p = params();
-    p.format = pnj2k_pixel_format::PNJ2K_FORMAT_RGBA8 as u32;
+    p.format = pnj2k_pixel_format::PNJ2K_FORMAT_RGBA16 as u32;
+    assert_eq!(call(&p, &mut buf), PNJ2K_INVALID_REQUEST);
+    p.format = pnj2k_pixel_format::PNJ2K_FORMAT_GRAY_ALPHA8 as u32;
     assert_eq!(call(&p, &mut buf), PNJ2K_INVALID_REQUEST);
     p = params();
     p.first_component = 3;

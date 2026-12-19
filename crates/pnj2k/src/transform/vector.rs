@@ -611,22 +611,43 @@ fn spread_pairs<S: Simd>(out: &mut [u8], pairs: i16x16<S>, n: usize) {
 /// Rows of floating-point samples of 8-bit components to interleaved
 /// bytes, as [`kernels::pack_f32`] does, or where `mct`, the first three
 /// through the colour transform on their way, as [`kernels::ict_pack_f32`]
-/// does.
+/// does; where `rgba`, rows of one to three channels to RGBA pixels
+/// ([`rgba_words`]).
 #[inline(always)]
-fn pack<S: Simd>(simd: S, mct: bool, out: &mut [u8], rows: &[&[f32]], width: usize) {
+fn pack<S: Simd>(simd: S, mct: bool, rgba: bool, out: &mut [u8], rows: &[&[f32]], width: usize) {
     let n = rows.len();
     assert!(n <= 4, "{n} channels packed into pixels of at most 4");
     assert!(!mct || n >= 3, "{n} rows for a colour transform of three");
+    assert!(!rgba || n < 4, "{n} channels widened to RGBA");
+    let size = if rgba { 4 } else { n };
     let whole = width / N * N;
     for x0 in (0..whole).step_by(N) {
-        pack_lanes(simd, mct, out, rows, x0);
+        pack_lanes(simd, mct, rgba, out, rows, x0);
     }
     let tail: [&[f32]; 4] = std::array::from_fn(|c| rows.get(c).map_or(&[][..], |r| &r[whole..]));
-    let (out, tail) = (&mut out[whole * n..], &tail[..n]);
-    if mct {
-        kernels::ict_pack_f32(out, tail, width - whole);
-    } else {
-        kernels::pack_f32(out, tail, width - whole);
+    let (out, tail) = (&mut out[whole * size..], &tail[..n]);
+    match (mct, rgba) {
+        (true, false) => kernels::ict_pack_f32(out, tail, width - whole),
+        (false, false) => kernels::pack_f32(out, tail, width - whole),
+        (true, true) => kernels::ict_pack_f32_rgba(out, tail, width - whole),
+        (false, true) => kernels::pack_f32_rgba(out, tail, width - whole),
+    }
+}
+
+/// Sixteen pixels of `n` channels, 1 to 3, each a word with a channel in
+/// each byte from the lowest, as RGBA: one channel is grey, put into red,
+/// green and blue; two are grey and alpha; three are red, green and blue.
+/// Alpha is 255 where the pixels have none.
+#[inline(always)]
+fn rgba_words<S: Simd>(simd: S, words: i32x16<S>, n: usize) -> i32x16<S> {
+    let opaque = i32x16::splat(simd, (0xFF_u32 << 24).cast_signed());
+    match n {
+        1 => words | (words << 8) | (words << 16) | opaque,
+        2 => {
+            let grey = words & i32x16::splat(simd, 0xFF);
+            grey | (grey << 8) | (grey << 16) | ((words & i32x16::splat(simd, 0xFF00)) << 16)
+        }
+        _ => words | opaque,
     }
 }
 
@@ -638,7 +659,7 @@ fn pack<S: Simd>(simd: S, mct: bool, out: &mut [u8], rows: &[&[f32]], width: usi
 /// written to memory and read back, and written again around the colour
 /// transform.
 #[inline(always)]
-fn pack_lanes<S: Simd>(simd: S, mct: bool, out: &mut [u8], rows: &[&[f32]], x0: usize) {
+fn pack_lanes<S: Simd>(simd: S, mct: bool, rgba: bool, out: &mut [u8], rows: &[&[f32]], x0: usize) {
     let n = rows.len();
     let (mut first, mut second, mut third) = (
         load(simd, rows, 0, x0),
@@ -658,7 +679,12 @@ fn pack_lanes<S: Simd>(simd: S, mct: bool, out: &mut [u8], rows: &[&[f32]], x0: 
     if n > 3 {
         pixels |= byte(simd, load(simd, rows, 3, x0)) << 24;
     }
-    spread(simd, &mut out[x0 * n..(x0 + N) * n], pixels, n);
+    if rgba {
+        let pixels = rgba_words(simd, pixels, n);
+        spread(simd, &mut out[x0 * 4..(x0 + N) * 4], pixels, 4);
+    } else {
+        spread(simd, &mut out[x0 * n..(x0 + N) * n], pixels, n);
+    }
 }
 
 /// Sixteen samples of row `c` from `x0` on, or zeros where there is no
@@ -686,13 +712,26 @@ fn byte<S: Simd>(simd: S, v: f32x16<S>) -> i32x16<S> {
 }
 
 pub(crate) fn pack_f32(level: Level, out: &mut [u8], rows: &[&[f32]], width: usize) {
-    dispatch!(level, simd => pack(simd, false, out, rows, width));
+    dispatch!(level, simd => pack(simd, false, false, out, rows, width));
+}
+
+/// Rows of floating-point samples of one to three 8-bit components to
+/// RGBA pixels ([`rgba_words`]), as [`pack_f32`] packs them, or where
+/// `mct`, three through the colour transform, as [`ict_pack_f32`].
+pub(crate) fn pack_f32_rgba(
+    level: Level,
+    mct: bool,
+    out: &mut [u8],
+    rows: &[&[f32]],
+    width: usize,
+) {
+    dispatch!(level, simd => pack(simd, mct, true, out, rows, width));
 }
 
 /// Rows of luma, the two chroma and any channel after them to interleaved
 /// bytes, as [`ict_f32`] and then [`pack_f32`] give them.
 pub(crate) fn ict_pack_f32(level: Level, out: &mut [u8], rows: &[&[f32]], width: usize) {
-    dispatch!(level, simd => pack(simd, true, out, rows, width));
+    dispatch!(level, simd => pack(simd, true, false, out, rows, width));
 }
 
 /// The level shift and the ends of the range below this far from 0, the
@@ -1760,24 +1799,45 @@ fn load16<S: Simd, V: Lanes<S>>(simd: S, rows: &[&[i16]], x0: usize) -> [V; 4] {
 /// through the colour transform on their way, as [`kernels::rct_pack_int`]
 /// does.
 #[inline(always)]
-fn pack16<S: Simd>(simd: S, mct: bool, out: &mut [u8], rows: &[&[i16]], width: usize) {
+fn pack16<S: Simd>(simd: S, mct: bool, rgba: bool, out: &mut [u8], rows: &[&[i16]], width: usize) {
     let n = rows.len();
     assert!(n <= 4, "{n} channels packed into pixels of at most 4");
     assert!(!mct || n >= 3, "{n} rows for a colour transform of three");
+    assert!(!rgba || n < 4, "{n} channels widened to RGBA");
+    let size = if rgba { 4 } else { n };
     let wide = width / W * W;
     let whole = width / N * N;
     for x0 in (0..wide).step_by(W) {
-        pack16_lanes::<S, i16x32<S>>(simd, mct, out, rows, x0);
+        pack16_lanes::<S, i16x32<S>>(simd, (mct, rgba), out, rows, x0);
     }
     for x0 in (wide..whole).step_by(N) {
-        pack16_lanes::<S, i16x16<S>>(simd, mct, out, rows, x0);
+        pack16_lanes::<S, i16x16<S>>(simd, (mct, rgba), out, rows, x0);
     }
     let tail: [&[i16]; 4] = std::array::from_fn(|c| rows.get(c).map_or(&[][..], |r| &r[whole..]));
-    let (out, tail) = (&mut out[whole * n..], &tail[..n]);
-    if mct {
-        kernels::rct_pack_int(out, tail, width - whole);
-    } else {
-        kernels::pack_int(out, tail, width - whole);
+    let (out, tail) = (&mut out[whole * size..], &tail[..n]);
+    match (mct, rgba) {
+        (true, false) => kernels::rct_pack_int(out, tail, width - whole),
+        (false, false) => kernels::pack_int(out, tail, width - whole),
+        (true, true) => kernels::rct_pack_int_rgba(out, tail, width - whole),
+        (false, true) => kernels::pack_int_rgba(out, tail, width - whole),
+    }
+}
+
+/// A vector's pixels of `n` channels, 1 to 3, as [`Lanes::spread`] takes
+/// them, a lane of `first` with a pixel's first channel in its low byte
+/// and its second in its high byte and a lane of `last` its third, as
+/// RGBA, as [`rgba_words`] makes them.
+#[inline(always)]
+fn rgba_pairs<S: Simd, V: Lanes<S>>(simd: S, [first, last]: [V; 2], n: usize) -> [V; 2] {
+    // Alpha of 255 in a lane's high byte.
+    let opaque = V::splat(simd, (0xFF00_u16).cast_signed());
+    match n {
+        1 => [first | (first << 8), first | opaque],
+        2 => {
+            let grey = first & V::splat(simd, 0xFF);
+            [grey | (grey << 8), grey | (first & opaque)]
+        }
+        _ => [first, last | opaque],
     }
 }
 
@@ -1786,7 +1846,7 @@ fn pack16<S: Simd>(simd: S, mct: bool, out: &mut [u8], rows: &[&[i16]], width: u
 #[cfg_attr(not(debug_assertions), inline(always))]
 fn pack16_lanes<S: Simd, V: Lanes<S>>(
     simd: S,
-    mct: bool,
+    (mct, rgba): (bool, bool),
     out: &mut [u8],
     rows: &[&[i16]],
     x0: usize,
@@ -1805,17 +1865,35 @@ fn pack16_lanes<S: Simd, V: Lanes<S>>(
         let v = v.saturating_add(level).max(low).min(high);
         pairs[c / 2] |= v << (8 * (c % 2) as u32);
     }
-    pairs[0].spread(simd, pairs[1], &mut out[x0 * n..(x0 + V::LEN) * n], n);
+    if rgba {
+        let [first, last] = rgba_pairs(simd, pairs, n);
+        first.spread(simd, last, &mut out[x0 * 4..(x0 + V::LEN) * 4], 4);
+    } else {
+        pairs[0].spread(simd, pairs[1], &mut out[x0 * n..(x0 + V::LEN) * n], n);
+    }
 }
 
 pub(crate) fn pack_i16(level: Level, out: &mut [u8], rows: &[&[i16]], width: usize) {
-    dispatch!(level, simd => pack16(simd, false, out, rows, width));
+    dispatch!(level, simd => pack16(simd, false, false, out, rows, width));
+}
+
+/// Rows of 16-bit integer samples of one to three 8-bit components to
+/// RGBA pixels ([`rgba_words`]), as [`pack_i16`] packs them, or where
+/// `mct`, three through the colour transform, as [`rct_pack_i16`].
+pub(crate) fn pack_i16_rgba(
+    level: Level,
+    mct: bool,
+    out: &mut [u8],
+    rows: &[&[i16]],
+    width: usize,
+) {
+    dispatch!(level, simd => pack16(simd, mct, true, out, rows, width));
 }
 
 /// Rows of luma, the two chroma and any channel after them to interleaved
 /// bytes, as [`rct_i16`] and then [`pack_i16`] give them.
 pub(crate) fn rct_pack_i16(level: Level, out: &mut [u8], rows: &[&[i16]], width: usize) {
-    dispatch!(level, simd => pack16(simd, true, out, rows, width));
+    dispatch!(level, simd => pack16(simd, true, false, out, rows, width));
 }
 
 // The irreversible wavelet and colour transform in 16-bit fixed point.
@@ -2228,24 +2306,34 @@ pub(crate) fn ict_i16(level: Level, y: &mut [i16], cb: &mut [i16], cr: &mut [i16
 /// far above the clamp. Where `mct`, the first three go through the colour
 /// transform on their way, as [`kernels::ict_pack_fix`] does.
 #[inline(always)]
-fn pack_fix16<S: Simd>(simd: S, mct: bool, out: &mut [u8], rows: &[&[i16]], width: usize) {
+fn pack_fix16<S: Simd>(
+    simd: S,
+    mct: bool,
+    rgba: bool,
+    out: &mut [u8],
+    rows: &[&[i16]],
+    width: usize,
+) {
     let n = rows.len();
     assert!(n <= 4, "{n} channels packed into pixels of at most 4");
     assert!(!mct || n >= 3, "{n} rows for a colour transform of three");
+    assert!(!rgba || n < 4, "{n} channels widened to RGBA");
+    let size = if rgba { 4 } else { n };
     let wide = width / W * W;
     let whole = width / N * N;
     for x0 in (0..wide).step_by(W) {
-        pack_fix_lanes::<S, i16x32<S>>(simd, mct, out, rows, x0);
+        pack_fix_lanes::<S, i16x32<S>>(simd, (mct, rgba), out, rows, x0);
     }
     for x0 in (wide..whole).step_by(N) {
-        pack_fix_lanes::<S, i16x16<S>>(simd, mct, out, rows, x0);
+        pack_fix_lanes::<S, i16x16<S>>(simd, (mct, rgba), out, rows, x0);
     }
     let tail: [&[i16]; 4] = std::array::from_fn(|c| rows.get(c).map_or(&[][..], |r| &r[whole..]));
-    let (out, tail) = (&mut out[whole * n..], &tail[..n]);
-    if mct {
-        kernels::ict_pack_fix(out, tail, width - whole);
-    } else {
-        kernels::pack_fix(out, tail, width - whole);
+    let (out, tail) = (&mut out[whole * size..], &tail[..n]);
+    match (mct, rgba) {
+        (true, false) => kernels::ict_pack_fix(out, tail, width - whole),
+        (false, false) => kernels::pack_fix(out, tail, width - whole),
+        (true, true) => kernels::ict_pack_fix_rgba(out, tail, width - whole),
+        (false, true) => kernels::pack_fix_rgba(out, tail, width - whole),
     }
 }
 
@@ -2259,7 +2347,7 @@ fn pack_fix16<S: Simd>(simd: S, mct: bool, out: &mut [u8], rows: &[&[i16]], widt
 #[cfg_attr(not(debug_assertions), inline(always))]
 fn pack_fix_lanes<S: Simd, V: Lanes<S>>(
     simd: S,
-    mct: bool,
+    (mct, rgba): (bool, bool),
     out: &mut [u8],
     rows: &[&[i16]],
     x0: usize,
@@ -2282,11 +2370,29 @@ fn pack_fix_lanes<S: Simd, V: Lanes<S>>(
         let v = v.saturating_add(half).saturating_add(odd) >> SHIFT;
         pairs[c / 2] |= v.max(low).min(high) << (8 * (c % 2) as u32);
     }
-    pairs[0].spread(simd, pairs[1], &mut out[x0 * n..(x0 + V::LEN) * n], n);
+    if rgba {
+        let [first, last] = rgba_pairs(simd, pairs, n);
+        first.spread(simd, last, &mut out[x0 * 4..(x0 + V::LEN) * 4], 4);
+    } else {
+        pairs[0].spread(simd, pairs[1], &mut out[x0 * n..(x0 + V::LEN) * n], n);
+    }
 }
 
 pub(crate) fn pack_fix(level: Level, out: &mut [u8], rows: &[&[i16]], width: usize) {
-    dispatch!(level, simd => pack_fix16(simd, false, out, rows, width));
+    dispatch!(level, simd => pack_fix16(simd, false, false, out, rows, width));
+}
+
+/// Rows of 16-bit fixed-point samples of one to three 8-bit components to
+/// RGBA pixels ([`rgba_words`]), as [`pack_fix`] packs them, or where
+/// `mct`, three through the colour transform, as [`ict_pack_fix`].
+pub(crate) fn pack_fix_rgba(
+    level: Level,
+    mct: bool,
+    out: &mut [u8],
+    rows: &[&[i16]],
+    width: usize,
+) {
+    dispatch!(level, simd => pack_fix16(simd, mct, true, out, rows, width));
 }
 
 /// Floating-point samples of an 8-bit component as the 16-bit fixed-point
@@ -2353,18 +2459,31 @@ pub(crate) fn pack_fix_floats(
     lines: &[Line<'_>],
     width: usize,
 ) {
-    dispatch!(level, simd => pack_fix_floats16(simd, mct, out, lines, width));
+    dispatch!(level, simd => pack_fix_floats16(simd, (mct, false), out, lines, width));
 }
 
-#[inline(always)]
-fn pack_fix_floats16<S: Simd>(
-    simd: S,
+/// [`pack_fix_floats`] of one to three channels into RGBA pixels
+/// ([`rgba_words`]).
+pub(crate) fn pack_fix_floats_rgba(
+    level: Level,
     mct: bool,
     out: &mut [u8],
     lines: &[Line<'_>],
     width: usize,
 ) {
+    dispatch!(level, simd => pack_fix_floats16(simd, (mct, true), out, lines, width));
+}
+
+#[inline(always)]
+fn pack_fix_floats16<S: Simd>(
+    simd: S,
+    (mct, rgba): (bool, bool),
+    out: &mut [u8],
+    lines: &[Line<'_>],
+    width: usize,
+) {
     let n = lines.len();
+    let size = if rgba { 4 } else { n };
     assert!(n <= 4, "{n} channels packed into pixels of at most 4");
     let mut made = [[0i16; PART]; 4];
     for x0 in (0..width).step_by(PART) {
@@ -2379,14 +2498,15 @@ fn pack_fix_floats16<S: Simd>(
                 }
             };
         }
-        pack_fix16(simd, mct, &mut out[x0 * n..(x0 + len) * n], &part[..n], len);
+        let out = &mut out[x0 * size..(x0 + len) * size];
+        pack_fix16(simd, mct, rgba, out, &part[..n], len);
     }
 }
 
 /// Rows of luma, the two chroma and any channel after them to interleaved
 /// bytes, as [`ict_i16`] and then [`pack_fix`] give them.
 pub(crate) fn ict_pack_fix(level: Level, out: &mut [u8], rows: &[&[i16]], width: usize) {
-    dispatch!(level, simd => pack_fix16(simd, true, out, rows, width));
+    dispatch!(level, simd => pack_fix16(simd, true, false, out, rows, width));
 }
 
 /// How [`pack_level`] packs each line of 16-bit samples into pixels.
@@ -2532,9 +2652,9 @@ fn level16_lanes<S: Simd, V: Lanes<S>>(
     x0: usize,
 ) {
     if packer == Packer::Int {
-        pack16_lanes::<S, V>(simd, mct, out, rows, x0);
+        pack16_lanes::<S, V>(simd, (mct, false), out, rows, x0);
     } else {
-        pack_fix_lanes::<S, V>(simd, mct, out, rows, x0);
+        pack_fix_lanes::<S, V>(simd, (mct, false), out, rows, x0);
     }
 }
 
@@ -2580,7 +2700,7 @@ fn level16_floats<S: Simd, const C: usize>(
             };
         }
         for x0 in (0..width).step_by(N) {
-            pack_fix_lanes::<S, i16x16<S>>(simd, mct, out, &rows, x0);
+            pack_fix_lanes::<S, i16x16<S>>(simd, (mct, false), out, &rows, x0);
         }
     }
 }
@@ -2663,7 +2783,7 @@ fn level_f32<S: Simd, const C: usize>(
             *r = &channel[at..at + width];
         }
         for x0 in (0..width).step_by(N) {
-            pack_lanes(simd, mct, out, &rows, x0);
+            pack_lanes(simd, mct, false, out, &rows, x0);
         }
     }
 }

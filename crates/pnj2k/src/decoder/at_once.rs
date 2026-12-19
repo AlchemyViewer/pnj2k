@@ -24,7 +24,7 @@ use std::sync::{Mutex, PoisonError};
 
 use super::{
     DECODED_BYTES, DecodeRequest, Decoder, Exec, ReachAcc, Target, Walked, check_levels, grow,
-    has_parts, line_bytes, lock, own, pixel_row, tile_window,
+    has_parts, line_bytes, lock, own, pixel_row, tile_window, widens,
 };
 use crate::codestream::{Codestream, Rect};
 use crate::error::Warnings;
@@ -76,6 +76,12 @@ impl Executor for Part<'_> {
 /// The samples of tile `t`'s component `c` that the decode gives.
 fn window(cs: &Codestream, req: &DecodeRequest<'_>, area: Rect, t: u32, c: usize) -> Rect {
     tile_window(&cs.siz, cs.siz.tile_rect(t), c, req.reduce, area)
+}
+
+/// The bytes of a pixel of `comps` as a tile's decode stages it: one for
+/// each channel, or RGBA's four where they are widened.
+fn staged_pixel(req: &DecodeRequest<'_>, comps: &Range<u16>) -> usize {
+    if widens(req, comps) { 4 } else { comps.len() }
 }
 
 /// The samples of component `c` that the decode gives in row `q` of the
@@ -396,7 +402,7 @@ impl Decoder {
             .map(|&t| match target {
                 Target::Pixels { .. } | Target::Wide(_) => window(cs, req, area, t, first)
                     .area()
-                    .saturating_mul((last - first) as u64),
+                    .saturating_mul(staged_pixel(req, comps) as u64),
                 Target::Planes(_) => kinds
                     .iter()
                     .enumerate()
@@ -476,6 +482,7 @@ impl Decoder {
                 x0,
                 y0,
                 flip,
+                rgba,
                 ..
             } => {
                 let mut rest: &mut [u8] = out;
@@ -507,6 +514,7 @@ impl Decoder {
                         y0: if rect.is_empty() { 0 } else { rect.y0 },
                         flip: *flip,
                         skip: 0,
+                        rgba: *rgba,
                     })));
                 }
                 // By row of tiles, the first first.
@@ -657,7 +665,9 @@ impl Decoder {
         if kinds.is_empty() {
             let channels = comps.len();
             let window = window(cs, req, area, t, first);
-            let row = window.width() as usize * channels;
+            // The pixels as the band's: RGBA where they are widened.
+            let rgba = widens(req, comps);
+            let row = window.width() as usize * staged_pixel(req, comps);
             let len = row * window.height() as usize;
             let mut staged = std::mem::take(&mut self.staged);
             let decoded = grow_exact(&mut staged, len, 0).and_then(|()| {
@@ -669,6 +679,7 @@ impl Decoder {
                     y0: window.y0,
                     flip: false,
                     skip: 0,
+                    rgba,
                 };
                 self.tile(
                     cs,

@@ -142,7 +142,12 @@ impl<'a> DecodeRequest<'a> {
     /// Sets the pixel format for [`Decoder::decode`] and
     /// [`Decoder::decode_into`].
     ///
-    /// Its channel count must match the selected components or JP2 channels.
+    /// Its channel count must match the selected components or JP2 channels,
+    /// but for [`PixelFormat::Rgba8`], which takes one to three as well: one
+    /// is grey, put into red, green and blue; two are grey and alpha; three
+    /// are red, green and blue; and alpha is 255 where there is none. The
+    /// channels are widened as they are packed into the pixels, with no copy
+    /// between, as a texture uploaded to a GPU as RGBA wants them.
     /// Samples are scaled to the format's depth with rounding. Signed samples
     /// are first offset to unsigned values. A sample that is not a whole
     /// number, of a lossy component deeper than the format or one that an
@@ -1221,10 +1226,90 @@ enum Target<'t> {
         /// The bytes of the whole image's pixels before `out`: none,
         /// but for a band of rows, which has the bytes of its own rows.
         skip: usize,
+        /// Whether the pixels are RGBA of one to three channels: grey put
+        /// into red, green and blue, and alpha 255 where the channels
+        /// have none ([`widens`]).
+        rgba: bool,
     },
     /// Into interleaved 16-bit pixels, one channel per component asked
     /// for: every one of up to 16 bits and the image's size ([`Wide`]).
     Wide(Wide<'t>),
+}
+
+impl Target<'_> {
+    /// Whether the target's pixels are RGBA of fewer channels.
+    fn rgba(&self) -> bool {
+        matches!(self, Target::Pixels { rgba: true, .. })
+    }
+}
+
+/// Whether a decode of the components `comps` asks for RGBA pixels of
+/// one to three of them, which [`Target::Pixels`] then widens.
+pub(super) fn widens(req: &DecodeRequest<'_>, comps: &Range<u16>) -> bool {
+    req.format == Some(PixelFormat::Rgba8) && comps.len() < 4
+}
+
+/// Puts sample `v` of channel `k` of `n` into the pixel `px`: as it is, or
+/// where `rgba`, into the places of an RGBA pixel it fills
+/// ([`kernels::rgba_of`]), with alpha 255 beside the first channel where
+/// there is no alpha.
+#[inline]
+fn put_channel(px: &mut [u8], k: usize, n: usize, v: u8, rgba: bool) {
+    if !rgba {
+        px[k] = v;
+        return;
+    }
+    match (n, k) {
+        (1, _) => px[..4].copy_from_slice(&[v, v, v, 255]),
+        (2, 0) => px[..3].fill(v),
+        (2, _) => px[3] = v,
+        (_, 0) => {
+            px[0] = v;
+            px[3] = 255;
+        }
+        (_, k) => px[k] = v,
+    }
+}
+
+/// Packs rows of 16-bit samples along `path` into `dst`, as
+/// [`vector::pack_fix`] packs those of the 9/7 in fixed point and
+/// [`vector::pack_i16`] those of the 5/3, through the colour transform
+/// where `mct`, and into RGBA pixels where `rgba`.
+#[inline(always)]
+fn pack_lines16(
+    level: Level,
+    path: Path,
+    (mct, rgba): (bool, bool),
+    dst: &mut [u8],
+    rows: &[&[i16]],
+    width: usize,
+) {
+    match (path, mct, rgba) {
+        (Path::Irr16, true, false) => vector::ict_pack_fix(level, dst, rows, width),
+        (Path::Irr16, false, false) => vector::pack_fix(level, dst, rows, width),
+        (_, true, false) => vector::rct_pack_i16(level, dst, rows, width),
+        (_, false, false) => vector::pack_i16(level, dst, rows, width),
+        (Path::Irr16, mct, true) => vector::pack_fix_rgba(level, mct, dst, rows, width),
+        (_, mct, true) => vector::pack_i16_rgba(level, mct, dst, rows, width),
+    }
+}
+
+/// Packs rows of floating-point samples into `dst`, as
+/// [`vector::pack_f32`] does, through the colour transform where `mct`,
+/// and into RGBA pixels where `rgba`.
+#[inline(always)]
+fn pack_lines_f32(
+    level: Level,
+    (mct, rgba): (bool, bool),
+    dst: &mut [u8],
+    rows: &[&[f32]],
+    width: usize,
+) {
+    match (mct, rgba) {
+        (true, false) => vector::ict_pack_f32(level, dst, rows, width),
+        (false, false) => vector::pack_f32(level, dst, rows, width),
+        (mct, true) => vector::pack_f32_rgba(level, mct, dst, rows, width),
+    }
 }
 
 /// Interleaved 16-bit pixels that a decode's lines go into, each channel's
@@ -2012,7 +2097,8 @@ impl Decoder {
     /// [`Error::InvalidRequest`] where the request does not fit the
     /// codestream: components not in the image, more levels discarded than
     /// 32 or than a tile-component decoded has, a format whose channels are
-    /// not as many as the image's, more than four channels with no format,
+    /// not as many as the image's (but for RGBA8 of one to three), more
+    /// than four channels with no format,
     /// channels of different sizes, or a region, or a decode that
     /// upsamples, where a component asked for holds no sample; and where
     /// the request's [executor](DecodeRequest::executor) returns without
@@ -2156,15 +2242,16 @@ impl Decoder {
     /// [`Limits::max_decoded_bytes`](crate::Limits::max_decoded_bytes) as the
     /// output [`decode`](Self::decode) would allocate.
     ///
-    /// Where the format is 8-bit and the pixels are the components, each of
-    /// 8 bits, unsigned and not subsampled, with no JP2 palette or channel
-    /// definitions to apply, the lines go straight into the buffer; decoding
-    /// the same parsed codestream and its parsed data again with the same
-    /// request then allocates nothing unless a tile-component is
-    /// decoded whole, the decode warns, or it is spread over threads and
-    /// takes the image's tiles at once; an image of more than five tiles
-    /// may allocate in the four decodes after the first too, as its tiles'
-    /// layouts take turns in the five the decoder keeps ([`Decoder`]).
+    /// Where the format is 8-bit and the pixels are the components, or RGBA
+    /// made of one to three, each of 8 bits, unsigned and not subsampled,
+    /// with no JP2 palette or channel definitions to apply, the lines go
+    /// straight into the buffer; decoding the same parsed codestream and its
+    /// parsed data again with the same request then allocates nothing unless
+    /// a tile-component is decoded whole, the decode warns, or it is spread
+    /// over threads and takes the image's tiles at once; an image of more
+    /// than five tiles may allocate in the four decodes after the first too,
+    /// as its tiles' layouts take turns in the five the decoder keeps
+    /// ([`Decoder`]).
     /// Where the format is 16-bit and the pixels are the components, each
     /// of up to 16 bits and not subsampled, with no JP2 palette or channel
     /// definitions to apply, and the decode does not take tiles at once
@@ -2336,6 +2423,7 @@ impl Decoder {
             y0: origin.y0,
             flip: req.flip_rows,
             skip: 0,
+            rgba: widens(req, &comps),
         };
         let mut reach = ReachAcc::new(cs.min_levels(), req.reduce);
         let mut walked = Walked::new(cs, req, &comps, area, &mut target);
@@ -3321,11 +3409,13 @@ impl Decoder {
             y0,
             flip,
             skip,
+            rgba,
         } = target
         else {
             unreachable!("bands are decoded into pixels");
         };
         let (stride, height, x0, y0, flip, skip) = (*stride, *height, *x0, *y0, *flip, *skip);
+        let rgba = *rgba;
         let rows = (mid - y0) as usize;
         let cut = if flip { height as usize - rows } else { rows };
         let (head, tail) = out.split_at_mut((cut * stride).saturating_sub(skip));
@@ -3338,6 +3428,7 @@ impl Decoder {
                 y0,
                 flip,
                 skip,
+                rgba,
             },
             Target::Pixels {
                 out: tail,
@@ -3347,6 +3438,7 @@ impl Decoder {
                 y0,
                 flip,
                 skip: skip.max(cut * stride),
+                rgba,
             },
         );
         let (mut target0, mut target1) = if flip { (tail, head) } else { (head, tail) };
@@ -4944,9 +5036,10 @@ fn join<T>(lines: &mut [Lines<'_, T>], count: u32, width: usize, skip: u32) {
     }
 }
 
-/// Lines `y` to `y + count` of `rect` in a target of pixels, `channels` to
-/// a pixel: the target's bytes and where the lines lie in them, as
-/// [`pixel_row`] finds each; `None` for a target of planes.
+/// Lines `y` to `y + count` of `rect` in a target of pixels of `channels`,
+/// or of RGBA where it widens them: the target's bytes and where the lines
+/// lie in them, as [`pixel_row`] finds each; `None` for a target of
+/// planes.
 fn pixel_lines<'t>(
     target: &'t mut Target<'_>,
     channels: usize,
@@ -4962,10 +5055,13 @@ fn pixel_lines<'t>(
         y0,
         flip,
         skip,
+        rgba,
+        ..
     } = target
     else {
         return None;
     };
+    let channels = if *rgba { 4 } else { channels };
     let row = output::flip_row((y - *y0) as usize, *height as usize, *flip);
     let first = row * *stride + (rect.x0 - *x0) as usize * channels - *skip;
     // A row's bytes, which no buffer holds more of than `isize::MAX`.
@@ -5007,8 +5103,8 @@ fn held_lines<'h, T: Lane>(
     Some(held)
 }
 
-/// The bytes of line `y` of `rect` in a target of pixels, `channels` to a
-/// pixel, or `None` for a target of planes.
+/// The bytes of line `y` of `rect` in a target of pixels of `channels`,
+/// or of RGBA where it widens them, or `None` for a target of planes.
 fn pixel_row<'t>(
     target: &'t mut Target<'_>,
     channels: usize,
@@ -5023,10 +5119,13 @@ fn pixel_row<'t>(
         y0,
         flip,
         skip,
+        rgba,
+        ..
     } = target
     else {
         return None;
     };
+    let channels = if *rgba { 4 } else { channels };
     let row = output::flip_row((y - *y0) as usize, *height as usize, *flip);
     let start = row * *stride + (rect.x0 - *x0) as usize * channels - *skip;
     Some(&mut out[start..start + rect.width() as usize * channels])
@@ -5194,14 +5293,11 @@ impl<'d> Parts<'d> {
                 ctx,
                 0,
             )?;
+            let rgba = target.rgba();
             let Some(dst) = pixel_row(target, channels, rect, y) else {
                 return Ok(());
             };
-            if mct {
-                vector::ict_pack_f32(level, dst, &rows[..channels], width);
-            } else {
-                vector::pack_f32(level, dst, &rows[..channels], width);
-            }
+            pack_lines_f32(level, (mct, rgba), dst, &rows[..channels], width);
             return Ok(());
         }
         let ops = self.ops16(first);
@@ -5242,16 +5338,11 @@ impl<'d> Parts<'d> {
                 }
             }
         }
+        let rgba = target.rgba();
         let Some(dst) = pixel_row(target, channels, rect, y) else {
             return Ok(());
         };
-        let rows = &rows[..channels];
-        match (path, mct) {
-            (Path::Irr16, true) => vector::ict_pack_fix(level, dst, rows, width),
-            (Path::Irr16, false) => vector::pack_fix(level, dst, rows, width),
-            (_, true) => vector::rct_pack_i16(level, dst, rows, width),
-            (_, false) => vector::pack_i16(level, dst, rows, width),
-        }
+        pack_lines16(level, path, (mct, rgba), dst, &rows[..channels], width);
         Ok(())
     }
 
@@ -5286,7 +5377,9 @@ impl<'d> Parts<'d> {
         let width = rect.width() as usize;
         let packed = width.is_multiple_of(16) && width <= vector::LEVEL_WIDTH;
         let lines = y < end && end == rect.y1 && !pipeline::lines_alone();
-        if piped || !lines {
+        // The level packers write pixels of the channels as they are: RGBA
+        // of fewer channels is written a line at a time.
+        if piped || !lines || target.rgba() {
             return false;
         }
         if !packed {
@@ -5530,6 +5623,7 @@ impl<'d> Parts<'d> {
                 0,
             )?
             .min(end - y);
+            let rgba = target.rgba();
             let Some((out, mut at)) = pixel_lines(target, channels, rect, y, count) else {
                 return Ok(count);
             };
@@ -5543,11 +5637,7 @@ impl<'d> Parts<'d> {
                     *r = channel.line(k);
                 }
                 let (dst, rows) = (at.of(out, k), &rows[..channels]);
-                if mct {
-                    vector::ict_pack_f32(level, dst, rows, at.width);
-                } else {
-                    vector::pack_f32(level, dst, rows, at.width);
-                }
+                pack_lines_f32(level, (mct, rgba), dst, rows, at.width);
             }
             return Ok(count);
         }
@@ -5578,6 +5668,7 @@ impl<'d> Parts<'d> {
             }
         }
         let count = count.min(end - y);
+        let rgba = target.rgba();
         let Some((out, mut at)) = pixel_lines(target, channels, rect, y, count) else {
             return Ok(count);
         };
@@ -5600,20 +5691,18 @@ impl<'d> Parts<'d> {
                         vector::Line::Float(&float[c].line(k)[..at.width])
                     };
                 }
-                vector::pack_fix_floats(level, mct, dst, &mixed[..channels], at.width);
+                if rgba {
+                    vector::pack_fix_floats_rgba(level, mct, dst, &mixed[..channels], at.width);
+                } else {
+                    vector::pack_fix_floats(level, mct, dst, &mixed[..channels], at.width);
+                }
                 continue;
             }
             let mut rows: [&[i16]; MAX_CHANNELS] = [&[]; MAX_CHANNELS];
             for (r, channel) in rows.iter_mut().zip(&lines[..channels]) {
                 *r = channel.line(k);
             }
-            let rows = &rows[..channels];
-            match (path, mct) {
-                (Path::Irr16, true) => vector::ict_pack_fix(level, dst, rows, at.width),
-                (Path::Irr16, false) => vector::pack_fix(level, dst, rows, at.width),
-                (_, true) => vector::rct_pack_i16(level, dst, rows, at.width),
-                (_, false) => vector::pack_i16(level, dst, rows, at.width),
-            }
+            pack_lines16(level, path, (mct, rgba), dst, &rows[..channels], at.width);
         }
         Ok(count)
     }
@@ -5628,6 +5717,7 @@ impl<'d> Parts<'d> {
     ) -> Result<(), Error> {
         let channels = comps.len();
         let width = rect.width() as usize;
+        let rgba = target.rgba();
         let Some(dst) = pixel_row(target, channels, rect, y) else {
             return Ok(());
         };
@@ -5638,7 +5728,7 @@ impl<'d> Parts<'d> {
             for (k, r) in rows.iter_mut().take(channels).enumerate() {
                 *r = &self.lines_f[first + k];
             }
-            vector::pack_f32(self.level, dst, &rows[..channels], width);
+            pack_lines_f32(self.level, (false, rgba), dst, &rows[..channels], width);
             return Ok(());
         }
         let mut rows: [&[i16]; MAX_CHANNELS] = [&[]; MAX_CHANNELS];
@@ -5646,11 +5736,19 @@ impl<'d> Parts<'d> {
             for (k, r) in rows.iter_mut().take(channels).enumerate() {
                 *r = &self.lines16[first + k];
             }
-            if all(Path::Irr16) {
-                vector::pack_fix(self.level, dst, &rows[..channels], width);
+            let path = if all(Path::Irr16) {
+                Path::Irr16
             } else {
-                vector::pack_i16(self.level, dst, &rows[..channels], width);
-            }
+                Path::Rev16
+            };
+            pack_lines16(
+                self.level,
+                path,
+                (false, rgba),
+                dst,
+                &rows[..channels],
+                width,
+            );
             return Ok(());
         }
         // Mixed paths: each channel to bytes, then interleaved. Only 8-bit
@@ -5685,14 +5783,25 @@ impl<'d> Parts<'d> {
                 Path::Deep => {}
             }
         }
+        let size = if rgba { 4 } else { channels };
         if (first..first + channels).any(|c| self.paths[c] == Path::Deep) {
             for (k, bytes) in self.bytes[..channels].iter().enumerate() {
                 if self.paths[first + k] == Path::Deep {
                     continue;
                 }
-                for (px, &v) in dst.chunks_exact_mut(channels).zip(bytes) {
-                    px[k] = v;
+                for (px, &v) in dst.chunks_exact_mut(size).zip(bytes) {
+                    put_channel(px, k, channels, v, rgba);
                 }
+            }
+            return Ok(());
+        }
+        if rgba {
+            for (x, px) in dst.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let mut p = [0u8; 4];
+                for (b, bytes) in p.iter_mut().zip(&self.bytes[..channels]) {
+                    *b = bytes[x];
+                }
+                *px = kernels::rgba_of(p, channels);
             }
             return Ok(());
         }
@@ -6688,6 +6797,8 @@ fn fused_shape(
     }
     let format = match req.format {
         Some(f) if f.bits() == 8 && f.channels() == count => f,
+        // One to three channels widened to RGBA as they are packed.
+        Some(PixelFormat::Rgba8) if count < 4 => PixelFormat::Rgba8,
         Some(_) => return None,
         None => PixelFormat::from_channels(count, 8)?,
     };
@@ -6904,10 +7015,11 @@ fn choose_format(planes: &[Plane], req: &DecodeRequest<'_>) -> Result<PixelForma
 }
 
 /// The pixel format for `count` channels, 16 bits deep where `deep`, unless
-/// the request names one.
+/// the request names one: of as many channels, or RGBA of one to three.
 fn format_for(count: usize, deep: bool, req: &DecodeRequest<'_>) -> Result<PixelFormat, Error> {
     if let Some(f) = req.format {
-        if f.channels() != count {
+        let widened = f == PixelFormat::Rgba8 && count < 4;
+        if f.channels() != count && !widened {
             return Err(Error::InvalidRequest(
                 "the format's channels differ from the components asked for",
             ));
@@ -7028,12 +7140,17 @@ fn fill(target: &mut Target<'_>, index: usize, region: Rect, channels: usize) {
             y0,
             flip,
             skip,
+            rgba,
+            ..
         } => {
+            let size = if *rgba { 4 } else { channels };
             for y in region.y0..region.y1 {
                 let row = output::flip_row((y - *y0) as usize, *height as usize, *flip);
-                let start = row * *stride + (region.x0 - *x0) as usize * channels + index - *skip;
-                for x in 0..region.width() as usize {
-                    out[start + x * channels] = 128;
+                let start = row * *stride + (region.x0 - *x0) as usize * size - *skip;
+                let pixels =
+                    out[start..start + region.width() as usize * size].chunks_exact_mut(size);
+                for px in pixels {
+                    put_channel(px, index, channels, 128, *rgba);
                 }
             }
         }
@@ -7077,15 +7194,20 @@ fn put_plane(target: &mut Target<'_>, index: usize, channels: usize, plane: &Pla
         y0,
         flip,
         skip,
+        rgba,
+        ..
     } = target
     else {
         return;
     };
+    let size = if *rgba { 4 } else { channels };
     for y in 0..plane.height {
         let row = output::flip_row((plane.y0 + y - *y0) as usize, *height as usize, *flip);
-        let start = row * *stride + (plane.x0 - *x0) as usize * channels + index - *skip;
-        for x in 0..plane.width {
-            out[start + x as usize * channels] = plane.get(x, y).clamp(0, 255) as u8;
+        let start = row * *stride + (plane.x0 - *x0) as usize * size - *skip;
+        let pixels = out[start..start + plane.width as usize * size].chunks_exact_mut(size);
+        for (x, px) in pixels.enumerate() {
+            let v = plane.get(x as u32, y).clamp(0, 255) as u8;
+            put_channel(px, index, channels, v, *rgba);
         }
     }
 }

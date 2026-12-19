@@ -807,6 +807,53 @@ pub(crate) fn pack_int(out: &mut [u8], rows: &[&[i16]], width: usize) {
     }
 }
 
+/// The bytes `p` of a pixel of `n` channels, 1 to 3, as RGBA: one is
+/// grey, put into red, green and blue; two are grey and alpha; three are
+/// red, green and blue. Alpha is 255 where the pixel has none.
+#[inline(always)]
+pub(crate) fn rgba_of(p: [u8; 4], n: usize) -> [u8; 4] {
+    match n {
+        1 => [p[0], p[0], p[0], 255],
+        2 => [p[0], p[0], p[0], p[1]],
+        _ => [p[0], p[1], p[2], 255],
+    }
+}
+
+/// Rows of one to three channels to RGBA pixels ([`rgba_of`]), each
+/// sample a byte as `byte` makes it.
+#[inline(always)]
+fn pack_rgba<T: Copy>(out: &mut [u8], rows: &[&[T]], width: usize, byte: impl Fn(T) -> u8) {
+    let n = rows.len();
+    assert!(n < 4, "{n} channels widened to RGBA");
+    for (x, px) in out[..width * 4]
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        let mut p = [0u8; 4];
+        for (b, row) in p.iter_mut().zip(rows) {
+            *b = byte(row[x]);
+        }
+        *px = rgba_of(p, n);
+    }
+}
+
+/// [`pack_fix`]'s pixels as RGBA ([`rgba_of`]).
+pub(crate) fn pack_fix_rgba(out: &mut [u8], rows: &[&[i16]], width: usize) {
+    pack_rgba(out, rows, width, fix_to_u8);
+}
+
+/// [`pack_f32`]'s pixels as RGBA ([`rgba_of`]).
+pub(crate) fn pack_f32_rgba(out: &mut [u8], rows: &[&[f32]], width: usize) {
+    pack_rgba(out, rows, width, f32_to_u8);
+}
+
+/// [`pack_int`]'s pixels as RGBA ([`rgba_of`]).
+pub(crate) fn pack_int_rgba(out: &mut [u8], rows: &[&[i16]], width: usize) {
+    pack_rgba(out, rows, width, int_to_u8);
+}
+
 /// One pixel through the irreversible colour transform (T.800 G.3) in
 /// 16-bit fixed point: red, green and blue of luma `l` and chroma `u` and
 /// `v`, saturating.
@@ -878,6 +925,30 @@ fn pack_coloured<T: Copy>(
     }
 }
 
+/// [`pack_coloured`] of the three rows the colour transform joins and no
+/// other, into RGBA pixels of alpha 255.
+#[inline(always)]
+fn pack_coloured_rgba<T: Copy>(
+    out: &mut [u8],
+    rows: &[&[T]],
+    width: usize,
+    colour: impl Fn(T, T, T) -> [u8; 3],
+) {
+    let n = rows.len();
+    let [y, cb, cr] = rows else {
+        panic!("{n} rows for a colour transform widened to RGBA");
+    };
+    for (x, px) in out[..width * 4]
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        let [r, g, b] = colour(y[x], cb[x], cr[x]);
+        *px = [r, g, b, 255];
+    }
+}
+
 /// Floating-point samples of 8-bit components, the first three rows
 /// through [`ict_f32`].
 pub(crate) fn ict_pack_f32(out: &mut [u8], rows: &[&[f32]], width: usize) {
@@ -897,6 +968,27 @@ pub(crate) fn ict_pack_fix(out: &mut [u8], rows: &[&[i16]], width: usize) {
 pub(crate) fn rct_pack_int(out: &mut [u8], rows: &[&[i16]], width: usize) {
     let colour = |l, u, v| rct_pixel_i16(l, u, v).map(int_to_u8);
     pack_coloured(out, rows, width, colour, int_to_u8);
+}
+
+/// [`ict_pack_f32`]'s pixels as RGBA of alpha 255.
+pub(crate) fn ict_pack_f32_rgba(out: &mut [u8], rows: &[&[f32]], width: usize) {
+    pack_coloured_rgba(out, rows, width, |l, u, v| {
+        ict_pixel_f32(l, u, v).map(f32_to_u8)
+    });
+}
+
+/// [`ict_pack_fix`]'s pixels as RGBA of alpha 255.
+pub(crate) fn ict_pack_fix_rgba(out: &mut [u8], rows: &[&[i16]], width: usize) {
+    pack_coloured_rgba(out, rows, width, |l, u, v| {
+        ict_pixel_i16(l, u, v).map(fix_to_u8)
+    });
+}
+
+/// [`rct_pack_int`]'s pixels as RGBA of alpha 255.
+pub(crate) fn rct_pack_int_rgba(out: &mut [u8], rows: &[&[i16]], width: usize) {
+    pack_coloured_rgba(out, rows, width, |l, u, v| {
+        rct_pixel_i16(l, u, v).map(int_to_u8)
+    });
 }
 
 pub(crate) fn rct_i32(y: &mut [i32], cb: &mut [i32], cr: &mut [i32]) {

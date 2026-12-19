@@ -1708,7 +1708,9 @@ typedef struct pnj2k_decode_params {
   uint32_t component_count;
   /**
    * A `pnj2k_pixel_format`; `PNJ2K_FORMAT_AUTO` for the one the
-   * components suggest.
+   * components suggest. `PNJ2K_FORMAT_RGBA8` takes one to three
+   * channels as well as four: grey is put into red, green and blue, and
+   * alpha is 255 where there is none, as the decode packs the pixels.
    */
   uint32_t format;
   /**

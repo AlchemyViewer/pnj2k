@@ -255,6 +255,56 @@ fn a_warm_decoder_allocates_nothing() {
     }
 }
 
+/// Grey, grey and alpha, and RGB textures decoded into a caller's buffer
+/// of RGBA pixels, widened as the lines are packed, allocate nothing once
+/// warm, at every discard, in fixed and in floating point.
+#[test]
+fn a_warm_decoder_widening_to_rgba_allocates_nothing() {
+    let _turn = turn();
+    let mut decoder = Decoder::new();
+    let mut out = Vec::new();
+    for (width, height, channels, reversible) in [
+        (96, 80, 3, false),
+        (50, 70, 1, true),
+        (33, 65, 2, false),
+        (64, 48, 3, true),
+        (128, 128, 1, false),
+    ] {
+        let data = texture(width, height, channels, reversible, 11);
+        let cs = Codestream::parse(&data, Mode::Lenient).unwrap();
+        let levels = cs.min_levels().min(5);
+        let mut count = 0;
+        for round in 0..2 {
+            let before = allocations();
+            for reduce in 0..=levels {
+                for fixed in [true, false] {
+                    let req = DecodeRequest::new()
+                        .reduce(reduce)
+                        .format(PixelFormat::Rgba8)
+                        .fixed_point(fixed);
+                    let shape = cs.decoded_shape(&req).unwrap();
+                    let (w, h) = (shape.width, shape.height);
+                    let len = w as usize * h as usize * 4;
+                    if out.len() < len {
+                        out.resize(len, 0);
+                    }
+                    let image = ImageMut::new(&mut out[..len], w, h, w as usize * 4);
+                    let decoded = decoder.decode_into(&cs, &data, &req, image).unwrap();
+                    assert_eq!(decoded.format(), PixelFormat::Rgba8);
+                    assert_eq!(decoded.warnings(), []);
+                }
+            }
+            if round == 1 {
+                count = allocations() - before;
+            }
+        }
+        assert_eq!(
+            count, 0,
+            "{width}x{height}x{channels}, reversible {reversible}"
+        );
+    }
+}
+
 /// One codestream parsed again for each texture, of textures whose main
 /// headers are the same, and decoded into a caller's buffer, allocates
 /// nothing once warm: the main header is taken again and the tile's
