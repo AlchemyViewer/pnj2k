@@ -941,7 +941,9 @@ fn bad_requests_are_refused() {
     p.format = 9;
     assert_eq!(call(&p, &mut buf), PNJ2K_INVALID_ARGUMENT);
     p = params();
-    p.format = pnj2k_pixel_format::PNJ2K_FORMAT_RGBA8 as u32;
+    p.format = pnj2k_pixel_format::PNJ2K_FORMAT_RGBA16 as u32;
+    assert_eq!(call(&p, &mut buf), PNJ2K_INVALID_REQUEST);
+    p.format = pnj2k_pixel_format::PNJ2K_FORMAT_GRAY_ALPHA8 as u32;
     assert_eq!(call(&p, &mut buf), PNJ2K_INVALID_REQUEST);
     p = params();
     p.first_component = 3;

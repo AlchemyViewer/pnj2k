@@ -581,7 +581,7 @@ static void test_decode(const unsigned char *data, size_t len) {
     params.flags = PNJ2K_FLIP_ROWS;
 
     /* A format whose channels differ from the components. */
-    params.format = PNJ2K_FORMAT_RGBA8;
+    params.format = PNJ2K_FORMAT_GRAY_ALPHA8;
     image.pixels = rgba;
     image.size = sizeof rgba;
     CHECK_STATUS(dec, pnj2k_decode(dec, data, len, &params, &image),

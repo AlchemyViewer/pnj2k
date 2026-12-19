@@ -142,7 +142,10 @@ impl<'a> DecodeRequest<'a> {
     /// Sets the pixel format for [`Decoder::decode`] and
     /// [`Decoder::decode_into`].
     ///
-    /// Its channel count must match the selected components or JP2 channels.
+    /// Its channel count must match the selected components or JP2 channels,
+    /// but for [`PixelFormat::Rgba8`], which takes one to three as well: one
+    /// is grey, put into red, green and blue; two are grey and alpha; three
+    /// are red, green and blue; and alpha is 255 where there is none.
     /// Samples are scaled to the format's depth with rounding. Signed samples
     /// are first offset to unsigned values. A sample that is not a whole
     /// number, of a lossy component deeper than the format or one that an
@@ -2012,7 +2015,8 @@ impl Decoder {
     /// [`Error::InvalidRequest`] where the request does not fit the
     /// codestream: components not in the image, more levels discarded than
     /// 32 or than a tile-component decoded has, a format whose channels are
-    /// not as many as the image's, more than four channels with no format,
+    /// not as many as the image's (but for RGBA8 of one to three), more
+    /// than four channels with no format,
     /// channels of different sizes, or a region, or a decode that
     /// upsamples, where a component asked for holds no sample; and where
     /// the request's [executor](DecodeRequest::executor) returns without
@@ -6904,10 +6908,11 @@ fn choose_format(planes: &[Plane], req: &DecodeRequest<'_>) -> Result<PixelForma
 }
 
 /// The pixel format for `count` channels, 16 bits deep where `deep`, unless
-/// the request names one.
+/// the request names one: of as many channels, or RGBA of one to three.
 fn format_for(count: usize, deep: bool, req: &DecodeRequest<'_>) -> Result<PixelFormat, Error> {
     if let Some(f) = req.format {
-        if f.channels() != count {
+        let widened = f == PixelFormat::Rgba8 && count < 4;
+        if f.channels() != count && !widened {
             return Err(Error::InvalidRequest(
                 "the format's channels differ from the components asked for",
             ));

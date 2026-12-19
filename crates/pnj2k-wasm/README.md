@@ -105,7 +105,7 @@ Its options pick what is decoded:
 | `layers` | The most quality layers to decode. |
 | `region` | `{ x, y, width, height }`: the only pixels to decode. |
 | `components` | `{ first, count }`: the only components to decode. |
-| `format` | `"gray8"`, `"grayAlpha8"`, `"rgb8"`, `"rgba8"`, or their 16-bit forms. The default comes from the components. |
+| `format` | `"gray8"`, `"grayAlpha8"`, `"rgb8"`, `"rgba8"`, or their 16-bit forms. The default comes from the components. `"rgba8"` takes one to three channels too, as `ImageData` wants them: grey is put into red, green and blue, and alpha is 255 where there is none. |
 | `flipRows`, `srgb`, `upsample`, `interpolate`, `fixedPoint` | Switches: the Rust crate's `DecodeRequest::flip_rows`, `srgb`, `upsample`, `interpolate` and `fixed_point`. |
 | `strict`, `limits` | For the parse. Strict mode fails where lenient mode, the default, works around damage. `limits` bounds what a hostile file can make a decode allocate. |
 

@@ -1673,6 +1673,32 @@ struct Rows {
     h: usize,
     stride: usize,
     bits: u32,
+    /// The channels of a pixel: as many as the planes, or four where one
+    /// to three are widened to RGBA ([`place`]).
+    size: usize,
+}
+
+/// Puts sample `v` of channel `c` of `n` into the pixel `px`: as it is, or
+/// where `widen`, into the places of an RGBA pixel it fills: one channel
+/// is grey, put into red, green and blue; two are grey and alpha; three
+/// are red, green and blue; and `opaque` is the alpha, put beside the
+/// first channel, of a pixel with none.
+#[inline]
+fn place<O: Copy>(px: &mut [O], c: usize, n: usize, v: O, opaque: O, widen: bool) {
+    if !widen {
+        px[c] = v;
+        return;
+    }
+    match (n, c) {
+        (1, _) => px[..4].copy_from_slice(&[v, v, v, opaque]),
+        (2, 0) => px[..3].fill(v),
+        (2, _) => px[3] = v,
+        (_, 0) => {
+            px[0] = v;
+            px[3] = opaque;
+        }
+        (_, c) => px[c] = v,
+    }
 }
 
 /// A plane whose samples are 32-bit integers of the output's own depth:
@@ -1680,14 +1706,16 @@ struct Rows {
 type Exact<'a> = (&'a [i32], usize, i32);
 
 impl Rows {
-    /// The rows of `out`, which must hold `channels` channels of `format`.
+    /// The rows of `out`, which must hold `channels` channels of `format`,
+    /// or one to three of them widened to RGBA.
     fn of(
         channels: usize,
         format: PixelFormat,
         flip: bool,
         out: &ImageMut<'_>,
     ) -> Result<Self, Error> {
-        if channels != format.channels() {
+        let widened = format == PixelFormat::Rgba8 && channels < 4;
+        if channels != format.channels() && !widened {
             return Err(Error::InvalidRequest(
                 "the format's channels differ from the components asked for",
             ));
@@ -1699,6 +1727,7 @@ impl Rows {
             h: out.height as usize,
             stride: out.stride,
             bits: format.bits(),
+            size: format.channels(),
         })
     }
 
@@ -1725,12 +1754,14 @@ impl Rows {
             std::array::from_fn(|c| planes.get(c).and_then(|p| Rescale::of(p, self.bits)));
         let narrows: [Option<Narrow>; 4] =
             std::array::from_fn(|c| planes.get(c).and_then(|p| Narrow::of(p, self.bits)));
-        let channels = planes.len();
+        let (channels, size) = (planes.len(), self.size);
+        let (widen, opaque) = (size != channels, narrow((1 << self.bits) - 1));
         for y in 0..self.h {
             let row = flip_row(y, self.h, self.flip) * self.stride;
+            let pixels = &mut buf[row..row + self.w * size];
             for (c, p) in planes.iter().enumerate() {
                 let at = y * p.width as usize;
-                let pixels = buf[row..row + self.w * channels].chunks_exact_mut(channels);
+                let pixels = pixels.chunks_exact_mut(size);
                 let (r, n) = (
                     rescales.get(c).copied().flatten(),
                     narrows.get(c).copied().flatten(),
@@ -1738,23 +1769,25 @@ impl Rows {
                 match (&p.samples, r, n) {
                     (Samples::I32(samples), Some(r), _) => {
                         for (px, &v) in pixels.zip(&samples[at..][..self.w]) {
-                            px[c] = narrow(r.apply(v));
+                            place(px, c, channels, narrow(r.apply(v)), opaque, widen);
                         }
                     }
                     (Samples::F32(samples), _, Some(n)) => {
                         for (px, &v) in pixels.zip(&samples[at..][..self.w]) {
-                            px[c] = narrow(n.apply(f64::from(v)));
+                            let v = narrow(n.apply(f64::from(v)));
+                            place(px, c, channels, v, opaque, widen);
                         }
                     }
                     (Samples::F64(samples), _, Some(n)) => {
                         for (px, &v) in pixels.zip(&samples[at..][..self.w]) {
-                            px[c] = narrow(n.apply_f64(v));
+                            place(px, c, channels, narrow(n.apply_f64(v)), opaque, widen);
                         }
                     }
                     _ => {
                         for (x, px) in pixels.enumerate() {
                             let v = p.samples.int(at + x);
-                            px[c] = narrow(scale(v, p.precision, p.signed, self.bits));
+                            let v = narrow(scale(v, p.precision, p.signed, self.bits));
+                            place(px, c, channels, v, opaque, widen);
                         }
                     }
                 }
@@ -1835,6 +1868,18 @@ impl Rows {
     ) {
         let most = ((1u32 << self.bits) - 1) as i32;
         let row = flip_row(y, self.h, self.flip) * self.stride;
+        if self.size != N {
+            // One to three channels widened to RGBA ([`place`]).
+            let opaque = narrow(most as u32);
+            let (pixels, _) = buf[row..row + self.w * 4].as_chunks_mut::<4>();
+            for (x, px) in pixels.iter_mut().enumerate() {
+                for c in 0..N {
+                    let v = lines[c][x].saturating_add(offsets[c]).clamp(0, most);
+                    place(px, c, N, narrow(v as u32), opaque, true);
+                }
+            }
+            return;
+        }
         let (pixels, _) = buf[row..row + self.w * N].as_chunks_mut::<N>();
         for (x, px) in pixels.iter_mut().enumerate() {
             for c in 0..N {
