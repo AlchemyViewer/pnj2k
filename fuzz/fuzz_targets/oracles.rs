@@ -125,7 +125,10 @@ fuzz_target!(|input: &[u8]| {
 
 /// Check 0: `decode_into` against `decode`.
 fn into(data: &[u8], ask: Ask, layout: u8) {
-    let Ok(cs) = Codestream::parse_with_limits(data, ask.mode, limits()) else {
+    let Ok(cs) = Codestream::parse(
+        data,
+        pnj2k::ParseOptions::new().mode(ask.mode).limits(limits()),
+    ) else {
         return;
     };
     let Some(req) = ask.pixels(&cs) else {
@@ -190,7 +193,10 @@ fn rows<T: Copy>(buf: &[T], row: usize, stride: usize, height: usize) -> Vec<T> 
 /// Check 1: a decoder that decoded `first` decodes `second` as a new one
 /// does.
 fn reuse(first: &[u8], second: &[u8], ask: Ask) {
-    let Ok(cs) = Codestream::parse_with_limits(second, ask.mode, limits()) else {
+    let Ok(cs) = Codestream::parse(
+        second,
+        pnj2k::ParseOptions::new().mode(ask.mode).limits(limits()),
+    ) else {
         return;
     };
     let mut decoder = Decoder::new();
@@ -200,7 +206,10 @@ fn reuse(first: &[u8], second: &[u8], ask: Ask) {
             let _ = decoder.decode(&cs, second, &req);
         }
         let _ = decoder.decode_planes(&cs, second, &other.planes());
-    } else if let Ok(before) = Codestream::parse_with_limits(first, ask.mode, limits()) {
+    } else if let Ok(before) = Codestream::parse(
+        first,
+        pnj2k::ParseOptions::new().mode(ask.mode).limits(limits()),
+    ) {
         let _ = decoder.decode_planes(&before, first, &ask.planes());
         if let Some(req) = ask.pixels(&before) {
             let _ = decoder.decode(&before, first, &req);
@@ -220,7 +229,10 @@ fn reuse(first: &[u8], second: &[u8], ask: Ask) {
 /// decoded by the decoder that decoded the prefix, against a fresh parse
 /// on a new decoder.
 fn stream(first: &[u8], data: &[u8], ask: Ask) {
-    let Ok(kept) = Codestream::parse_with_limits(first, ask.mode, limits()) else {
+    let Ok(kept) = Codestream::parse(
+        first,
+        pnj2k::ParseOptions::new().mode(ask.mode).limits(limits()),
+    ) else {
         return;
     };
     let mut decoder = Decoder::new();
@@ -228,7 +240,10 @@ fn stream(first: &[u8], data: &[u8], ask: Ask) {
         let _ = decoder.decode(&kept, first, &req);
     }
     let _ = decoder.decode_planes(&kept, first, &ask.planes());
-    let Ok(fresh) = Codestream::parse_with_limits(data, ask.mode, limits()) else {
+    let Ok(fresh) = Codestream::parse(
+        data,
+        pnj2k::ParseOptions::new().mode(ask.mode).limits(limits()),
+    ) else {
         return;
     };
     let mut again = kept.clone();
@@ -252,7 +267,12 @@ fn stream(first: &[u8], data: &[u8], ask: Ask) {
 
 /// Check 3: each layer's end against the reach of the prefix it cuts.
 fn layer_ends(data: &[u8]) {
-    let Ok(cs) = Codestream::parse_with_limits(data, Mode::Strict, limits()) else {
+    let Ok(cs) = Codestream::parse(
+        data,
+        pnj2k::ParseOptions::new()
+            .mode(Mode::Strict)
+            .limits(limits()),
+    ) else {
         return;
     };
     let Ok(whole) = cs.reach(data) else {
@@ -274,7 +294,7 @@ fn layer_ends(data: &[u8]) {
         .any(|m| matches!(m.code, 0xFF60 | 0xFF61));
     let held = |len: usize| {
         let prefix = &data[..len];
-        Codestream::parse_with_limits(prefix, Mode::Lenient, limits())
+        Codestream::parse(prefix, limits())
             .and_then(|cut| cut.reach(prefix))
             .map(|reach| reach.layers(0))
     };

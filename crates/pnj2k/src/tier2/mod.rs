@@ -3837,7 +3837,8 @@ mod tests {
         };
         let read_with = |data: &[u8], mode: Mode, max: u32| {
             let limits = Limits::default().max_progression_volumes(max);
-            let cs = Codestream::parse_with_limits(data, mode, limits).unwrap();
+            let cs = Codestream::parse(data, crate::ParseOptions::new().mode(mode).limits(limits))
+                .unwrap();
             let mut tile = Tile::default();
             let mut w = Warnings::new(mode);
             read_parsed(&cs, data, &mut tile, &mut w, &mut Scratch::default(), None)
@@ -3887,7 +3888,8 @@ mod tests {
         }
         b.extend_from_slice(&[0xFF, 0xD9]);
         let read = |mode: Mode, limits: Limits| {
-            let cs = Codestream::parse_with_limits(&b, mode, limits).unwrap();
+            let cs = Codestream::parse(&b, crate::ParseOptions::new().mode(mode).limits(limits))
+                .unwrap();
             assert_eq!(cs.tile_params(0).pocs.len(), 3 * most as usize);
             let mut tile = Tile::default();
             let mut w = Warnings::new(mode);

@@ -77,6 +77,7 @@
 
 pub(crate) mod jp2;
 pub(crate) mod markers;
+mod options;
 mod params;
 mod probe;
 mod profile;
@@ -93,6 +94,7 @@ use fearless_simd::{Level, dispatch, u8x64};
 
 pub use jp2::{ChannelDefinition, Colour, ComponentMapping, Jp2Header, Palette, Resolution};
 pub(crate) use markers::{PPM, PPT};
+pub use options::ParseOptions;
 pub(crate) use params::{CodingParams, CompList};
 pub use probe::{Info, probe, probe_with_limits};
 pub(crate) use segments::{
@@ -583,7 +585,12 @@ impl Codestream {
         (len == self.data_len).then_some(self.cache_identity)
     }
 
-    /// Parses a raw codestream or a JP2 file, with the default [`Limits`].
+    /// Parses a raw codestream or a JP2 file.
+    ///
+    /// `options` are a [`Mode`], [`Limits`], or [`ParseOptions`] for both;
+    /// what they leave unsaid is lenient, with the default limits. An image
+    /// larger than the limits allow is refused before anything it sizes is
+    /// allocated. What else the parse holds grows with the length of `data`.
     ///
     /// # Errors
     ///
@@ -592,21 +599,14 @@ impl Codestream {
     /// or, in a JP2 file, before the codestream box begins; [`Error::Invalid`] and [`Error::Unsupported`] for headers or
     /// JP2 boxes that cannot be decoded; [`Error::LimitExceeded`]; and in
     /// strict mode [`Error::Strict`].
-    pub fn parse(data: &[u8], mode: Mode) -> Result<Self, Error> {
-        Self::parse_with_limits(data, mode, Limits::default())
+    pub fn parse(data: &[u8], options: impl Into<ParseOptions>) -> Result<Self, Error> {
+        Self::parsed(data, options.into())
     }
 
-    /// Parses a raw codestream or a JP2 file, refusing images larger than
-    /// `limits` allow.
-    ///
-    /// An image is refused before anything it sizes is allocated. What else
-    /// the parse holds grows with the length of `data`.
-    ///
-    /// # Errors
-    ///
-    /// As [`parse`](Self::parse).
-    pub fn parse_with_limits(data: &[u8], mode: Mode, limits: Limits) -> Result<Self, Error> {
-        Parser::<()>::new(data, mode, limits)?.run(None)
+    /// [`parse`](Self::parse), compiled here once, whatever its callers give
+    /// for the options.
+    fn parsed(data: &[u8], options: ParseOptions) -> Result<Self, Error> {
+        Parser::<()>::new(data, options.mode, options.limits)?.run(None)
     }
 
     /// Parses the main header `data` begins with alone, as a codestream of
@@ -662,23 +662,13 @@ impl Codestream {
     /// SOT marker that ends the main header, which is
     /// [`Error::Truncated`] only where the data ends before its SIZ, COD
     /// and QCD marker segments are whole.
-    pub fn parse_main_header(data: &[u8], mode: Mode) -> Result<Self, Error> {
-        Self::parse_main_header_with_limits(data, mode, Limits::default())
+    pub fn parse_main_header(data: &[u8], options: impl Into<ParseOptions>) -> Result<Self, Error> {
+        Self::main_header_parsed(data, options.into())
     }
 
-    /// Parses the main header `data` begins with alone, as
-    /// [`parse_main_header`](Self::parse_main_header) does, refusing images
-    /// larger than `limits` allow.
-    ///
-    /// # Errors
-    ///
-    /// As [`parse_main_header`](Self::parse_main_header).
-    pub fn parse_main_header_with_limits(
-        data: &[u8],
-        mode: Mode,
-        limits: Limits,
-    ) -> Result<Self, Error> {
-        let mut parser = Parser::<()>::new(data, mode, limits)?;
+    /// [`parse_main_header`](Self::parse_main_header), compiled here once.
+    fn main_header_parsed(data: &[u8], options: ParseOptions) -> Result<Self, Error> {
+        let mut parser = Parser::<()>::new(data, options.mode, options.limits)?;
         parser.alone = true;
         parser.run(None)
     }
@@ -877,7 +867,13 @@ impl Codestream {
     /// [`Error::Strict`] for damaged packets.
     pub fn extend(&mut self, data: &[u8]) -> Result<(), Error> {
         self.check_data(data)?;
-        let mut next = Self::parse_with_limits(data, self.mode, self.limits)?;
+        let mut next = Self::parsed(
+            data,
+            ParseOptions {
+                mode: self.mode,
+                limits: self.limits,
+            },
+        )?;
         // The longer data begins with the bytes a main header was kept for,
         // compared here and not by the digest alone: so `next` read the same
         // header from them, and what was kept for `self` holds for both.
@@ -903,7 +899,7 @@ impl Codestream {
 
     /// Parses `data` in place of the data parsed, with the mode and limits
     /// the codestream was parsed with: it is then what
-    /// [`parse_with_limits`](Self::parse_with_limits) gives with them, made
+    /// [`parse`](Self::parse) gives with them, made
     /// with what can be taken again of this parse. A program that decodes
     /// one texture after another, as a viewer does, keeps one codestream
     /// for them all.

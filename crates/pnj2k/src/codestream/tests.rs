@@ -1335,7 +1335,7 @@ fn channel_definitions_must_be_whole_and_distinct() {
 fn limits_refuse_large_images() {
     let lim = Limits::default().max_area(63);
     assert!(matches!(
-        Codestream::parse_with_limits(&tiny_codestream(), Mode::Lenient, lim),
+        Codestream::parse(&tiny_codestream(), lim),
         Err(Error::LimitExceeded {
             what: "image area",
             ..
@@ -3632,8 +3632,7 @@ fn a_probe_takes_the_limits_a_parse_takes() {
     seg(&mut b, markers::COD, &COD);
     seg(&mut b, markers::QCD, &QCD);
     let b = eoc([b, tile_part(0, &[], &[0, 0], None)].concat());
-    let parse =
-        |limits| Codestream::parse_with_limits(&b, Mode::Lenient, limits).map(|cs| cs.info());
+    let parse = |limits| Codestream::parse(&b, limits).map(|cs| cs.info());
     assert!(matches!(probe(&b), Err(Error::LimitExceeded { .. })));
     assert_eq!(probe(&b), parse(Limits::default()));
     let wide = Limits::default().max_width(70_000);
@@ -4188,7 +4187,7 @@ fn an_image_has_at_most_the_tiles_isot_numbers() {
     let fewer = Limits::default().max_tiles(65534);
     let b = eoc(most);
     assert_eq!(
-        Codestream::parse_with_limits(&b, Mode::Lenient, fewer).unwrap_err(),
+        Codestream::parse(&b, fewer).unwrap_err(),
         Error::LimitExceeded {
             what: "tile count",
             value: 65535,
@@ -6777,4 +6776,44 @@ fn markers_of_many_short_tile_parts_are_each_counted() {
         assert_eq!(count(SOT), repeats);
         assert_eq!(count(markers::COM), repeats, "{repeats} tile-parts");
     }
+}
+
+/// A parse, and one of the main header alone, take a mode, limits or both,
+/// and what is left unsaid is lenient under the default limits.
+#[test]
+fn a_parse_takes_a_mode_limits_or_both() {
+    let data = tiny_codestream();
+    let few = Limits::new().max_tiles(7);
+    let both = ParseOptions::new().mode(Mode::Strict).limits(few);
+    let (lenient, default) = (Mode::Lenient, Limits::default());
+    for (options, want) in [
+        (ParseOptions::new(), (lenient, default)),
+        (Mode::Strict.into(), (Mode::Strict, default)),
+        (few.into(), (lenient, few)),
+        (both, (Mode::Strict, few)),
+        (
+            ParseOptions::from(Mode::Strict).limits(few),
+            (Mode::Strict, few),
+        ),
+        (
+            ParseOptions::from(few).mode(Mode::Strict),
+            (Mode::Strict, few),
+        ),
+    ] {
+        let cs = Codestream::parse(&data, options).unwrap();
+        assert_eq!((cs.mode(), *cs.limits()), want, "{options:?}");
+        if want.0 == lenient {
+            let cs = Codestream::parse_main_header(&data, options).unwrap();
+            assert_eq!((cs.mode(), *cs.limits()), want, "{options:?}, alone");
+        }
+    }
+    // The limits hold, whichever way they are given.
+    let none = Limits::new().max_width(0);
+    let over = |r: Result<Codestream, Error>| matches!(r, Err(Error::LimitExceeded { .. }));
+    assert!(over(Codestream::parse(&data, none)));
+    assert!(over(Codestream::parse(
+        &data,
+        ParseOptions::new().limits(none)
+    )));
+    assert!(over(Codestream::parse_main_header(&data, none)));
 }

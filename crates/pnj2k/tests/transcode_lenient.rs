@@ -1265,7 +1265,7 @@ fn built_inputs() -> Vec<Input> {
 /// The kinds of warning a lenient parse and a lenient decode of `bytes`
 /// give, under `limits`.
 fn warned(bytes: &[u8], limits: Limits) -> Vec<String> {
-    let Ok(cs) = Codestream::parse_with_limits(bytes, Mode::Lenient, limits) else {
+    let Ok(cs) = Codestream::parse(bytes, limits) else {
         return Vec::new();
     };
     let mut kinds: Vec<String> = cs.warnings().iter().map(warning_kind).collect();

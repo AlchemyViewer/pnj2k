@@ -1503,7 +1503,11 @@ fn threads_count_against_the_decoded_bytes_limit() {
     let reserved = 3 * blocks::thread_bytes((64, 64), false);
     let at = |limit: u64| {
         let limits = Limits::new().max_decoded_bytes(limit);
-        let cs = Codestream::parse_with_limits(&bytes, Mode::Strict, limits).unwrap();
+        let cs = Codestream::parse(
+            &bytes,
+            crate::ParseOptions::new().mode(Mode::Strict).limits(limits),
+        )
+        .unwrap();
         let mut transcoder = Transcoder::new(TranscodeParams::new());
         (
             transcoder.on(&threads).transcode(&cs, &bytes),
@@ -1551,7 +1555,11 @@ fn what_a_transcode_writes_counts_against_the_decoded_bytes_limit() {
         let tp = TranscodeParams::new().layers(form);
         let at = |limit: u64, executor: Option<&dyn Executor>| {
             let limits = Limits::new().max_decoded_bytes(limit);
-            let cs = Codestream::parse_with_limits(&bytes, Mode::Strict, limits).unwrap();
+            let cs = Codestream::parse(
+                &bytes,
+                crate::ParseOptions::new().mode(Mode::Strict).limits(limits),
+            )
+            .unwrap();
             let mut transcoder = Transcoder::new(tp);
             transcoder.crew.every = true;
             match executor {

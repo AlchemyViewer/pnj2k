@@ -170,7 +170,7 @@ pub unsafe extern "C" fn pnj2k_codestream_parse(
             }
             let data = bytes(data, len)?;
             let (mode, limits) = parse_options(params)?;
-            let cs = Codestream::parse_with_limits(data, mode, limits)?;
+            let cs = Codestream::parse(data, pnj2k::ParseOptions::new().mode(mode).limits(limits))?;
             d.record(cs.warnings(), None);
             out.write(Box::into_raw(Box::new(pnj2k_codestream { cs })));
             Ok(())
@@ -220,7 +220,10 @@ pub unsafe extern "C" fn pnj2k_codestream_parse_main_header(
             }
             let data = bytes(data, len)?;
             let (mode, limits) = parse_options(params)?;
-            let cs = Codestream::parse_main_header_with_limits(data, mode, limits)?;
+            let cs = Codestream::parse_main_header(
+                data,
+                pnj2k::ParseOptions::new().mode(mode).limits(limits),
+            )?;
             d.record(cs.warnings(), None);
             out.write(Box::into_raw(Box::new(pnj2k_codestream { cs })));
             Ok(())

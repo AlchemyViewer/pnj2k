@@ -583,7 +583,7 @@ type Transcoded = (Layers, Vec<u8>, TranscodeReport);
     reason = "one input's promises, in the order the module's documentation gives them"
 )]
 fn lenient(data: &[u8], how: &How) -> Result<(Checked, Option<Transcoded>), Failure> {
-    let Ok(cs) = Codestream::parse_with_limits(data, Mode::Lenient, how.limits) else {
+    let Ok(cs) = Codestream::parse(data, how.limits) else {
         return Ok((
             Checked::NotAsked("the lenient parse fails".to_owned()),
             None,
@@ -750,7 +750,10 @@ fn lenient(data: &[u8], how: &How) -> Result<(Checked, Option<Transcoded>), Fail
         let allowed =
             |w: &Warning| depth_carried && depth(w) || background_carried && background(w);
         let mode = if flaw { Mode::Lenient } else { Mode::Strict };
-        let ht = match Codestream::parse_with_limits(&out, mode, how.limits) {
+        let ht = match Codestream::parse(
+            &out,
+            pnj2k::ParseOptions::new().mode(mode).limits(how.limits),
+        ) {
             Ok(ht) => ht,
             Err(error) => {
                 let detail = format!("the output does not parse in {mode:?} mode: {error}");
@@ -762,7 +765,12 @@ fn lenient(data: &[u8], how: &How) -> Result<(Checked, Option<Transcoded>), Fail
             return Err(Failure::new(Kind::Conforms, f, detail));
         }
         if flaw {
-            let strict = Codestream::parse_with_limits(&out, Mode::Strict, how.limits);
+            let strict = Codestream::parse(
+                &out,
+                pnj2k::ParseOptions::new()
+                    .mode(Mode::Strict)
+                    .limits(how.limits),
+            );
             let refusal =
                 strict.and_then(|s| decode(&mut out_decoder, &s, &out, 0, None, Of::Planes));
             let refused = matches!(&refusal, Err(Error::Strict(w)) if allowed(w));
@@ -899,7 +907,12 @@ fn lenient(data: &[u8], how: &How) -> Result<(Checked, Option<Transcoded>), Fail
 /// leniently (`first`), and is refused where one fails. Whether it parsed
 /// strictly.
 fn strict(data: &[u8], how: &How, first: Option<&Transcoded>) -> Result<bool, Failure> {
-    let Ok(strict) = Codestream::parse_with_limits(data, Mode::Strict, how.limits) else {
+    let Ok(strict) = Codestream::parse(
+        data,
+        pnj2k::ParseOptions::new()
+            .mode(Mode::Strict)
+            .limits(how.limits),
+    ) else {
         return Ok(false);
     };
     let decoded = decode(&mut Decoder::new(), &strict, data, 0, None, Of::Planes);

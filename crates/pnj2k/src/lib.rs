@@ -38,7 +38,9 @@ mod transform;
 #[doc(inline)]
 pub use codestream::MarkerCount;
 #[doc(inline)]
-pub use codestream::{Codestream, Comment, Component, Info, Progression, probe, probe_with_limits};
+pub use codestream::{
+    Codestream, Comment, Component, Info, ParseOptions, Progression, probe, probe_with_limits,
+};
 #[doc(inline)]
 pub use decoder::{DecodeRequest, Decoder};
 #[doc(inline)]

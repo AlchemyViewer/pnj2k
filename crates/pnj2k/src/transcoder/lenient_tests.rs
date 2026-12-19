@@ -1395,7 +1395,7 @@ fn progression_changes_past_the_limits_are_cut_to_those_walked() {
         .unwrap();
     let data = encode(params, 64, 48, 3, 47);
     let limits = crate::Limits::default().max_progression_volumes(2);
-    let parse = |bytes: &[u8]| Codestream::parse_with_limits(bytes, Mode::Lenient, limits);
+    let parse = |bytes: &[u8]| Codestream::parse(bytes, limits);
     let samples = |cs: &Codestream, bytes: &[u8]| {
         let req = DecodeRequest::new().float_planes(true);
         let planes = Decoder::new().decode_planes(cs, bytes, &req).unwrap();

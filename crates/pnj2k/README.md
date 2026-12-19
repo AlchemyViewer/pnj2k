@@ -255,7 +255,7 @@ fn main() -> Result<(), pnj2k::Error> {
         .max_width(4096)
         .max_height(4096)
         .max_components(5);
-    let cs = pnj2k::Codestream::parse_with_limits(&bytes, pnj2k::Mode::Lenient, limits)?;
+    let cs = pnj2k::Codestream::parse(&bytes, limits)?;
     assert_eq!(cs.info().width, 8);
     Ok(())
 }

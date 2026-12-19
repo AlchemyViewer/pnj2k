@@ -236,7 +236,7 @@ pub fn probe(data: &[u8]) -> Result<Info, Error> {
 /// Reads a main header as [`probe`] does, refusing an image larger than
 /// `limits` allow.
 ///
-/// [`Codestream::parse_with_limits`](crate::Codestream::parse_with_limits)
+/// [`Codestream::parse`](crate::Codestream::parse) with the same limits
 /// refuses the same images, so a probe ahead of a parse with raised limits
 /// takes what the parse takes.
 ///

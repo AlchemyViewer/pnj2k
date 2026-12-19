@@ -7,7 +7,7 @@
 
 use std::process::ExitCode;
 
-use pnj2k::{DecodeRequest, Decoder, Limits, Mode, Stream, StreamState};
+use pnj2k::{DecodeRequest, Decoder, Mode, Stream, StreamState};
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -27,7 +27,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let mut stream = Stream::new(Mode::Lenient, Limits::default());
+    let mut stream = Stream::new(Mode::Lenient);
     let mut decoder = Decoder::new();
     for k in 1..=steps {
         // All that has come of the file, from its first byte.

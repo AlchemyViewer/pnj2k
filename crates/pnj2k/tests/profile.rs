@@ -162,7 +162,7 @@ fn wide() -> Limits {
 
 /// The restrictions a stream breaks, as the warnings of a lenient parse.
 fn broken(s: &Stream) -> Vec<Warning> {
-    Codestream::parse_with_limits(&s.bytes(), Mode::Lenient, wide())
+    Codestream::parse(&s.bytes(), wide())
         .unwrap()
         .warnings()
         .to_vec()
@@ -514,11 +514,18 @@ fn each_restriction_of_profiles_0_and_1_is_checked() {
         if restriction != "image and tile origin" {
             assert_eq!(warnings, std::slice::from_ref(&want), "{at}");
         }
-        let strict = Codestream::parse_with_limits(&s.bytes(), Mode::Strict, wide());
+        let strict = Codestream::parse(
+            &s.bytes(),
+            pnj2k::ParseOptions::new().mode(Mode::Strict).limits(wide()),
+        );
         assert!(matches!(strict, Err(Error::Strict(_))), "{at}");
         let none = Stream { rsiz: 0, ..s };
         assert!(
-            Codestream::parse_with_limits(&none.bytes(), Mode::Strict, wide()).is_ok(),
+            Codestream::parse(
+                &none.bytes(),
+                pnj2k::ParseOptions::new().mode(Mode::Strict).limits(wide())
+            )
+            .is_ok(),
             "{at}, no profile"
         );
     }
@@ -839,7 +846,10 @@ fn what_table_a45_allows_parses_in_strict_mode() {
     ]);
     for (what, s) in cases {
         let profile = s.rsiz - 1;
-        let parsed = Codestream::parse_with_limits(&s.bytes(), Mode::Strict, wide());
+        let parsed = Codestream::parse(
+            &s.bytes(),
+            pnj2k::ParseOptions::new().mode(Mode::Strict).limits(wide()),
+        );
         assert!(
             parsed.is_ok(),
             "Profile {profile}, {what}: {:?}",

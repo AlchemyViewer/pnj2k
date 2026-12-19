@@ -137,6 +137,7 @@ pub fn transcode(
     )?;
     let (mode, limits) = js::parse_options(&options)?;
     let params = params(&options)?;
-    let cs = pnj2k::Codestream::parse_with_limits(data, mode, limits).map_err(js::thrown)?;
+    let cs = pnj2k::Codestream::parse(data, pnj2k::ParseOptions::new().mode(mode).limits(limits))
+        .map_err(js::thrown)?;
     TRANSCODER.with_borrow_mut(|slot| run(slot, params, &cs, data))
 }

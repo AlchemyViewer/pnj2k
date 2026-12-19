@@ -427,7 +427,7 @@ fn discarding_past_the_levels_fails_without_tile_data() {
 fn the_output_counts_toward_the_decoded_bytes() {
     let data = header_only(0, 0, 4096, 4096, 64, 64, 0);
     let limits = Limits::default().max_decoded_bytes(1 << 20);
-    let cs = Codestream::parse_with_limits(&data, Mode::Lenient, limits).unwrap();
+    let cs = Codestream::parse(&data, limits).unwrap();
     let mut decoder = Decoder::new();
     for req in [
         DecodeRequest::new(),
@@ -454,7 +454,7 @@ fn the_output_counts_toward_the_decoded_bytes() {
     );
     // Room for the output and the lines.
     let limits = Limits::default().max_decoded_bytes(64 << 20);
-    let cs = Codestream::parse_with_limits(&data, Mode::Lenient, limits).unwrap();
+    let cs = Codestream::parse(&data, limits).unwrap();
     decoder.decode(&cs, &data, &DecodeRequest::new()).unwrap();
     // The largest image the default limits parse: its 4 GiB of pixels pass
     // no limit.
@@ -498,13 +498,13 @@ fn a_tile_decoded_whole_counts_toward_the_decoded_bytes() {
     let limits = Limits::default().max_decoded_bytes(21 * u64::from(side * side));
     let mut decoder = Decoder::new();
     let line = empty_tile(side, None);
-    let cs = Codestream::parse_with_limits(&line, Mode::Lenient, limits).unwrap();
+    let cs = Codestream::parse(&line, limits).unwrap();
     decoder.decode(&cs, &line, &DecodeRequest::new()).unwrap();
     decoder
         .decode_planes(&cs, &line, &DecodeRequest::new())
         .unwrap();
     let deep = empty_tile(side, Some(25));
-    let cs = Codestream::parse_with_limits(&deep, Mode::Lenient, limits).unwrap();
+    let cs = Codestream::parse(&deep, limits).unwrap();
     let r = decoder.decode(&cs, &deep, &DecodeRequest::new());
     assert!(
         matches!(r, Err(Error::LimitExceeded { .. })),
@@ -2975,7 +2975,11 @@ fn the_limit_refuses_over_threads_only_what_it_refuses_on_one() {
         .unwrap();
     let parse = |limit: u64| {
         let limits = Limits::default().max_decoded_bytes(limit);
-        Codestream::parse_with_limits(&bytes, Mode::Strict, limits).unwrap()
+        Codestream::parse(
+            &bytes,
+            crate::ParseOptions::new().mode(Mode::Strict).limits(limits),
+        )
+        .unwrap()
     };
     let least = |passes: &dyn Fn(u64) -> bool| {
         let (mut lo, mut hi) = (0u64, 1 << 30);
@@ -3045,7 +3049,11 @@ fn a_tile_beside_others_counts_their_copies_in_one_band_or_two() {
         // A decode under `limit` as one of `decoders` side by side.
         let decode = |limit: u64, decoders: u64| {
             let limits = Limits::default().max_decoded_bytes(limit);
-            let cs = Codestream::parse_with_limits(&bytes, Mode::Strict, limits).unwrap();
+            let cs = Codestream::parse(
+                &bytes,
+                crate::ParseOptions::new().mode(Mode::Strict).limits(limits),
+            )
+            .unwrap();
             let mut decoder = Decoder::new();
             decoder.share = Some((u64::MAX, decoders));
             decoder.decode(&cs, &bytes, &req)
@@ -3891,10 +3899,11 @@ fn changing_tile_layouts_stays_within_the_layout_limit() {
     let cs = Codestream::parse(&warm, Mode::Strict).unwrap();
     decoder.decode(&cs, &warm, &req).unwrap();
     let limit = decoder.tile.layout_bytes();
-    let cs = Codestream::parse_with_limits(
+    let cs = Codestream::parse(
         &next,
-        Mode::Strict,
-        Limits::default().max_layout_bytes(limit),
+        crate::ParseOptions::new()
+            .mode(Mode::Strict)
+            .limits(Limits::default().max_layout_bytes(limit)),
     )
     .unwrap();
     let expected = Decoder::new().decode(&cs, &next, &req).unwrap();
@@ -3930,10 +3939,11 @@ fn an_oversized_kept_layout_goes_alone() {
     let layout = decoder.tile.layout_bytes();
     let held = decoder.held_bytes();
     assert!(layout > 0 && held > 0);
-    let tight = Codestream::parse_with_limits(
+    let tight = Codestream::parse(
         &bytes,
-        Mode::Strict,
-        Limits::default().max_layout_bytes(layout - 1),
+        crate::ParseOptions::new()
+            .mode(Mode::Strict)
+            .limits(Limits::default().max_layout_bytes(layout - 1)),
     )
     .unwrap();
     let counted = decoder.budget(&tight, &bytes, &req, true, 0).unwrap();
@@ -4184,12 +4194,7 @@ fn an_oversized_tile_layout_is_not_retried() {
         )
         .unwrap();
     let limit = fresh.tile.layout_bytes() - 1;
-    let cs = Codestream::parse_with_limits(
-        &next,
-        Mode::Lenient,
-        Limits::default().max_layout_bytes(limit),
-    )
-    .unwrap();
+    let cs = Codestream::parse(&next, Limits::default().max_layout_bytes(limit)).unwrap();
     let expected = Decoder::new().decode(&cs, &next, &req).unwrap_err();
     assert!(matches!(
         expected,
@@ -4553,7 +4558,7 @@ mod kept_estimates {
         let lenient = parse(&a);
         let strict = Codestream::parse(&a, Mode::Strict).unwrap();
         let limits = Limits::default().max_decoded_bytes(1 << 24);
-        let limited = Codestream::parse_with_limits(&a, Mode::Lenient, limits).unwrap();
+        let limited = Codestream::parse(&a, limits).unwrap();
         let mut decoder = Decoder::new();
         assert!(!kept(&mut decoder, image(&lenient, &a, &req)));
         assert!(!kept(&mut decoder, image(&strict, &a, &req)));
@@ -4571,7 +4576,7 @@ mod kept_estimates {
         let failed = decoder.decode(&limited, &changed, &req);
         assert_eq!(failed, Err(Error::DataMismatch));
         assert!(decoder.estimate.made.is_none());
-        let own = Codestream::parse_with_limits(&changed, Mode::Lenient, limits).unwrap();
+        let own = Codestream::parse(&changed, limits).unwrap();
         assert!(!kept(&mut decoder, image(&own, &changed, &req)));
         assert!(kept(&mut decoder, image(&own, &changed, &req)));
     }
@@ -4580,7 +4585,7 @@ mod kept_estimates {
     /// bytes.
     fn under(data: &[u8], limit: u64) -> Codestream {
         let limits = Limits::default().max_decoded_bytes(limit);
-        Codestream::parse_with_limits(data, Mode::Lenient, limits).unwrap()
+        Codestream::parse(data, limits).unwrap()
     }
 
     /// Whether `e` is a refusal for passing the limit on decoded bytes.
@@ -7351,7 +7356,11 @@ fn the_rows_of_tiles_decoded_at_once_count_against_the_limit() {
     // Whether a decode under `limit` succeeds, and with its tiles at once.
     let mut decode = |limit: u64| {
         let limits = Limits::default().max_decoded_bytes(limit);
-        let cs = Codestream::parse_with_limits(&bytes, Mode::Strict, limits).unwrap();
+        let cs = Codestream::parse(
+            &bytes,
+            crate::ParseOptions::new().mode(Mode::Strict).limits(limits),
+        )
+        .unwrap();
         let before = at_once();
         let decoded = decoder.decode_planes(&cs, &bytes, &req).is_ok();
         (decoded, at_once() > before)
@@ -7382,7 +7391,11 @@ fn the_tiles_widened_at_once_count_against_the_limit() {
         // decoded at once.
         let decode = |req: &DecodeRequest<'_>, limit: u64| {
             let limits = Limits::default().max_decoded_bytes(limit);
-            let cs = Codestream::parse_with_limits(&bytes, Mode::Strict, limits).unwrap();
+            let cs = Codestream::parse(
+                &bytes,
+                crate::ParseOptions::new().mode(Mode::Strict).limits(limits),
+            )
+            .unwrap();
             let before = at_once();
             let image = Decoder::new().decode(&cs, &bytes, req);
             (image, at_once() > before)
@@ -7484,7 +7497,11 @@ fn tiles_go_in_turn_where_the_limits_hold_no_more() {
     let want = Decoder::new().decode(&cs, &bytes, &DecodeRequest::new());
     assert!(want.is_ok());
     let decode = |limits: Limits| {
-        let cs = Codestream::parse_with_limits(&bytes, Mode::Strict, limits).unwrap();
+        let cs = Codestream::parse(
+            &bytes,
+            crate::ParseOptions::new().mode(Mode::Strict).limits(limits),
+        )
+        .unwrap();
         let before = at_once();
         let got = Decoder::new().decode(&cs, &bytes, &req);
         (got, at_once() - before)

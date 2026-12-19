@@ -70,7 +70,7 @@ impl Codestream {
         let mut cs = Self {
             data: data.unwrap_or_default(),
             parsed: 0,
-            stream: Stream::new(mode, limits),
+            stream: Stream::new(pnj2k::ParseOptions::new().mode(mode).limits(limits)),
         };
         cs.parse()?;
         Ok(cs)

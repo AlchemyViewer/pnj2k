@@ -8,7 +8,7 @@
 //! its length, and the third the decode's discard, output and threads. The
 //! rest is the codestream.
 
-use pnj2k::{Codestream, DecodeRequest, Decoder, Limits, Mode, decode::ScopedThreads};
+use pnj2k::{Codestream, DecodeRequest, Decoder, Limits, decode::ScopedThreads};
 
 pub(crate) fn check(input: &[u8]) {
     let [a, b, c, data @ ..] = input else {
@@ -32,15 +32,14 @@ pub(crate) fn check(input: &[u8]) {
         .fixed_point(c & 4 != 0)
         .executor(&threads);
     let planes = c & 8 != 0;
-    let Ok(mut extended) = Codestream::parse_with_limits(&data[..cuts[0]], Mode::Lenient, limits)
-    else {
+    let Ok(mut extended) = Codestream::parse(&data[..cuts[0]], limits) else {
         return;
     };
     let mut decoder = Decoder::new();
     for &cut in &cuts {
         let prefix = &data[..cut];
         let extension = extended.extend(prefix);
-        let fresh = match Codestream::parse_with_limits(prefix, Mode::Lenient, limits) {
+        let fresh = match Codestream::parse(prefix, limits) {
             Ok(fresh) => fresh,
             Err(error) => {
                 assert_eq!(extension, Err(error));
