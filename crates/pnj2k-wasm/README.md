@@ -1,24 +1,30 @@
 # pnj2k for JavaScript
 
-**The pnj2k JPEG 2000 codec, compiled to WebAssembly.** It decodes,
-encodes and transcodes JPEG 2000 Part 1 and HTJ2K (Part 15) codestreams,
-and JP2 and JPH files, with typed options and results.
+**Decode and encode JPEG 2000 images in the browser or Node.** This is the
+pnj2k codec compiled to WebAssembly, with TypeScript types. It reads and
+writes JPEG 2000 and HTJ2K images (`.jp2`, `.j2k`, `.j2c`, `.jph`).
 
-- **Streaming.** It decodes a stream from its first bytes, so a viewer
-  can show a texture while the rest is still arriving.
-- **Runs anywhere.** It runs in browsers, workers, bundlers, Deno and
-  Node.
-- **Same results.** Its results match the native library's, bit for
-  bit.
+```js
+import init, { decode } from "pnj2k";
 
-New to JPEG 2000? The repository README's
+await init();
+const bytes = new Uint8Array(await (await fetch("photo.jp2")).arrayBuffer());
+const image = decode(bytes, { format: "rgba8" });
+context.putImageData(new ImageData(image.data, image.width, image.height), 0, 0);
+```
+
+- **Streaming.** Show an image from its first bytes, then sharpen it as the
+  rest arrives.
+- **Runs anywhere.** Browsers, workers, bundlers, Deno and Node.
+- **The same results** as the native library, bit for bit.
+
+New to JPEG 2000?
 [JPEG 2000 in five minutes](../../README.md#jpeg-2000-in-five-minutes)
-explains the terms this page uses.
+explains the ideas this page uses.
 
 ## Contents
 
-- [The two modules](#the-two-modules)
-- [Building](#building)
+- [Getting the package](#getting-the-package)
 - [Loading](#loading)
 - [Decoding](#decoding)
 - [Streaming](#streaming)
@@ -26,42 +32,38 @@ explains the terms this page uses.
 - [Transcoding](#transcoding)
 - [Errors](#errors)
 - [Memory](#memory)
-- [Beside the C API](#beside-the-c-api)
+- [Using workers](#using-workers)
+- [Compared with the C API](#compared-with-the-c-api)
 - [Licence](#licence)
 
-## The two modules
+## Getting the package
 
-| Module | What it holds | Size over brotli |
-|---|---|---|
-| `pnj2k` | Everything: decoder, encoder and transcoder. | 597 KiB |
-| `pnj2k/decode` | The decoder alone, with the same decoding API. The encoder and the transcoder stay out of what a page fetches. | 373 KiB |
-
-Both use WebAssembly SIMD (simd128), which every current browser, and
-Node 16.4 or later, supports.
-
-## Building
-
-The package is built from the repository, not published:
+The package is not on npm yet, so you build it from the repository. You need a
+Rust toolchain ([rustup.rs](https://rustup.rs)):
 
 ```sh
 rustup target add wasm32-unknown-unknown
 cargo install wasm-bindgen-cli --version <the version Cargo.lock holds> --locked
 cargo xtask wasm            # writes target/wasm/pkg
-cargo xtask wasm --test     # and runs its Node tests
 ```
 
-`target/wasm/pkg` is an npm package (`npm install path/to/pkg`) of ES
-modules:
+Then add it to your project with `npm install path/to/target/wasm/pkg`. To run
+its tests in Node, use `cargo xtask wasm --test`.
 
-| Module | JavaScript | Types | WebAssembly |
-|---|---|---|---|
-| `pnj2k` | `pnj2k.js` | `pnj2k.d.ts` | `pnj2k_bg.wasm` |
-| `pnj2k/decode` | `decode.js` | `decode.d.ts` | `decode_bg.wasm` |
+There are two modules in it. If your page only decodes, use the smaller one:
+
+| Import from | What it holds | Size over brotli |
+|---|---|---|
+| `pnj2k` | Everything: decoder, encoder and transcoder | 597 KiB |
+| `pnj2k/decode` | The decoder alone, with the same decoding API | 373 KiB |
+
+Both need WebAssembly SIMD, which every current browser has, and Node 16.4 or
+later.
 
 ## Loading
 
-In a browser or a worker, or through a bundler, the default export
-fetches and instantiates the module next to `pnj2k.js`:
+Call `init` once, before anything else. In a browser, in a worker or through a
+bundler, it fetches the WebAssembly file that sits next to the module:
 
 ```js
 import init, { decode } from "pnj2k";
@@ -69,13 +71,7 @@ import init, { decode } from "pnj2k";
 await init();
 ```
 
-A page that only decodes imports `pnj2k/decode` instead, whose `init`
-fetches `decode_bg.wasm`. Everything this README says of decoding,
-streaming and errors holds of it.
-
-`init` also takes a URL, a `Response` or the module's bytes. Node takes
-the bytes: `pnj2k/pnj2k_bg.wasm`, or `pnj2k/decode_bg.wasm` for the
-decode-only module.
+In Node, give it the file's bytes:
 
 ```js
 import { readFileSync } from "node:fs";
@@ -86,18 +82,31 @@ const wasm = createRequire(import.meta.url).resolve("pnj2k/pnj2k_bg.wasm");
 initSync({ module: readFileSync(wasm) });
 ```
 
+For the decode-only module, the file is `pnj2k/decode_bg.wasm`. `init` also
+takes a URL or a `Response`, if you host the file somewhere else.
+
 ## Decoding
 
-`decode` decodes a whole file in one call. The result's `data` is a
-`Uint8ClampedArray` at 8 bits a channel, which `ImageData` takes as it
-is, and a `Uint16Array` at 16:
+`decode` decodes a whole file in one call. At 8 bits a channel, the
+result's `data` is a `Uint8ClampedArray`, which `ImageData` takes as it is.
+At 16, it is a `Uint16Array`:
 
 ```js
 const image = decode(bytes, { format: "rgba8" });
 context.putImageData(new ImageData(image.data, image.width, image.height), 0, 0);
 ```
 
-Its options pick what is decoded:
+To decode a thumbnail, discard some *resolution levels*. Each one halves the
+width and the height, and makes the decode faster:
+
+```js
+const thumbnail = decode(bytes, { reduce: 3, format: "rgba8" });
+```
+
+`probe(bytes)` tells you an image's size, components, levels, layers and
+coding style without decoding it.
+
+Every option:
 
 | Option | What it does |
 |---|---|
@@ -115,9 +124,6 @@ The result also says:
 - `reach`: how much of the codestream the data held. `reach.complete`,
   and `reach.layers[reduce]`, the quality layers wholly present for a
   decode that discards `reduce` levels.
-
-`probe` reads a file's main header without decoding anything: its size,
-components, levels, layers and coding style.
 
 ### Planes
 
@@ -162,20 +168,16 @@ for await (const chunk of response.body) {
 }
 ```
 
-**What a new chunk costs.** Each chunk is copied into the module once,
-and no decode copies the file again. Bytes added after a decode are
-parsed with the headers before them, which are read again, but the
-packets already read are kept: their reading resumes at each tile's
-first packet that was not yet whole. A tile is read again from its start
-if the longer data gives otherwise its parameters, the tile-parts
-already read, or its packed packet headers.
+**What a new chunk costs.** Each chunk is copied into the module once, and no
+decode copies the file again. After new bytes arrive, the headers are read
+again, and packets from where reading stopped. A tile is read again from its
+start only if the new data changes its parameters, its tile-parts or its
+packed packet headers.
 
-**The next file.** `reset()` starts the next file in the same
-codestream. Its parse reuses the memory of the last one, and the last
-file's main header too, where the new file begins with the same bytes.
-A viewer that decodes one texture after another can keep one
-`Codestream` and one `Decoder` for all of them. The module itself runs
-on one thread, so to decode in parallel, keep one of each per worker.
+**The next file.** `reset()` starts another file in the same codestream, and
+reuses its memory. If the new file begins with the same main header, that is
+reused too. A viewer can keep one `Codestream` and one `Decoder` for all its
+textures.
 
 **Asking about the file.**
 
@@ -303,14 +305,20 @@ object that owns its own memory.
 The full API, with every option and field documented, is in
 `pnj2k.d.ts`.
 
-## Beside the C API
+## Using workers
+
+The module runs on one thread, and a decode runs to its end before anything
+else on that thread does. To keep a page responsive, or to decode several
+images at once, use web workers. Load the module in each, with a `Decoder` and
+a `Codestream` of its own.
+
+## Compared with the C API
 
 The package does what the C API does, except for what has no meaning in
 JavaScript or on one thread:
 
-- **No thread pools and no cancellation.** The module runs on one
-  thread: a decode runs to its end before anything else on its thread
-  runs. Decodes run in parallel on workers instead.
+- **No thread pools and no cancellation.** [Use workers](#using-workers)
+  instead.
 - **No allocators.** Memory is the module's own, and its results are
   JavaScript's.
 - **Errors are thrown**, rather than returned as statuses.

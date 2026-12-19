@@ -178,27 +178,25 @@ pub unsafe extern "C" fn pnj2k_codestream_parse(
     }
 }
 
-/// Parses the main header `data` begins with alone, as a codestream of no
-/// tile-part, which decodes to mid-grey.
+/// Parses only the main header, so that a viewer can show an image's shape
+/// before any of its data has arrived.
 ///
-/// Its decodes give every tile missing, each sample at the middle of its
-/// component's range, with the warning `PNJ2K_WARNING_TRUNCATED`. It is for the first bytes of a stream, which `pnj2k_codestream_parse`
-/// refuses with `PNJ2K_TRUNCATED` until they hold the SOT marker that ends
-/// the main header, since a longer prefix may hold more of its marker
-/// segments: a viewer decodes it where it would decode the texture, at the
-/// image's size and in its pixel format. The main header's marker segments
-/// `data` holds whole are read, up to its first SOT or EOC marker; a
-/// segment the data ends inside is not, nor anything from the first SOT
-/// marker on. So its levels, registration and comments may not be those of
-/// the whole codestream. `pnj2k_codestream_extend` with more of the data
-/// parses it as `pnj2k_codestream_parse` does.
+/// `pnj2k_codestream_parse` refuses the first bytes of a stream with
+/// `PNJ2K_TRUNCATED` until the main header is whole. This takes the same
+/// arguments, and accepts them sooner. The codestream it gives has no data: it
+/// decodes to mid-grey, at the image's size and in its pixel format, with the
+/// warning `PNJ2K_WARNING_TRUNCATED`. Once more has arrived,
+/// `pnj2k_codestream_extend` carries on as after `pnj2k_codestream_parse`.
 ///
-/// A codestream whose EOC marker follows its main header parses as
-/// `pnj2k_codestream_parse` gives it. The data is `PNJ2K_TRUNCATED` only
-/// where it ends before the main header's SIZ, COD and QCD marker segments
-/// are whole. Strict mode, which fails on every warning, refuses the rest
-/// as `PNJ2K_STRICT`. Otherwise as `pnj2k_codestream_parse`, whose
-/// arguments it takes.
+/// It reads the marker segments that `data` holds whole, up to the first SOT or
+/// EOC marker. A header that is still arriving may hold more of them, so the
+/// levels, registration and comments may differ from those of the whole file. A
+/// codestream whose EOC marker follows its main header parses as
+/// `pnj2k_codestream_parse` gives it.
+///
+/// `PNJ2K_TRUNCATED` is then only for data that ends before the SIZ, COD and QCD
+/// marker segments are whole. Strict mode, which fails on every warning, refuses
+/// the rest with `PNJ2K_STRICT`.
 ///
 /// # Safety
 ///
@@ -280,22 +278,29 @@ pub unsafe extern "C" fn pnj2k_codestream_extend(
     }
 }
 
-/// Parses `data` in place of the data `cs` holds, with its mode and limits.
+/// Parses another file in place of the one `cs` holds, reusing its memory.
 ///
-/// The codestream becomes what `pnj2k_codestream_parse` gives with the mode
-/// and limits `cs` was parsed with, reusing its storage. Where `data` is a
-/// raw codestream (not JP2) that begins with the main header this function
-/// parsed last, plus the four bytes after it, and that header fit in 4 KiB
-/// and was read without warnings or PPM marker segments, the main header is
-/// taken again and only what follows it is parsed. `pnj2k_codestream_parse`,
-/// `pnj2k_codestream_parse_main_header` and `pnj2k_codestream_extend` keep
-/// nothing for this, so the first call after any of them parses the whole
-/// header and an extend in between drops what was kept. A program that
-/// decodes one texture after another keeps one codestream for them all.
+/// A program that decodes one texture after another can keep one codestream for
+/// all of them. It becomes what `pnj2k_codestream_parse` would give, with the
+/// mode and limits that `cs` was parsed with.
 ///
-/// Comments read from the codestream before the call are no longer valid
-/// after it. On failure, `cs` is left as it was, and `dec` keeps the
-/// failure's message.
+/// Comments read from the codestream before the call are no longer valid after
+/// it. On failure `cs` is left as it was, and `dec` keeps the message.
+///
+/// # When it can skip the header
+///
+/// If the new data begins with the same main header as the last, that header is
+/// not parsed again. This needs:
+///
+/// - a raw codestream, not a JP2 file;
+/// - the main header that this function parsed last, and the four bytes after
+///   it, byte for byte;
+/// - that header to have fitted in 4 KiB, and to have been read without warnings
+///   or PPM marker segments.
+///
+/// `pnj2k_codestream_parse`, `pnj2k_codestream_parse_main_header` and
+/// `pnj2k_codestream_extend` keep nothing for this. So the first call after any
+/// of them parses the whole header, and an extend in between drops what was kept.
 ///
 /// # Safety
 ///

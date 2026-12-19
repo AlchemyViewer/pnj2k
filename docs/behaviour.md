@@ -1,78 +1,38 @@
 # Truncated, damaged and hostile input
 
-This document says what pnj2k does with input that is not a clean,
-whole, conforming file: files cut short, files that depart from the
-standard, and files or requests that ask for more than the caller
-allows. It is for anyone deciding how a program should treat such input,
-choosing between lenient and strict mode, or setting limits.
+This page says what pnj2k does with files that are incomplete, damaged or
+hostile. Read it when you are deciding how your program should treat such
+files.
 
-Where to start:
+## In short
+
+| What happens | What you get |
+|---|---|
+| The file is still downloading, or was cut short | The best image that the data gives, with a warning. [More](#truncation) |
+| Not even the main header has arrived | `Error::Truncated`. Try again with more of the file. |
+| The file is damaged | The best image that the rest gives, with a warning for each problem. [More](#damage) |
+| The file claims to be enormous | `Error::LimitExceeded`, before any memory is allocated for it. [More](#limits) |
+| The file needs something pnj2k does not support | `Error::Unsupported`. The message says what. [More](#refused-in-either-mode) |
+| The file is hostile | One of the above. No file should cause a panic or a read past the data. If one does, it is a [security bug](../SECURITY.md). [More](#in-either-mode) |
+
+That is *lenient* mode, the default, which suits programs that show images to
+people. *Strict* mode fails instead of warning, which suits checking files.
+
+Names here are the Rust API's. The C API's statuses and warnings are named
+after them: `Error::LimitExceeded` is `PNJ2K_LIMIT_EXCEEDED`.
+
+## What to read
 
 - **Most readers** need only [Modes](#modes),
   [In either mode](#in-either-mode) and [Limits](#limits).
-- **Streaming**, decoding files that are still arriving: read
-  [Truncation](#truncation).
-- **Reference.** [Compliance classes](#compliance-classes),
-  [Damage](#damage) and [Refused in either mode](#refused-in-either-mode)
-  list case by case what a parse or decode does.
+- **If you stream images,** read [Truncation](#truncation) too.
+- **The rest is reference.** [Compliance classes](#compliance-classes),
+  [Damage](#damage) and [Refused in either mode](#refused-in-either-mode) list
+  what happens case by case, for anyone who needs the exact rule.
 
-Clause numbers refer to ISO/IEC 15444-1 (ITU-T T.800), unless another
-standard is named. The others are T.801 (Part 2), T.803 (Part 4,
-conformance testing), T.804 (Part 5, reference software) and T.814
-(Part 15, HTJ2K).
-
-## Contents
-
-- [Terms](#terms)
-- [Modes](#modes)
-- [In either mode](#in-either-mode)
-- [Limits](#limits)
-- [Truncation](#truncation)
-- [Compliance classes](#compliance-classes)
-- [Damage](#damage)
-- [Refused in either mode](#refused-in-either-mode)
-
-## Terms
-
-New to JPEG 2000? The README's
-[JPEG 2000 in five minutes](../README.md#jpeg-2000-in-five-minutes) and
-the crate guide's [glossary](../crates/pnj2k/README.md#new-to-jpeg-2000)
-explain codestreams, resolution levels, quality layers, tiles,
-components, code-blocks, coding passes, precincts and packets. This
-document also uses:
-
-- **Prefix.** The start of a file: the bytes that have arrived so far.
-- **Tile-part.** A tile's data can be split into tile-parts, each with a
-  header of its own.
-- **Contribution.** What one packet gives one code-block: the coding
-  passes, and their bytes, that one quality layer adds.
-- **Codeword.** The bytes of a run of a code-block's passes, coded as one
-  unit. Unless every pass is terminated, one codeword spans several
-  passes, and often several contributions.
-- **HT set.** An HTJ2K code-block's passes come in sets: a cleanup pass,
-  then up to two refinement passes. Each set codes the block over again.
-- **Progression volume.** A range of layers, resolutions and components
-  whose packets come next, as a POC marker segment describes it.
-
-Markers and the fields of marker segments go by the standard's names:
-
-| Marker | What it is |
-|---|---|
-| SIZ | The image's size, tiles and components. Its field Rsiz gives the capabilities the codestream needs, Csiz the component count, and XRsiz and YRsiz each component's subsampling. |
-| CAP, PRF, CPF | Capabilities (such as HTJ2K's), the profile, and the corresponding profile |
-| COD, COC | Coding style, for every component or for one |
-| QCD, QCC | Quantisation, for every component or for one |
-| RGN | A region-of-interest shift, for one component |
-| POC | Progression order changes |
-| TLM, PLM, PLT | Lengths of tile-parts, and of packets |
-| PPM, PPT | Packed packet headers, in the main header or in a tile-part header |
-| CRG, COM | Component registration offsets, and comments |
-| SOT | The start of a tile-part. Its fields are the tile-part's length (Psot), its index among its tile's tile-parts (TPsot), and the count of its tile's tile-parts (TNsot). |
-| SOD | The start of a tile-part's packet data |
-| SOP, EPH | The start of a packet, with its number (Nsop), and the end of a packet header. Both are optional. |
-| EOC | The end of the codestream |
-
-Mb is the number of magnitude bit-planes of a sub-band's coefficients.
+The [glossary](glossary.md) explains the terms, the names of markers, and the
+standards. Clause numbers refer to ITU-T T.800 (ISO/IEC 15444-1), unless
+another standard is named.
 
 ## Modes
 

@@ -1,13 +1,24 @@
 # Compliance
 
-This implementation compliance statement follows Annex E of ITU-T T.803 |
-ISO/IEC 15444-4. It lists the tests supporting each claim. Clause and
-table numbers refer to T.803 (02/2024) | ISO/IEC 15444-4:2024 unless
-T.800 is named explicitly. The claims were first made under T.803
-(06/2021), whose class 1 limits the tests still hold `p0_05` and `p1_03`
-to, stricter than 02/2024's ([below](#j2k-profile-0-and-profile-1-cclass-0-and-cclass-1));
-every other limit they hold is 02/2024's. Claims apply only to the tested
-configurations and inputs described here.
+This is pnj2k's formal compliance statement: which parts of the JPEG 2000
+conformance tests it passes, and the test behind each claim. It is written for
+people who need to check that.
+
+**In short,** with the [settings below](#settings), pnj2k passes the official
+conformance tests for JPEG 2000 Profiles 0 and 1, JP2 files, HTJ2K and JPH
+files, in both lenient and strict mode. [Table E.1](#table-e1) is the summary.
+If you want to know whether your files will work, read
+[support.md](support.md) instead.
+
+The statement follows Annex E of ITU-T T.803 | ISO/IEC 15444-4. Clause and
+table numbers refer to T.803 (02/2024) | ISO/IEC 15444-4:2024 unless T.800 is
+named explicitly. Claims apply only to the configurations and inputs described
+here.
+
+The claims were first made under T.803 (06/2021). The tests still hold
+`p0_05` and `p1_03` to its class 1 limits, which are stricter than 02/2024's
+([below](#j2k-profile-0-and-profile-1-cclass-0-and-cclass-1)). Every other
+limit they hold is 02/2024's.
 
 ## Settings
 

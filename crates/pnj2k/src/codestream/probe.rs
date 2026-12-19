@@ -7,18 +7,17 @@ use super::segments::{Cod, Progression, check_siz};
 use super::{MainHeader, Marker, jp2};
 use crate::{Error, Limits};
 
-/// A summary of what a codestream's main header says.
+/// What a file's main header says: its size, its components and how it was
+/// coded.
 ///
-/// Its coding style, from [`levels`](Self::levels) to [`eph`](Self::eph)
-/// and [`precincts`](Self::precincts), is what the main header's coding
-/// style default (COD) marker segment gives the image as a whole (T.800
-/// A.6.1, Tables A.12 to A.21). A coding style component (COC) marker
-/// segment may give a component a coding style of its own, a tile-part
-/// header's COD or COC a tile or a tile-component one, and a progression
-/// order change (POC) marker segment the packets another order (A.6's
-/// precedence); none of them changes these fields.
-/// [`Codestream::min_levels`](crate::Codestream::min_levels) gives the
-/// fewest levels any tile-component has.
+/// The fields on coding style, from [`levels`](Self::levels) to
+/// [`eph`](Self::eph) and [`precincts`](Self::precincts), describe the image as
+/// a whole. They come from the main header's COD marker segment (T.800 A.6.1,
+/// Tables A.12 to A.21). Single tiles or components may differ, through a COC
+/// marker segment, a tile-part header's COD or COC, or a progression order
+/// change (POC). These fields do not show that. To learn how far every
+/// tile-component can be reduced, use
+/// [`Codestream::min_levels`](crate::Codestream::min_levels).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct Info {
@@ -71,26 +70,30 @@ pub struct Info {
     pub code_block_width: u32,
     /// Nominal code-block height (2^ycb, T.800 Table A.18).
     pub code_block_height: u32,
-    /// The code-block style flags of the main header's coding style
-    /// (SPcod's fourth field), by bit as T.800 Table A.19 and T.814 Tables
-    /// A.3 and A.4 give them.
+    /// The main header's code-block style flags (SPcod's fourth field).
     ///
-    /// Bits 0 to 5 are Part 1's: selective arithmetic coding bypass (0x01),
-    /// a reset of contexts on each coding pass (0x02), termination on each
-    /// coding pass (0x04), vertically causal contexts (0x08), predictable
-    /// termination (0x10) and segmentation symbols (0x20). Bit 6 (0x40)
-    /// makes every code-block an HT one (T.814 Table A.3), of whose other
-    /// flags only the vertically causal one is kept; bits 6 and 7 together
-    /// (0xC0) leave each code-block to be of either kind (Table A.4), with
-    /// neither bypass nor termination on each pass. A bit the tables
-    /// reserve reads as clear, as a decode ignores it.
-    /// [`BlockStyle::from_bits`](crate::encode::BlockStyle::from_bits)
-    /// names bits 0 to 6, the flags an encode takes.
+    /// [`BlockStyle::from_bits`](crate::encode::BlockStyle::from_bits) names bits 0
+    /// to 6.
     ///
-    /// A COC marker segment, or a tile-part header, may give a
-    /// tile-component another style:
-    /// [`Codestream::code_block_style`](crate::Codestream::code_block_style)
-    /// gives the one each tile-component's code-blocks are coded with.
+    /// | Bit | Flag |
+    /// |---|---|
+    /// | 0x01 | Selective arithmetic coding bypass |
+    /// | 0x02 | Contexts reset on each coding pass |
+    /// | 0x04 | Termination on each coding pass |
+    /// | 0x08 | Vertically causal contexts |
+    /// | 0x10 | Predictable termination |
+    /// | 0x20 | Segmentation symbols |
+    /// | 0x40 | Every code-block is an HT one |
+    /// | 0xC0 | Code-blocks may be of either kind |
+    ///
+    /// The bits are those of T.800 Table A.19, and T.814 Tables A.3 and A.4. With
+    /// 0x40, only the vertically causal flag of the others is kept. With 0xC0,
+    /// neither bypass nor termination on each pass is. A reserved bit reads as
+    /// clear, since a decode ignores it.
+    ///
+    /// A tile or a component may have another style:
+    /// [`Codestream::code_block_style`](crate::Codestream::code_block_style) gives
+    /// the one each is coded with.
     pub code_block_style: u8,
     /// Each resolution's precinct size; see [`precincts`](Self::precincts).
     pub(super) precincts: Precincts,
@@ -185,37 +188,11 @@ impl std::fmt::Debug for Precincts {
     }
 }
 
-/// Reads a codestream's or JP2 file's main header, without allocating or
+/// Reads an image's size, components and coding style, without allocating or
 /// decoding.
 ///
-/// The header gives the image's size and components and the coding style
-/// of the image as a whole: levels, layers, progression, code-blocks,
-/// precincts and packet markers.
-///
-/// Only the main header is read, up to its first coding style (COD) marker
-/// segment, so a prefix holding that much is enough. Its marker segments
-/// are walked as [`Codestream::parse`](crate::Codestream::parse) walks
-/// them, a wrong length found as a parse finds it
-/// ([`Warning::BadSegmentLength`](crate::Warning::BadSegmentLength)), so
-/// the two read the same segments. They differ only in a main header
-/// that breaks a rule of where its segments lie. Of one that holds a
-/// second COD, a probe reports the first, and a parse uses the later one
-/// and warns of it
-/// ([`Warning::DuplicateSegment`](crate::Warning::DuplicateSegment)). Of
-/// a PRF or CPF marker segment after COD, where T.800 A.5.3 and T.814 A.6
-/// place it before, a parse reads the number all the same and warns of
-/// it ([`Warning::MisplacedMarker`](crate::Warning::MisplacedMarker)),
-/// and a probe, which stops at COD, reports none.
-///
-/// # Errors
-///
-/// [`Error::NotJpeg2000`] for data that is neither, [`Error::Truncated`]
-/// where the data ends before the coding style, [`Error::Invalid`] or
-/// [`Error::Unsupported`] for headers that cannot be decoded, and
-/// [`Error::LimitExceeded`] for an image over the default [`Limits`]. The
-/// image and coding style headers are checked as
-/// [`Codestream::parse`](crate::Codestream::parse) checks them, so a probe
-/// refuses whatever a parse refuses in them.
+/// The start of a file is enough: it reads the main header, up to its first
+/// coding style (COD) marker segment.
 ///
 /// # Examples
 ///
@@ -229,6 +206,29 @@ impl std::fmt::Debug for Precincts {
 /// assert_eq!((info.width, info.height, info.components), (8, 8, 1));
 /// # Ok::<(), pnj2k::Error>(())
 /// ```
+///
+/// # Compared with a parse
+///
+/// A probe reads the same marker segments as
+/// [`Codestream::parse`](crate::Codestream::parse), and refuses whatever a
+/// parse refuses in the image and coding style headers. The two differ only
+/// where a header breaks a rule about where its segments lie:
+///
+/// - **A second COD.** A probe reports the first. A parse uses the later one,
+///   and warns
+///   ([`Warning::DuplicateSegment`](crate::Warning::DuplicateSegment)).
+/// - **A PRF or CPF after COD**, where T.800 A.5.3 and T.814 A.6 place it
+///   before. A probe stops at COD, and reports none. A parse reads it, and
+///   warns ([`Warning::MisplacedMarker`](crate::Warning::MisplacedMarker)).
+///
+/// # Errors
+///
+/// - [`Error::NotJpeg2000`] for another kind of file.
+/// - [`Error::Truncated`] where the data ends before the coding style.
+/// - [`Error::Invalid`] or [`Error::Unsupported`] for headers that cannot be
+///   decoded.
+/// - [`Error::LimitExceeded`] for an image over the default [`Limits`]. To
+///   raise them, use [`probe_with_limits`].
 pub fn probe(data: &[u8]) -> Result<Info, Error> {
     probe_with_limits(data, Limits::default())
 }

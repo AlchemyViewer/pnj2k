@@ -2281,7 +2281,7 @@ fn every_error_has_a_status_of_its_own() {
             PNJ2K_LIMIT_EXCEEDED,
         ),
         (E::InvalidRequest("a request"), PNJ2K_INVALID_REQUEST),
-        // The header gives both as an invalid request (c-api.md, Statuses).
+        // The header gives both as an invalid request (c-api-reference.md, Statuses).
         (
             E::InvalidParameter("a parameter".to_owned()),
             PNJ2K_INVALID_REQUEST,
@@ -5715,7 +5715,7 @@ fn ranges_of_no_bytes_overlap_nothing() {
 }
 
 /// An array a `fields` bit names with a count of 0 is an empty list, NULL
-/// or not, as c-api.md says: the encode is that of the bit not set, but
+/// or not, as c-api-reference.md says: the encode is that of the bit not set, but
 /// for layers, where no layers is an invalid request. `roi`, which has no
 /// count, is the one pointer refused NULL for its bit.
 #[test]

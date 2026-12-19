@@ -11,21 +11,11 @@ use crate::{
     jp2::{ChannelDefinition, Colour, ComponentMapping, Jp2Header, Palette, Resolution},
 };
 
-/// JP2 metadata written around a codestream. See T.800 Annex I and
-/// [`EncodeParamsBuilder::jp2`](super::EncodeParamsBuilder::jp2).
+/// The metadata of a JP2 or JPH file to write.
 ///
-/// The image header comes from the codestream. Components with different
-/// depths also get a bits-per-component box. An explicit colour specification
-/// is used as given. Otherwise, the default is sRGB for at least three
-/// colour channels and greyscale for fewer. Opacity channels do not count
-/// toward that choice. An enumerated colour space takes colour channels of
-/// unsigned values alone (T.800 Table I.10): an encode refuses a signed
-/// one under it, which an ICC profile takes. An image of more channels than its colour space has
-/// colours gets a channel definition box, whether or not definitions are
-/// supplied ([`Jp2::channels`]). Optional palette and resolution metadata
-/// are written when supplied. The header box written is read back as a
-/// strict parse reads it, and an encode is refused where that parse would
-/// fail.
+/// Give one to [`EncodeParamsBuilder::jp2`](super::EncodeParamsBuilder::jp2).
+/// `Jp2::new()` is enough for ordinary images: it says sRGB for three colour
+/// channels or more, and greyscale for fewer. Opacity channels do not count.
 ///
 /// # Examples
 ///
@@ -47,6 +37,25 @@ use crate::{
 /// assert_eq!(cs.jp2_header().unwrap().channels.len(), 4);
 /// # Ok::<(), pnj2k::Error>(())
 /// ```
+///
+/// # What is written for you
+///
+/// - The image header, from the codestream. Components of different depths also
+///   get a bits-per-component box.
+/// - A channel definition box, where the image has more channels than its colour
+///   space has colours, whether or not you give definitions
+///   ([`Jp2::channels`]).
+///
+/// A palette and resolutions are written only if you give them.
+///
+/// # What is refused
+///
+/// The header is checked as a strict parse reads it, and an encode fails where
+/// that parse would. One case to know: the enumerated colour spaces take
+/// unsigned colour channels only (T.800 Table I.10). Signed ones need an ICC
+/// profile.
+///
+/// See T.800 Annex I.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Jp2 {
     colour: Option<Colour>,
@@ -67,55 +76,57 @@ impl Jp2 {
         Self::default()
     }
 
-    /// The colour specification: an enumerated colour space, a restricted
-    /// ICC profile, or in a JPH file, which an encode of HT code-blocks
-    /// writes, H.273's code points ([`Colour::Parameterised`], method 5).
+    /// Sets the colour space.
     ///
-    /// JP2 allows three enumerated spaces ([`Colour::SRGB`],
-    /// [`Colour::GREYSCALE`], [`Colour::SYCC`]), each of unsigned colour
-    /// channels alone (T.800 Table I.10). A restricted ICC profile
-    /// (T.800 I.3.2) is a monochrome or three-component matrix-based input or
-    /// display profile, whose curves and matrix are its transform: one that
-    /// also holds a transform by lookup tables for rendering intent 0 (an
-    /// A2B0, B2A0, D2B0 or B2D0 tag), which colour management would take
-    /// instead, is refused. A profile is written as method 2, a JPH file's
-    /// too: one a JPH file read gave by method 3 is written so where it is
-    /// a restricted one, and refused where it is not.
+    /// | Give | For |
+    /// |---|---|
+    /// | [`Colour::SRGB`], [`Colour::GREYSCALE`] or [`Colour::SYCC`] | The three spaces JP2 names. Their colour channels must be unsigned (T.800 Table I.10). |
+    /// | A restricted ICC profile | Any other space JP2 can hold. |
+    /// | [`Colour::Parameterised`] | H.273's code points, in a JPH file only, which an encode of HT code-blocks writes (method 5). |
     ///
-    /// H.273's code points are written as given, any of its values T.814
-    /// Table D.3 takes, high dynamic range ones such as BT.2100's PQ and
-    /// HLG among them: a decode to sRGB
-    /// ([`DecodeRequest::srgb`](crate::DecodeRequest::srgb)) converts
-    /// those it knows and is refused the others, which other decodes read
-    /// as they are.
+    /// # ICC profiles
+    ///
+    /// A restricted profile (T.800 I.3.2) is a monochrome, or three-component
+    /// matrix-based, input or display profile, whose curves and matrix are its
+    /// transform. One that also holds lookup tables for rendering intent 0 (an
+    /// A2B0, B2A0, D2B0 or B2D0 tag) is refused, because colour management would use
+    /// those instead.
+    ///
+    /// A profile is written as method 2, in a JPH file too. One that a JPH file gave
+    /// by method 3 is written so if it is a restricted one, and refused otherwise.
+    ///
+    /// # H.273 code points
+    ///
+    /// They are written as given. Any value that T.814 Table D.3 takes is allowed,
+    /// including high dynamic range ones such as BT.2100's PQ and HLG. A decode to
+    /// sRGB ([`DecodeRequest::srgb`](crate::DecodeRequest::srgb)) converts the ones
+    /// it knows and refuses the others. Other decodes read them as they are.
     #[must_use]
     pub fn colour(mut self, colour: Colour) -> Self {
         self.colour = Some(colour);
         self
     }
 
-    /// A palette, and how the image's channels come from the codestream's
-    /// components.
+    /// Sets a palette, and how the image's channels come from its components.
     ///
-    /// Each mapping entry is one channel: a component used as it is, or one
-    /// indexing a column of the palette.
+    /// Each entry of `mapping` makes one channel. It is either a component used as
+    /// it is, or a component looked up in a column of the palette.
     ///
-    /// Where the encode drops an opaque alpha
-    /// ([`drop_opaque_alpha`](super::EncodeParamsBuilder::drop_opaque_alpha)),
-    /// the channels the mapping takes from it as it is are left out with
-    /// it, and their definitions ([`Jp2::channels`]), each later channel
-    /// taking the number of the one before it. An alpha the mapping looks
-    /// up in the palette is a column of indices, which a file without it
-    /// cannot give: it is kept, as an alpha that is not opaque is. Its
-    /// indices say nothing of opacity, so
-    /// [`fill_transparent`](super::EncodeParamsBuilder::fill_transparent)
-    /// fills nothing under it. Under an alpha taken as it is, a fill copies
-    /// the components the mapping looks up from a pixel with alpha near the
-    /// one filled, rather than averaging indices.
+    /// # With other encoder options
     ///
-    /// A resize ([`resize`](super::EncodeParamsBuilder::resize)) of an
-    /// image the mapping looks up any component of averages nothing: each
-    /// pixel it makes is a copy of the image's pixel nearest it.
+    /// A component that is looked up holds indices, so options that change pixels
+    /// treat it with care:
+    ///
+    /// - **[`resize`](super::EncodeParamsBuilder::resize)** averages nothing in an
+    ///   image with such a component. Each new pixel is a copy of the nearest one.
+    /// - **[`fill_transparent`](super::EncodeParamsBuilder::fill_transparent)**
+    ///   copies such components from a pixel with alpha near the one filled. It
+    ///   fills nothing under an alpha that is itself looked up, since indices say
+    ///   nothing of opacity.
+    /// - **[`drop_opaque_alpha`](super::EncodeParamsBuilder::drop_opaque_alpha)**
+    ///   keeps an alpha that is looked up, since the file needs its indices. Where
+    ///   it drops one that is used as it is, the channels made from it go too, with
+    ///   their definitions ([`Jp2::channels`]), and later channels move down.
     #[must_use]
     pub fn palette(mut self, palette: Palette, mapping: &[ComponentMapping]) -> Self {
         self.palette = Some((palette, mapping.to_vec()));
@@ -209,29 +220,32 @@ impl Jp2 {
         })
     }
 
-    /// Sets channel definitions.
+    /// Says what each channel is: a colour, opacity, or something else.
     ///
-    /// If encoding drops an opaque alpha channel, its definition is omitted,
-    /// and so are those of the channels a palette's mapping takes from it
-    /// ([`Jp2::palette`]), later channels taking their numbers. See
-    /// [`EncodeParamsBuilder::drop_opaque_alpha`](super::EncodeParamsBuilder::drop_opaque_alpha).
+    /// You need this mainly for images with opacity, and giving the opacity channel
+    /// alone is enough. Channels you do not define take the remaining colours in
+    /// order. Any past those are written as unspecified.
     ///
-    /// Undefined channels take unclaimed colours in order. Once all colours
-    /// are assigned, remaining channels get the unspecified type and no
-    /// association. Supplying only the alpha definition is therefore enough
-    /// to define every channel and colour as T.800 I.5.3.6 requires. With
-    /// no definition given, an image of more channels than its colour
-    /// space has colours is still written with the box, as I.5.3.6
-    /// requires: its channels past the colours are of unspecified type.
+    /// # What is written
     ///
-    /// If the definitions only restate the implicit colour order and there
-    /// are no other channels, the channel definition box is omitted, as
-    /// I.5.3.6 requires.
+    /// T.800 I.5.3.6 says when the box may and must exist, and the encoder follows
+    /// it:
     ///
-    /// An opacity channel, premultiplied or not, is of unsigned values, a
-    /// component's or a palette column's: an encode refuses a signed one
-    /// (T.800 Table I.16). A colour has one at most, its own or the whole
-    /// image's, which goes with every colour (I.5.3.6).
+    /// - An image with more channels than its colour space has colours always gets
+    ///   the box, even if you define nothing.
+    /// - Definitions that only restate the colours in their order are left out,
+    ///   where there are no other channels.
+    /// - If the encode drops an opaque alpha
+    ///   ([`drop_opaque_alpha`](super::EncodeParamsBuilder::drop_opaque_alpha)), its
+    ///   definition goes too, as do those of channels that a [palette](Jp2::palette)
+    ///   makes from it. Later channels take their numbers.
+    ///
+    /// # What is refused
+    ///
+    /// - An opacity channel, premultiplied or not, of signed values, whether a
+    ///   component's or a palette column's (T.800 Table I.16).
+    /// - A colour with two opacity channels. The whole image's counts as one for
+    ///   every colour.
     #[must_use]
     pub fn channels(mut self, channels: &[ChannelDefinition]) -> Self {
         self.channels = channels.to_vec();

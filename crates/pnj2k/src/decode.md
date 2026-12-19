@@ -1,42 +1,44 @@
-What a decode gives, and the threads it can run on.
+What a decode returns, and the threads it can run on.
 
-A [`Decoder`](crate::Decoder) gives a decode's samples in one of three
-forms, and each form's types are here:
+# Choosing a form
 
-- [`Decoder::decode`](crate::Decoder::decode) returns an [`Image`]:
-  interleaved pixels of a [`PixelFormat`], held as [`Pixels`].
-- [`Decoder::decode_into`](crate::Decoder::decode_into) writes the same
-  pixels into a caller's buffer, an [`ImageMut`], and returns a
-  [`Decoded`]. [`Codestream::decoded_shape`](crate::Codestream::decoded_shape)
-  gives the [`DecodedShape`] such a buffer needs, from the headers alone.
-- [`Decoder::decode_planes`](crate::Decoder::decode_planes) returns
-  [`Planes`]: one [`Plane`] for each component, its [`Samples`] at the
-  component's own size, precision and signedness. It is the form for
-  components no pixel format holds: subsampled, signed, or deeper than
-  16 bits.
+A [`Decoder`](crate::Decoder) can give you an image in three forms:
 
-Every result carries the [`Warning`](crate::Warning)s of its decode and a
-[`Reach`], which says how many quality layers the data held whole for
-each number of discarded resolution levels. A truncated file decodes to
-what it holds, and its reach says how much that was.
-[`Codestream::reach`](crate::Codestream::reach) gives the same without
-decoding.
+| Method | Gives | Use it when |
+|---|---|---|
+| [`decode`](crate::Decoder::decode) | An [`Image`] of interleaved [`Pixels`] | You want ordinary pixels. Start here. |
+| [`decode_into`](crate::Decoder::decode_into) | The same pixels, in your buffer | You have a texture or a frame buffer to fill. |
+| [`decode_planes`](crate::Decoder::decode_planes) | [`Planes`], with a [`Plane`] for each component | The components are subsampled, signed or deeper than 16 bits, or you want them untouched. |
 
-A decode runs on the caller's thread unless its request names an
-[`Executor`] ([`DecodeRequest::executor`](crate::DecodeRequest::executor)).
-[`ScopedThreads`] is the executor the crate supplies, and the `parallel`
-feature implements the trait for rayon's thread pools. Another pool
-serves once it implements the trait: a decode's samples, warnings and
-errors are the same on any number of threads. An encode takes the same
-executors ([`Encoder::on`](crate::Encoder::on)). An executor made of a pool
-for each cache group of a processor says how many it has
-([`Executor::groups`]), and a decode into pixels then keeps each half of an
-image's rows in one group's cache. With the `parallel` feature an array or
-a `Vec` of rayon's pools is one.
+For `decode_into`,
+[`Codestream::decoded_shape`](crate::Codestream::decoded_shape) says how
+big a buffer you need, and an [`ImageMut`] describes it.
+
+# What comes with every result
+
+- **Warnings.** `warnings()` lists what was worked around in the file.
+- **Reach.** `reach()` gives a [`Reach`]: how many quality layers the data
+  held whole, for each resolution. A file cut short decodes to what it
+  holds, and its reach says how much that was.
+
+# Threads
+
+A decode runs on the thread that calls it, unless you name an [`Executor`]
+in [`DecodeRequest::executor`](crate::DecodeRequest::executor). You can
+use:
+
+- [`ScopedThreads`], which starts threads for each call;
+- a rayon thread pool, with the `parallel` feature;
+- a pool of your own, by implementing [`Executor`].
+
+The samples, warnings and errors are the same on any number of threads.
+
+On a processor whose cores fall into groups with a cache each, a pool for
+each group can be faster. See [`Executor::groups`].
 
 # Examples
 
-The planes of a subsampled image, decoded on four threads:
+Decoding the planes of a subsampled image on four threads:
 
 ```rust
 use pnj2k::decode::{Samples, ScopedThreads};
@@ -52,10 +54,10 @@ let components = [
 let bytes = Encoder::new(EncodeParams::builder().reversible(true).build()?)
     .encode_components(&Components::new(16, 16, &components))?;
 
-let cs = Codestream::parse(&bytes, Mode::Strict)?;
+let codestream = Codestream::parse(&bytes, Mode::Strict)?;
 let threads = ScopedThreads::new(4);
 let request = DecodeRequest::new().executor(&threads);
-let planes = Decoder::new().decode_planes(&cs, &bytes, &request)?;
+let planes = Decoder::new().decode_planes(&codestream, &bytes, &request)?;
 
 assert!(planes.reach().is_complete());
 let chroma = &planes.planes()[1];

@@ -38,25 +38,43 @@ pub const PNJ2K_UNSUPPORTED: pnj2k_status = 4;
 /// the planes decoded are still held. Nothing is asked of the allocator.
 pub const PNJ2K_LIMIT_EXCEEDED: pnj2k_status = 5;
 
-/// The request cannot be met for this codestream or image.
+/// The request does not suit this codestream or image.
 ///
-/// For a codestream: components it does not have, more levels discarded
-/// than it has, a pixel format that does not fit them. Or an image the
-/// encoder or a resize cannot take: no samples, a
-/// side over 32768, other than 1 to 16 channels, a source buffer or stride
-/// too short, a comment over 65531 bytes, a size to resize to out of range
-/// or of more pixels than 64 times the image's and 2048 by 2048 together.
-/// Or encode parameters that ask more of the encoder than the image allows:
-/// packets, or its tiles' resolutions and subbands, past four for each of
-/// its samples and 2^20 more; steps of ordering the tiles' packets, one for
-/// each progression change and each resolution of each tile, past 16 a
-/// sample and 2^24 more; tile layouts of code-blocks, precincts and
-/// tag trees past 16 bytes a sample and 64 MiB more; sizings of a
-/// code-block or a packet by its layers' allocation past 16 a sample and
-/// 2^24 more, which may be found only once the image is coded; or a region
-/// of interest's rectangles, over the tile-components it applies to, past
-/// as many. Or a transcode the transcoder cannot make: of a prefix that
-/// holds no quality layer whole, or to a magnitude bound outside 8 to 74.
+/// The message says why. For a decode:
+///
+/// - components the codestream does not have, more levels discarded than it has,
+///   or a pixel format that does not fit its components.
+///
+/// For an encode or a resize:
+///
+/// - an image of no samples, with a side over 32768, or with other than 1 to 16
+///   channels;
+/// - a source buffer or stride too short;
+/// - a comment over 65531 bytes;
+/// - a size to resize to that is out of range, or of more pixels than 64 times
+///   the image's and 2048 by 2048 together;
+/// - encode parameters that ask for more than the image allows (below).
+///
+/// For a transcode:
+///
+/// - a prefix that holds no quality layer whole, or a magnitude bound outside 8
+///   to 74.
+///
+/// # What an image allows
+///
+/// Parameters such as tiny code-blocks can cost far more than the image itself.
+/// An encode refuses more than:
+///
+/// - 4 packets a sample, or resolutions and subbands of its tiles, and 2^20
+///   more;
+/// - 16 steps a sample of ordering the tiles' packets, and 2^24 more: one step
+///   for each progression change and each resolution of each tile;
+/// - 16 bytes a sample of tile layouts (code-blocks, precincts and tag trees),
+///   and 64 MiB more;
+/// - 16 sizings a sample of a code-block or a packet to fill the layers, and
+///   2^24 more, which may be found only once the image is coded;
+/// - 16 a sample, and 2^24 more, of a region of interest's rectangles over the
+///   tile-components it applies to.
 pub const PNJ2K_INVALID_REQUEST: pnj2k_status = 6;
 
 /// The data is not the data the codestream was parsed from.
@@ -262,30 +280,35 @@ pub enum pnj2k_warning_kind {
     ///
     /// It is read where it lies, or ignored where it repeats one.
     PNJ2K_WARNING_MISPLACED_BOX = 19,
-    /// The JP2 box of type `code` at `offset` disagrees with the codestream.
+    /// The JP2 box of type `code` at `offset` disagrees with the codestream, or
+    /// breaks a rule of T.800 Annex I.
     ///
-    /// It is an image header box whose height, width, component count or
-    /// bits per component is not SIZ's, or whose length, compression type,
-    /// UnkC or IPR T.800 I.5.3.1 does not allow; a bits per component box
-    /// whose bits are not SIZ's, or of components all alike (I.5.3.2); a
-    /// component mapping box with a reserved mapping type, read
-    /// as direct use, or that names a component or palette column the file
-    /// does not have, which a decode into pixels refuses with
-    /// `PNJ2K_INVALID_DATA`, or in a header box with no palette box, which
-    /// is ignored; or a channel definition box that names a channel
-    /// the image does not have, leaves one out, gives a colour no channel, or
-    /// gives two channels one type and association or a colour two opacity
-    /// channels (I.5.3.6), or makes a channel of
-    /// signed values opacity (T.800 Table I.16); or a colour
-    /// specification box of sRGB, greyscale or sYCC over a colour channel of
-    /// signed values, which none of them takes (T.800 Table I.10). Strict
-    /// mode also holds the first colour specification box to a method and
-    /// enumerated space the file's format defines, the file type box to
-    /// its brand, a JPH file's codestream to HTJ2K, channel definitions
-    /// and component mappings to T.800 Tables I.14 to I.19, and boxes to
-    /// Annex I's structure; the message names the rule. The codestream's
-    /// size is used, and a definition of a channel the image lacks is
-    /// ignored.
+    /// The codestream's own size and depth are used. The message names the rule.
+    /// The box is one of these:
+    ///
+    /// - An image header box whose height, width, component count or bits per
+    ///   component is not SIZ's, or whose length, compression type, UnkC or IPR
+    ///   T.800 I.5.3.1 does not allow.
+    /// - A bits per component box whose bits are not SIZ's, or of components that
+    ///   are all alike (I.5.3.2).
+    /// - A component mapping box that:
+    ///   - has a reserved mapping type, which is read as direct use;
+    ///   - names a component or palette column the file does not have, which a
+    ///     decode into pixels refuses with `PNJ2K_INVALID_DATA`;
+    ///   - is in a header box with no palette box, and is ignored.
+    /// - A channel definition box (I.5.3.6) that:
+    ///   - names a channel the image does not have, which is ignored;
+    ///   - leaves a channel out, or gives a colour no channel;
+    ///   - gives two channels one type and association, or a colour two opacity
+    ///     channels;
+    ///   - makes a channel of signed values opacity (Table I.16).
+    /// - A colour specification box of sRGB, greyscale or sYCC over a colour channel
+    ///   of signed values, which none of them takes (Table I.10).
+    ///
+    /// Strict mode also checks the first colour specification box for a method and
+    /// enumerated space that the file's format defines, the file type box for its
+    /// brand, a JPH file's codestream for HTJ2K, channel definitions and component
+    /// mappings against Tables I.14 to I.19, and boxes against Annex I's structure.
     PNJ2K_WARNING_INVALID_BOX = 20,
     /// The colour transform joins components of different bit depths in
     /// `tile`.
@@ -377,34 +400,31 @@ pub enum pnj2k_warning_kind {
 /// Not `PNJ2K_ENCODE_FLIP_ROWS`, the encode flag, which a decode refuses.
 pub const PNJ2K_FLIP_ROWS: u32 = 1;
 
-/// `pnj2k_decode_params.flags`: runs the irreversible (9/7) wavelet in 32-bit
-/// floating point.
+/// `pnj2k_decode_params.flags`: runs the lossy (9/7) wavelet in 32-bit floating
+/// point throughout.
 ///
-/// It applies to components of up to 8 bits.
+/// Most programs should leave this off. By default, components of up to 8 bits
+/// use 16-bit fixed point, which is faster. For an image that decodes within its
+/// components' range, it is within about one code value of floating point. Data
+/// that decodes far outside it, as truncated or damaged data may, can saturate
+/// fixed point.
 ///
-/// A decode runs it in 16-bit fixed point for them by default, which is
-/// faster and, for an image that decodes within its components' range,
-/// within about a code value of floating point; data that decodes far
-/// outside it, as truncated or damaged data may, can saturate fixed point.
-/// These run in floating point either way:
+/// # What always runs in floating point
 ///
-/// - a component whose packets the decode reads hold data fine enough for
-///   fixed point's own rounding to count, a quantisation error of under
-///   about two code values RMS: most finely quantised whole files, and a
-///   prefix or a decode of fewer layers where what it reads is that fine
-///   (docs/behaviour.md, "Fixed or floating point");
-/// - an image's alpha, the second component of two or the fourth of four,
-///   so that its 0 and 255 stay 0 and 255;
-/// - a component the decode synthesises no level of, its lowest resolution
-///   alone, where `reduce` discards all its levels;
-/// - every component of an image of 32 by 32 pixels or fewer at the
-///   resolution decoded (a region of a larger image keeps fixed point);
-/// - planes of `PNJ2K_FLOAT_PLANES`.
+/// - Finely coded data: a component whose packets leave a quantisation error of
+///   under about two code values RMS, where fixed point's own rounding would
+///   show. Most finely quantised whole files are that fine. So is a prefix, or a
+///   decode of fewer layers, if what it reads is (docs/behaviour.md, "Fixed or
+///   floating point").
+/// - An image's alpha, the second component of two or the fourth of four, so
+///   that its 0 and 255 stay 0 and 255.
+/// - A component whose every level `reduce` discards.
+/// - Every component of an image that decodes to 32 by 32 pixels or fewer. A
+///   region of a larger image keeps fixed point.
+/// - Planes of `PNJ2K_FLOAT_PLANES`.
 ///
-/// Fixed point is so left to coarse data, a texture's first bytes among
-/// them. Floating point decodes the third and fourth no slower, and fixed
-/// point put up to three of their samples in a hundred a code value from
-/// it.
+/// In the third and fourth cases floating point is no slower, and fixed point
+/// put up to three samples in a hundred a code value out.
 pub const PNJ2K_FLOATING_POINT: u32 = 2;
 
 /// `pnj2k_decode_params.flags`: gives planes floating-point samples,

@@ -1,18 +1,50 @@
 # Contributing
 
-Thank you for helping with pnj2k. This page is for anyone sending a
-change: how to build and check it, how CI tests it, the rules the code
-follows, how to run the tests that need data from outside the
-repository, how to fuzz, and how a release is made.
+Thank you for helping with pnj2k. Bug reports, fixes, documentation and new
+features are all welcome, and so are questions.
 
-pnj2k is licensed under either of MIT or Apache-2.0, and contributions
-are taken under both ([README](README.md#licence)).
+## Your first change
 
-New to JPEG 2000? The README's
-[JPEG 2000 in five minutes](README.md#jpeg-2000-in-five-minutes)
-explains the terms this page uses, and
-[docs/architecture.md](docs/architecture.md) explains how the code is
-laid out.
+1. **Get the code and run the tests.** You need a Rust toolchain
+   ([rustup.rs](https://rustup.rs)). The tests need nothing else:
+
+   ```sh
+   git clone https://github.com/AlchemyViewer/pnj2k
+   cd pnj2k
+   cargo test --workspace
+   ```
+
+2. **Make your change,** with a test for it. If users will notice it, add a
+   line under "Unreleased" in [CHANGELOG.md](CHANGELOG.md).
+
+3. **Check it:**
+
+   ```sh
+   cargo fmt --all
+   cargo clippy --workspace --all-targets -- -D warnings
+   cargo test --workspace
+   ```
+
+4. **Commit it with a sign-off,** using `git commit -s`. [Sign-off](#sign-off)
+   says what that means.
+
+5. **Open a pull request.** CI runs everything else, on Windows, Linux and
+   macOS. You do not need to run every check on this page yourself.
+
+For a larger change, please open an
+[issue](https://github.com/AlchemyViewer/pnj2k/issues/new/choose) first, so
+that we can agree on the approach before you spend time on it. Report security
+bugs privately, as [SECURITY.md](SECURITY.md) describes.
+
+**Finding your way.** [docs/architecture.md](docs/architecture.md) explains how
+the code is laid out. [JPEG 2000 in five
+minutes](README.md#jpeg-2000-in-five-minutes) and the
+[glossary](docs/glossary.md) explain the terms.
+
+The rest of this page is for looking things up: the rules the code follows, and
+how to test, fuzz, measure and release it. pnj2k is licensed under either of
+MIT or Apache-2.0, and contributions are taken under both
+([README](README.md#licence)).
 
 ## Contents
 
@@ -43,7 +75,8 @@ have the right to submit it under the project's licences.
 
 ## Before sending a change
 
-Run these from the repository's root:
+CI runs these on every pull request. To run them all yourself, from the
+repository's root:
 
 ```sh
 cargo fmt --all --check
@@ -1009,7 +1042,7 @@ the workspace's version. `pnj2k-oracle` and `xtask` are not.
 - updates the three lock files (the workspace's and the two fuzz
   targets');
 - updates the versions that the READMEs, `crates/pnj2k/src/lib.md`,
-  `SECURITY.md` and `docs/c-api.md` name;
+  `SECURITY.md`, `docs/c-api.md` and `docs/c-api-reference.md` name;
 - adds a CHANGELOG section headed `## [X.Y.Z] - Unreleased`.
 
 **Releasing it:**

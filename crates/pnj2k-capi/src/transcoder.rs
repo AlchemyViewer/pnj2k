@@ -189,45 +189,48 @@ fn report_out(r: &TranscodeReport) -> pnj2k_transcode_report {
     }
 }
 
-/// Transcodes the Part 1 codestream `cs`, parsed from `data`, to an HTJ2K
-/// one, or a JP2 file to a JPH file, and writes it to `out`.
+/// Converts the Part 1 codestream `cs`, parsed from `data`, to HTJ2K, and
+/// writes it to `out`. A JP2 file becomes a JPH file.
 ///
-/// Each code-block's coding passes are decoded to the quantised magnitudes
-/// they give and coded again with the HT block coder (ITU-T T.814); the
-/// wavelet, quantisation, tiles, precincts and progression stay as they
-/// are, so the output decodes to the samples the input decodes to. A JP2
-/// file gives a JPH file of the same header. A prefix of a codestream
-/// gives the quality layers it holds whole; one that holds none is
-/// `PNJ2K_INVALID_REQUEST`. An input that is HTJ2K already passes through
-/// as it is (`PNJ2K_TRANSCODE_PASSED_THROUGH`).
+/// The output decodes to the same samples as the input, unless `params` sets a
+/// magnitude bound. It is never decoded to pixels, so this is faster than a
+/// decode and an encode.
 ///
-/// The transcode keeps the codestream's mode. One parsed in strict mode is
-/// refused, `PNJ2K_STRICT`, whatever a strict decode refuses. One parsed in
-/// lenient mode is transcoded wherever a lenient decode of it succeeds,
-/// whatever that decode works around: the output decodes, at every
-/// resolution and every layer the transcode keeps, to the samples the
-/// decode gives there. A flaw with a pixel-free repair is repaired, and the
-/// output conforms; one with none is carried into the output, which a
-/// strict decode then refuses. `report->repairs` says which, and the
-/// transcoder keeps the decode's warnings. `data` is the data the
-/// codestream was parsed from, or a longer prefix of it; the codestream's
-/// limits hold, its `max_decoded_bytes` bounding what the transcode writes
-/// too.
+/// - `data` is the data that the codestream was parsed from, or a longer
+///   prefix of it.
+/// - `params` may be NULL for the defaults: one quality layer, on the caller's
+///   thread. The bytes are the same on any number of threads.
+/// - `out` receives the bytes, from the transcoder's allocator. Free them with
+///   `pnj2k_buffer_free`. The call sets its `data`, `len`, `capacity`,
+///   `release` and `release_user`.
+/// - `report` may be NULL. Otherwise it is filled with what the transcode did.
 ///
-/// NULL `params` selects the defaults: one layer, on the caller's thread.
-/// The transcoder's allocator supplies the bytes, which `pnj2k_buffer_free`
-/// releases. Sets `out`'s `data`, `len`, `capacity`, `release` and
-/// `release_user`, and fills `report`, which may be NULL, with what the
-/// transcode did. `tr` keeps the failure's message, or the warnings of a
-/// success.
+/// A prefix of a codestream gives the quality layers it holds whole. One that
+/// holds none is `PNJ2K_INVALID_REQUEST`. An input that is HTJ2K already comes
+/// back unchanged (`PNJ2K_TRANSCODE_PASSED_THROUGH`).
 ///
-/// The transcode runs on the caller's thread, and on others beside it where
-/// `params->threads` or `params->pool` asks: to the same bytes.
+/// # Damaged input
 ///
-/// `out` is checked first. If both `data` and `release` are set, it still
-/// holds library-owned bytes and the call returns `PNJ2K_INVALID_ARGUMENT`.
-/// Free the buffer with `pnj2k_buffer_free` before transcoding into it
-/// again. Failure leaves `out` and `report` unchanged.
+/// The transcode keeps the mode that the codestream was parsed in:
+///
+/// - Strict: it refuses whatever a strict decode refuses, with `PNJ2K_STRICT`.
+/// - Lenient: it succeeds wherever a lenient decode does, and the output
+///   decodes to the samples that decode gives, at every resolution and in every
+///   layer it keeps. A problem is repaired where that leaves the samples alone,
+///   so that the output conforms. Otherwise it is carried into the output,
+///   which a strict decode then refuses. `report->repairs` says which, and the
+///   transcoder keeps the decode's warnings.
+///
+/// # Limits and failures
+///
+/// The codestream's limits hold, and its `max_decoded_bytes` bounds what the
+/// transcode writes too.
+///
+/// `out` is checked first. If both its `data` and `release` are set, it still
+/// holds bytes of the library's, and the call returns
+/// `PNJ2K_INVALID_ARGUMENT`. Free it with `pnj2k_buffer_free` before using it
+/// again. A failure leaves `out` and `report` unchanged, and `tr` keeps its
+/// message.
 ///
 /// # Safety
 ///

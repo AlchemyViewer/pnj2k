@@ -1031,32 +1031,40 @@ pub(crate) fn refuse_allocated(image: &pnj2k_image) -> Result<(), Fail> {
     Ok(())
 }
 
-/// Parses `data` and decodes it into `out` in one call.
+/// Parses `data` and decodes it into `out`, in one call.
 ///
-/// It gives what `pnj2k_codestream_parse` with `params->parse` followed by
-/// `pnj2k_codestream_decode` gives. For small raw codestreams, `dec` keeps
-/// the parsed codestream (its comments and, from the second decode on, up to
-/// 4 KiB of the input's first bytes) between one-shot calls so subsequent
-/// calls with the same mode and limits reuse it as
-/// `pnj2k_codestream_parse_again` does until replaced or `pnj2k_decoder_free`.
+/// To decode one file several times, or while it is still arriving, use
+/// `pnj2k_codestream_parse` and `pnj2k_codestream_decode` instead. This gives
+/// what those two give.
 ///
-/// `params` may be NULL for the defaults: the whole image, every component,
-/// at full resolution, in the format its components suggest.
+/// - `params` may be NULL for the defaults: the whole image, every component, at
+///   full resolution, in the format its components suggest. `params->parse`
+///   holds the mode and limits of the parse.
+/// - `out` says where the pixels go. With `out->pixels` NULL, the decoder
+///   allocates them, and `pnj2k_image_free` frees them. To use your own buffer,
+///   set `out->pixels`, `out->size` and, unless rows are packed, `out->stride`.
 ///
-/// To decode into a buffer of its own, the caller sets `out->pixels`,
-/// `out->size` and, unless rows are packed, `out->stride`. With
-/// `out->pixels` NULL, the decoder allocates the pixels from its allocator,
-/// and `pnj2k_image_free` frees them. Pixels it allocates count toward
-/// `max_decoded_bytes` in rows `out->stride` apart, and more of them are
-/// `PNJ2K_LIMIT_EXCEEDED` before the allocator is asked; the bytes a stride
-/// leaves between rows are zero. An image holding pixels the decoder
-/// allocated (`pixels` and `release` set) is refused with
-/// `PNJ2K_INVALID_ARGUMENT` until they are freed.
+/// The call sets `out`'s width, height, format, stride, capacity, release and
+/// release_user (NULL for your own buffer), and its pixels and size where it
+/// allocated them. On failure `out` is unchanged, but pixels in your own buffer
+/// may be partly written.
 ///
-/// The decode sets `out`'s width, height, format, stride, capacity,
-/// release and release_user (NULL for the caller's buffer), and its pixels
-/// and size where it allocated them. On failure `out` is unchanged, but the
-/// caller's pixels may be partly written.
+/// # Pixels the decoder allocates
+///
+/// - They come from the decoder's allocator, and count toward
+///   `max_decoded_bytes` in rows `out->stride` apart. Too many are
+///   `PNJ2K_LIMIT_EXCEEDED`, before the allocator is asked.
+/// - Bytes that a stride leaves between rows are zero.
+/// - An image that still holds such pixels (`pixels` and `release` set) is
+///   refused with `PNJ2K_INVALID_ARGUMENT` until they are freed.
+///
+/// # What the decoder keeps
+///
+/// For small raw codestreams, `dec` keeps the parse for the next one-shot call:
+/// its comments and, from the second decode on, up to 4 KiB of the input's first
+/// bytes. A call with the same mode and limits reuses it, as
+/// `pnj2k_codestream_parse_again` does. It lasts until it is replaced, or until
+/// `pnj2k_decoder_free`.
 ///
 /// # Safety
 ///

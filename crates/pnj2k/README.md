@@ -1,63 +1,47 @@
 # pnj2k
 
-**A JPEG 2000 and HTJ2K decoder and encoder for Rust.** This is the
-guide to the `pnj2k` crate. It shows how to decode, how to decode a file
-that is still arriving, how to set limits, how to encode, and how to
-spread work over threads. The [API reference](https://docs.rs/pnj2k) on
-docs.rs lists every type and function.
+**A JPEG 2000 and HTJ2K decoder and encoder for Rust.** It reads and
+writes `.jp2`, `.j2k`, `.j2c` and `.jph` images, at full size or reduced,
+from whole files or from files that are still downloading.
 
-The crate reads and writes:
+This is the guide to the `pnj2k` crate. It is a set of recipes: start
+with [Your first decode](#your-first-decode), then pick what you need.
+The [API reference](https://docs.rs/pnj2k) describes every type and
+function in full.
 
-- JPEG 2000 Part 1 codestreams and JP2 files, defined by ISO/IEC 15444-1
-  and [ITU-T T.800];
-- HTJ2K codestreams and JPH files, defined by ISO/IEC 15444-15 and
-  [ITU-T T.814].
+> **Beta.** Version 0.3.0 is a beta: the API may change in 0.4.
 
-The encoder includes a preset for Second Life's texture upload profile
-([below](#second-lifes-upload-profile)).
+**Getting started**
 
-> **Beta.** Version 0.3.0 is a beta: the API may change in 0.4. See the
-> [known limits](#known-limits).
-
-## Contents
-
-- [New to JPEG 2000?](#new-to-jpeg-2000)
 - [Installing](#installing)
-- [Decoding](#decoding)
-- [Decoding a file that is still arriving](#decoding-a-file-that-is-still-arriving)
-- [Lenient and strict modes](#lenient-and-strict-modes)
-- [Limits](#limits)
-- [Encoding](#encoding)
-- [Threads](#threads)
-- [Speed](#speed)
-- [What it decodes](#what-it-decodes)
-- [Known limits](#known-limits)
-- [Examples](#examples)
-- [Safety](#safety)
-- [Minimum supported Rust version](#minimum-supported-rust-version)
-- [Licence](#licence)
+- [Your first decode](#your-first-decode)
+- [Your first encode](#your-first-encode)
 
-## New to JPEG 2000?
+**Decoding**
 
-The repository README's
-[JPEG 2000 in five minutes](../../README.md#jpeg-2000-in-five-minutes)
-explains codestreams and JP2 files, lossless and lossy coding, resolution
-levels, quality layers, tiles, HTJ2K, and lenient and strict modes. This
-guide also uses a few terms from inside a codestream:
+- [Read an image's size without decoding it](#read-an-images-size-without-decoding-it)
+- [Decode a thumbnail](#decode-a-thumbnail)
+- [Decode part of an image](#decode-part-of-an-image)
+- [Show an image while it downloads](#show-an-image-while-it-downloads)
+- [Decode into your own buffer](#decode-into-your-own-buffer)
+- [Decode unusual components](#decode-unusual-components)
+- [Get the colours right](#get-the-colours-right)
+- [Decode files you do not trust](#decode-files-you-do-not-trust)
 
-- **Component.** One channel of the image as coded, such as red or
-  alpha. Components can differ in size (*subsampled*) and in bit depth.
-- **Main header.** The marker segments at the start of a codestream,
-  which describe the whole image. A *marker segment* is one header
-  field, named by a two-byte marker such as SOT or COD.
-- **Code-block.** The wavelet's output is cut into small rectangles,
-  64 by 64 samples by default, and each is coded on its own.
-- **Coding pass.** A code-block is coded one bit-plane at a time, most
-  significant first, in passes that each add detail. A quality layer
-  holds some of each code-block's passes.
-- **Precinct and packet.** A *precinct* groups the code-blocks of one
-  resolution of one component in a tile. A *packet* carries one quality
-  layer of one precinct.
+**Encoding**
+
+- [Encode losslessly](#encode-losslessly)
+- [Encode to a size or a quality](#encode-to-a-size-or-a-quality)
+- [Encode textures for streaming](#encode-textures-for-streaming)
+- [Write HTJ2K, or convert to it](#write-htj2k-or-convert-to-it)
+- [Set everything else](#set-everything-else)
+
+**Going further**
+
+- [Handle errors and warnings](#handle-errors-and-warnings)
+- [Use threads](#use-threads)
+- [Make it fast](#make-it-fast)
+- [Find your way around](#find-your-way-around)
 
 ## Installing
 
@@ -66,583 +50,558 @@ guide also uses a few terms from inside a codestream:
 pnj2k = "0.3"
 ```
 
-Rust 1.89 or later is required.
+You need Rust 1.89 or later. The crate has no C dependencies, and you do
+not need to choose any features to begin. The
+[optional ones](#optional-features) are listed at the end.
+
+New to JPEG 2000? [JPEG 2000 in five minutes](../../README.md#jpeg-2000-in-five-minutes)
+explains the ideas this guide builds on, and the
+[glossary](../../docs/glossary.md) has every term.
+
+## Your first decode
+
+Decoding takes two steps. **Parse** the file, which reads its headers.
+Then **decode** it, which gives you pixels.
+
+```rust,no_run
+use pnj2k::{Codestream, DecodeRequest, Decoder, Mode};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let data = std::fs::read("photo.jp2")?;
+
+    let codestream = Codestream::parse(&data, Mode::Lenient)?;
+    let image = Decoder::new().decode(&codestream, &data, &DecodeRequest::new())?;
+
+    println!("{}x{}, {:?}", image.width(), image.height(), image.format());
+    if let Some(pixels) = image.as_u8() {
+        // Interleaved rows, top to bottom, with no gaps between them.
+        println!("the first pixel's first channel is {}", pixels[0]);
+    }
+    Ok(())
+}
+```
+
+Three things are worth knowing:
+
+- **You pass `data` twice.** A `Codestream` remembers where things are in
+  the file, but does not keep a copy of it.
+- **You can decode again.** Parse once, then decode at other sizes or in
+  other formats without reading the headers again. Keep the `Decoder`
+  too: it reuses its memory.
+- **The pixel format follows the file.** You get grey, grey and alpha,
+  RGB or RGBA, with 8 bits a channel, or 16 where the file is deeper.
+  `as_u8` returns `None` for 16-bit pixels; use `as_u16` for those. To
+  choose a format yourself, call `DecodeRequest::format`.
+
+`Mode::Lenient` is the right choice for most programs. It decodes what it
+can of a damaged file, and [tells you about it](#handle-errors-and-warnings).
+
+## Your first encode
+
+Describe your pixels with an `ImageRef`, choose your parameters, and
+encode:
+
+```rust
+use pnj2k::{EncodeParams, Encoder, ImageRef};
+
+fn main() -> Result<(), pnj2k::Error> {
+    let (width, height) = (64u32, 64u32);
+    let rgb = vec![200u8; (width * height * 3) as usize];
+
+    // The pixels, the width, the height, the bytes in a row, the channels.
+    let source = ImageRef::new(&rgb, width, height, width as usize * 3, 3);
+
+    let params = EncodeParams::builder().reversible(true).build()?;
+    let bytes: Vec<u8> = Encoder::new(params).encode(&source)?;
+
+    println!("{} bytes of pixels became {}", rgb.len(), bytes.len());
+    Ok(())
+}
+```
+
+`reversible(true)` means lossless. The result is a raw codestream
+(`.j2c`). To write a `.jp2` file instead, add `.jp2(Jp2::new())` to the
+builder; `Jp2` is in `pnj2k::jp2`.
+
+## Read an image's size without decoding it
+
+`probe` reads only the main header, and allocates nothing:
+
+```rust,no_run
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let data = std::fs::read("photo.jp2")?;
+    let info = pnj2k::probe(&data)?;
+    println!("{}x{}, {} components", info.width, info.height, info.components);
+    Ok(())
+}
+```
+
+The start of the file is enough, so you can probe a file that is still
+arriving.
+
+## Decode a thumbnail
+
+A JPEG 2000 image holds smaller versions of itself. `reduce(n)` halves the
+width and the height `n` times, and skips the work for the detail you did
+not ask for. So a thumbnail is much faster to decode than the full image:
+
+```rust,no_run
+use pnj2k::{Codestream, DecodeRequest, Decoder, Mode};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let data = std::fs::read("photo.jp2")?;
+    let codestream = Codestream::parse(&data, Mode::Lenient)?;
+
+    // An eighth of the width and height, or as near as the file allows.
+    let reduce = codestream.min_levels().min(3);
+    let request = DecodeRequest::new().reduce(reduce);
+    let thumbnail = Decoder::new().decode(&codestream, &data, &request)?;
+
+    println!("{}x{}", thumbnail.width(), thumbnail.height());
+    Ok(())
+}
+```
+
+How far you can go depends on how the file was encoded. Five levels are
+usual. `min_levels` gives the most you can discard, and asking for more is
+an error.
+
+## Decode part of an image
+
+`region(x, y, width, height)` decodes one rectangle. Its coordinates are
+pixels of the image *as decoded*, so after any `reduce`:
+
+```rust
+use pnj2k::DecodeRequest;
+
+// 512 by 512 pixels of the half-size image.
+let request = DecodeRequest::new().reduce(1).region(1024, 768, 512, 512);
+```
+
+Two more options narrow a decode. `components(0..1)` decodes only the
+components you name, and `layers(n)` only the first `n` quality layers.
+
+## Show an image while it downloads
+
+In lenient mode, a file decodes as soon as its main header has arrived.
+Parse what you have, and call `extend` as more comes in:
+
+```rust
+use pnj2k::{Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, ImageRef, Mode};
+
+fn main() -> Result<(), pnj2k::Error> {
+    // Make a file to pretend to download.
+    let pixels: Vec<u8> = (0..128 * 128).map(|i| (i * 7 % 251) as u8).collect();
+    let file = Encoder::new(EncodeParams::second_life())
+        .encode(&ImageRef::new(&pixels, 128, 128, 128, 1))?;
+
+    let mut decoder = Decoder::new();
+    let request = DecodeRequest::new();
+
+    // The first part of the file has arrived.
+    let mut arrived = &file[..file.len() / 2];
+    let mut codestream = Codestream::parse(arrived, Mode::Lenient)?;
+    let preview = decoder.decode(&codestream, arrived, &request)?;
+    assert!(!preview.reach().is_complete());
+
+    // Now the rest has. `extend` carries on from where it stopped.
+    arrived = &file;
+    codestream.extend(arrived)?;
+    let full = decoder.decode(&codestream, arrived, &request)?;
+    assert!(full.reach().is_complete());
+    Ok(())
+}
+```
+
+- **Too early?** Until the main header is whole, `parse` returns
+  `Error::Truncated`. Wait for more bytes and try again.
+- **Pass everything each time.** `extend` and `decode` take the file from
+  its start, not only the new bytes.
+- **Is it worth decoding yet?** An image's `reach()` says how many quality
+  layers had arrived for each resolution. `Codestream::reach` tells you
+  the same without decoding.
+
+To try it on a file of your own:
+`cargo run --release --example prefix -- image.j2c`.
+
+## Decode into your own buffer
+
+To write pixels straight into a texture or a frame buffer, ask for the
+shape first, then use `decode_into`:
+
+```rust
+use pnj2k::decode::ImageMut;
+use pnj2k::{Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, ImageRef, Mode};
+
+fn main() -> Result<(), pnj2k::Error> {
+    let grey = vec![128u8; 64 * 64];
+    let file = Encoder::new(EncodeParams::new()).encode(&ImageRef::new(&grey, 64, 64, 64, 1))?;
+
+    let codestream = Codestream::parse(&file, Mode::Lenient)?;
+    let request = DecodeRequest::new().flip_rows(true); // bottom row first
+
+    let shape = codestream.decoded_shape(&request)?;
+    let stride = shape.width as usize * shape.format.channels();
+    let mut buffer = vec![0u8; stride * shape.height as usize];
+
+    let target = ImageMut::new(&mut buffer, shape.width, shape.height, stride);
+    Decoder::new().decode_into(&codestream, &file, &request, target)?;
+    Ok(())
+}
+```
+
+The *stride* is the distance from one row to the next. Make it longer than
+a row if your buffer needs padding. For 16-bit pixels, use
+`ImageMut::new_u16`.
+
+## Decode unusual components
+
+Some images do not fit a pixel format: their components differ in size, or
+are signed, or have more than 16 bits. `decode_planes` gives you each
+component as it is, with no scaling:
+
+```rust
+use pnj2k::{Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, ImageRef, Mode};
+
+fn main() -> Result<(), pnj2k::Error> {
+    let grey = vec![128u8; 64 * 64];
+    let file = Encoder::new(EncodeParams::new()).encode(&ImageRef::new(&grey, 64, 64, 64, 1))?;
+    let codestream = Codestream::parse(&file, Mode::Lenient)?;
+
+    let planes = Decoder::new().decode_planes(&codestream, &file, &DecodeRequest::new())?;
+    for plane in planes.planes() {
+        println!("{}x{}, {} bits", plane.width(), plane.height(), plane.precision());
+    }
+    Ok(())
+}
+```
+
+If the components differ only in size, as they do in a 4:2:0 photograph,
+you can ask for ordinary pixels instead with `DecodeRequest::upsample`.
+
+## Get the colours right
+
+By default you get the channels as the file holds them. A JP2 file's
+palette and channel order are applied, but its colour space is not
+converted. If your files are already sRGB or greyscale, there is nothing
+to do.
+
+| Call on the request | What it does |
+|---|---|
+| `srgb(true)` | Converts a JP2 file's colours to sRGB, and brings subsampled components to full size. |
+| `upsample(true)` | Brings subsampled components to full size, and nothing else. |
+| `interpolate(true)` | Makes either of those smooth, rather than repeating samples. |
+
+`srgb` returns `Error::Unsupported` for a colour space it cannot convert.
+You can then decode again without it. To read the colour space, the
+palette or the resolution yourself, see `Codestream::jp2_header`.
+
+## Decode files you do not trust
+
+No input should make pnj2k panic, and the crate forbids `unsafe` code. But
+a tiny file can still *claim* to be an enormous image. `Limits` caps the
+memory a file can ask for. The defaults accept images of up to 65,535
+samples a side, and up to 1 GiB of samples. If you know your images are
+smaller, say so:
+
+```rust
+use pnj2k::{Codestream, EncodeParams, Encoder, ImageRef, Limits, Mode};
+
+fn main() -> Result<(), pnj2k::Error> {
+    let grey = vec![128u8; 8 * 8];
+    let file = Encoder::new(EncodeParams::new()).encode(&ImageRef::new(&grey, 8, 8, 8, 1))?;
+
+    let limits = Limits::default()
+        .max_width(4096)
+        .max_height(4096)
+        .max_components(5);
+    let codestream = Codestream::parse_with_limits(&file, Mode::Lenient, limits)?;
+    assert_eq!(codestream.info().width, 8);
+    Ok(())
+}
+```
+
+Every decode of that codestream keeps the limits. A file that exceeds one
+fails with `Error::LimitExceeded`, before the memory is allocated.
+
+**Limit the time too.** A small hostile file can take as long to decode as
+a real image of the size it claims: minutes, at the default limits. Lower
+`max_area` to bound that, or pass a flag to `DecodeRequest::cancel` and
+raise it from another thread when you have waited long enough.
+
+[docs/behaviour.md](../../docs/behaviour.md#limits) describes every limit.
+
+## Encode losslessly
+
+Call `reversible(true)`, as in [Your first encode](#your-first-encode).
+You can still include a preview for streaming, by asking for a small
+quality layer before the one that holds everything:
+
+```rust
+use pnj2k::encode::Layer;
+use pnj2k::EncodeParams;
+
+fn main() -> Result<(), pnj2k::Error> {
+    let params = EncodeParams::builder()
+        .reversible(true)
+        .layers(&[Layer::Bytes(3000), Layer::All])
+        .build()?;
+    Ok(())
+}
+```
+
+End with `Layer::All`. Without it, the file stops short of lossless.
+
+## Encode to a size or a quality
+
+Leave out `reversible` and the encode is lossy. Each entry in `layers`
+says where one quality layer ends:
+
+| Target | The layer ends... |
+|---|---|
+| `Layer::Bytes(n)` | at about `n` bytes from the start of the file |
+| `Layer::Psnr(db)` | at about this PSNR, in decibels. 40 is a reasonable start. |
+| `Layer::Slope(s)` | where another byte would remove less than this much error |
+| `Layer::All` | when there is nothing left to add |
+
+For a single target, pass one layer: `.layers(&[Layer::Psnr(40.0)])`. If
+you set no layers, you get one that holds everything, which is far larger
+than most uses need.
+
+Byte targets include the headers, so a very small target can be exceeded.
+They do not include a JP2 file's boxes.
+
+## Encode textures for streaming
+
+A streaming client fetches a little, shows it, and fetches more. Put a
+layer at each size it asks for:
+
+```rust
+use pnj2k::encode::Layer;
+use pnj2k::EncodeParams;
+
+fn main() -> Result<(), pnj2k::Error> {
+    let params = EncodeParams::builder()
+        .layers(&[Layer::Bytes(600), Layer::Bytes(2000), Layer::Psnr(40.0)])
+        .build()?;
+    Ok(())
+}
+```
+
+**Second Life and OpenSim.** `EncodeParams::second_life()` is a ready-made
+preset, the upload profile that every Second Life viewer decodes. Its
+layers end at 600 bytes, at 2000 bytes, then at four times more each, up
+to an eighth of the raw image.
+
+```rust
+use pnj2k::encode::Content;
+use pnj2k::{Codestream, EncodeParams, Encoder, ImageRef, Mode};
+
+fn main() -> Result<(), pnj2k::Error> {
+    let rgba: Vec<u8> = (0..64 * 64)
+        .flat_map(|i| [(i % 64 * 4) as u8, 90, 40, 255])
+        .collect();
+    let image = ImageRef::new(&rgba, 64, 64, 64 * 4, 4);
+
+    let params = EncodeParams::second_life()
+        .into_builder()
+        .content(Content::Colour)
+        .comment("uploaded")
+        .build()?;
+    let bytes = Encoder::new(params).encode(&image)?;
+
+    // The preset drops an alpha channel that is 255 everywhere.
+    let codestream = Codestream::parse(&bytes, Mode::Strict)?;
+    assert_eq!(codestream.info().components, 3);
+    Ok(())
+}
+```
+
+Tell the encoder what a texture holds with `Content`. It matters for
+quality:
+
+| `Content` | For |
+|---|---|
+| `Colour` (the default) | Base colour, emissive, ordinary images |
+| `Data` | Masks, and values packed into channels, such as metallic and roughness |
+| `Normal` | Normal maps |
+
+The preset favours detail as seen close up, and fills every layer to its
+target. To change how it spends bytes, look up `weighting`,
+`weighting_strength`, `alpha_weight` and `quality_cap` in
+[`EncodeParamsBuilder`]. To shrink an image as you encode it, use
+`resize`, which averages colour in linear light.
+
+## Write HTJ2K, or convert to it
+
+HTJ2K files are slightly larger, and several times as fast to decode. To
+encode one, choose its block coder with `.block_style(BlockStyle::HT)`.
+
+If you already have a JPEG 2000 file, convert it without losing anything.
+A *transcode* never decodes to pixels, so it is fast, and the samples stay
+the same:
+
+```rust
+use pnj2k::transcode::{TranscodeParams, Transcoder};
+use pnj2k::{Codestream, EncodeParams, Encoder, ImageRef, Mode};
+
+fn main() -> Result<(), pnj2k::Error> {
+    let grey = vec![128u8; 64 * 64];
+    let part1 = Encoder::new(EncodeParams::new()).encode(&ImageRef::new(&grey, 64, 64, 64, 1))?;
+
+    let codestream = Codestream::parse(&part1, Mode::Lenient)?;
+    let htj2k = Transcoder::new(TranscodeParams::new()).transcode(&codestream, &part1)?;
+    println!("{} bytes became {}", part1.len(), htj2k.len());
+    Ok(())
+}
+```
+
+By default the output has one quality layer. `TranscodeParams::layers` can
+keep the input's. The [`transcode`] module's page explains the choices.
+
+## Set everything else
+
+`EncodeParams::builder()` starts from sensible defaults: one tile, five
+resolution levels, lossy, one quality layer. It can set every parameter
+that Part 1 gives an encoder:
+
+| To set | Use |
+|---|---|
+| Tiles, and how they are split into parts | `tiles`, `tile_parts` |
+| The order of the data | `progression`, `progression_changes` |
+| Resolution levels, code-blocks, precincts | `levels`, `code_blocks`, `block_style`, `precincts` |
+| Quantisation | `quantisation` |
+| One component unlike the rest | `component`, with `ComponentParams` |
+| A region that arrives first | `roi`, with `Roi` |
+| Optional markers, and a declared profile | `markers`, `profile` |
+| A JP2 file, and its colour space or palette | `jp2`, with `Jp2` |
+
+`build` checks each parameter against its range. The encode then checks
+them against the image. Both return `Error::InvalidParameter`, whose
+message names the parameter and the limit.
+
+For 16-bit pixels use `Encoder::encode16`. For separate planes, each with
+its own size and depth, use `Encoder::encode_components`.
+
+## Handle errors and warnings
+
+An **error** means there is no image. These are the ones worth handling
+on their own:
+
+| Error | What to do |
+|---|---|
+| `Truncated` | The main header has not arrived yet. Wait for more data. |
+| `NotJpeg2000` | It is another kind of file. |
+| `Unsupported` | The file needs something pnj2k does not do. The message says what. |
+| `LimitExceeded` | The file is larger than your [limits](#decode-files-you-do-not-trust). Raise them if you trust it. |
+| `InvalidRequest` | The request does not suit this image, such as more levels than it has. |
+| `DataMismatch` | You passed data other than what was parsed. |
+
+A **warning** means there is an image, but something had to be worked
+around. Every result has `warnings()`:
+
+```rust,no_run
+use pnj2k::{Codestream, DecodeRequest, Decoder, Mode};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let data = std::fs::read("photo.jp2")?;
+    let codestream = Codestream::parse(&data, Mode::Lenient)?;
+    let image = Decoder::new().decode(&codestream, &data, &DecodeRequest::new())?;
+    for warning in image.warnings() {
+        eprintln!("photo.jp2: {warning}");
+    }
+    Ok(())
+}
+```
+
+A file that was cut short gives `Warning::Truncated`.
+
+**Strict mode.** `Mode::Strict` turns each of those warnings into an error.
+Use it to check files, such as your own encoder's output. Use lenient mode
+to show files to people. [docs/behaviour.md](../../docs/behaviour.md) says
+what each mode does in every case.
+
+## Use threads
+
+**Many images?** Give each thread a `Decoder` or an `Encoder` of its own.
+This is the fastest way to get through a lot of work. A parsed
+`Codestream` can be shared between threads.
+
+**One large image?** Spread a single decode over several threads:
+
+```rust
+use pnj2k::decode::ScopedThreads;
+use pnj2k::{Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, ImageRef, Mode};
+
+fn main() -> Result<(), pnj2k::Error> {
+    let grey = vec![128u8; 256 * 256];
+    let image = ImageRef::new(&grey, 256, 256, 256, 1);
+    let threads = ScopedThreads::new(4);
+
+    // An encode takes threads through `on`.
+    let file = Encoder::new(EncodeParams::new()).on(&threads).encode(&image)?;
+
+    // A decode takes them in its request.
+    let codestream = Codestream::parse(&file, Mode::Lenient)?;
+    let request = DecodeRequest::new().executor(&threads);
+    let decoded = Decoder::new().decode(&codestream, &file, &request)?;
+    assert_eq!(decoded.width(), 256);
+    Ok(())
+}
+```
+
+`ScopedThreads` starts its threads for each call. If you use [rayon], turn
+on the `parallel` feature and pass a `rayon::ThreadPool` in its place.
+
+The result is the same on any number of threads, byte for byte. pnj2k
+starts no threads that you did not ask for, and leaves small images on
+the thread that called it. `Transcoder::on` works as `Encoder::on` does.
+
+To use a thread pool of your own, or to keep work within one cache group
+of a large processor, implement the `Executor` trait. Its
+[reference page][`Executor`] explains how.
+
+## Make it fast
+
+- **Build with optimisations.** A debug build is many times slower. Use
+  `cargo run --release`.
+- **Keep your `Decoder`.** It reuses its memory from one image to the
+  next.
+- **Ask for less.** `reduce`, `region` and `components` skip work that you
+  do not need.
+- **Write straight into your buffer.** For ordinary 8-bit images,
+  `decode_into` puts each row where you want it. Decoding the same image
+  again that way allocates nothing in most cases.
+- **Leave the wavelet alone.** Lossy 8-bit images use fast 16-bit
+  arithmetic where its rounding does not show, and floating point where it
+  would. `fixed_point(false)` asks for floating point throughout, which is
+  slower.
+
+The crate uses the best vector instructions your CPU has, and finds them
+when it runs, so you need no special compiler flags.
+[docs/performance.md](../../docs/performance.md) has measurements.
+
+## Find your way around
+
+| Module | What it holds |
+|---|---|
+| crate root | Where every decode and encode begins: `Codestream`, `Decoder`, `DecodeRequest`, `Encoder`, `EncodeParams`, `ImageRef`, `Error`, `Warning`, `Mode`, `Limits` |
+| [`decode`] | What a decode returns: images, planes, reach |
+| [`encode`] | What the encoder's parameters take |
+| [`transcode`] | Converting Part 1 to HTJ2K |
+| [`jp2`] | The metadata of JP2 and JPH files |
 
 ### Optional features
 
 | Feature | What it adds |
 |---|---|
-| `parallel` | Implements `Executor` for rayon thread pools. An `Executor` is what a decode, an encode or a transcode spreads over threads on ([Threads](#threads)). |
-| `markers` | `Codestream::markers`: the markers a parse meets, for tools that describe a codestream. Without the feature, no other parse carries its code. |
-| `unstable-measure` | Measurement hooks used by this repository's tools. It is outside semantic versioning. |
+| `parallel` | Lets a rayon thread pool run a decode, an encode or a transcode |
+| `markers` | `Codestream::markers`, which lists a file's markers, for tools that describe codestreams |
+| `unstable-measure` | Measurement hooks for this repository's own tools. Not covered by semantic versioning. |
 
-### Where things are
+### Examples
 
-| Module | What it holds |
-|---|---|
-| crate root | What a decode or an encode begins with: `Decoder` and `DecodeRequest`, `Encoder`, `EncodeParams` and `ImageRef`, `Codestream`, `Error`, `Warning`, `Mode` and `Limits` |
-| `decode` | What a decode gives |
-| `encode` | What else an encode takes |
-| `transcode` | The transcoder from Part 1 to HTJ2K |
-| `jp2` | The metadata of JP2 and JPH files |
-
-## Decoding
-
-A decode takes up to three steps:
-
-1. **Probe** (optional). `probe` reads the image's dimensions and coding
-   information from the main header, without allocating.
-2. **Parse.** `Codestream::parse` reads the headers and records where
-   the packet data lies.
-3. **Decode.** A `Decoder` decodes the parsed codestream. It can decode
-   the same parsed codestream again and again: at full or reduced
-   resolution, and for the whole image or a rectangle
-   (`DecodeRequest::region`). The output can be interleaved pixels, or
-   one plane for each component.
-
-```rust
-fn main() -> Result<(), pnj2k::Error> {
-    // An 8x8 mid-grey texture, encoded as Second Life uploads it, gives
-    // the example a codestream to decode.
-    let grey = vec![128u8; 8 * 8];
-    let bytes = pnj2k::Encoder::new(pnj2k::EncodeParams::second_life())
-        .encode(&pnj2k::ImageRef::new(&grey, 8, 8, 8, 1))?;
-
-    let info = pnj2k::probe(&bytes)?;
-    println!("{}x{}, {} components", info.width, info.height, info.components);
-
-    let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Lenient)?;
-    let mut decoder = pnj2k::Decoder::new();
-    let req = pnj2k::DecodeRequest::new()
-        .reduce(1)
-        .format(pnj2k::decode::PixelFormat::Gray8);
-    let image = decoder.decode(&cs, &bytes, &req)?;
-    assert_eq!((image.width(), image.height()), (4, 4));
-    assert!(image.as_u8().unwrap().iter().all(|&v| v == 128));
-    Ok(())
-}
-```
-
-### Into your own buffer
-
-`Decoder::decode_into` writes into a buffer you supply, with a row
-stride you choose.
-
-- The request can flip the rows, for bottom-up storage.
-- `Codestream::decoded_shape` reports the format and dimensions the
-  buffer needs, from the headers alone.
-
-### Component planes
-
-`Decoder::decode_planes` returns each requested component's decoded
-samples with no scaling to a pixel format. Each plane keeps its
-component's own size, precision and signedness. Use it for components a
-pixel format cannot represent: subsampled, signed or deep ones.
-
-### Reusing memory
-
-A decoder keeps its working buffers from one decode to the next. It
-releases them if keeping them would exceed the next decode's limits.
-
-Repeated successful decodes reuse the buffers when the parsed
-`Codestream`, the input data and the request are all unchanged. Writing
-into your own buffer then allocates nothing, provided that:
-
-- lines go directly into the pixels;
-- no tile-component is too deep for line-based decoding (one that is
-  gets decoded whole);
-- there are no more than two warnings.
-
-This holds from the second decode on. For an image of more than five
-tiles it holds from the sixth decode at the latest: a decoder keeps the
-layouts of five tiles, and the image's tiles take turns in them.
-
-## Decoding a file that is still arriving
-
-A *prefix* is the start of a file: the bytes that have arrived so far.
-In lenient mode, a prefix decodes as soon as it holds the whole main
-header.
-
-- The decode uses every complete contribution the prefix holds.
-- The result's `Reach` reports, for each reduction level, which quality
-  layers were complete.
-- `Codestream::extend` takes a longer prefix of the same file, and
-  resumes reading packets where it stopped. It rereads a tile if the
-  tile's parameters, tile-parts or packed-header placement change.
-- `Codestream::reach` reports the layers available, without decoding
-  any samples.
-
-```rust
-fn main() -> Result<(), pnj2k::Error> {
-    let grey = vec![128u8; 8 * 8];
-    let bytes = pnj2k::Encoder::new(pnj2k::EncodeParams::second_life())
-        .encode(&pnj2k::ImageRef::new(&grey, 8, 8, 8, 1))?;
-
-    let short = &bytes[..bytes.len() - 6];
-    let mut cs = pnj2k::Codestream::parse(short, pnj2k::Mode::Lenient)?;
-    let image = pnj2k::Decoder::new().decode(&cs, short, &pnj2k::DecodeRequest::new())?;
-    assert!(image.warnings().contains(&pnj2k::Warning::Truncated));
-    assert!(!image.reach().is_complete());
-
-    cs.extend(&bytes)?;
-    assert!(cs.reach(&bytes)?.is_complete());
-    Ok(())
-}
-```
-
-## Lenient and strict modes
-
-| Mode | On truncation or damage |
-|---|---|
-| `Mode::Lenient`, the default | A parse or decode works around it where it can, and reports each workaround as a `Warning`: at most 256 distinct ones per parse or decode. |
-| `Mode::Strict` | A parse or decode fails with `Error::Strict` at the first, truncation included. |
-
-[docs/behaviour.md] gives the whole contract.
-
-## Limits
-
-A hostile file's headers can ask a decoder for vast amounts of memory.
-`Limits` bounds what a parse or decode allocates. Each limit is checked
-before what it bounds is allocated. The limits cover:
-
-- the image's width, height and area;
-- its components and tiles;
-- the code-blocks and precincts in each tile;
-- the memory a tile's layout takes;
-- the bytes of samples a decode holds.
-
-The defaults take any image up to 65,535 samples a side, 256 MiB of
-layout and 1 GiB of samples. If you know your images are small, set
-smaller limits:
-
-```rust
-fn main() -> Result<(), pnj2k::Error> {
-    let grey = vec![128u8; 8 * 8];
-    let bytes = pnj2k::Encoder::new(pnj2k::EncodeParams::second_life())
-        .encode(&pnj2k::ImageRef::new(&grey, 8, 8, 8, 1))?;
-
-    let limits = pnj2k::Limits::default()
-        .max_width(4096)
-        .max_height(4096)
-        .max_components(5);
-    let cs = pnj2k::Codestream::parse_with_limits(&bytes, pnj2k::Mode::Lenient, limits)?;
-    assert_eq!(cs.info().width, 8);
-    Ok(())
-}
-```
-
-More about limits:
-
-- `max_progression_volumes` works differently. It bounds the progression
-  volumes a tile's walk takes from its POC segments, and past it a
-  decode warns rather than fails.
-- `probe` checks an image against the default limits.
-  `probe_with_limits` checks it against the limits you give a parse.
-- Where the system refuses memory for a decode's samples or working
-  planes, the decode fails with `Error::OutOfMemory` rather than
-  aborting.
-
-### Bounding decode time
-
-Decode time depends on the passes the packet headers signal. T.800
-requires decoding them even when little data remains, so a small file
-can cost as much time as a full image of its dimensions. To limit that
-work:
-
-- reduce `max_area` or `max_decoded_bytes`, or
-- raise the flag you passed to `DecodeRequest::cancel`.
-
-## Encoding
-
-An `Encoder` writes a codestream, or a JP2 file
-(`EncodeParamsBuilder::jp2`), from one of three kinds of input:
-
-| Input | Method |
-|---|---|
-| Interleaved 8-bit pixels (`ImageRef`) | `Encoder::encode` |
-| Interleaved 16-bit pixels (`ImageRef16`) | `Encoder::encode16` |
-| Planar components of 1 to 38 bits | `Encoder::encode_components` |
-
-### Parameters
-
-`EncodeParams::new` gives Part 1's usual parameters:
-
-- one tile;
-- five decomposition levels of the 9/7 wavelet, or of the 5/3 where
-  reversible;
-- 64x64 code-blocks;
-- the colour transform, where the first three components allow it;
-- LRCP progression;
-- one quality layer of every pass.
-
-`EncodeParams::builder` starts from those, and sets every parameter
-Part 1 lets an encoder choose. Its `build` checks each against its
-range.
-
-| Parameters | Set with |
-|---|---|
-| Tiles and tile-parts; the progression and its changes | the builder |
-| Decomposition levels, code-blocks and their style, precincts, quantisation | the builder, and for each component `ComponentParams` |
-| Quality layers: by bytes, slope, PSNR, or every pass | `Layer` |
-| The optional marker segments | `Markers` |
-| Profile 0 or 1 | `Profile` |
-| A region of interest | `Roi` |
-| The JP2 file's header | `Jp2` |
-
-```rust
-use pnj2k::encode::{Layer, Markers, Tiles};
-use pnj2k::jp2::Jp2;
-use pnj2k::{Codestream, EncodeParams, Encoder, ImageRef, Mode, Progression};
-
-fn main() -> Result<(), pnj2k::Error> {
-    let rgb: Vec<u8> = (0..96 * 64)
-        .flat_map(|i| [(i % 96) as u8, (i / 96) as u8, 40])
-        .collect();
-    let image = ImageRef::new(&rgb, 96, 64, 96 * 3, 3);
-    let params = EncodeParams::builder()
-        .reversible(true)
-        .tiles(Tiles::new(64, 64))
-        .progression(Progression::Rpcl)
-        .layers(&[Layer::Bytes(3000), Layer::All])
-        .markers(Markers::SOP | Markers::EPH)
-        .jp2(Jp2::new())
-        .build()?;
-    let bytes = Encoder::new(params).encode(&image)?;
-
-    let cs = Codestream::parse(&bytes, Mode::Strict)?;
-    assert_eq!((cs.info().tiles, cs.info().layers), (2, 2));
-    assert!(cs.jp2_header().is_some());
-    Ok(())
-}
-```
-
-### Byte targets
-
-- A layer's byte target counts the codestream's headers and packet data.
-  A JP2 file's boxes come on top.
-- A layer takes as many passes as fit its target.
-- Headers, empty packets and the passes earlier layers kept can already
-  exceed a target. The layer then adds no passes, and its size exceeds
-  the target.
-
-### Refused parameters
-
-Parameters outside Part 1's limits, or that break a declared profile,
-are refused with `Error::InvalidParameter`. Its message names the
-parameter and the limit.
-
-- `build` refuses a parameter that is out of range on its own.
-- The encode refuses one where the image decides.
-
-### Second Life's upload profile
-
-`EncodeParams::second_life` is a preset of the same parameters. It gives
-the profile every Second Life viewer decodes:
-
-- one tile, LRCP progression and 64x64 code-blocks;
-- five decomposition levels at every image size;
-- quality layers whose cumulative sizes are 600 and 2000 bytes, then
-  four times larger each, up to an eighth of the raw image.
-
-```rust
-fn main() -> Result<(), pnj2k::Error> {
-    let rgba: Vec<u8> = (0..64 * 64)
-        .flat_map(|i| [(i % 64 * 4) as u8, 90, 40, 255])
-        .collect();
-    let image = pnj2k::ImageRef::new(&rgba, 64, 64, 64 * 4, 4);
-    let params = pnj2k::EncodeParams::second_life()
-        .into_builder()
-        .content(pnj2k::encode::Content::Colour)
-        .comment("uploaded")
-        .build()?;
-    let bytes = pnj2k::Encoder::new(params).encode(&image)?;
-
-    // An alpha of 255 everywhere is dropped, leaving three components.
-    let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Strict)?;
-    assert_eq!(cs.info().components, 3);
-    Ok(())
-}
-```
-
-How the layers are filled:
-
-- **Sizes.** Layer sizes follow the [byte-target rules](#byte-targets)
-  above.
-- **Passes.** Each pass is cut at the fewest bytes that decode it. Each
-  layer takes the passes that remove the most weighted squared error for
-  their bytes.
-- **Weighting.** For lossy colour, the preset's weighting
-  (`Weighting::NEAR`) uses T.800's contrast sensitivity weights for
-  texels seen close up. It applies them at half strength
-  (`EncodeParamsBuilder::weighting_strength`), and counts alpha's error
-  one and a half times colour's (`EncodeParamsBuilder::alpha_weight`).
-  This is the weighting whose layers scored at or above an
-  OpenJPEG-based viewer's uploads, in PSNR and SSIMULACRA 2, at the sizes
-  a viewer shows.
-- **No quality cap.** Every layer is filled to its target: no preset has
-  a quality cap. `EncodeParamsBuilder::quality_cap` sets one:
-  - It stops adding passes once the error, estimated from each pass's
-    rate-distortion slope, reaches the mean squared error given. Smooth
-    textures then come out smaller than their last layer allows, and
-    further from their source.
-  - Measured errors land within about a factor of two of the estimate.
-  - An image's alpha is left out of a cap, and takes passes up to each
-    layer's target: a mask's cut-off depends on its exact values.
-
-Other options:
-
-- **Lossless.** `EncodeParamsBuilder::reversible` codes losslessly, with
-  an unbounded last layer. The quality cap does not apply.
-- **Content.** `Content` says what a texture holds:
-  - colour goes through the colour transform;
-  - data maps are coded without it;
-  - a lossless normal map is coded with the reversible colour transform
-    or without it, whichever an estimate of their bits says is smaller.
-    Where the estimates are close, it codes both and keeps the smaller.
-    Where the transform would leave coefficients past the bit-planes a
-    codestream describes, it codes without it.
-- **Resizing.** `EncodeParamsBuilder::resize`, and the free function
-  `resize`, resample colour in linear light.
-- **Comments** are written in ISO/IEC 8859-15 (Latin-9), as T.800
-  registers them. `Comment::text` reads them back.
-
-## Threads
-
-### Which objects can be shared
-
-| Object | Rule |
-|---|---|
-| A parsed `Codestream` | `Send` and `Sync`: one parse serves decodes on any number of threads at once. |
-| `Decoder`, `Encoder`, `Transcoder` | `Send`, and used by one thread at a time: make one for each thread. |
-| Requests, parameters, results, errors and warnings | `Send` and `Sync`. |
-
-`tests/threads.rs` checks this as it compiles.
-
-### One decode on many threads
-
-`DecodeRequest::executor` spreads one decode over threads. On the
-threads past the first, the code-blocks are decoded ahead of the inverse
-transform, and each component's transform runs ahead of the output. The
-pixels, warnings and errors are those of a decode on one thread.
-
-An `Executor` supplies the threads:
-
-- `ScopedThreads` starts them for each tile.
-- With the `parallel` feature, a rayon pool keeps them. Then the
-  repeated decodes into your own buffer that
-  [allocate nothing](#reusing-memory) allocate nothing on the pool
-  either, except for the block rayon's own queue takes for every 63rd
-  job handed to a pool from outside it.
-
-How the work is split:
-
-- An image of many tiles is decoded with its tiles at once, a tile to a
-  thread. This allocates a list of the output's rows for each decode.
-- Some executors' threads fall into groups that share a cache, as a pool
-  held to each cache group of a processor does. Such an executor says so
-  (`Executor::groups`). A decode into pixels then decodes the two halves
-  of an image's rows at once, each within one group. For an image of a
-  few tiles, it decodes each tile within one group (`Executor::run_in`).
-- With the `parallel` feature, an array or a `Vec` of rayon pools is
-  such an executor, a group to each pool. A decode on it hands each pool
-  past the first a job from outside that pool.
-
-Spreading one decode suits one large image decoded alone. A program
-decoding many images at once gains more from a decoder for each thread.
-
-### One encode on many threads
-
-`Encoder::on` spreads one encode over the same executors. It changes no
-bytes: `encoder.on(&threads).encode(&image)` gives the bytes
-`encoder.encode(&image)` gives, on any executor, on any number of
-threads, and whatever order its jobs run in.
-
-| On the threads | On the caller's thread |
-|---|---|
-| Reading each tile's rows in and through the colour transform | Resizing |
-| Transforming the components | Allocating passes to the layers |
-| Quantising and coding the code-blocks | Writing the codestream |
-
-Each step runs on as many threads as it has work for. A small image is
-encoded on the caller's thread alone.
-
-The encoder keeps a block coder for each thread it has coded on, and
-the wavelet's working memory for each thread it has transformed on.
-What the threads past the first reserve of those counts against what
-the image allows its tile layouts: 16 bytes a sample plus 64 MiB. So an
-encode whose layouts come near that allowance can be refused on many
-threads and taken on few. An encode on one thread counts what it always
-did.
-
-### One transcode on many threads
-
-`Transcoder::on` does the same for a transcode:
-`transcoder.on(&threads).transcode(&cs, &data)` gives the bytes
-`transcoder.transcode(&cs, &data)` gives, on any executor, on any number
-of threads, and whatever order its jobs run in.
-
-- Each tile's code-blocks are decoded and coded again on as many threads
-  as they have work for. A small tile is transcoded on the caller's
-  thread alone.
-- Reading the packet headers, and writing the packets and marker
-  segments, stay on the caller's thread.
-- What the threads past the first reserve counts against the
-  codestream's `Limits::max_decoded_bytes`, as a decode's code-block
-  decoders do. That is a code-block decoder's buffers and the largest
-  code-block's magnitudes. What a transcode writes counts too, on any
-  number of threads alike.
-
-## Speed
-
-A decoder saves work in three ways:
-
-- It decodes each tile-component line by line.
-- It does no work for the resolutions a request discards.
-- It writes each line straight into the caller's pixels.
-
-The wavelet and pixel kernels run on the best instruction set the CPU
-has, found once for each decoder. Every level gives the same result, bit
-for bit.
-
-| Platform | Instruction sets |
-|---|---|
-| x86-64 | SSE2 to AVX-512 |
-| AArch64 | NEON |
-| WebAssembly | simd128 |
-| Elsewhere | A scalar form |
-
-[docs/performance.md] has measurements, and how they were taken.
-
-### Fixed or floating point
-
-The irreversible (9/7) wavelet runs in one of two forms:
-
-- **16-bit fixed point** for components of up to 8 bits. This is the
-  default.
-- **32-bit floating point** for deeper components, and for these, which
-  `DecodeRequest::fixed_point` lists:
-  - a component whose packets hold data fine enough for fixed point's
-    own rounding to count, as most finely quantised whole files do;
-  - an image's alpha;
-  - a component of which a decode synthesises no level;
-  - a decode to an image of 32 by 32 pixels or fewer.
-
-`DecodeRequest::fixed_point(false)` asks for floating point throughout.
-It is slower. For an image that decodes within its components' range, it
-gives results within about a code value of fixed point.
-
-The default and floating point both meet ITU-T T.803's class 1 limits on
-its test codestreams ([docs/compliance.md]). Data that decodes far
-outside the range, as truncated or damaged data may, can saturate fixed
-point.
-
-## What it decodes
-
-**JPEG 2000 Part 1:** every coding feature.
-
-- All five progression orders, and progression order changes.
-- Tiles and tile-parts, and precincts.
-- Packed packet headers (PPM and PPT), and SOP and EPH markers.
-- Every code-block style.
-- Both wavelets and both colour transforms.
-- Regions of interest (maxshift).
-- Components of 1 to 38 bits, signed or unsigned, subsampled or not.
-
-**JP2 files.**
-
-- They decode from their first codestream box.
-- `Codestream::jp2_header` gives their header.
-- A decode that names no components applies the file's palette and
-  channel definitions.
-
-**Colour conversion and upsampling.** Without these options, a decode
-gives the channels as the file holds them.
-
-- `DecodeRequest::srgb` converts a JP2 file's colours to sRGB, and grey
-  to sRGB's greyscale. It converts from sYCC and from the restricted ICC
-  profiles: monochrome, and three-component matrix-based input and
-  display profiles. It upsamples subsampled components first. This is
-  how ITU-T T.803 Annex G tests a JP2 reader.
-- `DecodeRequest::upsample` upsamples alone.
-- `DecodeRequest::interpolate` makes either of them interpolate between
-  a subsampled component's samples, rather than repeat them.
-
-**HTJ2K.**
-
-- HT code-blocks decode alone or beside Part 1's in a tile-component,
-  with every other feature above.
-- JPH files are read as JP2 files are. `DecodeRequest::srgb` converts
-  their parameterised colour for H.273's standard dynamic range code
-  points.
-
-## Known limits
-
-### Reading
-
-- **Part 2 and other file types.** Part 2 capabilities are refused with
-  `Error::Unsupported`, which names what the data needs. So are JPEG
-  2000 files whose file type box lists neither JP2 nor JPH, such as
-  Motion JPEG 2000 and JPX files that are not JP2 compatible.
-- **Part 2 marker segments.** A Part 2 marker segment, in a codestream
-  that flags no Part 2 capability, is one Part 1 does not specify. It is
-  skipped by its length, with a warning, as T.800 A.1 asks. Strict mode
-  refuses it.
-- **JPIP** is out of scope.
-- **Very deep code-blocks.** A code-block of more than 62 bit-planes,
-  which only a large region-of-interest shift can give, decodes its 62
-  most significant planes and drops the passes of the rest. T.803 A.1.6
-  allows this: its highest compliance class asks a decoder for 30.
-- **Colour spaces.** A conversion to sRGB reads the colour spaces T.800
-  Annex I defines. Other enumerated spaces, such as JPX's, and other ICC
-  profiles are refused with `Error::Unsupported`.
-- **Upsampling** repeats samples, or with `DecodeRequest::interpolate`
-  interpolates linearly between them. Each component is placed by its
-  registration (CRG) offset against the first's. No longer filter is
-  offered, and repeated samples take no account of the offsets.
-- **Warnings.** A parse or decode keeps the first 256 distinct warnings
-  and drops the rest.
-
-### HTJ2K quality layers
-
-An HT code-block's passes come in sets, and each set codes the block
-over again. So quality layers cost HTJ2K what they do not cost Part 1.
-
-- An encode writes each code-block's one HT set whole in one layer,
-  which every decoder reads.
-- Or it lets a layer send another set (`HtSets::Multiple`), which few
-  decoders read.
-- A decode takes the last of a code-block's HT sets within the layers it
-  takes.
-
-### Writing
-
-- **Inputs.** Interleaved encoding accepts 8-bit pixels with 1 to 16
-  channels, up to 32,768 samples per side. `Encoder::encode_components`
-  accepts planar components of 1 to 38 bits, signed or unsigned,
-  subsampled and offset on the reference grid.
-- **JP2 files.** `Jp2` writes JP2 header boxes, without XML, UUID or
-  intellectual property boxes.
-- **Encodes that fail.** Encoding fails with `Error::InvalidParameter`
-  if:
-  - lossless coefficients need more than Part 1's 37 magnitude
-    bit-planes, which can occur only above 33-bit input precision;
-  - an ROI shift pushes a code-block beyond 62 planes;
-  - an all-pass layer cannot include every pass. Each packet can add at
-    most 164 passes per block, as T.800 Table B.4 specifies, and large
-    ROI shifts can exceed that bound.
-- **Comments.** A comment can hold only what Latin-9 can encode. Other
-  text is refused with `Error::InvalidParameter`.
-- **One set of coding parameters.** Coding parameters are chosen per
-  image and component, and written in the main header for all tiles.
-  Tile-part headers have no separate COD, COC, QCD, QCC, RGN or POC.
-- **Profiles.** Only Profiles 0 and 1 can be declared, and parameters
-  that violate a declared profile are refused. Cinema, broadcast and IMF
-  profiles cover frame sequences whose limits one image cannot
-  establish.
-
-## Examples
-
-`examples/` holds four small programs:
+The [`examples`] folder holds four small programs:
 
 ```sh
 cargo run --example probe -- image.j2c
@@ -651,16 +610,15 @@ cargo run --release --example prefix -- image.j2c [steps]
 cargo run --release --example encode -- image.ppm out.j2c [lossless]
 ```
 
-The `pnj2k` command-line tool, in the `pnj2k-cli` crate, describes,
-decodes and encodes files with more options.
+To convert files without writing any code, use the
+[`pnj2k` command-line tool](../pnj2k-cli/README.md).
 
-## Safety
+### More documents
 
-The crate forbids `unsafe` code (`#![forbid(unsafe_code)]`). No input
-should cause a panic. Fuzz targets check parsing, decoding, extension,
-colour conversion, encoding and transcoding against that requirement.
-[SECURITY.md](../../SECURITY.md) defines security bugs and how to report
-them.
+- [What pnj2k supports](../../docs/support.md), and its limits
+- [Truncated, damaged and hostile input](../../docs/behaviour.md)
+- [How the codec works inside](../../docs/architecture.md)
+- [How to report a security bug](../../SECURITY.md)
 
 ## Minimum supported Rust version
 
@@ -672,8 +630,11 @@ minor release.
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
 [MIT license](LICENSE-MIT) at your option.
 
-[ITU-T T.800]: https://www.itu.int/rec/T-REC-T.800
-[ITU-T T.814]: https://www.itu.int/rec/T-REC-T.814
-[docs/behaviour.md]: ../../docs/behaviour.md
-[docs/compliance.md]: ../../docs/compliance.md
-[docs/performance.md]: ../../docs/performance.md
+[`decode`]: https://docs.rs/pnj2k/latest/pnj2k/decode/
+[`encode`]: https://docs.rs/pnj2k/latest/pnj2k/encode/
+[`transcode`]: https://docs.rs/pnj2k/latest/pnj2k/transcode/
+[`jp2`]: https://docs.rs/pnj2k/latest/pnj2k/jp2/
+[`Executor`]: https://docs.rs/pnj2k/latest/pnj2k/decode/trait.Executor.html
+[`EncodeParamsBuilder`]: https://docs.rs/pnj2k/latest/pnj2k/encode/struct.EncodeParamsBuilder.html
+[`examples`]: examples
+[rayon]: https://crates.io/crates/rayon

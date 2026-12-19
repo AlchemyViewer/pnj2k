@@ -7,36 +7,14 @@ pub(crate) fn held<T>(v: &Vec<T>) -> u64 {
     (v.capacity() as u64).saturating_mul(size_of::<T>() as u64)
 }
 
-/// Size and memory limits for parsing and decoding.
+/// Caps on the size and memory that a file can ask for.
 ///
-/// Parsing checks SIZ dimensions, area, components and tiles before
-/// allocating from those values. Other parsed storage grows with input
-/// length. Coding-parameter tables exceeding the input-based bound fail
-/// with [`Error::LimitExceeded`] before allocation. Decoding checks
-/// code-block counts, precinct counts, layout bytes and sample memory.
-///
-/// Defaults allow dimensions up to 65535 samples and decode memory up to
-/// 1 GiB. Smaller limits reduce allocations from hostile headers.
-///
-/// The dimension defaults exceed T.803's highest compliance class, 16384.
-/// T.803 A.1.2 requires decoding larger images at the highest resolution
-/// that fits the class. This implementation instead rejects dimensions
-/// above [`max_width`](Self::max_width), [`max_height`](Self::max_height)
-/// or [`max_area`](Self::max_area) while reading SIZ.
-///
-/// To accept larger images, raise those limits. Use reduced resolution or
-/// regions to limit sample memory through
-/// [`DecodeRequest::reduce`](crate::DecodeRequest::reduce)
-/// or [`DecodeRequest::region`](crate::DecodeRequest::region).
-///
-/// Such a decode holds samples for its output and the transform's few
-/// lines across it, not for the whole image, within
-/// [`max_decoded_bytes`](Self::max_decoded_bytes). Each touched tile
-/// still needs its complete layout, within [`max_code_blocks`](Self::max_code_blocks)
-/// and [`max_layout_bytes`](Self::max_layout_bytes). A tile-component too
-/// deep for line-based synthesis is decoded whole, with the other two
-/// where the colour transform joins it to them, and holds all its
-/// samples.
+/// A small file can claim to be an enormous image. Each limit is checked
+/// before the memory it covers is allocated, and a file that passes one fails
+/// with [`Error::LimitExceeded`]. The defaults allow images of up to 65,535
+/// samples a side, and 1 GiB of samples. If you know that your images are
+/// smaller, set smaller limits, and give them to
+/// [`Codestream::parse_with_limits`](crate::Codestream::parse_with_limits).
 ///
 /// # Examples
 ///
@@ -47,6 +25,35 @@ pub(crate) fn held<T>(v: &Vec<T>) -> u64 {
 ///     .max_components(5);
 /// # let _ = limits;
 /// ```
+///
+/// # When each is checked
+///
+/// - **While parsing:** the image's width, height and area, its components and
+///   its tiles. Anything else a parse stores grows only with the length of the
+///   input. Tables of coding parameters have a bound of their own, which
+///   follows the input's length.
+/// - **While decoding:** the code-blocks and precincts of each tile, the
+///   memory its layout takes, and the memory for samples.
+///
+/// # Accepting larger images
+///
+/// Raise [`max_width`](Self::max_width), [`max_height`](Self::max_height) and
+/// [`max_area`](Self::max_area). An image over any of them is refused while
+/// its header is read. (T.803 A.1.2 asks a decoder to decode such an image at
+/// a lower resolution instead. The defaults are already past the 16,384 of its
+/// highest compliance class.)
+///
+/// You can then decode it without holding all of it in memory, with
+/// [`DecodeRequest::reduce`](crate::DecodeRequest::reduce) or
+/// [`DecodeRequest::region`](crate::DecodeRequest::region). Such a decode
+/// holds samples for its output and a few lines across it, within
+/// [`max_decoded_bytes`](Self::max_decoded_bytes). Two things still take room:
+///
+/// - Each tile it touches needs its whole layout, within
+///   [`max_code_blocks`](Self::max_code_blocks) and
+///   [`max_layout_bytes`](Self::max_layout_bytes).
+/// - A tile-component too deep to decode line by line is decoded whole, along
+///   with any that a colour transform joins to it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct Limits {
@@ -77,55 +84,52 @@ pub struct Limits {
     pub max_code_blocks: u64,
     /// The most memory a decode may take for samples, in bytes.
     ///
-    /// It counts the output, the working planes, the strips and lines of the
-    /// inverse transform, the code-block decoder's buffers and what the
-    /// decoder keeps for each component, together. A decode spread over
-    /// threads counts their working memory too, and where that passes the
-    /// limit is made on fewer, down to one: what it refuses is what a decode
-    /// on one thread refuses.
+    /// It covers everything together: the output, the working planes, the lines
+    /// of the inverse transform, the code-block decoder's buffers, and what the
+    /// decoder keeps for each component.
+    ///
+    /// A decode over several threads counts their memory too. If that would pass
+    /// the limit, the decode uses fewer threads, down to one. So a limit refuses
+    /// only what it would refuse on one thread.
     pub max_decoded_bytes: u64,
-    /// The most memory the layout of code-blocks and precincts may take, in
-    /// bytes.
+    /// The most memory the layout of a tile may take, in bytes: its code-blocks,
+    /// its precincts and their tag trees, and what its packets add to them.
     ///
-    /// The layout holds the code-blocks, the precincts and their tag trees,
-    /// with the contributions its packets add. The limit is on one tile's,
-    /// for a decode or [`reach`](crate::Codestream::reach), and on every
-    /// tile's together for a codestream that
-    /// [`extend`](crate::Codestream::extend) has read, and for the tiles a
-    /// decode over threads lays out at once.
+    /// It applies to one tile at a time for a decode or a
+    /// [`reach`](crate::Codestream::reach). It applies to all tiles together for a
+    /// codestream that [`extend`](crate::Codestream::extend) has read, and to the
+    /// tiles that a decode over threads lays out at once.
     ///
-    /// A tile is laid out whole, every component and resolution, whatever
-    /// a decode discards, and one whose layout passes the limit is refused,
-    /// not decoded in part. The default, 256 MiB, holds about four million
-    /// code-blocks at one precinct to a resolution, fewer than
-    /// [`max_code_blocks`](Self::max_code_blocks)' default, so it is the
-    /// limit a tile of many code-blocks meets first.
+    /// A tile is always laid out whole, whatever the decode discards. One whose
+    /// layout passes the limit is refused, not decoded in part. The default, 256
+    /// MiB, holds about four million code-blocks at one precinct to a resolution.
+    /// That is fewer than [`max_code_blocks`](Self::max_code_blocks) allows, so a
+    /// tile of many code-blocks meets this limit first.
     pub max_layout_bytes: u64,
-    /// The most progression volumes a tile's packet walk takes from its POC
-    /// marker segments.
+    /// The most progression volumes a tile may take from its POC marker segments.
     ///
-    /// T.800 bounds the progressions of one POC segment, 9,361 (7,281 for
-    /// an image of more than 256 components), not those of a tile, whose
-    /// tile-part headers may each add a segment. The default, 2,387,055,
-    /// is 255 times 9,361: a full segment in each of the 255 tile-part
-    /// headers a tile can have, the most a conforming codestream gives a
-    /// tile. So every tile T.800 allows is walked whole, as T.803 A.1.11
-    /// asks of a decoder of its classes above 0: it sets no limit on the
-    /// progression order changes a codestream holds, and lets such a
-    /// decoder skip packets only for its other limits, such as Ncb and
-    /// Lbody. Only a damaged codestream gives a tile more.
+    /// You should not need to change this. The default allows every tile that
+    /// T.800 does, so only a damaged file can pass it.
     ///
-    /// Each volume costs the walk a step for every component and resolution
-    /// it covers, even once its packets have all been read. A volume takes
-    /// seven bytes of a POC segment, so this cost grows with the
-    /// codestream's length whatever the limit, as one tile's segments or
-    /// many tiles' add up; a lower limit bounds the walk of one tile.
-    /// Unlike the other limits, this one refuses nothing: a tile whose POC
-    /// segments give more volumes is walked through the first this many,
-    /// its packets that only later volumes give are not read, and the
-    /// decode warns of it with
-    /// [`Warning::TooManyVolumes`](crate::Warning::TooManyVolumes), which
-    /// strict mode fails on.
+    /// Unlike the other limits, this one refuses nothing. A tile with more volumes
+    /// is read through the first this many, and the decode warns with
+    /// [`Warning::TooManyVolumes`](crate::Warning::TooManyVolumes), which strict
+    /// mode fails on. Packets that only later volumes give are not read.
+    ///
+    /// # Why it exists
+    ///
+    /// Each volume costs a step for every component and resolution it covers, even
+    /// once its packets have all been read, and takes only seven bytes of a file.
+    /// So the cost grows with the file's length whatever the limit, and a lower
+    /// limit bounds it for each tile.
+    ///
+    /// # The default
+    ///
+    /// The default is 2,387,055, or 255 times 9,361. T.800 allows 9,361 volumes in
+    /// one POC segment (7,281 for an image of more than 256 components), and a
+    /// tile can have 255 tile-part headers, each with a segment. So every
+    /// conforming tile is read whole, as T.803 A.1.11 asks of a decoder of its
+    /// classes above 0.
     pub max_progression_volumes: u32,
 }
 

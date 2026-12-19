@@ -6,54 +6,23 @@
 #[cfg(feature = "parallel")]
 use std::borrow::Borrow;
 
-/// Runs jobs for [`DecodeRequest::executor`](crate::DecodeRequest::executor),
-/// [`Encoder::on`](crate::Encoder::on) and
-/// [`Transcoder::on`](crate::transcode::Transcoder::on).
+/// A source of threads for a decode, an encode or a transcode.
 ///
-/// A decode submits up to [`threads`](Self::threads) jobs per tile, fewer
-/// for tiles with little code-block work, and none for a tile whose
-/// code-blocks code too few bytes to repay other threads: that tile is
-/// decoded on the caller's thread, as with no executor. One writes the
-/// output; the
-/// others decode code-blocks ahead of the inverse transform, and as many
-/// of them as there are components each run a component's transform
-/// ahead of the output. An image of many
-/// tiles is submitted as one set of jobs instead, each decoding whole
-/// tiles. Output does not depend on the executor, thread count or job
-/// order. An executor whose threads fall into groups that share a cache
-/// says so ([`groups`](Self::groups)), and a decode then keeps each half
-/// of a tile's rows to one group.
+/// You only need to implement this to use a thread pool of your own.
+/// Otherwise use [`ScopedThreads`], or a rayon pool with the `parallel`
+/// feature.
 ///
-/// Where such an image's tiles are too few for a thread each, a job
-/// submits the jobs of each tile it decodes: [`run`](Self::run) is then
-/// called from inside a job it is running, and must not wait there for the
-/// thread that job is on.
+/// Give one to [`DecodeRequest::executor`](crate::DecodeRequest::executor),
+/// [`Encoder::on`](crate::Encoder::on) or
+/// [`Transcoder::on`](crate::transcode::Transcoder::on). The output never
+/// depends on the executor, the number of threads, or the order its jobs run
+/// in.
 ///
-/// Jobs may run concurrently or in sequence. Workers wait for work only
-/// while the transform job runs. If the executor runs a worker first, that
-/// worker decodes what it can and returns. The transform handles the rest.
+/// # Implementing it
 ///
-/// An encode submits up to three sets of jobs per tile, one after
-/// another: to read the rows of interleaved pixels in and take them
-/// through the colour transform, to transform each component by its
-/// wavelet, and to quantise and code the code-blocks. Each set is of up to
-/// [`threads`](Self::threads) jobs, of fewer where the tile has little for
-/// them, and a small tile is encoded on the caller's thread with no job
-/// submitted. The bytes do not depend on the executor, thread count or job
-/// order; what the threads reserve counts against what the image allows
-/// its tile layouts ([`Encoder::on`](crate::Encoder::on)), by the jobs
-/// [`threads`](Self::threads) gives the tile. An encode's jobs wait for
-/// nothing: each takes what is left to
-/// do, so that any one of them, run alone, does it all. An encode takes no
-/// account of [`groups`](Self::groups), and its jobs go to
-/// [`run`](Self::run).
-///
-/// A transcode submits one set of jobs per tile, to decode its code-blocks
-/// and code them again, of up to [`threads`](Self::threads) jobs, fewer
-/// where the tile has little for them, and none where it has least. As an
-/// encode's, its jobs wait for nothing, take no account of
-/// [`groups`](Self::groups) and go to [`run`](Self::run); its bytes do not
-/// depend on the executor, thread count or job order.
+/// Two methods are enough: [`threads`](Self::threads) says how many jobs to
+/// make, and [`run`](Self::run) runs them. Jobs may run at once or one after
+/// another.
 ///
 /// # Examples
 ///
@@ -81,6 +50,42 @@ use std::borrow::Borrow;
 /// assert_eq!(image.width(), 64);
 /// # Ok::<(), pnj2k::Error>(())
 /// ```
+///
+/// # The jobs you are given
+///
+/// **A decode** submits up to [`threads`](Self::threads) jobs for each tile:
+/// fewer for a tile with little work, and none for one whose data is too
+/// small to repay other threads. One job writes the output. The others decode
+/// code-blocks ahead of it, and as many as there are components each run a
+/// component's transform ahead. They wait for work only while the job that
+/// writes the output runs. If one of them runs first, it decodes what it can
+/// and returns, and the output job does the rest.
+///
+/// An image of many tiles is submitted as one set of jobs instead, each
+/// decoding whole tiles. Where there are too few tiles for a thread each, a
+/// job submits further jobs for its tile. So `run` **may be called from
+/// inside a job it is running**, and must not wait there for the thread that
+/// job is on.
+///
+/// **An encode** submits up to three sets of jobs for each tile, one after
+/// another: to read the pixels in and apply the colour transform, to run each
+/// component's wavelet, and to quantise and code the code-blocks.
+///
+/// **A transcode** submits one set for each tile, to decode its code-blocks
+/// and code them again.
+///
+/// The jobs of an encode or a transcode wait for nothing: each takes what is
+/// left to do, so any one of them, run alone, does it all. Small tiles stay
+/// on the calling thread with no job submitted. What an encode's threads
+/// reserve counts against what the image allows its layouts, by the number of
+/// jobs: see [`Encoder::on`](crate::Encoder::on).
+///
+/// # Threads that share a cache
+///
+/// On a processor whose cores fall into groups with a cache each, an executor
+/// can say so through [`groups`](Self::groups). A decode then keeps each half
+/// of a tile's rows within one group. An encode and a transcode take no
+/// account of groups, and use [`run`](Self::run) alone.
 pub trait Executor: Sync {
     /// How many jobs it runs at once: the threads a decode, an encode or a
     /// transcode spreads over.
@@ -88,28 +93,26 @@ pub trait Executor: Sync {
     /// One with one thread runs on the caller's alone.
     fn threads(&self) -> usize;
 
-    /// How many groups its threads fall into, the threads of a group
-    /// sharing a cache: 1 unless an executor says otherwise.
+    /// How many groups of threads it has, where the threads of a group share a
+    /// cache. 1, unless an executor says otherwise.
     ///
-    /// The library starts no threads and pins none, so only the caller
-    /// knows which of its threads share a cache: on a processor of two
-    /// cache groups, an executor made of a pool held to each has two. A
-    /// decode on such an executor splits a tile's rows into two bands and
-    /// keeps the jobs of each in one group ([`run`](Self::run)), so that
-    /// the samples a band's jobs pass between them stay in one cache.
-    /// More groups than two get two bands, each group's jobs working for
-    /// the band of its parity. A tile decoded in one band, as every tile
-    /// decoded into planes is, has the job that writes its rows and the
-    /// jobs that run its transforms in the first group, and a transform
-    /// in another only where the first has no job left for it.
+    /// Override this only for a processor whose cores fall into several cache
+    /// groups, and only with threads you have pinned to them. The library starts
+    /// and pins no threads, so it cannot know.
     ///
-    /// One group, the default, is a decode as it has always run.
+    /// A decode on several groups splits a tile's rows into two bands, and keeps
+    /// each band's jobs in one group, so that the samples they pass to each other
+    /// stay in one cache. With more than two groups there are still two bands:
+    /// the even groups work for one, and the odd groups for the other. A tile
+    /// decoded in one band, as every tile decoded into planes is, has its output
+    /// and its transforms in the first group, and uses another for a transform
+    /// only where the first has no job left.
     ///
     /// # Examples
     ///
-    /// With the `parallel` feature an array or a `Vec` of rayon pools is an
-    /// executor of as many groups. Two pools, the threads of each held to
-    /// the cores of one cache group as they start:
+    /// With the `parallel` feature, an array or a `Vec` of rayon pools is an
+    /// executor with a group for each. Here are two pools, each pinned to the
+    /// cores of one cache group as its threads start:
     ///
     /// ```
     /// # #[cfg(feature = "parallel")] {
@@ -139,61 +142,56 @@ pub trait Executor: Sync {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     ///
-    /// An executor on pools of another kind does as those do: it gives
-    /// its groups here, runs job `i` in group `i % groups`, and runs the
-    /// jobs of one group in that group ([`run_in`](Self::run_in)).
+    /// # Implementing it on other pools
+    ///
+    /// Return the number of groups here, run job `i` in group `i % groups`, and
+    /// run the jobs of one group in that group ([`run_in`](Self::run_in)).
     fn groups(&self) -> usize {
         1
     }
 
-    /// Runs `job(0)` to `job(count - 1)`, each once, at once or in turn.
+    /// Runs `job(0)` to `job(count - 1)`, each once, at once or in turn. Returns
+    /// once every one has returned.
     ///
-    /// It returns once every one has returned.
+    /// An executor of several [`groups`](Self::groups) runs job `i` on a thread
+    /// of group `i % groups`.
     ///
-    /// An executor of several [`groups`](Self::groups) runs job `i` on a
-    /// thread of group `i % groups`.
-    ///
-    /// A decode or an encode whose executor returns with work left that no
-    /// job was run to do fails with [`Error::InvalidRequest`](crate::Error::InvalidRequest):
-    /// a decode where a job that writes output was not run, or not run to
-    /// its end. A job not run that would have decoded ahead of the output,
-    /// or taken tiles the other jobs take, leaves none, and the decode
-    /// gives what it gives on one thread.
+    /// **Run every job.** If one whose work nobody else does is left out, the
+    /// decode, encode or transcode fails with
+    /// [`Error::InvalidRequest`](crate::Error::InvalidRequest). For a decode,
+    /// that is a job that writes output. Leaving out one that would only have
+    /// worked ahead does no harm.
     fn run(&self, count: usize, job: &(dyn Fn(usize) + Sync));
 
-    /// Runs `job(0)` to `job(count - 1)` as [`run`](Self::run) does, every
-    /// one on a thread of group `group`, which is under
-    /// [`groups`](Self::groups).
+    /// Runs `job(0)` to `job(count - 1)` as [`run`](Self::run) does, all on
+    /// threads of group `group`, which is below [`groups`](Self::groups).
     ///
-    /// A decode of an image of several tiles gives each of a few jobs
-    /// tiles to decode in turn, and where the tiles are fewer than the
-    /// threads spreads each tile over a share of them: from inside a job
-    /// it runs the tile's jobs here, in the group its own job is in, so
-    /// that what a tile's jobs pass between them stays in one cache.
+    /// Only an executor of several groups needs this. The default calls
+    /// [`run`](Self::run), which spreads the jobs over every group.
     ///
-    /// By default the jobs go to [`run`](Self::run), which is all an
-    /// executor of one group needs. An executor of several that leaves it
-    /// so has each such tile's jobs in every group.
+    /// It is used for an image with several tiles, but fewer tiles than threads.
+    /// Each tile is then spread over a share of the threads, from inside a job.
+    /// Keeping a tile's jobs in the group of the job that submits them keeps its
+    /// samples in one cache.
     fn run_in(&self, group: usize, count: usize, job: &(dyn Fn(usize) + Sync)) {
         let _ = group;
         self.run(count, job);
     }
 }
 
-/// Starts scoped threads for each set of jobs using [`std::thread::scope`].
+/// Threads started for each call, with [`std::thread::scope`].
 ///
-/// A decode hands it a set of jobs for each tile, or one set for an image
-/// of many tiles, an encode up to three sets for each tile, and a
-/// transcode one for each tile. The first job runs on the caller's
-/// thread; other jobs get their own threads.
-/// Starting threads costs allocations and tens of microseconds, so small
-/// tiles run on fewer threads, perhaps the caller's alone.
-/// A persistent pool, such as rayon with the `parallel` feature, avoids
-/// this startup cost.
+/// This is the simplest executor, and needs no other crate. Starting threads
+/// costs allocations and tens of microseconds each time, so small tiles use
+/// fewer threads, or only the calling one. To avoid that cost, use a pool
+/// that keeps its threads, such as rayon's with the `parallel` feature.
 ///
-/// A job whose thread the system refuses to start runs on the caller's
-/// thread instead, so a decode, an encode or a transcode short of threads
-/// is slower, never failed.
+/// Threads are started for each set of jobs: one set for each tile of a
+/// decode or a transcode, or one for an image of many tiles, and up to three
+/// for each tile of an encode. The first job runs on the calling thread.
+///
+/// If the system refuses to start a thread, its job runs on the calling
+/// thread instead. The work is then slower, but does not fail.
 ///
 /// # Examples
 ///

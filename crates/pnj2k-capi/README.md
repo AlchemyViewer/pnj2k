@@ -1,24 +1,32 @@
 # pnj2k-capi
 
-**A C and C++ API for the [pnj2k] JPEG 2000 codec.** It builds a static
-and a shared library, with one header, `pnj2k.h`. This page says how to
-build it and check its ABI. [docs/c-api.md] is the full guide.
+**JPEG 2000 and HTJ2K for C and C++.** This is the C library of the [pnj2k]
+codec: a static and a shared library, with one header, `pnj2k.h`.
+
+```c
+pnj2k_decoder *dec = pnj2k_decoder_new(NULL);
+
+pnj2k_image image;
+memset(&image, 0, sizeof image);
+image.struct_size = sizeof image;
+
+if (pnj2k_decode(dec, data, len, NULL, &image) == PNJ2K_OK) {
+    /* image.pixels, image.width, image.height, image.format */
+    pnj2k_image_free(&image);
+}
+pnj2k_decoder_free(dec);
+```
+
+- **Start with the [C API guide].** It goes from building the library to
+  decoding, streaming, encoding and threads.
+- **Look things up in the [C API reference],** which describes every struct,
+  flag and status.
 
 > **Beta.** This API is in beta.
 
-What it can do:
-
-- **Decode:** probe an image, parse a codestream once and decode it
-  many times, decode into buffers you own or into component planes, and
-  report warnings, reach and cancellation.
-- **Encode:** write a codestream or a JP2 file with `pnj2k_encode` and
-  `pnj2k_encode_components`, using Part 1's defaults or Second Life's
-  upload profile. `pnj2k_resize` resizes images on its own.
-- **Transcode:** `pnj2k_transcode` turns a parsed Part 1 codestream into
-  HTJ2K, and a JP2 file into a JPH file, without decoding to pixels.
-
-It does not reach all of the Rust API: a JP2 file's header as read is
-one of the parts it leaves out. [Not in the C API] lists them.
+It can decode, encode, and convert Part 1 files to HTJ2K. It leaves out a few
+parts of the Rust API, such as a JP2 file's header as read.
+[Not in the C API] lists them.
 
 ## Building
 
@@ -41,8 +49,8 @@ Two features change how the library runs, and nothing of its API:
 | `parallel` | Keeps a pool of threads for the decodes, encodes and transcodes a caller spreads over threads. |
 | `mimalloc` | Gives the library's own memory to the mimalloc allocator. |
 
-[docs/c-api.md] says what each is for, and what `mimalloc` asks of a
-link.
+The reference says [when each helps][build options], and what `mimalloc` asks
+of a link.
 
 ## The header and its tests
 
@@ -77,8 +85,10 @@ Licensed under either of [Apache License, Version 2.0] or [MIT license]
 at your option.
 
 [pnj2k]: ../pnj2k
-[docs/c-api.md]: ../../docs/c-api.md
-[Not in the C API]: ../../docs/c-api.md#not-in-the-c-api
+[C API guide]: ../../docs/c-api.md
+[C API reference]: ../../docs/c-api-reference.md
+[build options]: ../../docs/c-api-reference.md#build-options
+[Not in the C API]: ../../docs/c-api-reference.md#not-in-the-c-api
 [cargo-c]: https://github.com/lu-zero/cargo-c
 [Apache License, Version 2.0]: https://www.apache.org/licenses/LICENSE-2.0
 [MIT license]: https://opensource.org/licenses/MIT
