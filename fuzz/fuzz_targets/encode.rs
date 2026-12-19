@@ -267,8 +267,9 @@ fn part1(input: &[u8]) {
     let mut encoder = Encoder::new(params);
     let bytes = match encoder.encode(&image) {
         Ok(bytes) => bytes,
-        // Skip parameter combinations rejected by the encoder.
-        Err(Error::InvalidParameter(_)) => return,
+        // Skip parameter combinations rejected by the encoder, and more
+        // than the image allows.
+        Err(Error::InvalidParameter(_) | Error::LimitExceeded { .. }) => return,
         Err(e) => panic!("{e}"),
     };
     let report = encoder.report().clone();

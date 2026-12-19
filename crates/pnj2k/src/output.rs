@@ -1610,7 +1610,7 @@ pub(crate) fn interleave_upsampled(
 ) -> Result<(), Error> {
     let rows = Rows::of(planes.len(), format, flip, out)?;
     if (rect.width(), rect.height()) != (out.width, out.height) || lattices.len() != planes.len() {
-        return Err(Error::InvalidRequest(
+        return Err(Error::Internal(
             "the planes differ from the shape the headers give",
         ));
     }

@@ -45,7 +45,9 @@ impl Failure {
     pub(crate) fn codec(path: &Path, what: &str, error: &pnj2k::Error) -> Self {
         let usage = matches!(
             error,
-            pnj2k::Error::InvalidRequest(_) | pnj2k::Error::InvalidParameter(_)
+            pnj2k::Error::InvalidRequest(_)
+                | pnj2k::Error::InvalidParameter(_)
+                | pnj2k::Error::InvalidImage(_)
         );
         let message = format!("{}: {what}: {error}", path.display());
         if usage {

@@ -85,11 +85,11 @@ fn rows_that_do_not_fit_are_refused() {
         // The rows hold samples up to 652, which 9 bits do not.
         ("a sample past its precision", fine.precision(9)),
     ] {
-        assert!(matches!(refused(image), Error::InvalidRequest(_)), "{what}");
+        assert!(matches!(refused(image), Error::InvalidImage(_)), "{what}");
     }
     for bits in [0, 17] {
         assert!(
-            matches!(refused(fine.precision(bits)), Error::InvalidParameter(_)),
+            matches!(refused(fine.precision(bits)), Error::InvalidImage(_)),
             "{bits} bits"
         );
     }

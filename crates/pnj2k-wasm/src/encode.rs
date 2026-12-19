@@ -951,7 +951,9 @@ thread_local! {
 /// # Errors
 ///
 /// Throws a `Pnj2kError` with code `"invalidParameter"` for parameters no
-/// image can be encoded with, or that this one cannot; a `TypeError` or
+/// image can be encoded with, or that this one cannot, `"invalidImage"` for
+/// an image the encoder cannot take, and `"limitExceeded"` for parameters
+/// that ask more memory or work than the image allows; a `TypeError` or
 /// `RangeError` for pixels or an option of the wrong type or out of
 /// range.
 #[wasm_bindgen]
@@ -997,8 +999,8 @@ pub fn encode_components(
 ///
 /// # Errors
 ///
-/// Throws a `Pnj2kError` with code `"invalidRequest"` for an image or a
-/// size the encoder cannot take; a `TypeError` or `RangeError` for pixels
+/// Throws a `Pnj2kError` with code `"invalidImage"` for an image the
+/// encoder cannot take and `"invalidParameter"` for a size it cannot; a `TypeError` or `RangeError` for pixels
 /// or an option of the wrong type or out of range.
 #[wasm_bindgen]
 pub fn resize(

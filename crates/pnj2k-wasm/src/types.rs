@@ -290,7 +290,8 @@ export interface DecodedImage {
 export type ErrorCode =
   | "notJpeg2000" | "truncated" | "invalid" | "unsupported"
   | "limitExceeded" | "invalidRequest" | "invalidParameter"
-  | "outOfMemory" | "dataMismatch" | "strict" | "cancelled" | "other";
+  | "invalidImage" | "outOfMemory" | "dataMismatch" | "strict"
+  | "cancelled" | "internal" | "other";
 
 /**
  * The `Error` a parse, decode, encode or transcode throws. An option of the

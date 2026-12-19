@@ -154,7 +154,7 @@ pub trait Executor: Sync {
     /// thread of group `i % groups`.
     ///
     /// A decode or an encode whose executor returns with work left that no
-    /// job was run to do fails with [`Error::InvalidRequest`](crate::Error::InvalidRequest):
+    /// job was run to do fails with [`Error::ExecutorStopped`](crate::Error::ExecutorStopped):
     /// a decode where a job that writes output was not run, or not run to
     /// its end. A job not run that would have decoded ahead of the output,
     /// or taken tiles the other jobs take, leaves none, and the decode

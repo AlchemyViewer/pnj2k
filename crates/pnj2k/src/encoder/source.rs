@@ -152,6 +152,11 @@ impl<'a> ComponentRef<'a> {
 /// The most channels interleaved rows hold.
 pub(crate) const MAX_CHANNELS: usize = 16;
 
+/// The refusal of what does not make an image.
+pub(crate) fn no_image(what: impl Into<String>) -> Error {
+    Error::InvalidImage(what.into())
+}
+
 /// An image to encode of samples deeper than 8 bits: rows of interleaved
 /// `u16` samples.
 ///
@@ -235,15 +240,13 @@ impl<'a> ImageRef16<'a> {
     pub(crate) fn components(&self) -> Result<([ComponentRef<'a>; MAX_CHANNELS], usize), Error> {
         let n = usize::from(self.channels);
         if n == 0 || n > MAX_CHANNELS {
-            return Err(Error::InvalidRequest(
-                "an image of no or more than 16 channels",
-            ));
+            return Err(no_image("an image of no or more than 16 channels"));
         }
         if (self.width as usize)
             .checked_mul(n)
             .is_none_or(|row| self.stride < row)
         {
-            return Err(Error::InvalidRequest("a stride shorter than a row"));
+            return Err(no_image("a stride shorter than a row"));
         }
         let channel = |c: usize| ComponentRef {
             // A buffer of fewer samples than channels is too short for any
@@ -273,7 +276,7 @@ pub(crate) fn far(x0: u32, y0: u32, width: u32, height: u32) -> Result<(u32, u32
     );
     match (u32::try_from(x1), u32::try_from(y1)) {
         (Ok(x1), Ok(y1)) => Ok((x1, y1)),
-        _ => Err(Error::InvalidParameter(format!(
+        _ => Err(no_image(format!(
             "an image of {width}x{height} from ({x0}, {y0}), reaching {x1}x{y1} on the reference \
              grid: at most 2^32 - 1 each (T.800 Table A.9)"
         ))),
@@ -348,11 +351,11 @@ impl<'a> Components<'a> {
     /// Refuses components that do not fit the image or their buffers.
     pub(crate) fn check(&self) -> Result<(), Error> {
         if self.width == 0 || self.height == 0 {
-            return Err(Error::InvalidRequest("an image of no samples"));
+            return Err(no_image("an image of no samples"));
         }
         let (x1, y1) = self.far()?;
         if self.comps.is_empty() || self.comps.len() > 16_384 {
-            return Err(Error::InvalidParameter(format!(
+            return Err(no_image(format!(
                 "{} components: 1 to 16384",
                 self.comps.len()
             )));
@@ -360,14 +363,14 @@ impl<'a> Components<'a> {
         for (c, comp) in self.comps.iter().enumerate() {
             let most = comp.samples.most_bits(comp.signed).unwrap_or(0);
             if comp.precision == 0 || comp.precision > most {
-                return Err(Error::InvalidParameter(format!(
+                return Err(no_image(format!(
                     "component {c} of {} bits{}: 1 to 38, as many as its samples hold",
                     comp.precision,
                     if comp.signed { ", signed" } else { "" }
                 )));
             }
             if comp.dx == 0 || comp.dy == 0 {
-                return Err(Error::InvalidParameter(format!(
+                return Err(no_image(format!(
                     "component {c} sampled every {}x{}: 1 to 255",
                     comp.dx, comp.dy
                 )));
@@ -378,13 +381,13 @@ impl<'a> Components<'a> {
             let w = x1.div_ceil(dx) - self.x0.div_ceil(dx);
             let h = y1.div_ceil(dy) - self.y0.div_ceil(dy);
             if (comp.width, comp.height) != (w, h) {
-                return Err(Error::InvalidParameter(format!(
+                return Err(no_image(format!(
                     "component {c} of {}x{} samples: the image's area holds {w}x{h} of them",
                     comp.width, comp.height
                 )));
             }
             if w == 0 || h == 0 {
-                return Err(Error::InvalidParameter(format!(
+                return Err(no_image(format!(
                     "component {c} has no samples in the image's area"
                 )));
             }
@@ -392,17 +395,17 @@ impl<'a> Components<'a> {
             let row = (w as usize - 1)
                 .checked_mul(comp.step)
                 .and_then(|n| n.checked_add(1))
-                .ok_or(Error::InvalidRequest("a stride past any buffer"))?;
+                .ok_or_else(|| no_image("a stride past any buffer"))?;
             if comp.stride < row {
-                return Err(Error::InvalidRequest("a stride shorter than a row"));
+                return Err(no_image("a stride shorter than a row"));
             }
             let need = comp
                 .stride
                 .checked_mul(h as usize - 1)
                 .and_then(|n| n.checked_add(row))
-                .ok_or(Error::InvalidRequest("a stride past any buffer"))?;
+                .ok_or_else(|| no_image("a stride past any buffer"))?;
             if comp.samples.len() < need {
-                return Err(Error::InvalidRequest("a buffer too short for the image"));
+                return Err(no_image("a buffer too short for the image"));
             }
         }
         Ok(())

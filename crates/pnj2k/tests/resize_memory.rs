@@ -90,8 +90,6 @@ fn resize_rejects_float_buffers_beyond_the_address_space() {
     let result = resize(&image, 8192, 4096, Content::Data);
     assert!(matches!(
         result,
-        Err(pnj2k::Error::InvalidRequest(
-            "a resize working buffer past the address space"
-        ))
+        Err(pnj2k::Error::InvalidParameter(m)) if m.contains("past the address space")
     ));
 }

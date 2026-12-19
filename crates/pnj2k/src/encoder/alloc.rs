@@ -914,12 +914,13 @@ impl Allocator {
     fn spend(&mut self, steps: u64) -> Result<(), Error> {
         self.work = self.work.saturating_add(steps);
         if self.work > self.budget {
-            return Err(Error::InvalidParameter(format!(
-                "the layers took more than {} sizings of a code-block or a packet to allocate, \
-                 the most the image allows: fewer layers with a size or a PSNR to meet, or \
-                 larger code-blocks and precincts",
-                self.budget
-            )));
+            return Err(Error::LimitExceeded {
+                what: "the number of code-blocks and packets sized to allocate the layers (fewer layers \
+                       with a size or a PSNR to meet, or larger code-blocks and precincts, take \
+                       fewer)",
+                value: self.work,
+                limit: self.budget,
+            });
         }
         Ok(())
     }

@@ -1488,7 +1488,7 @@ fn threads_fail_as_one_thread_does() {
     transcoder.crew.every = true;
     assert!(matches!(
         transcoder.on(&Idle).transcode(&cs, &bytes),
-        Err(Error::InvalidRequest(_))
+        Err(Error::ExecutorStopped)
     ));
 }
 

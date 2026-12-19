@@ -2279,8 +2279,9 @@ fn every_warning_has_a_kind_of_its_own() {
 }
 
 /// Every error the library has reaches C as a status that names its kind,
-/// never as `PNJ2K_INTERNAL`, which the header keeps for a panic caught at
-/// the boundary. `pnj2k::Error` is non-exhaustive, so `Fail::status`
+/// and only a bug of the library's as `PNJ2K_INTERNAL`, which the header
+/// keeps for one: a panic caught at the boundary, a check that failed, or
+/// one of its own executors, the only ones C has, that left a job unrun. `pnj2k::Error` is non-exhaustive, so `Fail::status`
 /// compiles with a variant it does not name: a variant added to it fails
 /// this until it is given a status there and here.
 #[test]
@@ -2306,7 +2307,12 @@ fn every_error_has_a_status_of_its_own() {
             PNJ2K_LIMIT_EXCEEDED,
         ),
         (E::InvalidRequest("a request"), PNJ2K_INVALID_REQUEST),
-        // The header gives both as an invalid request (c-api.md, Statuses).
+        // The header gives all three as an invalid request (c-api.md,
+        // Statuses).
+        (
+            E::InvalidImage("an image".to_owned()),
+            PNJ2K_INVALID_REQUEST,
+        ),
         (
             E::InvalidParameter("a parameter".to_owned()),
             PNJ2K_INVALID_REQUEST,
@@ -2315,6 +2321,8 @@ fn every_error_has_a_status_of_its_own() {
         (E::DataMismatch, PNJ2K_DATA_MISMATCH),
         (E::Strict(pnj2k::Warning::Truncated), PNJ2K_STRICT),
         (E::Cancelled, PNJ2K_CANCELLED),
+        (E::ExecutorStopped, PNJ2K_INTERNAL),
+        (E::Internal("a check"), PNJ2K_INTERNAL),
     ];
     let mut named: Vec<String> = all
         .iter()
@@ -2330,9 +2338,10 @@ fn every_error_has_a_status_of_its_own() {
     declared.sort();
     assert_eq!(named, declared, "an Error variant without a C status here");
     for (e, status) in all {
+        let bug = matches!(e, E::ExecutorStopped | E::Internal(_));
         let got = crate::ffi::Fail::Codec(e).status();
         assert_eq!(got, status, "{status}");
-        assert_ne!(got, PNJ2K_INTERNAL);
+        assert_eq!(got == PNJ2K_INTERNAL, bug, "{status}");
     }
 }
 

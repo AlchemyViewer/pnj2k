@@ -114,6 +114,22 @@ Notable changes to the pnj2k crates. The format follows
   packed packet headers and progression changes the declared profile does
   not allow, and a JP2 palette, mapping or parameterised colour no file can
   hold.
+- **Breaking, and not a compile error.** Failures have kinds a caller can
+  tell apart. `Error` gains `InvalidImage`, `ExecutorStopped` and
+  `Internal`, and some failures move:
+
+  | What failed | Was | Is |
+  |---|---|---|
+  | an image to encode or resize that is none: no samples, a short buffer or stride, components that do not fit it, a sample outside its precision | `InvalidRequest` or `InvalidParameter` | `InvalidImage` |
+  | parameters that ask more memory or work than the image allows, and coded data past a tile-part's 4 GiB | `InvalidParameter`, `InvalidRequest` | `LimitExceeded` |
+  | a size to resize to | `InvalidRequest` | `InvalidParameter` |
+  | an executor that did not run every job | `InvalidRequest` | `ExecutorStopped` |
+  | a check inside the crate | `InvalidRequest` | `Internal` |
+
+  `InvalidRequest` is now a decode's or a transcode's alone. In C, where
+  the first is still `PNJ2K_INVALID_REQUEST`, the second is
+  `PNJ2K_LIMIT_EXCEEDED`; JavaScript's `code` gains `"invalidImage"` and
+  `"internal"`.
 - **Breaking, C API:** ABI 7. `pnj2k_sample_type` names the sample types
   of decoded planes and of components to encode alike:
   `PNJ2K_SAMPLES_U8` 0, `PNJ2K_SAMPLES_U16` 1, `PNJ2K_SAMPLES_I32` 2,

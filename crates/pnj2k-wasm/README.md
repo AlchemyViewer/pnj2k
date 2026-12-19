@@ -277,7 +277,7 @@ holds whole.
 A parse, decode, encode or transcode that fails throws an `Error` named
 `Pnj2kError`. Its `code` says why: `"notJpeg2000"`, `"truncated"`,
 `"invalid"`, `"unsupported"`, `"limitExceeded"`, `"invalidRequest"`,
-`"invalidParameter"`, `"outOfMemory"` or `"strict"`. A strict mode
+`"invalidParameter"`, `"invalidImage"`, `"outOfMemory"` or `"strict"`. A strict mode
 failure's `warning` says what it refused.
 
 Options are checked before anything is decoded or encoded:

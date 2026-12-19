@@ -46,7 +46,12 @@ pub enum Error {
     /// 2000 or JPX file that a JP2 reader cannot read.
     #[error("unsupported: {0}")]
     Unsupported(&'static str),
-    /// The image exceeds [`Limits`](crate::Limits).
+    /// The image exceeds [`Limits`](crate::Limits), or an encode what its
+    /// image allows it.
+    ///
+    /// An encode has no [`Limits`](crate::Limits): what its parameters ask
+    /// of memory and of work is held to so much for each of the image's
+    /// samples, as [`Encoder::encode`](crate::Encoder::encode) lists.
     ///
     /// Parsing also limits stored coding parameters when tile-part headers
     /// would create more tile-component entries than there are input bytes,
@@ -58,21 +63,25 @@ pub enum Error {
     LimitExceeded {
         /// Which limit.
         what: &'static str,
-        /// The value the codestream asks for.
+        /// The value the codestream, or the encode, asks for.
         value: u64,
         /// The limit.
         limit: u64,
     },
     /// The request cannot be met.
     ///
-    /// It is a decode's for this codestream, or an encode's or a resize's for
-    /// the image handed in, as [`Encoder::encode`](crate::Encoder::encode)
-    /// lists, or a transcode's of a prefix that holds no quality layer
-    /// whole; or a decode, an encode or a transcode on an
-    /// [`Executor`](crate::decode::Executor) that did not run every job it
-    /// was given.
+    /// It is a decode's, which does not fit the codestream or the buffer
+    /// handed in, or a transcode's of a prefix that holds no quality layer
+    /// whole.
     #[error("invalid request: {0}")]
     InvalidRequest(&'static str),
+    /// What was handed in to encode or resize does not make an image.
+    ///
+    /// It has no samples or too many, a buffer or a stride too short for its
+    /// rows, components that do not fit it, or a sample outside its
+    /// precision. The message says which.
+    #[error("invalid image: {0}")]
+    InvalidImage(String),
     /// An encode's parameters are out of range, or do not fit the image.
     ///
     /// They are outside their own range, break a limit of Part 1 or of the
@@ -102,6 +111,15 @@ pub enum Error {
     /// The request's cancellation flag was raised.
     #[error("cancelled")]
     Cancelled,
+    /// The [`Executor`](crate::decode::Executor) returned without having run
+    /// every job it was given to its end.
+    #[error("the executor did not run every job it was given")]
+    ExecutorStopped,
+    /// A check inside the crate failed: a bug in it, and not the caller's.
+    ///
+    /// Please report it, with the file and what was asked of it.
+    #[error("a bug in pnj2k: {0}")]
+    Internal(&'static str),
 }
 
 /// Where [`Error::Invalid`] lies, in its message: " at byte" and the

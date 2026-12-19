@@ -502,7 +502,7 @@ fn an_executor_that_runs_no_job_is_refused() {
     let mut encoder = spreading(&params, false);
     let refused = encoder.on(&idle).encode(&image);
     assert!(
-        matches!(refused, Err(Error::InvalidRequest(_))),
+        matches!(refused, Err(Error::ExecutorStopped)),
         "{refused:?}"
     );
     assert_eq!(idle.0.load(Ordering::Relaxed), 1);
@@ -563,13 +563,12 @@ fn what_the_threads_reserve_counts_against_what_the_image_allows() {
 
     // A byte short of the layouts and the threads' share together.
     encoder.working.most_laid = Some(laid + reserved - 1);
-    let Err(Error::InvalidParameter(refused)) = encoder.on(&eight).encode(&image) else {
+    let refused = encoder.on(&eight).encode(&image);
+    let Err(Error::LimitExceeded { what, value, limit }) = refused else {
         panic!("eight threads within an allowance a byte short of them");
     };
-    assert!(
-        refused.contains("working memory for 8 threads"),
-        "{refused}"
-    );
+    assert!(what.contains("the threads' working memory"), "{what}");
+    assert_eq!((value, limit), (laid + reserved, laid + reserved - 1));
     assert!(
         encoder.encode(&image).unwrap() == want,
         "on one thread, after eight were refused"
@@ -594,12 +593,12 @@ fn what_the_threads_reserve_counts_against_what_the_image_allows() {
     // on any number of threads.
     encoder.working.most_laid = Some(laid - 1);
     let on_one = encoder.encode(&image);
-    let Err(Error::InvalidParameter(layouts)) = &on_one else {
+    let Err(Error::LimitExceeded { what, .. }) = &on_one else {
         panic!("layouts past the allowance");
     };
     assert!(
-        layouts.contains("bytes of tile layouts for an image"),
-        "{layouts}"
+        what.contains("layouts") && !what.contains("threads"),
+        "{what}"
     );
     assert_eq!(encoder.on(&eight).encode(&image), on_one);
 }

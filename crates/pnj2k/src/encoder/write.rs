@@ -7,6 +7,10 @@ use super::plan::Plan;
 use crate::Error;
 use crate::codestream::{CodingStyle, MAGNITUDE_BOUNDS, RSIZ_HT, block_style, cap_body, cpf_body};
 
+/// What [`Error::LimitExceeded`] calls a tile-part, whose length Psot says
+/// in 32 bits (T.800 A.4.2).
+pub(crate) const TILE_PART: &str = "the length of a tile-part in bytes";
+
 /// What the main header says beyond the coded blocks.
 #[derive(Clone, Debug)]
 pub(crate) struct Header<'a> {
@@ -460,12 +464,12 @@ pub(crate) fn tile_header(
             "PPT segments in a tile-part header",
         )?;
     }
-    let psot = (tile_header_len(plt) + segs.len())
-        .checked_add(body)
-        .and_then(|n| u32::try_from(n).ok())
-        .ok_or(Error::InvalidRequest(
-            "coded data longer than a tile-part holds",
-        ))?;
+    let length = (tile_header_len(plt) + segs.len()).saturating_add(body) as u64;
+    let psot = u32::try_from(length).map_err(|_| Error::LimitExceeded {
+        what: TILE_PART,
+        value: length,
+        limit: u32::MAX.into(),
+    })?;
     out.extend_from_slice(&[0xFF, 0x90, 0, 10]);
     out.extend_from_slice(&tile.to_be_bytes());
     out.extend_from_slice(&psot.to_be_bytes());

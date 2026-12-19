@@ -134,7 +134,15 @@ test("resize averages as an encode asked to resize does", () => {
   const data = resize(rgba, W, H, 16, 16, { content: "data" });
   assert.equal(data.length, 16 * 16 * 4);
   assert.throws(() => resize(new Uint16Array(W * H), W, H, 8, 8), TypeError);
-  assert.throws(() => resize(rgba, W, H, 0, 8), { code: "invalidRequest" });
+  assert.throws(() => resize(rgba, W, H, 0, 8), { code: "invalidParameter" });
+  // What is no image, and what asks more of the encoder than it allows.
+  const wide = new Uint8Array(32769);
+  assert.throws(() => encode(wide, 32769, 1), { code: "invalidImage" });
+  const layers = Array(16000).fill("all");
+  assert.throws(
+    () => encode(new Uint8Array(64 * 64), 64, 64, { levels: 0, precincts: [[0, 0]], layers }),
+    { code: "limitExceeded" },
+  );
 });
 
 test("an option's getter may encode again", () => {

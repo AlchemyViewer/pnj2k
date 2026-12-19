@@ -757,7 +757,7 @@ impl Crew {
     /// The error of the first block, in the sweep's order, that fails:
     /// [`Error::InvalidParameter`] for coefficients too deep to code.
     /// [`Error::OutOfMemory`] where the system refuses a worker its
-    /// buffers. [`Error::InvalidRequest`] for an executor that returns
+    /// buffers. [`Error::ExecutorStopped`] for an executor that returns
     /// with a job not run to its end.
     pub(super) fn run(
         &mut self,
@@ -869,9 +869,7 @@ impl Crew {
             return Err(e);
         }
         if done != sweep.blocks {
-            return Err(Error::InvalidRequest(
-                "the executor did not run the encode's jobs to their end",
-            ));
+            return Err(Error::ExecutorStopped);
         }
         Ok(())
     }

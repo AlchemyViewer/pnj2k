@@ -836,8 +836,17 @@ fn params(
         ));
     }
     // A parameter out of its range fails as an encode's refusal does.
-    p.build()
-        .map_err(|e| Failure::codec(path, "cannot encode", &e))
+    p.build().map_err(|e| cannot_encode(path, &e))
+}
+
+/// A failure to encode the file at `path`. Parameters that ask more of the
+/// encoder than the image allows are a usage failure, as ones out of their
+/// range are.
+fn cannot_encode(path: &Path, error: &pnj2k::Error) -> Failure {
+    if matches!(error, pnj2k::Error::LimitExceeded { .. }) {
+        return Failure::usage(format!("{}: cannot encode: {error}", path.display()));
+    }
+    Failure::codec(path, "cannot encode", error)
 }
 
 /// What the encode read: an image of interleaved samples, or PGX
@@ -943,10 +952,7 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<(), Failure> {
                     format!(", {bits} bits")
                 }
             );
-            (
-                encoded.map_err(|e| Failure::codec(path, "cannot encode", &e))?,
-                read,
-            )
+            (encoded.map_err(|e| cannot_encode(path, &e))?, read)
         }
         Source::Pgx(comps) => {
             let w = comps.iter().map(|c| c.width).max().unwrap_or(0);
@@ -992,7 +998,7 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<(), Failure> {
             let encoded = encoder
                 .on(&executor)
                 .encode(&Components::new(w, h, &refs).offset(x0, y0))
-                .map_err(|e| Failure::codec(first, "cannot encode", &e))?;
+                .map_err(|e| cannot_encode(first, &e))?;
             let read = format!(
                 "read {} PGX components: {w}x{h}, {}\n",
                 comps.len(),
@@ -1114,7 +1120,7 @@ mod tests {
         encoder.encode(&across(MAX_SIDE)).unwrap();
         assert!(matches!(
             encoder.encode(&across(MAX_SIDE + 1)),
-            Err(pnj2k::Error::InvalidRequest(_))
+            Err(pnj2k::Error::InvalidImage(_))
         ));
     }
 

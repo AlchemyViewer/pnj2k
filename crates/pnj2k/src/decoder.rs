@@ -2239,9 +2239,10 @@ impl Decoder {
     /// not as many as the image's (but for RGBA8 of one to three), more
     /// than four channels with no format,
     /// channels of different sizes, or a region, or a decode that
-    /// upsamples, where a component asked for holds no sample; and where
-    /// the request's [executor](DecodeRequest::executor) returns without
-    /// having run every job to its end.
+    /// upsamples, where a component asked for holds no sample.
+    /// [`Error::ExecutorStopped`] where the request's
+    /// [executor](DecodeRequest::executor) returns without having run every
+    /// job to its end.
     /// [`Error::OutOfMemory`] where the system refuses memory for the
     /// samples or the working planes.
     /// [`Error::DataMismatch`] where `data` is not the data parsed or a
@@ -2349,7 +2350,7 @@ impl Decoder {
             c.convert(&mut out.planes, format.bits())?;
         }
         if (format, w, h) != (shape.format, shape.width, shape.height) {
-            return Err(Error::InvalidRequest(
+            return Err(Error::Internal(
                 "the planes differ from the shape the headers give",
             ));
         }
@@ -2485,7 +2486,7 @@ impl Decoder {
             c.convert(&mut run.planes, format.bits())?;
         }
         if (format, w, h) != (shape.format, shape.width, shape.height) {
-            return Err(Error::InvalidRequest(
+            return Err(Error::Internal(
                 "the planes differ from the shape the headers give",
             ));
         }
@@ -2682,7 +2683,7 @@ impl Decoder {
         let mut kinds = [(0, false, Scale16::Exact(0)); MAX_CHANNELS];
         let mut widest = 0;
         for (kind, &(rect, comp, _, _)) in kinds.iter_mut().zip(&planes) {
-            let scale = Scale16::of(comp.precision, comp.signed).ok_or(Error::InvalidRequest(
+            let scale = Scale16::of(comp.precision, comp.signed).ok_or(Error::Internal(
                 "a component past 16 bits in 16-bit pixels from lines",
             ))?;
             *kind = (comp.precision, comp.signed, scale);
@@ -3088,9 +3089,10 @@ impl Decoder {
         if deep {
             // A tile-component decoded whole counts its samples against the
             // limit as it comes, which tiles decoded at once cannot each do:
-            // such a decode ends here, and its tiles are decoded in turn.
+            // such a decode ends here, and its tiles are decoded in turn. No
+            // caller of the crate sees the error.
             if self.share.is_some() {
-                return Err(Error::InvalidRequest(
+                return Err(Error::Internal(
                     "a tile decoded whole is not decoded beside others",
                 ));
             }
@@ -3342,9 +3344,7 @@ impl Decoder {
         }
         // An executor that returns with the transform's job not run, or
         // caught unwinding, leaves the tile undecoded.
-        result.into_inner().unwrap_or(Err(Error::InvalidRequest(
-            "the executor did not run the transform's job to its end",
-        )))
+        result.into_inner().unwrap_or(Err(Error::ExecutorStopped))
     }
 
     /// Checks against the limit the room each of the `threads` a tile
@@ -3688,11 +3688,7 @@ impl Decoder {
         });
         // An executor that returns with a band's output job not run, or
         // caught unwinding, leaves the tile undecoded.
-        let unrun = || {
-            Err(Error::InvalidRequest(
-                "the executor did not run the transform's job to its end",
-            ))
-        };
+        let unrun = || Err(Error::ExecutorStopped);
         let first = result0.into_inner().unwrap_or_else(unrun);
         let second = result1.into_inner().unwrap_or_else(unrun);
         #[cfg(test)]

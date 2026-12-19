@@ -49,7 +49,9 @@ impl Fail {
                 E::Invalid { .. } => PNJ2K_INVALID_DATA,
                 E::Unsupported(_) => PNJ2K_UNSUPPORTED,
                 E::LimitExceeded { .. } => PNJ2K_LIMIT_EXCEEDED,
-                E::InvalidRequest(_) | E::InvalidParameter(_) => PNJ2K_INVALID_REQUEST,
+                E::InvalidRequest(_) | E::InvalidParameter(_) | E::InvalidImage(_) => {
+                    PNJ2K_INVALID_REQUEST
+                }
                 E::OutOfMemory => PNJ2K_OUT_OF_MEMORY,
                 E::DataMismatch => PNJ2K_DATA_MISMATCH,
                 E::Strict(_) => PNJ2K_STRICT,
@@ -79,9 +81,12 @@ impl Fail {
         use pnj2k::Error as E;
         match self {
             Fail::Codec(E::InvalidRequest(m) | E::Unsupported(m)) => (*m).to_owned(),
+            Fail::Codec(E::InvalidImage(m))
+            | Fail::Argument(m)
+            | Fail::Request(m)
+            | Fail::TooSmall(m) => m.clone(),
             Fail::Codec(E::Strict(w)) => w.to_string(),
             Fail::Codec(e) => e.to_string(),
-            Fail::Argument(m) | Fail::Request(m) | Fail::TooSmall(m) => m.clone(),
             Fail::OutOfMemory(n) => format!("the allocator returned NULL for {n} bytes"),
             Fail::Panic(m) => format!("internal error (please report it): {m}"),
         }

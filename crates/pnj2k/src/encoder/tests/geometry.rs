@@ -423,7 +423,7 @@ fn an_interleaved_image_off_the_origin_round_trips_and_resizes() {
     let err = Encoder::new(EncodeParams::new())
         .encode(&image.offset(u32::MAX - 10, 0))
         .unwrap_err();
-    assert!(matches!(err, Error::InvalidParameter(_)), "{err}");
+    assert!(matches!(err, Error::InvalidImage(_)), "{err}");
 }
 
 /// An image whose far corner is 2^32 - 1 on both axes, the most SIZ holds
@@ -580,7 +580,7 @@ fn an_image_whose_far_corner_is_2_32_less_1_round_trips_losslessly() {
             Encoder::new(params()).encode(&Components::new(w, h, &comps).offset(x0, y0)),
         ] {
             match got.unwrap_err() {
-                Error::InvalidParameter(m) => assert_eq!(m, want),
+                Error::InvalidImage(m) => assert_eq!(m, want),
                 e => panic!("({x0}, {y0}): {e}"),
             }
         }
@@ -599,17 +599,17 @@ fn planar_images_that_do_not_fit_are_refused() {
     let p = EncodeParams::new;
     // A component the size of another grid.
     let bad = [ComponentRef::new(&px[..], 8, 8, 8).subsampling(2, 1)];
-    assert!(matches!(refused(&bad, p()), Error::InvalidParameter(_)));
+    assert!(matches!(refused(&bad, p()), Error::InvalidImage(_)));
     // More bits than the samples hold, signed bytes.
     let deep = [ComponentRef::new(&px[..], 8, 8, 8).precision(9, false)];
-    assert!(matches!(refused(&deep, p()), Error::InvalidParameter(_)));
+    assert!(matches!(refused(&deep, p()), Error::InvalidImage(_)));
     let signed = [ComponentRef::new(&wide[..], 8, 8, 8).precision(12, true)];
-    assert!(matches!(refused(&signed, p()), Error::InvalidParameter(_)));
+    assert!(matches!(refused(&signed, p()), Error::InvalidImage(_)));
     // A sample past its precision.
     let mut over = wide;
     over[9] = 4096;
     let past = [ComponentRef::new(&over[..], 8, 8, 8).precision(12, false)];
-    assert!(matches!(refused(&past, p()), Error::InvalidRequest(_)));
+    assert!(matches!(refused(&past, p()), Error::InvalidImage(_)));
     // A resize or a fill, which take interleaved 8-bit images.
     let fine = [ComponentRef::new(&px[..], 8, 8, 8)];
     assert!(matches!(
@@ -628,7 +628,7 @@ fn planar_images_that_do_not_fit_are_refused() {
     ));
     // A short buffer.
     let short = [ComponentRef::new(&px[..60], 8, 8, 8)];
-    assert!(matches!(refused(&short, p()), Error::InvalidRequest(_)));
+    assert!(matches!(refused(&short, p()), Error::InvalidImage(_)));
 }
 
 #[test]

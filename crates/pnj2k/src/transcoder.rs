@@ -1077,8 +1077,9 @@ impl Transcoder {
     ///   anything a strict decode would fail at, in a transcode of a
     ///   codestream parsed strictly.
     /// - [`Error::InvalidRequest`] for a prefix that holds no layer whole,
-    ///   unless it is of an HTJ2K input, and on an executor that does not
-    ///   run every job it is given.
+    ///   unless it is of an HTJ2K input.
+    /// - [`Error::ExecutorStopped`] on an executor that does not run every
+    ///   job it is given.
     /// - [`Error::InvalidParameter`] for a magnitude bound outside 8 to 74,
     ///   and for a JP2 file whose header the JP2 file writer does not
     ///   write, as [`EncodeParamsBuilder::jp2`] says, the message saying
@@ -1687,7 +1688,7 @@ impl Threaded<'_> {
     /// [`max_decoded_bytes`](crate::Limits::max_decoded_bytes)
     /// ([`Transcoder::on`]), [`Error::OutOfMemory`] where the system
     /// refuses a thread the memory it reserves, or
-    /// [`Error::InvalidRequest`] where the executor returns with a job not
+    /// [`Error::ExecutorStopped`] where the executor returns with a job not
     /// run to its end.
     pub fn transcode_into(
         &mut self,

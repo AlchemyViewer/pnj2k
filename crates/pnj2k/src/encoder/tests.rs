@@ -1135,14 +1135,14 @@ fn a_stride_past_any_buffer_is_refused() {
         assert!(
             matches!(
                 Encoder::new(EncodeParams::second_life()).encode(&image),
-                Err(Error::InvalidRequest(_))
+                Err(Error::InvalidImage(_))
             ),
             "{stride}"
         );
         assert!(
             matches!(
                 resize(&image, 1, 1, Content::Colour),
-                Err(Error::InvalidRequest(_))
+                Err(Error::InvalidImage(_))
             ),
             "{stride}"
         );
@@ -1548,7 +1548,7 @@ fn parameters_ask_no_more_than_the_image_allows() {
     };
     let refused = Encoder::new(packets(16_000)).encode(&image);
     assert!(
-        matches!(refused, Err(Error::InvalidParameter(_))),
+        matches!(refused, Err(Error::LimitExceeded { .. })),
         "{refused:?}"
     );
     Encoder::new(packets(8)).encode(&image).unwrap();
@@ -1564,7 +1564,7 @@ fn parameters_ask_no_more_than_the_image_allows() {
         .unwrap();
     let refused = Encoder::new(tiled).encode(&Components::new(255, 255, &comps));
     assert!(
-        matches!(refused, Err(Error::InvalidParameter(_))),
+        matches!(refused, Err(Error::LimitExceeded { .. })),
         "{refused:?}"
     );
 
@@ -1572,7 +1572,7 @@ fn parameters_ask_no_more_than_the_image_allows() {
     let tiny = ImageRef::new(&pixel, 1, 1, 4, 4);
     assert!(matches!(
         resize(&tiny, 8192, 8192, Content::Colour),
-        Err(Error::InvalidRequest(_))
+        Err(Error::InvalidParameter(_))
     ));
     assert_eq!(
         resize(&tiny, 2048, 2048, Content::Colour).unwrap().len(),

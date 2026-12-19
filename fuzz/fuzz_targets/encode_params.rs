@@ -253,8 +253,8 @@ fuzz_target!(|input: &[u8]| {
     };
     let bytes = match Encoder::new(params.clone()).encode(&image) {
         Ok(bytes) => bytes,
-        // A combination the encoder refuses.
-        Err(Error::InvalidParameter(_)) => return,
+        // A combination the encoder refuses, or more than the image allows.
+        Err(Error::InvalidParameter(_) | Error::LimitExceeded { .. }) => return,
         Err(e) => panic!("{e}"),
     };
 
@@ -303,7 +303,7 @@ fuzz_target!(|input: &[u8]| {
     let pool = ScopedThreads::new(threads);
     match encoder.on(&pool).encode(&image) {
         Ok(spread) => assert!(spread == bytes, "{threads} threads wrote other bytes"),
-        Err(Error::InvalidParameter(_)) => {}
+        Err(Error::LimitExceeded { .. }) => {}
         Err(e) => panic!("on {threads} threads: {e}"),
     }
 
