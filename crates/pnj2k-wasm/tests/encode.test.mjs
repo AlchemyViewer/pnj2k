@@ -81,7 +81,13 @@ test("component parameters and progression changes", () => {
   });
   const cs = new Codestream(bytes);
   assert.equal(cs.info.colourTransform, false);
-  assert.equal(cs.minLevels, 2);
+  assert.equal(cs.maxReduce, 2);
+  // Every size a decode gives is what its own reduce is for.
+  for (let reduce = 0; reduce <= cs.maxReduce; reduce++) {
+    const { width, height } = cs.decodedShape({ reduce });
+    assert.equal(cs.reduceFor(width, height), reduce);
+  }
+  assert.equal(cs.reduceFor(1 << 20, 1), 0);
   assert.equal(decode(bytes).width, W);
 });
 

@@ -70,8 +70,8 @@ export interface Region {
 export interface DecodeOptions {
   /**
    * Resolution levels to discard: the image's sides are divided by
-   * 2^reduce, rounding up. Default 0. At most the fewest levels any tile
-   * has (`Codestream.minLevels`).
+   * 2^reduce, rounding up. Default 0. At most `Codestream.maxReduce`;
+   * `Codestream.reduceFor` gives it for a size.
    */
   reduce?: number;
   /** Decode at most this many quality layers. Default: every layer. */

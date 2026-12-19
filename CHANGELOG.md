@@ -21,7 +21,8 @@ Notable changes to the pnj2k crates. The format follows
   `Mips::coverage` scales each lower level's alpha to bring the share
   passing an alpha test as near level 0's as one scale can.
 - `Codestream::reduce_for(width, height)`: the most resolution levels a
-  decode can discard and still give an image of at least that size.
+  decode can discard and still give an image of at least that size;
+  `reduceFor` in JavaScript.
 - C API: `pnj2k_transcode_data`, from a file's bytes to the transcoded
   bytes in one call; `pnj2k_codestream_layer_ends`, where each quality
   layer ends; `PNJ2K_INIT`, which starts a struct where it is declared;
@@ -109,7 +110,7 @@ Notable changes to the pnj2k crates. The format follows
   `parse(&data, limits)` in lenient mode.
 - **Breaking.** `Codestream::min_levels` is `Codestream::max_reduce`: the
   most a decode can discard, as the C API's `pnj2k_info.max_reduce` is
-  called.
+  called. JavaScript's `minLevels` is `maxReduce`.
 - **Breaking.** `EncodeParamsBuilder::packet_lengths` is gone: it was
   `Markers::PLT`, and a call of `markers` after it took it away. Write
   `.markers(Markers::PLT)`, with any others, `Markers::SOP | Markers::PLT`.
@@ -138,6 +139,8 @@ Notable changes to the pnj2k crates. The format follows
 - **Breaking.** C API: `PNJ2K_ENCODE_NO_QUALITY_CAP` is gone. It asked for
   the default since ABI 6. Every constant of the header is now a plain
   number, which generators of other languages' bindings read.
+- **Breaking.** `pnj2k encode --no-quality-cap` is gone: it asked for the
+  default.
 - **Breaking, C API:** ABI 7. `pnj2k_sample_type` names the sample types
   of decoded planes and of components to encode alike:
   `PNJ2K_SAMPLES_U8` 0, `PNJ2K_SAMPLES_U16` 1, `PNJ2K_SAMPLES_I32` 2,

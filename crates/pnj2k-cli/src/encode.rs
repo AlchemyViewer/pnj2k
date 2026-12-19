@@ -73,10 +73,6 @@ pub(crate) struct EncodeArgs {
     /// 1 by default, 1.5 with --second-life.
     #[arg(long, value_name = "WEIGHT", value_parser = parse_alpha_weight)]
     alpha_weight: Option<f64>,
-    /// Fill every layer to its size, which is the default with
-    /// --second-life as without: taken for the scripts that pass it.
-    #[arg(long, conflicts_with = "quality_cap")]
-    no_quality_cap: bool,
     /// Stop adding passes once the mean squared error per sample, in 8-bit
     /// code values, falls to MSE. An image's alpha is left out.
     #[arg(long, value_name = "MSE", value_parser = parse_quality_cap)]
@@ -697,9 +693,7 @@ fn params(
     if let Some(weight) = args.alpha_weight {
         p = p.alpha_weight(weight);
     }
-    if args.no_quality_cap {
-        p = p.quality_cap(None);
-    } else if let Some(cap) = args.quality_cap {
+    if let Some(cap) = args.quality_cap {
         p = p.quality_cap(Some(cap));
     }
     if let Some((w, h)) = args.resize {

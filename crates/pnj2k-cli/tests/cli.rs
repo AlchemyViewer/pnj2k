@@ -999,15 +999,6 @@ fn bad_arguments_fail_with_exit_code_2() {
         &["encode", i, "-o", "o.j2c", "--rate", "0"],
         &["encode", i, "-o", "o.j2c", "--weighting", "far"],
         &["encode", i, "-o", "o.j2c", "--content", "paint"],
-        &[
-            "encode",
-            i,
-            "-o",
-            "o.j2c",
-            "--no-quality-cap",
-            "--quality-cap",
-            "1",
-        ],
         &["encode", i, "-o", "o.j2c", "--resize", "0x10"],
         &["encode", i, "-o", "o.jpx"],
         &["encode", i, "-o", "o.j2c", "--colour", "srgb"],
@@ -1169,7 +1160,6 @@ fn encode_prints_where_each_layer_ends() {
         "-o",
         path_str(&j2c),
         "--second-life",
-        "--no-quality-cap",
     ]);
     assert_exit(&out, 0);
     let text = stdout(&out);

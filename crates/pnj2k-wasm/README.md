@@ -187,7 +187,7 @@ on one thread, so to decode in parallel, keep one of each per worker.
   that holds it and the layers before it.
 - `info`, `components` (each one's precision, signedness and
   subsampling), `comments` (each one's registration, bytes and text),
-  `registration` (CRG offsets) and `minLevels` say what the headers
+  `registration` (CRG offsets) and `maxReduce` say what the headers
   hold.
 - `decodedShape(options)` gives the size and pixel format a decode with
   `options` would give, found without decoding.
