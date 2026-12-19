@@ -1,0 +1,676 @@
+# Golden outputs of pnj2k-corpus's small corpus: texture, case, SHA-256, note.
+# Regenerate with: PNJ2K_BLESS=1 cargo test -p pnj2k-corpus --test golden
+100x60-photo-3c-irr-13	encode	01238fc13cefe48661d08deda1d930c517326f375c2613f9668be6b13fe3e32f	2250 bytes
+100x60-photo-3c-irr-13	flip	c1859b988f8ca3579478f93fec2cd3e2cd3ffc234bd0e8b2c30a1278883028f5	Rgb8 100x60 complete
+100x60-photo-3c-irr-13	float	96e4c8a961ecb7c1a7a542a45983f4683e9b402347de1908df7acee94949752a	Rgb8 100x60 complete
+100x60-photo-3c-irr-13	full	e5f4fca5a860f9ea862fef7166961d50943bb4ca2505610d91e584929fde5286	Rgb8 100x60 complete
+100x60-photo-3c-irr-13	layers1	b6f1adbba7a5ee268577fbc245f20bb525ea6505fd03ff5d5ebddf8452955b6c	Rgb8 100x60 complete
+100x60-photo-3c-irr-13	planes	4c2d109d94b78fa4607668f8884d7dcecaf8ffc5468458994b5b33d0461234e7	planes 100x60,100x60,100x60 complete
+100x60-photo-3c-irr-13	prefix2000	9ebbdd388db00afc448d6299d188e34eee3d2bc58f12374eec28bf14c410fd31	Rgb8 100x60 layers 2/2/2/2/2/2 warnings LengthPastEnd { offset: 102 },Truncated
+100x60-photo-3c-irr-13	prefix25%	e7a151445e07d832d123aced1b8bfa6f10b77bcf1f0194f11b798c4b9df8d46c	Rgb8 100x60 layers 0/0/1/1/1/1 warnings LengthPastEnd { offset: 102 },Truncated
+100x60-photo-3c-irr-13	prefix50%	b17a5b9ac18830dfe189f20ce3ebcbb5dc1b7af74563787aaf207cc8ab7a9852	Rgb8 100x60 layers 1/1/2/2/2/2 warnings LengthPastEnd { offset: 102 },Truncated
+100x60-photo-3c-irr-13	prefix600	b6f1adbba7a5ee268577fbc245f20bb525ea6505fd03ff5d5ebddf8452955b6c	Rgb8 100x60 layers 1/1/1/1/1/1 warnings LengthPastEnd { offset: 102 },Truncated
+100x60-photo-3c-irr-13	reduce1	0b52577b0b48d8ae6bd49268587584bb5fa8be2d1c6d5ef65ad6fecfb75de433	Rgb8 50x30 layers -/3/3/3/3/3
+100x60-photo-3c-irr-13	reduce3	03b8789ad2a9ed9c4164b9a2a62ca8d66e23d41243e576a6544c1eb36530fb42	Rgb8 13x8 layers -/-/-/3/3/3
+100x60-photo-3c-irr-13	reduce5	43f32d2cfed6fefe6037c762782e32c20135fbb812dd9047bd8448f8f77b5628	Rgb8 4x2 layers -/-/-/-/-/3
+100x60-photo-3c-irr-13	region	5a0804c6a9694e7a20b44491470f784f208910225ff94149ce16f83fa56ea176	Rgb8 50x30 complete
+100x60-photo-3c-irr-13	rgba8	fa257a09617c493a72ceef96fda4a3c9056103e3e1bf34d9a5c2bc004b6306c1	Rgba8 100x60 complete
+100x60-photo-3c-irr-13	rgba8-prefix50%	049d99610982b6e29517fe54a8cbb81410196164e07c0888ff7184a14545d4f8	Rgba8 100x60 layers 1/1/2/2/2/2 warnings LengthPastEnd { offset: 102 },Truncated
+100x60-photo-3c-irr-13	rgba8-reduce1	6a404414e9256b66a2e4c1da69dbbe714f92359fc910438088c764455f0e1d31	Rgba8 50x30 layers -/3/3/3/3/3
+100x60-photo-3c-irr-13	source	957bdd464d38cff44b463dba40ca21aa7c57a51a420a87510b8ec719bf6653ab	100x60x3
+100x60-photo-3c-irr-13	strict50%	error	Strict(LengthPastEnd { offset: 102 })
+128x128-blend-4c-irr-15	encode	a71f6838d9bddbca0f9a45a5b93f19412d06c9ef75d692b36070b43cf4e1fce7	8192 bytes
+128x128-blend-4c-irr-15	flip	fb203d8a9b83956223e6b9095412f87c9961d1189155d555295e4a5dc4a74b9d	Rgba8 128x128 complete
+128x128-blend-4c-irr-15	float	7f546be637dc591e9096d03dbb65325e6f62834e40073ab73756c8d675ddb9cf	Rgba8 128x128 complete
+128x128-blend-4c-irr-15	full	7f546be637dc591e9096d03dbb65325e6f62834e40073ab73756c8d675ddb9cf	Rgba8 128x128 complete
+128x128-blend-4c-irr-15	layers1	67ca9b92ef2e042519f6f725755aa80deb8a29896196eeee61163267e02a50cd	Rgba8 128x128 complete
+128x128-blend-4c-irr-15	planes	0b20a224490478c7359ae4d41a278a08310294a1c6cf80498998a4b2307912e6	planes 128x128,128x128,128x128,128x128 complete
+128x128-blend-4c-irr-15	prefix2000	20796a7af69dd5045a95ecb0c4cbb550593b1c694d8a1d0a9816c052be84e0d0	Rgba8 128x128 layers 2/2/2/2/2/2 warnings LengthPastEnd { offset: 105 },Truncated
+128x128-blend-4c-irr-15	prefix25%	d52567550d6b2d10c9955981f27bcde168e149611aee4b1e09ec783ec6b8b205	Rgba8 128x128 layers 2/2/2/2/2/3 warnings LengthPastEnd { offset: 105 },Truncated
+128x128-blend-4c-irr-15	prefix50%	37bc50156752704be1aa9342fa2d87bddf0569cde34cdef33fa2566abfb32818	Rgba8 128x128 layers 2/2/3/3/3/3 warnings LengthPastEnd { offset: 105 },Truncated
+128x128-blend-4c-irr-15	prefix600	67ca9b92ef2e042519f6f725755aa80deb8a29896196eeee61163267e02a50cd	Rgba8 128x128 layers 1/1/1/1/1/1 warnings LengthPastEnd { offset: 105 },Truncated
+128x128-blend-4c-irr-15	reduce1	78573372561439a00bd246858652c1ecdbab938ba490e9da124f7b82b3389161	Rgba8 64x64 layers -/4/4/4/4/4
+128x128-blend-4c-irr-15	reduce3	ee4457daf666c1c1e1dbbfb7cca34fbb3d90cbb9d3909f37c1becbde7b84c0d3	Rgba8 16x16 layers -/-/-/4/4/4
+128x128-blend-4c-irr-15	reduce5	83edfebf281d2c651182819a515790a2e6fb5219041148e8bb8bfba823fc6de1	Rgba8 4x4 layers -/-/-/-/-/4
+128x128-blend-4c-irr-15	region	54064a72d0c1b24135a0634d9b2b100e45be0823d1e1074697462133d88a1cd5	Rgba8 64x64 complete
+128x128-blend-4c-irr-15	source	b4971f09d2398033f0676b0aabef3d04a059cfd54e1cb97f3f9b9facf2e551a0	128x128x4
+128x128-blend-4c-irr-15	strict50%	error	Strict(LengthPastEnd { offset: 105 })
+128x128-cutout-4c-irr-14	encode	9ab309580bba7c4444fa95c876ef171b939fbec6d07ab00cd042e99ca4cccee9	8190 bytes
+128x128-cutout-4c-irr-14	flip	01af75a9e5e04c4180e4f4d5b75f42683bc067cfd0947853f394d3ddeeb70219	Rgba8 128x128 complete
+128x128-cutout-4c-irr-14	float	94e1bf6c71abee5d4981d03d7d3da294d4de22f0dde64460aadfb19419a58c60	Rgba8 128x128 complete
+128x128-cutout-4c-irr-14	full	94e1bf6c71abee5d4981d03d7d3da294d4de22f0dde64460aadfb19419a58c60	Rgba8 128x128 complete
+128x128-cutout-4c-irr-14	layers1	c21809deac0c2998892127dde76f323eeda64eafd082f30b6dde6aa1bd815267	Rgba8 128x128 complete
+128x128-cutout-4c-irr-14	planes	a9cb29a66968c9ac0d7ca04d18ed7a98064b751d2c4d42a3dc71de2a69e38cd9	planes 128x128,128x128,128x128,128x128 complete
+128x128-cutout-4c-irr-14	prefix2000	ff978e32eab780d815144458c341b6b41477eb732205871f2c82393412cd2b3d	Rgba8 128x128 layers 2/2/2/2/2/2 warnings LengthPastEnd { offset: 105 },Truncated
+128x128-cutout-4c-irr-14	prefix25%	fa0686970a2004a2ff152a1555e03b102f17cc0cc94f5646ad425030a9f1e358	Rgba8 128x128 layers 2/2/2/2/2/3 warnings LengthPastEnd { offset: 105 },Truncated
+128x128-cutout-4c-irr-14	prefix50%	b7fa1fb1a02607c9e2e11720108b87e039bcb9e2352b1ca98f706ac975a13e95	Rgba8 128x128 layers 2/2/3/3/3/3 warnings LengthPastEnd { offset: 105 },Truncated
+128x128-cutout-4c-irr-14	prefix600	c21809deac0c2998892127dde76f323eeda64eafd082f30b6dde6aa1bd815267	Rgba8 128x128 layers 1/1/1/1/1/1 warnings LengthPastEnd { offset: 105 },Truncated
+128x128-cutout-4c-irr-14	reduce1	b2f91a4c054b91dc5add797a5a8d571841ee21f0175e82766d6c23588ae51fe2	Rgba8 64x64 layers -/4/4/4/4/4
+128x128-cutout-4c-irr-14	reduce3	1c728e21c78c8f64f1608d9ef9847ec5dc4e76e2d6133a727a26198eb2116e19	Rgba8 16x16 layers -/-/-/4/4/4
+128x128-cutout-4c-irr-14	reduce5	5904a2b4c2941daa1861a6f4e78fb429b5c3cf13dcc847862f4bcace0d838cea	Rgba8 4x4 layers -/-/-/-/-/4
+128x128-cutout-4c-irr-14	region	36be81e9c5bbc63b34552fcd700e72e5f1cda13b5688e36c637b15c32b25cc0c	Rgba8 64x64 complete
+128x128-cutout-4c-irr-14	source	337f1e9a7846a6cd573c4f90b4e36f564fee62c66988284b0bb66202f144d09c	128x128x4
+128x128-cutout-4c-irr-14	strict50%	error	Strict(LengthPastEnd { offset: 105 })
+128x128-cutout-4c-rev-ht-31	encode	11337d7d345b4bd03a8948a36de16ef381b2ca0b34b7a8e9b49f9957385132f0	33512 bytes
+128x128-cutout-4c-rev-ht-31	flip	88147e62a58a792e0f2fb096c8851ae5a95d6bd33bd6b6be7ed25bcf9fe74920	Rgba8 128x128 complete
+128x128-cutout-4c-rev-ht-31	full	4e041cb9a8dcf3b17337d5a83fe5daf44ccd367299d2b6daf8922dfe92687708	Rgba8 128x128 complete
+128x128-cutout-4c-rev-ht-31	layers1	ed8106b0ac6525ba604badcc0a200e73f45720aa6ad1f1a19bc1850575ba18de	Rgba8 128x128 complete
+128x128-cutout-4c-rev-ht-31	planes	c1f00d1f30f08e7731d0d5dd36d374fa9fa1b8bc6a39ee4e61ec2429a0231656	planes 128x128,128x128,128x128,128x128 complete
+128x128-cutout-4c-rev-ht-31	prefix2000	8a41e79042ce54fd3ad04de58f8173ae652a68ca7c443abecdc06487ef7cfaa8	Rgba8 128x128 layers 2/2/2/2/3/3 warnings LengthPastEnd { offset: 99 },Truncated
+128x128-cutout-4c-rev-ht-31	prefix25%	65717bf3ddd039ada7b6e9c2c3a78864a4af3ba8557eafb17165ab8e301d658d	Rgba8 128x128 layers 4/4/4/5/5/5 warnings LengthPastEnd { offset: 99 },Truncated
+128x128-cutout-4c-rev-ht-31	prefix50%	1da85ab72b386da08dc1b1f74fb48bfad8a49d66aaee4dd558c0ff4fe70b5ebd	Rgba8 128x128 layers 4/5/5/5/5/5 warnings LengthPastEnd { offset: 99 },Truncated
+128x128-cutout-4c-rev-ht-31	prefix600	ed8106b0ac6525ba604badcc0a200e73f45720aa6ad1f1a19bc1850575ba18de	Rgba8 128x128 layers 1/1/1/1/1/2 warnings LengthPastEnd { offset: 99 },Truncated
+128x128-cutout-4c-rev-ht-31	reduce1	e1d48b8dc7a66a00c8a5de8305b0109f88024ac4abc7e0a791a21e48fa2d974c	Rgba8 64x64 layers -/5/5/5/5/5
+128x128-cutout-4c-rev-ht-31	reduce3	dc9b838b07361957f1b61cf7573af830e1db90a741fa3ec0d80fa76025bd2b39	Rgba8 16x16 layers -/-/-/5/5/5
+128x128-cutout-4c-rev-ht-31	reduce5	58e24ebe29dfa3ed2c1f08876583fae6bdc6e6747efaacb2446bfef2da875e18	Rgba8 4x4 layers -/-/-/-/-/5
+128x128-cutout-4c-rev-ht-31	region	e7059c626c18cb2b2c1511d8f544d22235c2c974492e8a3308d1f129f5a9b822	Rgba8 64x64 complete
+128x128-cutout-4c-rev-ht-31	source	4e041cb9a8dcf3b17337d5a83fe5daf44ccd367299d2b6daf8922dfe92687708	128x128x4
+128x128-cutout-4c-rev-ht-31	strict50%	error	Strict(LengthPastEnd { offset: 99 })
+128x128-flat-3c-irr-18	encode	e9fdfb66ef047817e109f00280fb4ef3413d79c20a37099cf80ebfeb5fe804a3	616 bytes
+128x128-flat-3c-irr-18	flip	e6552593f67c5aaa1687655302252313511d00c58b15b3845e107ee7c39831fe	Rgb8 128x128 complete
+128x128-flat-3c-irr-18	float	5dbdd66032dce023b08fbcc60c6122f733725f75028a5b0b6df92aefe694019d	Rgb8 128x128 complete
+128x128-flat-3c-irr-18	full	5dbdd66032dce023b08fbcc60c6122f733725f75028a5b0b6df92aefe694019d	Rgb8 128x128 complete
+128x128-flat-3c-irr-18	layers1	5dbdd66032dce023b08fbcc60c6122f733725f75028a5b0b6df92aefe694019d	Rgb8 128x128 complete
+128x128-flat-3c-irr-18	planes	709c801b14dedb2accdf379df78c0679c0c14bbad253d8b96129cdc815d65456	planes 128x128,128x128,128x128 complete
+128x128-flat-3c-irr-18	prefix25%	1d54bec9d08872fb07bbb57e30bcbded84e08965dfc6ad8ccb2b5bc9f122d42e	Rgb8 128x128 layers 0/0/0/0/0/0 warnings LengthPastEnd { offset: 102 },Truncated
+128x128-flat-3c-irr-18	prefix50%	195f4137c8151d497893777ef6abe10da9022f3a03e7fd3cfbbdbb43795291f4	Rgb8 128x128 layers 0/0/0/0/1/1 warnings LengthPastEnd { offset: 102 },Truncated
+128x128-flat-3c-irr-18	prefix600	5dbdd66032dce023b08fbcc60c6122f733725f75028a5b0b6df92aefe694019d	Rgb8 128x128 layers 2/2/2/2/2/3 warnings LengthPastEnd { offset: 102 },Truncated
+128x128-flat-3c-irr-18	reduce1	dfd12ea806d47b4763df666fc8ef1d568d6254d7306fe7b32ed057164acf7852	Rgb8 64x64 layers -/3/3/3/3/3
+128x128-flat-3c-irr-18	reduce3	ac602915d129761db86dac8ce05af211911570e0e2b789f13640adfbe39e5be5	Rgb8 16x16 layers -/-/-/3/3/3
+128x128-flat-3c-irr-18	reduce5	a2fb8fedd2af7532653ff6612473696e8a8b65a0ecd66fc4c4a807de1247f9e8	Rgb8 4x4 layers -/-/-/-/-/3
+128x128-flat-3c-irr-18	region	39cafd8fc5b26b3fb3b9f181ed6207df3701a61e4f2a20ea209301d6c3cdaa0e	Rgb8 64x64 complete
+128x128-flat-3c-irr-18	rgba8	b3a1d9b552e6985e90d72ed63e644c506dc122a0abd0c340db06d843c420da63	Rgba8 128x128 complete
+128x128-flat-3c-irr-18	rgba8-prefix50%	1a165d4f3ae98380e060b7011a32fa929e40064c4d8b6b74a6f1944b29996304	Rgba8 128x128 layers 0/0/0/0/1/1 warnings LengthPastEnd { offset: 102 },Truncated
+128x128-flat-3c-irr-18	rgba8-reduce1	d2ac40c8cf82786a18ccb67622aa6774c8cf0e158df26bc15e5b9695f72e4fe7	Rgba8 64x64 layers -/3/3/3/3/3
+128x128-flat-3c-irr-18	source	168ad2db303b49a2f523ef337b86ef2ccaf1b705d43e75919bde098e17c2bc87	128x128x3
+128x128-flat-3c-irr-18	strict50%	error	Strict(LengthPastEnd { offset: 102 })
+128x128-normal-4c-irr-16	encode	55093230799c24eb3716ecd9bd45c9755ae39780fe8cfddb0eadf661a5eb48fb	8191 bytes
+128x128-normal-4c-irr-16	flip	f7a014a55d60aec7ae02ccad507b91bbf6b935fc17eac884daeab578bd1bdc4c	Rgba8 128x128 complete
+128x128-normal-4c-irr-16	float	e3c3ca48f9214f2fd7945544013987cbe3df10862c229e86339b6e26111fb011	Rgba8 128x128 complete
+128x128-normal-4c-irr-16	full	e3c3ca48f9214f2fd7945544013987cbe3df10862c229e86339b6e26111fb011	Rgba8 128x128 complete
+128x128-normal-4c-irr-16	layers1	f675c774f9000f7273cfd4e2e8924dab9cf37fa87cf5c3ef70b0952d100fb7f6	Rgba8 128x128 complete
+128x128-normal-4c-irr-16	planes	3f5dcc4f9ba94f1fe2e3ea92a265a97e04a8cf1b0da2f67383a888bdc5f0710c	planes 128x128,128x128,128x128,128x128 complete
+128x128-normal-4c-irr-16	prefix2000	bc73756cecb9754ebaed390f7dad62b269a62c89c727d8e292d0ea667b85e611	Rgba8 128x128 layers 2/2/2/2/2/2 warnings LengthPastEnd { offset: 105 },Truncated
+128x128-normal-4c-irr-16	prefix25%	649c4b516ba0ab2ee0abdd081ab2457406a1858fb76312c3c8d144c69d726e2a	Rgba8 128x128 layers 2/2/2/2/2/3 warnings LengthPastEnd { offset: 105 },Truncated
+128x128-normal-4c-irr-16	prefix50%	1add5a2ffb803ab42734eab48b6af7d05301c00ccbb375b8e4f9130c71b8a022	Rgba8 128x128 layers 2/2/3/3/3/3 warnings LengthPastEnd { offset: 105 },Truncated
+128x128-normal-4c-irr-16	prefix600	f675c774f9000f7273cfd4e2e8924dab9cf37fa87cf5c3ef70b0952d100fb7f6	Rgba8 128x128 layers 1/1/1/1/1/1 warnings LengthPastEnd { offset: 105 },Truncated
+128x128-normal-4c-irr-16	reduce1	5172e1e89d7aa504bc45540fd2e19c372e325f7184a259da050da3a5bd1d8bbe	Rgba8 64x64 layers -/4/4/4/4/4
+128x128-normal-4c-irr-16	reduce3	3963f69e6fc258c676642672ec35c7cc69bcb43dc9efcb4a56dacb8c20764a3c	Rgba8 16x16 layers -/-/-/4/4/4
+128x128-normal-4c-irr-16	reduce5	e35e426a39156457b7546a8a87608f0659aa153f17e9c370561772423a3a6586	Rgba8 4x4 layers -/-/-/-/-/4
+128x128-normal-4c-irr-16	region	e1a2934a0ca66b077becde0f12adca842d91ba76fb76f9c3fc38215d81a8b89f	Rgba8 64x64 complete
+128x128-normal-4c-irr-16	source	b2ab904110a49541b9060a73ed70e535f24ace31c09e507920e7037673c59c36	128x128x4
+128x128-normal-4c-irr-16	strict50%	error	Strict(LengthPastEnd { offset: 105 })
+128x128-photo-3c-irr-ht-30	encode	1f35cf2bf464a70ed25e35f964bb9f18a789d997db711fd1f6aa69bc79ed80ec	6096 bytes
+128x128-photo-3c-irr-ht-30	flip	bfebd3f964c7d4c554c288b32a16fad16cc6fd9d73fbf68a64b450002f11aecf	Rgb8 128x128 complete
+128x128-photo-3c-irr-ht-30	float	6fc5c98e87b19c1e753117cffe580c26b4cee792e512c7674ab9700698e7805c	Rgb8 128x128 complete
+128x128-photo-3c-irr-ht-30	full	6fc5c98e87b19c1e753117cffe580c26b4cee792e512c7674ab9700698e7805c	Rgb8 128x128 complete
+128x128-photo-3c-irr-ht-30	layers1	61afef8ed58a39d51145fcf7e6dab3be8f8c6e61aae2dff3edff01e3a8f5c78a	Rgb8 128x128 complete
+128x128-photo-3c-irr-ht-30	planes	13d965246036b3f08c5301cd441a19e56c102569bc4611c1e79b8ae5b7fd9716	planes 128x128,128x128,128x128 complete
+128x128-photo-3c-irr-ht-30	prefix2000	3df37c2c3a4db292a218481824060795efc7d379ab911b98ee4536e6e0e932c6	Rgb8 128x128 layers 2/2/2/3/3/3 warnings LengthPastEnd { offset: 112 },Truncated
+128x128-photo-3c-irr-ht-30	prefix25%	f61e6e77984879d96f528af05171b776652c699a9940444c93c77876e3d0cc20	Rgb8 128x128 layers 1/1/1/2/2/2 warnings LengthPastEnd { offset: 112 },Truncated
+128x128-photo-3c-irr-ht-30	prefix50%	8e6a1bc7d8cb8f462c7967db4e071a0936ddbd4bcc66e771d6cebb8d6b4aa972	Rgb8 128x128 layers 2/2/3/3/3/3 warnings LengthPastEnd { offset: 112 },Truncated
+128x128-photo-3c-irr-ht-30	prefix600	61afef8ed58a39d51145fcf7e6dab3be8f8c6e61aae2dff3edff01e3a8f5c78a	Rgb8 128x128 layers 1/1/1/1/1/1 warnings LengthPastEnd { offset: 112 },Truncated
+128x128-photo-3c-irr-ht-30	reduce1	4df18d74f15b53e9c7cbe7e88dc2ade4c038afbf7bc49dc47607a7813439b129	Rgb8 64x64 layers -/3/3/3/3/3
+128x128-photo-3c-irr-ht-30	reduce3	dc95b22f587bba5c717ca2a0902ca4bc847827ceb6456eccb9662b52350cf395	Rgb8 16x16 layers -/-/-/3/3/3
+128x128-photo-3c-irr-ht-30	reduce5	0ddc8e8a3f10e412ad30f955cb10bb6b825f5aa3444ca7995a790b68933f8dee	Rgb8 4x4 layers -/-/-/-/-/3
+128x128-photo-3c-irr-ht-30	region	9db76c648a12d1c3a84bf07e06d1061a83978adeca4d8207656426a7a6de79bd	Rgb8 64x64 complete
+128x128-photo-3c-irr-ht-30	rgba8	0680cf6caab2544d84088f1ed16bf7808143398a3356b58f127e9292c1628c97	Rgba8 128x128 complete
+128x128-photo-3c-irr-ht-30	rgba8-prefix50%	823776d6f0a9efc635a78677f59e678e4e688ac1bdd4a2519925725005747173	Rgba8 128x128 layers 2/2/3/3/3/3 warnings LengthPastEnd { offset: 112 },Truncated
+128x128-photo-3c-irr-ht-30	rgba8-reduce1	beb77f239e035f449a36d2f879c537e17dec26ac46cf0e004f63cd6c8bf36eea	Rgba8 64x64 layers -/3/3/3/3/3
+128x128-photo-3c-irr-ht-30	source	f7ef96543e7fe6c80f475c0422fe822618307f44e85a5f764631e2947180b7fd	128x128x3
+128x128-photo-3c-irr-ht-30	strict50%	error	Strict(LengthPastEnd { offset: 112 })
+128x128-photo-5c-irr-17	encode	0f48bf7839c463e65c801c084f9be3ff2b6599fef51e897d3a3825c6c9e32733	10240 bytes
+128x128-photo-5c-irr-17	flip	4b6e6025a8dfe51d6cfd4c2884fdfe62f2477c40fa1dc1b47bbc0658656bf8a3	Rgba8 128x128 complete
+128x128-photo-5c-irr-17	float	4d9e4abd5392abceb476c259d2feb937297460f5062c4d662f3422e3b4f008cc	Rgba8 128x128 complete
+128x128-photo-5c-irr-17	full	4d9e4abd5392abceb476c259d2feb937297460f5062c4d662f3422e3b4f008cc	Rgba8 128x128 complete
+128x128-photo-5c-irr-17	layers1	cea67fb6fcc22af03cd6dd33518ec26d0585250b41d7fd9344dc2a1113251471	Rgba8 128x128 complete
+128x128-photo-5c-irr-17	planes	f147a2f2d4c36236150dfd6f076fa8c91e9fab22ad14d6e795f277216faa6565	planes 128x128,128x128,128x128,128x128,128x128 complete
+128x128-photo-5c-irr-17	prefix2000	1ed2b2b11493717d892ac3da46c0ea41af2f986326f8e66a09dbce4f295d5011	Rgba8 128x128 layers 2/2/2/2/2/2 warnings LengthPastEnd { offset: 108 },Truncated
+128x128-photo-5c-irr-17	prefix25%	f1eca8dbd68fdc179e594b55b4b999d4cc06c2ebb42fd9d93bccb2757b7f8966	Rgba8 128x128 layers 2/2/2/3/3/3 warnings LengthPastEnd { offset: 108 },Truncated
+128x128-photo-5c-irr-17	prefix50%	c127a3eb30dde34938ae2c74b3cf3b2f2e3c09f65b8159c8332a2bf3c1606eef	Rgba8 128x128 layers 2/2/3/3/3/3 warnings LengthPastEnd { offset: 108 },Truncated
+128x128-photo-5c-irr-17	prefix600	cea67fb6fcc22af03cd6dd33518ec26d0585250b41d7fd9344dc2a1113251471	Rgba8 128x128 layers 1/1/1/1/1/1 warnings LengthPastEnd { offset: 108 },Truncated
+128x128-photo-5c-irr-17	reduce1	f0726efc942c28ed6d88311256ad10389fa857e58dbaa0d0234872f4869905e9	Rgba8 64x64 layers -/4/4/4/4/4
+128x128-photo-5c-irr-17	reduce3	06a414765299c3e1630cbf33d6344aa3f3e1786009c8863e4a9a98ef142a855d	Rgba8 16x16 layers -/-/-/4/4/4
+128x128-photo-5c-irr-17	reduce5	36593553d4fa544f2c8a723dc5289f4b076d0cd56a216b1fcdba0c066b2678a0	Rgba8 4x4 layers -/-/-/-/-/4
+128x128-photo-5c-irr-17	region	f1ba5538801ace999ad4d6185b897d82b5b5184feba6495443093fbd01b19980	Rgba8 64x64 complete
+128x128-photo-5c-irr-17	source	0f915a0b95eee048d4f2135f10ba422d8b17c19fde0a41158118dcb928287963	128x128x5
+128x128-photo-5c-irr-17	strict50%	error	Strict(LengthPastEnd { offset: 108 })
+128x96-photo-3c-irr-packed-38	encode	a2f7801189a7d1c4ccb39bada4d243ed50e5fd0de46e38016ffd1f4dd08d15c4	4527 bytes
+128x96-photo-3c-irr-packed-38	flip	4ec4836a732b6253eb1ff1deffb55dfd21543f80985643274fffcd448a8817c7	Rgb8 128x96 complete
+128x96-photo-3c-irr-packed-38	float	aaca4c5133bccc7f035f55b738c162596dec5f4a832baab9e8d22f516c7d17c2	Rgb8 128x96 complete
+128x96-photo-3c-irr-packed-38	full	0636d0e0f128d18a0464309ead51ec4c9e95930819cc8771bf08537a433c6cf9	Rgb8 128x96 complete
+128x96-photo-3c-irr-packed-38	layers1	346a75a1c7b945ea876a2dbb12203b336ad3829f87e7dde31509c70c7e591241	Rgb8 128x96 complete
+128x96-photo-3c-irr-packed-38	planes	224554d0cc32c4a3d7667981173464a81375b17c74ab214f188fc57e873fce99	planes 128x96,128x96,128x96 complete
+128x96-photo-3c-irr-packed-38	prefix2000	b391ca2429de79dd58ae3a842c9a9f58795589d6ee91d4d8c9ce97004f3a6e73	Rgb8 128x96 layers 0/0/0/0/0/0 warnings Truncated
+128x96-photo-3c-irr-packed-38	prefix25%	411ba6a57b5d26bb6879546ca336e6113b59719c6108243a219788419c5d9bad	Rgb8 128x96 layers 0/0/0/0/0/0 warnings Truncated,LengthPastEnd { offset: 1112 }
+128x96-photo-3c-irr-packed-38	prefix50%	4049ed29bd4d37c99b41e0e166671cb1df7871773751c93584565004735cf496	Rgb8 128x96 layers 0/0/0/0/0/0 warnings Truncated,LengthPastEnd { offset: 2248 }
+128x96-photo-3c-irr-packed-38	prefix600	846a15a4f763241893422777cbbbfaf213e1532910f2dbe36d5888b16be9df3e	Rgb8 128x96 layers 0/0/0/0/0/0 warnings LengthPastEnd { offset: 577 },Truncated
+128x96-photo-3c-irr-packed-38	reduce1	6479c76593084ca4ae320bd36fbd0b93576d0b0ab89d4eb5c9d02211828194f4	Rgb8 64x48 layers -/3/3/3/3/3
+128x96-photo-3c-irr-packed-38	reduce3	8a0953d31dbdae9edae12336b2706f101cdc3cf615c84b00e979a9cd44bb166b	Rgb8 16x12 layers -/-/-/3/3/3
+128x96-photo-3c-irr-packed-38	reduce5	65b49a294e594db57af0f3ec2754df8ec7846b05a8a7a8e1081a37f47d7d9c90	Rgb8 4x3 layers -/-/-/-/-/3
+128x96-photo-3c-irr-packed-38	region	61ed78f620a41f70808195e6b2e08071b83b29adaeac8ea7bc74645e51660805	Rgb8 64x48 complete
+128x96-photo-3c-irr-packed-38	rgba8	7101d6bd08808a17c675cc6f3205e278a6c1692a7f5c62dc9100c0e5466d2605	Rgba8 128x96 complete
+128x96-photo-3c-irr-packed-38	rgba8-prefix50%	3d45882586143e9359fbcba81f06b5fcbf9bb64f30f19278f886f63a29b588d5	Rgba8 128x96 layers 0/0/0/0/0/0 warnings Truncated,LengthPastEnd { offset: 2248 }
+128x96-photo-3c-irr-packed-38	rgba8-reduce1	66394ef13d935d02e57e4a6dda115388712974134742924524683b86792c6051	Rgba8 64x48 layers -/3/3/3/3/3
+128x96-photo-3c-irr-packed-38	source	e85bda9a50a5191b6943aad17ed82d060d2c6f8ae5d2168c5a31815401a40388	128x96x3
+128x96-photo-3c-irr-packed-38	strict50%	error	Strict(Truncated)
+160x120-blend-4c-rev-tiled-34	encode	e2dde1e59566857befabc4c46e51e269406d4fe0ce5ad975a67dd523f09cc3fc	31513 bytes
+160x120-blend-4c-rev-tiled-34	flip	cb39c248ff5b6589390bcb3ac05cc4c1870a29f8e543050a1379ce5c2a11e243	Rgba8 160x120 complete
+160x120-blend-4c-rev-tiled-34	full	de3b9bf3342500f53a8feb6b8cf063170e46e09dd719ac6c2cfe7f17fd0c9b8c	Rgba8 160x120 complete
+160x120-blend-4c-rev-tiled-34	layers1	3aea64241829006568c1da6542f7bb72a8404bf6a24673f34cacddaaab2f1103	Rgba8 160x120 complete
+160x120-blend-4c-rev-tiled-34	planes	2d931c7be5e4a3a1234d0a99ae49e699c91dfadbc91819e4a5997fc43d2d596e	planes 160x120,160x120,160x120,160x120 complete
+160x120-blend-4c-rev-tiled-34	prefix2000	8e090ed1e048a7895d0e13df8b1a199be72cacf56241acbe45e865359c8245cd	Rgba8 160x120 layers 0/0/0/0/0/0 warnings LengthPastEnd { offset: 95 },Truncated
+160x120-blend-4c-rev-tiled-34	prefix25%	6d8da616ae566bfcc2806a866719d0742c9ca40445897e91c29998605bb8565c	Rgba8 160x120 layers 0/0/0/0/0/0 warnings LengthPastEnd { offset: 4968 },Truncated
+160x120-blend-4c-rev-tiled-34	prefix50%	bfcc931c1b673b2d7ba178f2736a565fae757f06533388eedb63007b4be6daa2	Rgba8 160x120 layers 0/0/0/0/0/0 warnings LengthPastEnd { offset: 12335 },Truncated
+160x120-blend-4c-rev-tiled-34	prefix600	c474c26ae193a5a771dc7c41c8f0081b79440d126d63f54909b6c1a3f693e470	Rgba8 160x120 layers 0/0/0/0/0/0 warnings LengthPastEnd { offset: 95 },Truncated
+160x120-blend-4c-rev-tiled-34	reduce1	a9821c6b140c71b7588c7e288bd5ce6a62da57f25ccaed11bb3c5e640b5f4a7a	Rgba8 80x60 layers -/5/5/5/5/5
+160x120-blend-4c-rev-tiled-34	reduce3	5c6a07aacf5dbfed67af3d5061d0bdb1a5d55d70b5b514de164070c3f6ad4d03	Rgba8 20x15 layers -/-/-/5/5/5
+160x120-blend-4c-rev-tiled-34	reduce5	d251c5f2667d76d34bab13fd5df36e44f9f89dff6a107eb9d130faa7a05cc3f0	Rgba8 5x4 layers -/-/-/-/-/5
+160x120-blend-4c-rev-tiled-34	region	d15d5c2d9728266bb412a7b6c3fc52be356ec9eede49db07fac50eb1262f03ae	Rgba8 80x60 complete
+160x120-blend-4c-rev-tiled-34	source	de3b9bf3342500f53a8feb6b8cf063170e46e09dd719ac6c2cfe7f17fd0c9b8c	160x120x4
+160x120-blend-4c-rev-tiled-34	strict50%	error	Strict(LengthPastEnd { offset: 12335 })
+160x120-photo-3c-irr-tiled-33	encode	e9c516886f1c79d59abe2b2d484f716e00dc9068bd7de5d7200d232924123e49	7200 bytes
+160x120-photo-3c-irr-tiled-33	flip	5589e893214578e512c59c4a12a0370f1bbbc11f414a8b70ef36e69b6d1fa4c6	Rgb8 160x120 complete
+160x120-photo-3c-irr-tiled-33	float	6b066be0ae83b0aa34a7b0dd1c753e5bf7f362e3ac32186ed5a22892ebc4c673	Rgb8 160x120 complete
+160x120-photo-3c-irr-tiled-33	full	9d206d7c47967060472e620abc38a1548cceff590610f03c647b2ef2e37eb169	Rgb8 160x120 complete
+160x120-photo-3c-irr-tiled-33	layers1	6b77fa618498bebf12042595ec43b0d7e6cd853743cae4280c276cdfb1393f8a	Rgb8 160x120 complete
+160x120-photo-3c-irr-tiled-33	planes	ddf83c26ccf78c198a1fb8400b72faed9f16102eb5068d4dc4bc972f9d6a63c0	planes 160x120,160x120,160x120 complete
+160x120-photo-3c-irr-tiled-33	prefix2000	ace7680fb674cd4c42eab02690a1e6820549094e3fc7c5389ea297a3fdbf3e42	Rgb8 160x120 layers 0/0/0/0/0/0 warnings LengthPastEnd { offset: 1178 },Truncated
+160x120-photo-3c-irr-tiled-33	prefix25%	7776b3bd982fab2c66297c9c4d4ad5da20926ca887fff93ea300bbc58b424e41	Rgb8 160x120 layers 0/0/0/0/0/0 warnings LengthPastEnd { offset: 1178 },Truncated
+160x120-photo-3c-irr-tiled-33	prefix50%	7a5e4d726ad009a4f3925d100b84ed44a686e9e6259dc44d3fa567bb25f23e67	Rgb8 160x120 layers 0/0/0/0/0/0 warnings LengthPastEnd { offset: 2951 },Truncated
+160x120-photo-3c-irr-tiled-33	prefix600	e21d9906002ffc27e66a8af605e9a3cac3b279787d204007d72cc7b600ae29af	Rgb8 160x120 layers 0/0/0/0/0/0 warnings LengthPastEnd { offset: 108 },Truncated
+160x120-photo-3c-irr-tiled-33	reduce1	f176a1d451992535c1991c8996686999ba11cfe8f1e3b38c299152c6c5defc73	Rgb8 80x60 layers -/3/3/3/3/3
+160x120-photo-3c-irr-tiled-33	reduce3	838e6cb33f592d52caa107477bfc755d82a7cdd444835be511505c74ca171845	Rgb8 20x15 layers -/-/-/3/3/3
+160x120-photo-3c-irr-tiled-33	reduce5	629acd66cf2fa2ad92fb5fbc959b33c0e9583cfa46695b3d1d209cee36e5994a	Rgb8 5x4 layers -/-/-/-/-/3
+160x120-photo-3c-irr-tiled-33	region	7ae29d36a5083585e2f3b5267dfae6d329045db55fddabcaca0b3492fca2f964	Rgb8 80x60 complete
+160x120-photo-3c-irr-tiled-33	rgba8	4e5e99e2dc3d13f9a792e2135c945f5bb6356eb8dbfe460106a14a2c3cba340b	Rgba8 160x120 complete
+160x120-photo-3c-irr-tiled-33	rgba8-prefix50%	5fab842e8c1e074ded74a94642a80bec6c4a8e6bfbf2a71b19fbce77d6069b2c	Rgba8 160x120 layers 0/0/0/0/0/0 warnings LengthPastEnd { offset: 2951 },Truncated
+160x120-photo-3c-irr-tiled-33	rgba8-reduce1	d1036e68527ccfa58f2b5b949aa6be3698d391630a37a01324dd57b542c7a670	Rgba8 80x60 layers -/3/3/3/3/3
+160x120-photo-3c-irr-tiled-33	source	2c47cf2fe65815d9ace600791fe8f3c1eccb8d769fb41ad1e007f3d1d90bad98	160x120x3
+160x120-photo-3c-irr-tiled-33	strict50%	error	Strict(LengthPastEnd { offset: 2951 })
+16x16-graphic-4c-rev-02	encode	5a447136378db41337f60cb1e87d0c386be8d65709f758ea5f4aacaaf6d293c7	976 bytes
+16x16-graphic-4c-rev-02	flip	1759ce5cd65e7b16204b56efc7c6398bee23090269347ee35764e297a88d5b00	Rgba8 16x16 complete
+16x16-graphic-4c-rev-02	full	65b2e192aaa3cff59d9380ff480407d43cc7750e725ad7db126dae39ebb1a810	Rgba8 16x16 complete
+16x16-graphic-4c-rev-02	layers1	e61ccdaaaca84215b747f237c982efd1cd5bc76324854b02191a4ecf55a3f3b4	Rgba8 16x16 complete
+16x16-graphic-4c-rev-02	planes	a57703869ec81ab7266874c1b6d531896717f6db98ae655ee411cf1ffbc69968	planes 16x16,16x16,16x16,16x16 complete
+16x16-graphic-4c-rev-02	prefix25%	c6c05d0ad21778209472656226d1244debc3315ce53ee95e0641ef12de788bf5	Rgba8 16x16 layers 0/0/1/1/1/1 warnings LengthPastEnd { offset: 89 },Truncated
+16x16-graphic-4c-rev-02	prefix50%	cef993b8c24526a8ef506b26bc99e5db3bc5831d50a959c413e108310f2dc3b3	Rgba8 16x16 layers 0/1/1/1/1/1 warnings LengthPastEnd { offset: 89 },Truncated
+16x16-graphic-4c-rev-02	prefix600	e61ccdaaaca84215b747f237c982efd1cd5bc76324854b02191a4ecf55a3f3b4	Rgba8 16x16 layers 1/1/1/1/1/1 warnings LengthPastEnd { offset: 89 },Truncated
+16x16-graphic-4c-rev-02	reduce1	23527f961f418a5ef3e00a80c441871f8fcde395ae17215c6fb4f809654e3c71	Rgba8 8x8 layers -/2/2/2/2/2
+16x16-graphic-4c-rev-02	reduce3	f7cc6e5243f7fb1d4292128a491f99c6dcfd172e419b6022a17b0e6391e1c7d0	Rgba8 2x2 layers -/-/-/2/2/2
+16x16-graphic-4c-rev-02	reduce5	6c59c8baa7c265805b47513221224d8e0f1910300bd9d58a7d2b0c52f0040600	Rgba8 1x1 layers -/-/-/-/-/2
+16x16-graphic-4c-rev-02	region	ac782b628e96f10272a60cbf9cbae115c4956a09b7ab044caee539ea7db221e1	Rgba8 8x8 complete
+16x16-graphic-4c-rev-02	source	65b2e192aaa3cff59d9380ff480407d43cc7750e725ad7db126dae39ebb1a810	16x16x4
+16x16-graphic-4c-rev-02	strict50%	error	Strict(LengthPastEnd { offset: 89 })
+16x256-strip-3c-irr-23	encode	6791c558c31f09c741b462d65b69658911c12c4bc37c4cae82d95e24dfff44ad	1309 bytes
+16x256-strip-3c-irr-23	flip	a86dd1eb050d3c7ce964a0549e717942ce4b23f0e8fd070abf9e09c1f3a290a3	Rgb8 16x256 complete
+16x256-strip-3c-irr-23	float	95144505f594bcfed2592d58e5b0cebf006d4c08f8d2f15bb78e83de9392b2c8	Rgb8 16x256 complete
+16x256-strip-3c-irr-23	full	95144505f594bcfed2592d58e5b0cebf006d4c08f8d2f15bb78e83de9392b2c8	Rgb8 16x256 complete
+16x256-strip-3c-irr-23	layers1	87a7422e07386c8dc3e6b03c998bbe0b64a8535c5d5fa6d2b57acc3e54d63188	Rgb8 16x256 complete
+16x256-strip-3c-irr-23	planes	42c4d651b1f4024747a1a44135f8411f2c023ad3f3f09bcadadff94fdd6c1286	planes 16x256,16x256,16x256 complete
+16x256-strip-3c-irr-23	prefix25%	22adfab122e6110a12611b518bbe59e99b4ca79771f54ec5bf7022a310ef9406	Rgb8 16x256 layers 0/0/1/1/1/1 warnings LengthPastEnd { offset: 102 },Truncated
+16x256-strip-3c-irr-23	prefix50%	d3aed02bf54a7fbdd97ec9c410fec33f8ce60cc996443a10c51053fc5bbd4f6f	Rgb8 16x256 layers 1/1/2/2/2/2 warnings LengthPastEnd { offset: 102 },Truncated
+16x256-strip-3c-irr-23	prefix600	87a7422e07386c8dc3e6b03c998bbe0b64a8535c5d5fa6d2b57acc3e54d63188	Rgb8 16x256 layers 1/1/1/1/1/1 warnings LengthPastEnd { offset: 102 },Truncated
+16x256-strip-3c-irr-23	reduce1	dba8dc7e431b9aebd9ffee0deb256ac40891e066c4aa259701d33cd05a9b5b49	Rgb8 8x128 layers -/2/2/2/2/2
+16x256-strip-3c-irr-23	reduce3	dbd57c24c9a011e5a8b1fcde9f0a6945adb0873f043ed858a6a7e1cb9038b7a6	Rgb8 2x32 layers -/-/-/2/2/2
+16x256-strip-3c-irr-23	reduce5	3bc8331cb9af006ed46358095e9499c272b1cc6ef87c203beff380dc14506d57	Rgb8 1x8 layers -/-/-/-/-/2
+16x256-strip-3c-irr-23	region	5f1041dc2b1cffaf7541af4b8039d0f578d06650528956f24332e66293b8953c	Rgb8 8x128 complete
+16x256-strip-3c-irr-23	rgba8	f243a8b742399bfc1685dc1bc19d731818fdf35057105f6fe81a1d810437beeb	Rgba8 16x256 complete
+16x256-strip-3c-irr-23	rgba8-prefix50%	5c45a0c8c3218eb9b4ae272be4944cb67d6725c1c3f51f574d41cd54ad43d861	Rgba8 16x256 layers 1/1/2/2/2/2 warnings LengthPastEnd { offset: 102 },Truncated
+16x256-strip-3c-irr-23	rgba8-reduce1	b074c9acea08216e93c99111378f920bfa2c11b8bac99d20b1b8126af65ad3d3	Rgba8 8x128 layers -/2/2/2/2/2
+16x256-strip-3c-irr-23	source	6f1b1805bae1b8dfafcaaf9b96906eb51333d349b845ee69d47c423bf4deeee7	16x256x3
+16x256-strip-3c-irr-23	strict50%	error	Strict(LengthPastEnd { offset: 102 })
+17x33-photo-3c-irr-03	encode	4d34d5d369fbcef137660604f79702afa9e1977f27da36d023b06872a8327609	600 bytes
+17x33-photo-3c-irr-03	flip	410f8791a86a1f587e325eb1c8d14a41d54f4394baaed7f136b0bbcd787017ef	Rgb8 17x33 complete
+17x33-photo-3c-irr-03	float	89853db255fbf78e8e1f5c3ef4a5f926c7b21e8108dd687edf3aba8cdb381493	Rgb8 17x33 complete
+17x33-photo-3c-irr-03	full	89853db255fbf78e8e1f5c3ef4a5f926c7b21e8108dd687edf3aba8cdb381493	Rgb8 17x33 complete
+17x33-photo-3c-irr-03	layers1	89853db255fbf78e8e1f5c3ef4a5f926c7b21e8108dd687edf3aba8cdb381493	Rgb8 17x33 complete
+17x33-photo-3c-irr-03	planes	6cb1160d852a3313aab6cb34548785e5a2205223ae76ca60c758486aa3e1d00e	planes 17x33,17x33,17x33 complete
+17x33-photo-3c-irr-03	prefix25%	b8961bdf151e43ad6513dcced44c96c0d696ecebb37233a13ebfd838416088d5	Rgb8 17x33 layers 0/0/0/0/0/1 warnings LengthPastEnd { offset: 102 },Truncated
+17x33-photo-3c-irr-03	prefix50%	a544aa7f43833ba4c7a47a3fdec3b0c977ff1d9c86c1e5e29122fad1443902ce	Rgb8 17x33 layers 0/0/1/1/1/1 warnings LengthPastEnd { offset: 102 },Truncated
+17x33-photo-3c-irr-03	reduce1	a17dfa42f2a70c11aee788e7237acc4d57f7b00bf500d6ee0233dc0df63b2c08	Rgb8 9x17 layers -/1/1/1/1/1
+17x33-photo-3c-irr-03	reduce3	2900f04044a69e15d4a563c87f947bc06cbf2e02639d758118da17f1aa47f91d	Rgb8 3x5 layers -/-/-/1/1/1
+17x33-photo-3c-irr-03	reduce5	dee93630fe4974d8a5f33ff1201f029d57a00c09daaf899b76061ea3aae4311a	Rgb8 1x2 layers -/-/-/-/-/1
+17x33-photo-3c-irr-03	region	836eb4b0d92423b6126009d05b65819b51db6b47c1101867f41e838887a96c66	Rgb8 8x16 complete
+17x33-photo-3c-irr-03	rgba8	cefc4bfaa31d4978ec0e9a4564def386eb23d3d068cd717491346f2c9466c7ee	Rgba8 17x33 complete
+17x33-photo-3c-irr-03	rgba8-prefix50%	13e9238f1b72d422d98fc21ac4b179606496b767bc738ca2989539afd1202b55	Rgba8 17x33 layers 0/0/1/1/1/1 warnings LengthPastEnd { offset: 102 },Truncated
+17x33-photo-3c-irr-03	rgba8-reduce1	d38af2b84e20a0110aef552c4e5e0e5c6c0f6028e991e3cdaff0b1c5992ad01b	Rgba8 9x17 layers -/1/1/1/1/1
+17x33-photo-3c-irr-03	source	21bcac4a40d2f7d9b8806405c7cbdfdc3fccf1e314bc23940d2ff49c4cf673ef	17x33x3
+17x33-photo-3c-irr-03	strict50%	error	Strict(LengthPastEnd { offset: 102 })
+200x150-graphic-3c-irr-tiled-35	encode	e71999cf99565fb09eaae33752dd8991c0190413f4e86ec99b7febf0352db786	11250 bytes
+200x150-graphic-3c-irr-tiled-35	flip	17ac42f16fcc0e2bc42198f9d43709ace6f211d7bf7a0056419016fbe70a13b4	Rgb8 200x150 complete
+200x150-graphic-3c-irr-tiled-35	float	008238b7061225f768177108845aa730f1b1efbd895f3f4a5bb4c53b94b6a811	Rgb8 200x150 complete
+200x150-graphic-3c-irr-tiled-35	full	f6a919689e6cf5682391c3f57d1a12e39e12c34c39fb4bce33143b4ad4e5d10c	Rgb8 200x150 complete
+200x150-graphic-3c-irr-tiled-35	layers1	1de3fb8980eeabc1a678b8a02f1b40f6dbcaec09905cbbda58923be4963e35bf	Rgb8 200x150 complete
+200x150-graphic-3c-irr-tiled-35	planes	036c6d04597ddf09edd10340852e3f2f06c120a5e2b4fc34c5672de848697336	planes 200x150,200x150,200x150 complete
+200x150-graphic-3c-irr-tiled-35	prefix2000	bea566e2e5ba1173608cffb94fc15fed1a3e831c34130e7192414b243962f57f	Rgb8 200x150 layers 0/0/0/0/0/0 warnings LengthPastEnd { offset: 1898 },Truncated
+200x150-graphic-3c-irr-tiled-35	prefix25%	e05b1d5e020c4085c1b5ea35eac1c37e7b792a27ff86ece494463c22b2970a4c	Rgb8 200x150 layers 0/0/0/0/0/0 warnings LengthPastEnd { offset: 1898 },Truncated
+200x150-graphic-3c-irr-tiled-35	prefix50%	d39fec76bba05e6c254c1f412d4878033ba319610980193a7d137b7c4e56cd63	Rgb8 200x150 layers 0/0/0/0/0/0 warnings LengthPastEnd { offset: 4203 },Truncated
+200x150-graphic-3c-irr-tiled-35	prefix600	63e04b08bd9f24816fc6de58382b2e71654894fec370839c19591ea23d036711	Rgb8 200x150 layers 0/0/0/0/0/0 warnings LengthPastEnd { offset: 402 },Truncated
+200x150-graphic-3c-irr-tiled-35	reduce1	50342a2583763af470a8b42285c7894186dc977cc01706b669378488a95b4a95	Rgb8 100x75 layers -/4/4/4/4/4
+200x150-graphic-3c-irr-tiled-35	reduce3	66a8903c35a7dc50de3b55ed6c1b93034a13083f7be7a715df7c55f1e1b50495	Rgb8 25x19 layers -/-/-/4/4/4
+200x150-graphic-3c-irr-tiled-35	reduce5	89580cb04778a61d378b8b7d00644d8debe672c0b49f5e465714dfc9309b690a	Rgb8 7x5 layers -/-/-/-/-/4
+200x150-graphic-3c-irr-tiled-35	region	97038db0caacbc49ace3936e496e7f40e2f4a82296d216a9fe486da3dbdc0a5d	Rgb8 100x75 complete
+200x150-graphic-3c-irr-tiled-35	rgba8	f855333c6b174a7d8f415a1407d9da39f403d0b4221a7392abbdfdce4455f70d	Rgba8 200x150 complete
+200x150-graphic-3c-irr-tiled-35	rgba8-prefix50%	946bd675f6157295342b4437af896ec633791f39345d3a8f91da9c639e49dcb1	Rgba8 200x150 layers 0/0/0/0/0/0 warnings LengthPastEnd { offset: 4203 },Truncated
+200x150-graphic-3c-irr-tiled-35	rgba8-reduce1	a55308fc6b70806b50d309fc72f0b014f025d49c4d7e518ed96a0f809d56914f	Rgba8 100x75 layers -/4/4/4/4/4
+200x150-graphic-3c-irr-tiled-35	source	844986ad6ce4a8d07390c33917a65efcf2c2d5133ca55e238a647605838055a8	200x150x3
+200x150-graphic-3c-irr-tiled-35	strict50%	error	Strict(LengthPastEnd { offset: 4203 })
+256x256-graphic-4c-irr-21	encode	fb0e3455ea2a717c9952c7ff1090b6b2fb4deeab65473a134f242702d5d699b4	29757 bytes
+256x256-graphic-4c-irr-21	flip	fb682e2b11315782725375213465055ee34b08167ce3c75125bf304ee0c80c66	Rgba8 256x256 complete
+256x256-graphic-4c-irr-21	float	c868045a216bc0039c3598c3296abad98a37e054bee85eb4ca3162be7ef4cbae	Rgba8 256x256 complete
+256x256-graphic-4c-irr-21	full	c868045a216bc0039c3598c3296abad98a37e054bee85eb4ca3162be7ef4cbae	Rgba8 256x256 complete
+256x256-graphic-4c-irr-21	layers1	728068bdffd039e0620a5505c06fc9806916c246fa670941e89a74991eb8b8df	Rgba8 256x256 complete
+256x256-graphic-4c-irr-21	planes	89ef380a24b4f91cd9af61bf51c4a0c2e5bf585190f567c27be338be1b93b2db	planes 256x256,256x256,256x256,256x256 complete
+256x256-graphic-4c-irr-21	prefix2000	70da9c349e62ae8b796044d423adb49c21898b86fe7cbbe2e91908567c356a03	Rgba8 256x256 layers 2/2/2/2/2/2 warnings LengthPastEnd { offset: 105 },Truncated
+256x256-graphic-4c-irr-21	prefix25%	4ea01b699642b0834249c47c2284e03ef562cd3beaf9feed23707f81d19e7d2f	Rgba8 256x256 layers 2/3/3/3/3/3 warnings LengthPastEnd { offset: 105 },Truncated
+256x256-graphic-4c-irr-21	prefix50%	f0e0f72be82a466ea9365f5556648d6edee263ad6dfca5c640a15e36f9429445	Rgba8 256x256 layers 3/3/4/4/4/4 warnings LengthPastEnd { offset: 105 },Truncated
+256x256-graphic-4c-irr-21	prefix600	728068bdffd039e0620a5505c06fc9806916c246fa670941e89a74991eb8b8df	Rgba8 256x256 layers 1/1/1/1/1/1 warnings LengthPastEnd { offset: 105 },Truncated
+256x256-graphic-4c-irr-21	reduce1	2f6f8509a743f14ec224cc6e428a615c3d91f5af224d2f946bdf21a3b1cfe519	Rgba8 128x128 layers -/5/5/5/5/5
+256x256-graphic-4c-irr-21	reduce3	c5f40ad79cc04035c11d3fab6d6a5b74fffe4c03fa9430e9fde4eaffb161bb09	Rgba8 32x32 layers -/-/-/5/5/5
+256x256-graphic-4c-irr-21	reduce5	05abbe701efde902a40f4725d6df083718cc7c0afdd8e5ed8be334e3689f5b6c	Rgba8 8x8 layers -/-/-/-/-/5
+256x256-graphic-4c-irr-21	region	fca1f6bc01278e856a0406f5a24796c6c7a00f4b4379b326ccc9d0ea280ee018	Rgba8 128x128 complete
+256x256-graphic-4c-irr-21	source	4622b1dc47cda60fd93db91e9f732bf530022234364cf7dc364e1185547e374c	256x256x4
+256x256-graphic-4c-irr-21	strict50%	error	Strict(LengthPastEnd { offset: 105 })
+256x256-photo-3c-irr-19	encode	2578698bf05bf9536604db023c436186393ad461532f56155794a1107ecb0f50	19470 bytes
+256x256-photo-3c-irr-19	flip	66f9b10020a64612efd615f32dd113d796355d13d6b290b8aed890c2ebbcda4c	Rgb8 256x256 complete
+256x256-photo-3c-irr-19	float	17e0c05a7e8415a425a3a58ac037c5693794b0047f9d7df5f5d0569bc1ac0c7c	Rgb8 256x256 complete
+256x256-photo-3c-irr-19	full	17e0c05a7e8415a425a3a58ac037c5693794b0047f9d7df5f5d0569bc1ac0c7c	Rgb8 256x256 complete
+256x256-photo-3c-irr-19	layers1	f80a9495626bcd4fa56aca01ff4b92589411c5b4a7b5ce782d2723f1c23ee0d2	Rgb8 256x256 complete
+256x256-photo-3c-irr-19	planes	2fc4e888fe871813968062bdf649780c26ebf1175f3588ad2284ca6176cc7350	planes 256x256,256x256,256x256 complete
+256x256-photo-3c-irr-19	prefix2000	37acadd001558df5f0e1d9cf7d5b4b3d02e97d02b874761f4585f6d9d758a6da	Rgb8 256x256 layers 2/2/2/2/2/2 warnings LengthPastEnd { offset: 102 },Truncated
+256x256-photo-3c-irr-19	prefix25%	2bbbdbb620521a3f664569e81d0483c334d4ec62966105dc8741f76e5393777c	Rgb8 256x256 layers 2/2/2/3/3/3 warnings LengthPastEnd { offset: 102 },Truncated
+256x256-photo-3c-irr-19	prefix50%	e78dfa3b6b254e34e4a0504ee212a0fabd3c1a69902d81cb5df0481a83dda0de	Rgb8 256x256 layers 3/3/3/4/4/4 warnings LengthPastEnd { offset: 102 },Truncated
+256x256-photo-3c-irr-19	prefix600	f80a9495626bcd4fa56aca01ff4b92589411c5b4a7b5ce782d2723f1c23ee0d2	Rgb8 256x256 layers 1/1/1/1/1/1 warnings LengthPastEnd { offset: 102 },Truncated
+256x256-photo-3c-irr-19	reduce1	5320e14b93d0b315fc932d6a8508e24cf6017fec521dab7b998688fcde68302a	Rgb8 128x128 layers -/4/4/4/4/4
+256x256-photo-3c-irr-19	reduce3	c0924d15a423a2045c72af2fb2c5592de6f0d7a53e5dfe8f164538794d680744	Rgb8 32x32 layers -/-/-/4/4/4
+256x256-photo-3c-irr-19	reduce5	6a2e0d7113e2456855313efb0ec3632a55868a10aa4bf7d24121af685db58dd9	Rgb8 8x8 layers -/-/-/-/-/4
+256x256-photo-3c-irr-19	region	7a957b863de0380985ff08a197aa97793cf5d6b54c4f86e1fb3cf8663a4c7798	Rgb8 128x128 complete
+256x256-photo-3c-irr-19	rgba8	981310e9639030da2add8a24b2f10ae0e71514263d2bf73cd2d01e922912baef	Rgba8 256x256 complete
+256x256-photo-3c-irr-19	rgba8-prefix50%	8984a98aec5a2e1c84d91fd6c5c0a5a36bb713a45d267b96a52d8857017843d7	Rgba8 256x256 layers 3/3/3/4/4/4 warnings LengthPastEnd { offset: 102 },Truncated
+256x256-photo-3c-irr-19	rgba8-reduce1	62682d28a8b27a55304bca16e9e2c9754d28e5944dce73b898fbc77a6fa33838	Rgba8 128x128 layers -/4/4/4/4/4
+256x256-photo-3c-irr-19	source	70fc7ab1923db9d35fb8f2f5e8bcd875da789a8f6a01f6408e5df781a24474a0	256x256x3
+256x256-photo-3c-irr-19	strict50%	error	Strict(LengthPastEnd { offset: 102 })
+256x256-photo-3c-rev-20	encode	ec6da28fe86e2580c62e0624a8cd87df8219347c7c1ae68c5989acbf9986f10b	57965 bytes
+256x256-photo-3c-rev-20	flip	e8b0c45e4a0dc1df19ec8ce4c5757368e7e7dced0abc0f119aab7a780ef1a4f4	Rgb8 256x256 complete
+256x256-photo-3c-rev-20	full	7e7164640cc119d8a95d6698514516229bfa6e4fc0c4110ccc6eb90a13b957f3	Rgb8 256x256 complete
+256x256-photo-3c-rev-20	layers1	32f7cd06b5f1b520ccc846e2b3bb06c08f17eec15e7e495ed9526ef982857395	Rgb8 256x256 complete
+256x256-photo-3c-rev-20	planes	f8732706d588a49640cbc231a6f71a78f82db7bc6baa405ce55f4e54b1c6730e	planes 256x256,256x256,256x256 complete
+256x256-photo-3c-rev-20	prefix2000	772467bcfc13dd3040760290446d066f766f3c2820f52b9dc8f570cf9d30f539	Rgb8 256x256 layers 2/2/2/2/2/2 warnings LengthPastEnd { offset: 86 },Truncated
+256x256-photo-3c-rev-20	prefix25%	c16c5ace4a8b7749de1b73dd32ec61ce3685e17187230fbd7b9d52ca840f248a	Rgb8 256x256 layers 3/3/4/4/4/4 warnings LengthPastEnd { offset: 86 },Truncated
+256x256-photo-3c-rev-20	prefix50%	920874d27559116cee8a718cac535246102309e0d85a8fa8cd31c30d567a3727	Rgb8 256x256 layers 4/4/5/5/5/5 warnings LengthPastEnd { offset: 86 },Truncated
+256x256-photo-3c-rev-20	prefix600	32f7cd06b5f1b520ccc846e2b3bb06c08f17eec15e7e495ed9526ef982857395	Rgb8 256x256 layers 1/1/1/1/1/1 warnings LengthPastEnd { offset: 86 },Truncated
+256x256-photo-3c-rev-20	reduce1	7be6a7d7c3fae7272c48217cec494950b8fd9dd511ff813f876749db8e3c2b1c	Rgb8 128x128 layers -/5/5/5/5/5
+256x256-photo-3c-rev-20	reduce3	1966f6a305dba2804ae6cdfc51c99ff7d5fc78af64351f5258f9108bb9901e45	Rgb8 32x32 layers -/-/-/5/5/5
+256x256-photo-3c-rev-20	reduce5	cf6d4a89319a3fbe456d09791469ceb287dffae08ecd4aa6f8bcda9833808458	Rgb8 8x8 layers -/-/-/-/-/5
+256x256-photo-3c-rev-20	region	9ec32cd2eb5006ffdc2cf0f600135022b3dd638656f972d41c5d1f812abf637f	Rgb8 128x128 complete
+256x256-photo-3c-rev-20	rgba8	40d34168e94f249505d782b0aac8c5d92f2d02b0852f89492cad0d346695fa80	Rgba8 256x256 complete
+256x256-photo-3c-rev-20	rgba8-prefix50%	b2e819e2585db2d4f1f2a6aed5b5916c2c8d6849c88c25e8ee14483a8d78dfbe	Rgba8 256x256 layers 4/4/5/5/5/5 warnings LengthPastEnd { offset: 86 },Truncated
+256x256-photo-3c-rev-20	rgba8-reduce1	30bf706efe479db0a030f47794d8a21f9efe965380b5ec1c9412946ca1929c89	Rgba8 128x128 layers -/5/5/5/5/5
+256x256-photo-3c-rev-20	source	7e7164640cc119d8a95d6698514516229bfa6e4fc0c4110ccc6eb90a13b957f3	256x256x3
+256x256-photo-3c-rev-20	strict50%	error	Strict(LengthPastEnd { offset: 86 })
+256x64-photo-3c-irr-22	encode	f07a3c07e8ebac6eb0810cdbe5d06b88ab8df9f39579ae7a7f300bbe0a6799f7	6143 bytes
+256x64-photo-3c-irr-22	flip	663206a67ed28ba557ab7147c388d408bb2a40df1533807e0704b15dfce8a900	Rgb8 256x64 complete
+256x64-photo-3c-irr-22	float	cd85cc7c5cd14312e5e79951e1d15e9667bf8387019982db99e59788d938dca7	Rgb8 256x64 complete
+256x64-photo-3c-irr-22	full	cd85cc7c5cd14312e5e79951e1d15e9667bf8387019982db99e59788d938dca7	Rgb8 256x64 complete
+256x64-photo-3c-irr-22	layers1	fbfb29e31122eb345b49bf099b7e3df635376f5fe701ecefddf6da80831f05e7	Rgb8 256x64 complete
+256x64-photo-3c-irr-22	planes	26ef4c52f1b4f0670656b1fd30fb1edc0d5575a40e4269ee3202e3dd26f09c3f	planes 256x64,256x64,256x64 complete
+256x64-photo-3c-irr-22	prefix2000	7ad77161eb6556b152c34bf2b85a5073f86b88c9d13021a88cca8f2fc970cd24	Rgb8 256x64 layers 2/2/2/2/2/2 warnings LengthPastEnd { offset: 102 },Truncated
+256x64-photo-3c-irr-22	prefix25%	dc6b63ec26d926ea0c70f135d023e731b7658bedccfd1a9f578a59ba80780151	Rgb8 256x64 layers 1/1/2/2/2/2 warnings LengthPastEnd { offset: 102 },Truncated
+256x64-photo-3c-irr-22	prefix50%	7d77a4944dea815f344e2b0046b2d1d6acd799a8780b1194d7192b6e6f95ac76	Rgb8 256x64 layers 2/2/3/3/3/3 warnings LengthPastEnd { offset: 102 },Truncated
+256x64-photo-3c-irr-22	prefix600	fbfb29e31122eb345b49bf099b7e3df635376f5fe701ecefddf6da80831f05e7	Rgb8 256x64 layers 1/1/1/1/1/1 warnings LengthPastEnd { offset: 102 },Truncated
+256x64-photo-3c-irr-22	reduce1	46b7afe5c539f661c04e83d8f281a93105b83adc9e7f681e05575a767f382ddb	Rgb8 128x32 layers -/3/3/3/3/3
+256x64-photo-3c-irr-22	reduce3	6ade6a89ed7df0105f7ad1a310156b4e4a9c80a468ac598b176813c02949376a	Rgb8 32x8 layers -/-/-/3/3/3
+256x64-photo-3c-irr-22	reduce5	8bc241c3e21dbd6d897ab74f588bdb91c148fcbadc8152138f4fba5669fce8d4	Rgb8 8x2 layers -/-/-/-/-/3
+256x64-photo-3c-irr-22	region	150bf39f9460edb2f103a2c69221e1fe96c46d36ce88a86d353857d74d1353f7	Rgb8 128x32 complete
+256x64-photo-3c-irr-22	rgba8	4b3bddb1aeb066cde61661e6818b54b1cf48c805bb38f124b8bd85b19d1688fd	Rgba8 256x64 complete
+256x64-photo-3c-irr-22	rgba8-prefix50%	c8a95b10f4f5d70835dd1f56f07de0c49e2204d2864b83e231704a934308e221	Rgba8 256x64 layers 2/2/3/3/3/3 warnings LengthPastEnd { offset: 102 },Truncated
+256x64-photo-3c-irr-22	rgba8-reduce1	a7423a937697c6fd4c9ce4e38e836d6bd55cc7ca02db050575fdf5c923788abe	Rgba8 128x32 layers -/3/3/3/3/3
+256x64-photo-3c-irr-22	source	fc153a14017f0f4eed228a27cfaed9411b80475df9db69a20388d42f94afcaac	256x64x3
+256x64-photo-3c-irr-22	strict50%	error	Strict(LengthPastEnd { offset: 102 })
+256x8-strip-4c-irr-24	encode	a4c35a30772bf690fbe3738a619e5f74e91ba59f174f9027fa4cc123be060109	878 bytes
+256x8-strip-4c-irr-24	flip	c22bec3688c239c02f9b4dd1698a20aa1bbc225f9e60851829ceaa56a6d06548	Rgba8 256x8 complete
+256x8-strip-4c-irr-24	float	739b1d6bc055b6607d902cd23a12f85465641e0a4d4ecee0b27c07bd68057ea3	Rgba8 256x8 complete
+256x8-strip-4c-irr-24	full	739b1d6bc055b6607d902cd23a12f85465641e0a4d4ecee0b27c07bd68057ea3	Rgba8 256x8 complete
+256x8-strip-4c-irr-24	layers1	c37ed52038e179745e3661cb7ebe15a62cce39eb8f3465b7d07f6fea31529312	Rgba8 256x8 complete
+256x8-strip-4c-irr-24	planes	e23a58425b4f7b9a033c532e4a2daf46f2661dee9456c2c3072b400aa8726b1f	planes 256x8,256x8,256x8,256x8 complete
+256x8-strip-4c-irr-24	prefix25%	129e61efc6a1f6985147d066f02195d4c39f3b16ebd1791a1c66de3df68d870d	Rgba8 256x8 layers 0/0/0/0/1/1 warnings LengthPastEnd { offset: 105 },Truncated
+256x8-strip-4c-irr-24	prefix50%	97cd8ca0ed970138b1845167587025343bceab3de20f5ed8da41738699eebef2	Rgba8 256x8 layers 0/1/1/1/1/1 warnings LengthPastEnd { offset: 105 },Truncated
+256x8-strip-4c-irr-24	prefix600	c37ed52038e179745e3661cb7ebe15a62cce39eb8f3465b7d07f6fea31529312	Rgba8 256x8 layers 1/1/1/1/1/1 warnings LengthPastEnd { offset: 105 },Truncated
+256x8-strip-4c-irr-24	reduce1	7780af3f8004252b4f3f3fb5dc801d9e4eacf5c9524503820d2d6698905941d1	Rgba8 128x4 layers -/2/2/2/2/2
+256x8-strip-4c-irr-24	reduce3	ab65f90621fbcb85bc7ae615f10eb919505c6897d57062733f103615da4cdfbe	Rgba8 32x1 layers -/-/-/2/2/2
+256x8-strip-4c-irr-24	reduce5	fc00d242eab544aa08fe325146ca7471ed43c8039f1dedbb65fc0f91491ca480	Rgba8 8x1 layers -/-/-/-/-/2
+256x8-strip-4c-irr-24	region	45b7aa99a397ea36325b62ba55384c85897fb03a0f8f024ee58871ef62f7ae69	Rgba8 128x4 complete
+256x8-strip-4c-irr-24	source	d230aca28c3f58c49958d6f754178d86cb91095df21daaa7a38335f07329c873	256x8x4
+256x8-strip-4c-irr-24	strict50%	error	Strict(LengthPastEnd { offset: 105 })
+32x32-cutout-4c-irr-06	encode	f5818ea8c78b538ebf968898b173f6474ac4cb66ceb42bfeec0f3c0f833741b1	599 bytes
+32x32-cutout-4c-irr-06	flip	628730c992d5ebf2be0e8ab31b38ad07b726e1953a2bd411b759c117a76426a2	Rgba8 32x32 complete
+32x32-cutout-4c-irr-06	float	d8501648a32cac9eea6bbef4be91ada992d3156b6cd834bc8af71989c02a6683	Rgba8 32x32 complete
+32x32-cutout-4c-irr-06	full	d8501648a32cac9eea6bbef4be91ada992d3156b6cd834bc8af71989c02a6683	Rgba8 32x32 complete
+32x32-cutout-4c-irr-06	layers1	d8501648a32cac9eea6bbef4be91ada992d3156b6cd834bc8af71989c02a6683	Rgba8 32x32 complete
+32x32-cutout-4c-irr-06	planes	e7a10ac1a3573c644612f2a76a92d1eb3601bed09436cd676710b50ce2516dac	planes 32x32,32x32,32x32,32x32 complete
+32x32-cutout-4c-irr-06	prefix25%	e2a14c38f952c93f68d385752fcbd7004b9573c1a7b41d7adea0cce46256f100	Rgba8 32x32 layers 0/0/0/0/0/1 warnings LengthPastEnd { offset: 105 },Truncated
+32x32-cutout-4c-irr-06	prefix50%	11921f18eb2ab786e32f88245fb0e396b5b53d8338f4b2254c2e352ac02058c4	Rgba8 32x32 layers 0/0/1/1/1/1 warnings LengthPastEnd { offset: 105 },Truncated
+32x32-cutout-4c-irr-06	reduce1	aaa941351b2d514071d4edcb60bd84a4123f763f4ad01f176e886b8af782e665	Rgba8 16x16 layers -/1/1/1/1/1
+32x32-cutout-4c-irr-06	reduce3	ad12cde479169aa399cd42ca81485ed7f63135b67f02a2c5662e129668339eee	Rgba8 4x4 layers -/-/-/1/1/1
+32x32-cutout-4c-irr-06	reduce5	2ee34c77c65b749fb39e4fbbff3ab106ba51f8cb92ce037c9c97f40425bfbb35	Rgba8 1x1 layers -/-/-/-/-/1
+32x32-cutout-4c-irr-06	region	6ab93c7e2af7e4e21135381290c61a46cc5c3af318424c77a308f66a22fc4804	Rgba8 16x16 complete
+32x32-cutout-4c-irr-06	source	0dfd574a145f3a98cdfef4b3f9fbaccbd923580e253d69c5ec280d03f2520e1d	32x32x4
+32x32-cutout-4c-irr-06	strict50%	error	Strict(LengthPastEnd { offset: 105 })
+32x32-normal-3c-rev-05	encode	19cdfdb8c17907478aaf5cffb78ea186e0d44845efbd19f1418f5ca90386265b	3044 bytes
+32x32-normal-3c-rev-05	flip	4b561306ea18c6747b30016bd214bb3541858825427c8551677b219ab93218c0	Rgb8 32x32 complete
+32x32-normal-3c-rev-05	full	d388ffdd523609060ab1a58780fe0d91b9adfe2b5f9af97f57f531316a0a39a8	Rgb8 32x32 complete
+32x32-normal-3c-rev-05	layers1	0d157145745b7c36f5648f3e5afb6d1595121b3f71af4c11cc57d09d890917bd	Rgb8 32x32 complete
+32x32-normal-3c-rev-05	planes	81df697371ae98d9f2785386d5c15e4af4c7a9ca417359914da4da66553900aa	planes 32x32,32x32,32x32 complete
+32x32-normal-3c-rev-05	prefix2000	6415ceae319ab687422618878696c5704fe01ad4b659c4665846e4d6794c8348	Rgb8 32x32 layers 1/2/2/2/2/2 warnings LengthPastEnd { offset: 86 },Truncated
+32x32-normal-3c-rev-05	prefix25%	971e7b3f27981350b7df1da39aa45d7ead4162fad18482d743af07f5e74fa335	Rgb8 32x32 layers 1/1/1/2/2/2 warnings LengthPastEnd { offset: 86 },Truncated
+32x32-normal-3c-rev-05	prefix50%	52739c6e22ff9d9c1e7cd051864fdec6229d7b30075bbc21b9f342ba26fee8b0	Rgb8 32x32 layers 1/2/2/2/2/2 warnings LengthPastEnd { offset: 86 },Truncated
+32x32-normal-3c-rev-05	prefix600	0d157145745b7c36f5648f3e5afb6d1595121b3f71af4c11cc57d09d890917bd	Rgb8 32x32 layers 1/1/1/1/1/1 warnings LengthPastEnd { offset: 86 },Truncated
+32x32-normal-3c-rev-05	reduce1	9d772e8a9510b4ea0ef7ba95b33740172231c7795338dcdcef4539ce857eb52d	Rgb8 16x16 layers -/2/2/2/2/2
+32x32-normal-3c-rev-05	reduce3	2adf802f0a3198f9b46439e013e141ada4262dbdc4a0978e570b1902ffb7903b	Rgb8 4x4 layers -/-/-/2/2/2
+32x32-normal-3c-rev-05	reduce5	01534b7f372d50c8829ff846d4aa47984b3b51962fd1c346e1707b918457dff9	Rgb8 1x1 layers -/-/-/-/-/2
+32x32-normal-3c-rev-05	region	d77760f4dfdb80bfb04cf457475a69c4804be5b0f242dd92682bb40f9576038a	Rgb8 16x16 complete
+32x32-normal-3c-rev-05	rgba8	6cd24fc760ff818a23c8bb0e251dddb9c2b4ca1a86c5515a0d9d44533c82f268	Rgba8 32x32 complete
+32x32-normal-3c-rev-05	rgba8-prefix50%	b2dc8633e744ec2541ed2423c53db3fd2380b02c08e023dea94a85b4819712d8	Rgba8 32x32 layers 1/2/2/2/2/2 warnings LengthPastEnd { offset: 86 },Truncated
+32x32-normal-3c-rev-05	rgba8-reduce1	a8e6dc29c4d5f29bd1c103f753a3b3dae0abc92655751775ac01b3c0c9294b0b	Rgba8 16x16 layers -/2/2/2/2/2
+32x32-normal-3c-rev-05	source	d388ffdd523609060ab1a58780fe0d91b9adfe2b5f9af97f57f531316a0a39a8	32x32x3
+32x32-normal-3c-rev-05	strict50%	error	Strict(LengthPastEnd { offset: 86 })
+32x32-photo-3c-irr-04	encode	0436739f7e17313d61bf484ca85fe1e507ef6cfd2c0f4ce96b4cdbd5eaee90f3	600 bytes
+32x32-photo-3c-irr-04	flip	3ced95e2a8681abdd8811239216ffd770ebdc1635ceb5082f35edf541cf27fdf	Rgb8 32x32 complete
+32x32-photo-3c-irr-04	float	0e0fc49bc9699a3b67909412cc87097061ad7225de60ba6f646f18307d2d5f28	Rgb8 32x32 complete
+32x32-photo-3c-irr-04	full	0e0fc49bc9699a3b67909412cc87097061ad7225de60ba6f646f18307d2d5f28	Rgb8 32x32 complete
+32x32-photo-3c-irr-04	layers1	0e0fc49bc9699a3b67909412cc87097061ad7225de60ba6f646f18307d2d5f28	Rgb8 32x32 complete
+32x32-photo-3c-irr-04	planes	031d8c4aa9cebf410cd71963c3e9c7670e1f9468c1abcf59e5e93ec368429de4	planes 32x32,32x32,32x32 complete
+32x32-photo-3c-irr-04	prefix25%	ab94505e82cc420365bf3378ab74f69aa805cd3515a6294b7b2d3d3d5e139fdc	Rgb8 32x32 layers 0/0/0/0/0/1 warnings LengthPastEnd { offset: 102 },Truncated
+32x32-photo-3c-irr-04	prefix50%	f24ad43ec192c0956ad8848fe14c691a547787b03acc22d0966b2cde3fee021e	Rgb8 32x32 layers 0/0/0/1/1/1 warnings LengthPastEnd { offset: 102 },Truncated
+32x32-photo-3c-irr-04	reduce1	cd744ad30cde7e524d7e270357fc353b7b0130c876d3e28b3ad0f929788bc7df	Rgb8 16x16 layers -/1/1/1/1/1
+32x32-photo-3c-irr-04	reduce3	caf9062a540e87da338f71982691c674ee44e81b4315103720bf3fc4c961ca18	Rgb8 4x4 layers -/-/-/1/1/1
+32x32-photo-3c-irr-04	reduce5	7668cd9344a52a4b6191517e9e2313f07416cb46f89ed17692baaa0cf4ccca1f	Rgb8 1x1 layers -/-/-/-/-/1
+32x32-photo-3c-irr-04	region	3c5c436cce7368f5564fd9067f0ae5c14e299e2f67655d2ca15a167449b7aa6f	Rgb8 16x16 complete
+32x32-photo-3c-irr-04	rgba8	7e2052a485d59e34577322b9c28f5db31e9328992b7e067577e74821126d0f51	Rgba8 32x32 complete
+32x32-photo-3c-irr-04	rgba8-prefix50%	c5ef7a73c2311c8bf795e5989b7ac135ca42338fdf86d0825e3c478780b58bda	Rgba8 32x32 layers 0/0/0/1/1/1 warnings LengthPastEnd { offset: 102 },Truncated
+32x32-photo-3c-irr-04	rgba8-reduce1	3dd5280b3ed46289bbb0bc89245117ff9e26fd7ab89102e11ac5135b252530f8	Rgba8 16x16 layers -/1/1/1/1/1
+32x32-photo-3c-irr-04	source	69f73ce1f752058d44d0271b296f47544c1ef70779b2bd49b79bd61f44b69ae3	32x32x3
+32x32-photo-3c-irr-04	strict50%	error	Strict(LengthPastEnd { offset: 102 })
+33x17-blend-4c-rev-07	encode	da173cf5fb38119489c0e34cf975037d95d5aa6081fb6553532bd128cf6ca7ab	2214 bytes
+33x17-blend-4c-rev-07	flip	d4384f0f36be1ee56d719f6fa531119fe8b8cecf8ea99dad27c5c8cfa9a690f2	Rgba8 33x17 complete
+33x17-blend-4c-rev-07	full	d4535e5fbeae33375eb90e244ba52b5ba7cb87d3e8f5a19d27b5e768eb13c592	Rgba8 33x17 complete
+33x17-blend-4c-rev-07	layers1	26e0d9bca89b5e0b6efb838a04121795fd431e84ed1a820866c157fe299d4492	Rgba8 33x17 complete
+33x17-blend-4c-rev-07	planes	16938b3bc1944719eeb68116fa4eee365341c783c3c066952e523101fe49e296	planes 33x17,33x17,33x17,33x17 complete
+33x17-blend-4c-rev-07	prefix2000	431475cf2f3720d94a29b5c69d5964f36f8e1b7c5c29e36352241f609815577b	Rgba8 33x17 layers 1/2/2/2/2/2 warnings LengthPastEnd { offset: 89 },Truncated
+33x17-blend-4c-rev-07	prefix25%	2d0d3cad9ee7c9964e095629f0c9ec03cec14bd2418125b34f629577a8f964d8	Rgba8 33x17 layers 0/1/1/1/1/1 warnings LengthPastEnd { offset: 89 },Truncated
+33x17-blend-4c-rev-07	prefix50%	37e057e312dd857fbb30724c461c77f26960432f26515f96471c260e2b21209f	Rgba8 33x17 layers 1/2/2/2/2/2 warnings LengthPastEnd { offset: 89 },Truncated
+33x17-blend-4c-rev-07	prefix600	26e0d9bca89b5e0b6efb838a04121795fd431e84ed1a820866c157fe299d4492	Rgba8 33x17 layers 1/1/1/1/1/1 warnings LengthPastEnd { offset: 89 },Truncated
+33x17-blend-4c-rev-07	reduce1	fcced8e26ddfe00b8ba281e29a627112c9829d97ad15adf33e0d5867a2a5d25b	Rgba8 17x9 layers -/2/2/2/2/2
+33x17-blend-4c-rev-07	reduce3	2916db362c5ae76468b6e46e9d6e4711babcfced96aafaecda70203818d72789	Rgba8 5x3 layers -/-/-/2/2/2
+33x17-blend-4c-rev-07	reduce5	224cab0c7b7deb2a96fb012e594cc94f1ba14f24929fcd8e3a9184dc4c6d7741	Rgba8 2x1 layers -/-/-/-/-/2
+33x17-blend-4c-rev-07	region	ca64d0f2703ed9a94410b368fa3dbd877ea9286adcef9ea3d6cacd79116e4755	Rgba8 16x8 complete
+33x17-blend-4c-rev-07	source	d4535e5fbeae33375eb90e244ba52b5ba7cb87d3e8f5a19d27b5e768eb13c592	33x17x4
+33x17-blend-4c-rev-07	strict50%	error	Strict(LengthPastEnd { offset: 89 })
+512x512-cutout-4c-irr-26	encode	76991056254a67a761af71a506d586d9cd591cb5b7717751c0d670a06dc12035	65186 bytes
+512x512-cutout-4c-irr-26	source	9bf953b0d7064798e0aa24ec4efe275e6b8d1d1aca574a45411274fd92286301	512x512x4
+512x512-photo-3c-irr-25	encode	79f87a5a1c73fb733a1104963b730219807289119ae8f727f0208bbb45fb4254	28507 bytes
+512x512-photo-3c-irr-25	flip	010682265289489941e6db8a526e1ca2cdbf861391e5b1887b166cf1f7f97fcf	Rgb8 512x512 complete
+512x512-photo-3c-irr-25	float	bda85b21242dce6f4c0982fe44c22ea3f9a96e4095163c4500834dc65800d30b	Rgb8 512x512 complete
+512x512-photo-3c-irr-25	full	bda85b21242dce6f4c0982fe44c22ea3f9a96e4095163c4500834dc65800d30b	Rgb8 512x512 complete
+512x512-photo-3c-irr-25	layers1	b9439d82921c4db4da335dd900ee7411557955d6b320393af34173a0d8653533	Rgb8 512x512 complete
+512x512-photo-3c-irr-25	planes	7f417676612df8860115bd1b0eebd0b40aa9864db9bab1708c85064efb21caaf	planes 512x512,512x512,512x512 complete
+512x512-photo-3c-irr-25	prefix2000	52562dcf701130831ea267c5761f7e6966b273c919b3fc45edaf2337a2a947cc	Rgb8 512x512 layers 2/2/2/2/2/2 warnings LengthPastEnd { offset: 102 },Truncated
+512x512-photo-3c-irr-25	prefix25%	a35ed70f3bcc0fa7940f98d02926766d67dd6f899a3734736bc2527665914977	Rgb8 512x512 layers 2/2/2/3/3/3 warnings LengthPastEnd { offset: 102 },Truncated
+512x512-photo-3c-irr-25	prefix50%	da5c5d0ff13f068b69769d8126d902bf5161883523378c2f50a971ae5af84a00	Rgb8 512x512 layers 3/3/3/4/4/4 warnings LengthPastEnd { offset: 102 },Truncated
+512x512-photo-3c-irr-25	prefix600	b9439d82921c4db4da335dd900ee7411557955d6b320393af34173a0d8653533	Rgb8 512x512 layers 1/1/1/1/1/1 warnings LengthPastEnd { offset: 102 },Truncated
+512x512-photo-3c-irr-25	reduce1	ecf702edc08cc8ec02c8f8c1ac57c8f4ee5c069acb6b285ca417393193ed312f	Rgb8 256x256 layers -/5/5/5/5/5
+512x512-photo-3c-irr-25	reduce3	b489d44772831b32acf2b4ab6c018ff5d2ecf4cd33c8b95f9b7d1df45c5db033	Rgb8 64x64 layers -/-/-/5/5/5
+512x512-photo-3c-irr-25	reduce5	375f8b4936a6b4f34ea360ec0d27b7a2de8ad1770d455b04d81e4ab2c5ece1bb	Rgb8 16x16 layers -/-/-/-/-/5
+512x512-photo-3c-irr-25	region	dc08553de8d8947cb9a176ad3f667a619c0241b652a322abbc33b89cb2e5b4a4	Rgb8 256x256 complete
+512x512-photo-3c-irr-25	rgba8	b94ac590adc413f9e3dc50e70763dd74f0f9fe1ccc0ca21f1362a0318b1130eb	Rgba8 512x512 complete
+512x512-photo-3c-irr-25	rgba8-prefix50%	f753c5ce412c3fe406aa4edf4716cac9ccc689399cfc6e68902902ac585b1c55	Rgba8 512x512 layers 3/3/3/4/4/4 warnings LengthPastEnd { offset: 102 },Truncated
+512x512-photo-3c-irr-25	rgba8-reduce1	58cc590f788df8a4685de9fb6977c1d85ae0e1b29e84ca5f095513aab68516b9	Rgba8 256x256 layers -/5/5/5/5/5
+512x512-photo-3c-irr-25	source	2a3f323338c5ecb7966ee2e14abd7e53c2377ce7aa792d100df1d244a9690549	512x512x3
+512x512-photo-3c-irr-25	strict50%	error	Strict(LengthPastEnd { offset: 102 })
+64x64-graphic-3c-rev-09	encode	781724ab34069e99fd41fd146794b2321ea91519f80a4b89c80c9c77c762329b	4495 bytes
+64x64-graphic-3c-rev-09	flip	e741f7b8dc401cd0e7c0880947bbd08c3e25e781735ea1ec15e8d1ff3ab8754a	Rgb8 64x64 complete
+64x64-graphic-3c-rev-09	full	7668488fc3c6baba4ca3f5a841b32cfe5ce4b707de49ab2d815070bd52c2b554	Rgb8 64x64 complete
+64x64-graphic-3c-rev-09	layers1	4595f7d0e75b9ffbd089db17e89d7684082d1305746fbd3e53ac70fb43139b32	Rgb8 64x64 complete
+64x64-graphic-3c-rev-09	planes	f8e294be43b65e35ac1ecb0ed0f7f7f8a45393dcf49eb0561bbfff25e6cafa06	planes 64x64,64x64,64x64 complete
+64x64-graphic-3c-rev-09	prefix2000	40f0f74abf04160c0996917b1dc4e39447cf9236f07c80aee7f6928fcfd040e8	Rgb8 64x64 layers 2/2/3/3/3/3 warnings LengthPastEnd { offset: 86 },Truncated
+64x64-graphic-3c-rev-09	prefix25%	3efd1ea9cbc52be5ecd3c02de016c1298bb8ae26f65e1d7972eda51f175ac50c	Rgb8 64x64 layers 1/2/2/2/2/2 warnings LengthPastEnd { offset: 86 },Truncated
+64x64-graphic-3c-rev-09	prefix50%	1efaf56dd42674b462c4f0d8fadbcdf5690e5c01e0b0433487a212665d5f8afd	Rgb8 64x64 layers 2/2/3/3/3/3 warnings LengthPastEnd { offset: 86 },Truncated
+64x64-graphic-3c-rev-09	prefix600	4595f7d0e75b9ffbd089db17e89d7684082d1305746fbd3e53ac70fb43139b32	Rgb8 64x64 layers 1/1/1/1/1/1 warnings LengthPastEnd { offset: 86 },Truncated
+64x64-graphic-3c-rev-09	reduce1	7812cad27d264abc30508fc4a0297b919b248191e9a4d29e8c57dea334bbf033	Rgb8 32x32 layers -/3/3/3/3/3
+64x64-graphic-3c-rev-09	reduce3	892697a8f6a116c7ab918ccf8468006b1b1e162b94f050d08dbe80ac8bdca338	Rgb8 8x8 layers -/-/-/3/3/3
+64x64-graphic-3c-rev-09	reduce5	5f3deabe62abe78ec8a544d22657c76c2cbce59ebb51abbbdd7be9500186b36d	Rgb8 2x2 layers -/-/-/-/-/3
+64x64-graphic-3c-rev-09	region	66125d541074f858678ba5f3a09dfcfad4c39211a388c605bfd0a5cf961f32c4	Rgb8 32x32 complete
+64x64-graphic-3c-rev-09	rgba8	fce152db98a6b036d35de55e78402bbd64469bc5bda9a3a62e8044baa8f5fab3	Rgba8 64x64 complete
+64x64-graphic-3c-rev-09	rgba8-prefix50%	ed9f9ee9e0bdcc608aa89c51681b9cc3d448e4af063ead7d049297c0ecc73538	Rgba8 64x64 layers 2/2/3/3/3/3 warnings LengthPastEnd { offset: 86 },Truncated
+64x64-graphic-3c-rev-09	rgba8-reduce1	e349e3ada8f596bd7ab29dcaac67999b0279ab817023d41b6af2d36001d49846	Rgba8 32x32 layers -/3/3/3/3/3
+64x64-graphic-3c-rev-09	source	7668488fc3c6baba4ca3f5a841b32cfe5ce4b707de49ab2d815070bd52c2b554	64x64x3
+64x64-graphic-3c-rev-09	strict50%	error	Strict(LengthPastEnd { offset: 86 })
+64x64-mask-1c-irr-10	encode	7c59f5c54fc4cc0b3c6e86232e3d89eec26cf575827f78de41d2e5a7ab3ae8be	599 bytes
+64x64-mask-1c-irr-10	flip	509d50b1a1a0243efa8697413eb80ac9b56f51ac0dec487147d525d89565ef72	Gray8 64x64 complete
+64x64-mask-1c-irr-10	float	e16325b7fa12ec5ce025a3cd1f80f50072bf25e6f98e3bd28d7d1264c52ad3c3	Gray8 64x64 complete
+64x64-mask-1c-irr-10	full	e16325b7fa12ec5ce025a3cd1f80f50072bf25e6f98e3bd28d7d1264c52ad3c3	Gray8 64x64 complete
+64x64-mask-1c-irr-10	layers1	e16325b7fa12ec5ce025a3cd1f80f50072bf25e6f98e3bd28d7d1264c52ad3c3	Gray8 64x64 complete
+64x64-mask-1c-irr-10	planes	62d05de7682976ff6324fae8296cb90edde36b2fcc5560d2844bf5778e346c38	planes 64x64 complete
+64x64-mask-1c-irr-10	prefix25%	1f292979fe21420b4b7767c6a7e442f44871f2136532972f82ae40bfa7363433	Gray8 64x64 layers 0/0/0/0/1/1 warnings LengthPastEnd { offset: 96 },Truncated
+64x64-mask-1c-irr-10	prefix50%	a4d537d3862592b04cedfb80f264ae6e2961e14471c277cb95871d082540dfd7	Gray8 64x64 layers 0/0/0/1/1/1 warnings LengthPastEnd { offset: 96 },Truncated
+64x64-mask-1c-irr-10	reduce1	68475212bf002f0c3402fdbd06f474c8649ee6208ecf07d577855f162903f7d2	Gray8 32x32 layers -/1/1/1/1/1
+64x64-mask-1c-irr-10	reduce3	706e788a364be4b9f011738e3ec525aac5df73a00d3f7c305d0cdb5b8d8f0827	Gray8 8x8 layers -/-/-/1/1/1
+64x64-mask-1c-irr-10	reduce5	c5f4c9c17bece895538b40c9be91fbc7452e6a22883341897f754e7c11b7ccd5	Gray8 2x2 layers -/-/-/-/-/1
+64x64-mask-1c-irr-10	region	3f021012a464956e2ee2dfa7558158eface5f4f1bad16cbd6665a34dcc5f0c8f	Gray8 32x32 complete
+64x64-mask-1c-irr-10	rgba8	2e65b1d3fe8d3bc71a216b6e2ed554cb0970969062cb1dc310f7b4a3ec6d4196	Rgba8 64x64 complete
+64x64-mask-1c-irr-10	rgba8-prefix50%	64bc2bd9fafc730f11349cb1b207ad0e7ad00c79645f02bd5a0c135e6e7cfe3c	Rgba8 64x64 layers 0/0/0/1/1/1 warnings LengthPastEnd { offset: 96 },Truncated
+64x64-mask-1c-irr-10	rgba8-reduce1	8c80d8e82d187f3741e63deebc63ee553ff56a0bdd3250fed643e5a74ade31e9	Rgba8 32x32 layers -/1/1/1/1/1
+64x64-mask-1c-irr-10	source	7a8e9df8a23bea9e14683a1e8277e2c3ca1d0b696d20c99b11940f9a23291ff1	64x64x1
+64x64-mask-1c-irr-10	strict50%	error	Strict(LengthPastEnd { offset: 96 })
+64x64-mask-1c-irr-packed-39	encode	820b3d1d69f88b5f8091119925e813d51894c3374978151140eed090d8533534	597 bytes
+64x64-mask-1c-irr-packed-39	flip	3dbc288e3fa67bc9b3c9201ab6981f423af46349d9ee4794110d52e77697500b	Gray8 64x64 complete
+64x64-mask-1c-irr-packed-39	float	e7ce61728bbdaf48c95ff423462137b1c28fbe4b0c35a0cf7be7e40c757020ff	Gray8 64x64 complete
+64x64-mask-1c-irr-packed-39	full	e7ce61728bbdaf48c95ff423462137b1c28fbe4b0c35a0cf7be7e40c757020ff	Gray8 64x64 complete
+64x64-mask-1c-irr-packed-39	layers1	e7ce61728bbdaf48c95ff423462137b1c28fbe4b0c35a0cf7be7e40c757020ff	Gray8 64x64 complete
+64x64-mask-1c-irr-packed-39	planes	4597971be7985a1bf5f4ff4a98ac92f3fa87983e0e88b6a16df73146cefde963	planes 64x64 complete
+64x64-mask-1c-irr-packed-39	prefix25%	78aacbc3fb34efb8ffa5467b931291ec2bdf5e19564fc45fe97b5affbc893dc6	Gray8 64x64 layers 0/0/0/0/0/0 warnings Truncated,LengthPastEnd { offset: 96 }
+64x64-mask-1c-irr-packed-39	prefix50%	bbb6a7a7617afa658878685985ba0dcb459b0d2ad5d17046001da185bda430d8	Gray8 64x64 layers 0/0/0/1/1/1 warnings LengthPastEnd { offset: 96 },Truncated
+64x64-mask-1c-irr-packed-39	reduce1	3e3a1694dcc7044e6a037374d0d2d92249a65b15ec32b5250bf08d5a06e24bf9	Gray8 32x32 layers -/1/1/1/1/1
+64x64-mask-1c-irr-packed-39	reduce3	96e20497a96954c098d91dd6a0d7cda5545ad38b3810531e75fdcb3c9dabffa2	Gray8 8x8 layers -/-/-/1/1/1
+64x64-mask-1c-irr-packed-39	reduce5	df67e9411cc06d60061d8aee3eaf56843dcf8ee0517e6a1ae7527ed34e2c9ce9	Gray8 2x2 layers -/-/-/-/-/1
+64x64-mask-1c-irr-packed-39	region	d1f45025b67ebda8003badea676791e89cad18685678f32fe8318b436e35e920	Gray8 32x32 complete
+64x64-mask-1c-irr-packed-39	rgba8	2eb59ef413943f9a7b315b7dad4c43c831ee1050dfe299dee47367bdf43bb254	Rgba8 64x64 complete
+64x64-mask-1c-irr-packed-39	rgba8-prefix50%	be18e9de43c3be322e01b2d578cdd31e73cb626d1f2d943e825d1fe9a3b934d0	Rgba8 64x64 layers 0/0/0/1/1/1 warnings LengthPastEnd { offset: 96 },Truncated
+64x64-mask-1c-irr-packed-39	rgba8-reduce1	50f4c57aa60f116162e0c04499718c78415c8bac710362caf3dfc28db2f91bb0	Rgba8 32x32 layers -/1/1/1/1/1
+64x64-mask-1c-irr-packed-39	source	818a9d8cce527419c3aaff34d686799ea44e69b2645770d2327f02067b46b228	64x64x1
+64x64-mask-1c-irr-packed-39	strict50%	error	Strict(LengthPastEnd { offset: 96 })
+64x64-mask-1c-irr-part1-29	encode	a766a2c89695cf4ef8f51bfc51785a5fc7fa8df568e5efab2b7733eaa47ce6bb	1866 bytes
+64x64-mask-1c-irr-part1-29	flip	b612eda68db18f7c5e71d06758b2ea41c81a2a8f3a3b302e3383b44fb153ae93	Gray8 64x64 complete
+64x64-mask-1c-irr-part1-29	float	8fc951caaf5d2911b9d96e87c7684dab90a2dc60d6a63e84676e476385063dee	Gray8 64x64 complete
+64x64-mask-1c-irr-part1-29	full	8fc951caaf5d2911b9d96e87c7684dab90a2dc60d6a63e84676e476385063dee	Gray8 64x64 complete
+64x64-mask-1c-irr-part1-29	layers1	8fc951caaf5d2911b9d96e87c7684dab90a2dc60d6a63e84676e476385063dee	Gray8 64x64 complete
+64x64-mask-1c-irr-part1-29	planes	2e9f4ee143199cd8a8f75124b03ed6a574df1b865fb3ea8d2a6ed7bd0c040389	planes 64x64 complete
+64x64-mask-1c-irr-part1-29	prefix25%	fcb6aba6b569e3aedfb25839b2a574b9802691d37bbe93fbc8e0bdc02085bfc8	Gray8 64x64 layers 0/0/1/1/1/1 warnings LengthPastEnd { offset: 96 },Truncated
+64x64-mask-1c-irr-part1-29	prefix50%	a6ca7ea869eb068bb16b3cf47a6a3da91fbcba5ccf67b28219daa76f88048526	Gray8 64x64 layers 0/0/1/1/1/1 warnings LengthPastEnd { offset: 96 },Truncated
+64x64-mask-1c-irr-part1-29	prefix600	e896d2a86cf808e595ca1732022b5e86ed2bc1493bb159479c803a5cd86d187d	Gray8 64x64 layers 0/0/1/1/1/1 warnings LengthPastEnd { offset: 96 },Truncated
+64x64-mask-1c-irr-part1-29	reduce1	a0fdeb5b42881abe1ba8891ea4182d831b539caa5461243ce2347ba1ffa61c53	Gray8 32x32 layers -/1/1/1/1/1
+64x64-mask-1c-irr-part1-29	reduce3	2c1d6bf5069bcbf21fd531a75e57fc66bfeae92c1f41d8a291e897da9f43ba1f	Gray8 8x8 layers -/-/-/1/1/1
+64x64-mask-1c-irr-part1-29	reduce5	8359cc8e37a2eff942b13d8974f7b22fa2948de2f43116f6676bd1e72b8c0159	Gray8 2x2 layers -/-/-/-/-/1
+64x64-mask-1c-irr-part1-29	region	359ad903d556773eb8dd53d239ce47a8d6d089f2f4e56357d9fbcdb05c76fe8d	Gray8 32x32 complete
+64x64-mask-1c-irr-part1-29	rgba8	c85da5109112da85310352ad9bc2de1786708d910dbd094d53558adc60a209df	Rgba8 64x64 complete
+64x64-mask-1c-irr-part1-29	rgba8-prefix50%	82c912f56ec92ec9d51b3f4f5b0a55d00ddf4ab06e25facb851e11ad8fd1d4eb	Rgba8 64x64 layers 0/0/1/1/1/1 warnings LengthPastEnd { offset: 96 },Truncated
+64x64-mask-1c-irr-part1-29	rgba8-reduce1	3f0ee5876891cd5b2a5a9d6ba99c7e966a9f8c4affcde2e96f5dd622ee4785c2	Rgba8 32x32 layers -/1/1/1/1/1
+64x64-mask-1c-irr-part1-29	source	f2385ac4ff25af3900d1b9930c8c06b088c77d6118446ce96b19ef0e5babfe5e	64x64x1
+64x64-mask-1c-irr-part1-29	strict50%	error	Strict(LengthPastEnd { offset: 96 })
+64x64-mask-2c-irr-11	encode	977a2ad4adc02920a2b9a639c42f9e2781178a0b97b929aab6dec4a726dbca01	1024 bytes
+64x64-mask-2c-irr-11	flip	e8893cc14843588f6e5d85d2338e30dab2f40f1628a412107806f608be0abfd4	GrayAlpha8 64x64 complete
+64x64-mask-2c-irr-11	float	58b246fab7bc3230405872f6d96880d48613b213a9f2be64566fac91a5d16fde	GrayAlpha8 64x64 complete
+64x64-mask-2c-irr-11	full	58b246fab7bc3230405872f6d96880d48613b213a9f2be64566fac91a5d16fde	GrayAlpha8 64x64 complete
+64x64-mask-2c-irr-11	layers1	3733d50ec783e15f04ae8ad9ab5f0c57a6558c721c984d26d8d5e854bf2ef4fd	GrayAlpha8 64x64 complete
+64x64-mask-2c-irr-11	planes	65d8d97f5acc16a14862706122680558fcb1d4b6d1971cb03dab21e1f7cbd48d	planes 64x64,64x64 complete
+64x64-mask-2c-irr-11	prefix25%	ffe06752ebd3475d2862707fc727650f065ba3caa576b3e0726fa2f8b392f437	GrayAlpha8 64x64 layers 0/0/0/0/1/1 warnings LengthPastEnd { offset: 99 },Truncated
+64x64-mask-2c-irr-11	prefix50%	0f4f97461a7f2e2aba93176742eb710b785564d9ac5e93de32cd294e1a2d9d07	GrayAlpha8 64x64 layers 0/0/1/1/1/1 warnings LengthPastEnd { offset: 99 },Truncated
+64x64-mask-2c-irr-11	prefix600	3733d50ec783e15f04ae8ad9ab5f0c57a6558c721c984d26d8d5e854bf2ef4fd	GrayAlpha8 64x64 layers 1/1/1/1/1/1 warnings LengthPastEnd { offset: 99 },Truncated
+64x64-mask-2c-irr-11	reduce1	faae637d509ed744881e431e1676287efbf3be8bfb664cce03665b5e6bac8835	GrayAlpha8 32x32 layers -/2/2/2/2/2
+64x64-mask-2c-irr-11	reduce3	659483876da1abeb7f94dd02a5c2dc5f3ca3916f7aa89652a9b35ad0f4673b31	GrayAlpha8 8x8 layers -/-/-/2/2/2
+64x64-mask-2c-irr-11	reduce5	bbfe95c1d26e0aafa7cd5ba4825f1234a81ba2cf4a4954d9bd5c62440308d2c9	GrayAlpha8 2x2 layers -/-/-/-/-/2
+64x64-mask-2c-irr-11	region	9e2785a0f95b79f1a04938114ae0096d720cabea025d3cbd94631c8f698c8d1f	GrayAlpha8 32x32 complete
+64x64-mask-2c-irr-11	rgba8	0c29ce36e96d2d625fd89c26150ecfb6227ee5a73dc575c3e132dc6dc7ed527a	Rgba8 64x64 complete
+64x64-mask-2c-irr-11	rgba8-prefix50%	cd996c13b67aeb2a89ae2764bf5897209a3a2b0963663f696d9d43a660b00560	Rgba8 64x64 layers 0/0/1/1/1/1 warnings LengthPastEnd { offset: 99 },Truncated
+64x64-mask-2c-irr-11	rgba8-reduce1	57d07f888119acc8ad87b38642afd6d979d50f30cbeb13a0a2a6688aca5df1c8	Rgba8 32x32 layers -/2/2/2/2/2
+64x64-mask-2c-irr-11	source	4356d9ac167c08f8b0c5d3e5292cd4b7702d082cbd169463de7e9f79c1649f85	64x64x2
+64x64-mask-2c-irr-11	strict50%	error	Strict(LengthPastEnd { offset: 99 })
+64x64-mask-2c-rev-12	encode	b8f67cb4fc5466fcdc5e1281b5584dfe997e82d368612a515c5222b710e7d906	3946 bytes
+64x64-mask-2c-rev-12	flip	13113d059c00f676c4abf10f008f4775774880b05368c9edaa99a2c8170bae5d	GrayAlpha8 64x64 complete
+64x64-mask-2c-rev-12	full	b741ad236388ffe9bd308ea1f923837f1ad0c7be5fdadd49776ad42160986304	GrayAlpha8 64x64 complete
+64x64-mask-2c-rev-12	layers1	edccc87551012b16fc7d1dc40e3c5656e3426222b3132f638fc0828d4007750d	GrayAlpha8 64x64 complete
+64x64-mask-2c-rev-12	planes	c8c1c05af35cb76d60b6ef6cbadcb6a551580538eb2f173bf20af7c6bda2ba40	planes 64x64,64x64 complete
+64x64-mask-2c-rev-12	prefix2000	cc878c9575999cdcde0888ed2a0ec0a3ef934b245c384f5393f2677f1bcb59ff	GrayAlpha8 64x64 layers 2/3/3/3/3/3 warnings LengthPastEnd { offset: 83 },Truncated
+64x64-mask-2c-rev-12	prefix25%	80d8fc9c6eecd694598775c75fdfc473069af53a86447195d73de9ea09f384a3	GrayAlpha8 64x64 layers 1/2/2/2/2/2 warnings LengthPastEnd { offset: 83 },Truncated
+64x64-mask-2c-rev-12	prefix50%	b90c07f3a5bcd7a418b560b547dc5a062762245c6190d64f925e2e3867930771	GrayAlpha8 64x64 layers 2/3/3/3/3/3 warnings LengthPastEnd { offset: 83 },Truncated
+64x64-mask-2c-rev-12	prefix600	edccc87551012b16fc7d1dc40e3c5656e3426222b3132f638fc0828d4007750d	GrayAlpha8 64x64 layers 1/1/1/1/1/1 warnings LengthPastEnd { offset: 83 },Truncated
+64x64-mask-2c-rev-12	reduce1	99b70b33897473d11e5ddfb5f3f124309e277867e225370c898f2347e223de0e	GrayAlpha8 32x32 layers -/3/3/3/3/3
+64x64-mask-2c-rev-12	reduce3	cdfc38f24a6247fd99ff1372e710dd8a7bef4e97c3c110f730c3df70a06f03f2	GrayAlpha8 8x8 layers -/-/-/3/3/3
+64x64-mask-2c-rev-12	reduce5	3e5ada4c81e1267e983001bd13c33bbfde02c67252b60343b7cc39c6177bc7c4	GrayAlpha8 2x2 layers -/-/-/-/-/3
+64x64-mask-2c-rev-12	region	cb47f0a14f81b975230ab6225471cb7127faa0c293d62303bc9a1cf5716c7a70	GrayAlpha8 32x32 complete
+64x64-mask-2c-rev-12	rgba8	861c509b0bb84fb3fb68d0ab62274f34498d88b1f4c0088366ebad7a76215b54	Rgba8 64x64 complete
+64x64-mask-2c-rev-12	rgba8-prefix50%	e8dd5a5be701f389fdd7e661021ff58e08be7689ebe92c46bcef1aea9f1b2554	Rgba8 64x64 layers 2/3/3/3/3/3 warnings LengthPastEnd { offset: 83 },Truncated
+64x64-mask-2c-rev-12	rgba8-reduce1	ea39bf093632aa217e6536ec661858c531c533bedc4cabed8d6e591f16f0ae15	Rgba8 32x32 layers -/3/3/3/3/3
+64x64-mask-2c-rev-12	source	b741ad236388ffe9bd308ea1f923837f1ad0c7be5fdadd49776ad42160986304	64x64x2
+64x64-mask-2c-rev-12	strict50%	error	Strict(LengthPastEnd { offset: 83 })
+64x64-photo-3c-irr-08	encode	9ea69e003d59c1d28a556df6c5d07a9e1375d92c130e46ed8133fff13a46615c	1536 bytes
+64x64-photo-3c-irr-08	flip	8b107f30fc91ef529bebf63bc052cea68df4709d76e910826b56ae05100c4b0b	Rgb8 64x64 complete
+64x64-photo-3c-irr-08	float	9f750b60d4cf182cc20013306d8ab03aad341fe1ef9f79e4c6c3e879f7e2f534	Rgb8 64x64 complete
+64x64-photo-3c-irr-08	full	9f750b60d4cf182cc20013306d8ab03aad341fe1ef9f79e4c6c3e879f7e2f534	Rgb8 64x64 complete
+64x64-photo-3c-irr-08	layers1	f2ff6082f4abcd722564ce70b86a5dabd5a3569eae45f195e36587758c83faec	Rgb8 64x64 complete
+64x64-photo-3c-irr-08	planes	c0347c9e61de27b2005eaa2cfd7a824cc6dfbb7217818650a05ccf5e29e5f361	planes 64x64,64x64,64x64 complete
+64x64-photo-3c-irr-08	prefix25%	61f99f242c147000f4ed096169a80ba78eda8ea8f7ae0f51ae9210a34d6af4ca	Rgb8 64x64 layers 0/0/0/1/1/1 warnings LengthPastEnd { offset: 102 },Truncated
+64x64-photo-3c-irr-08	prefix50%	012bcb7f41098835d8fb6e17f75bdeee813d38626479810010aba1f3ff084715	Rgb8 64x64 layers 1/1/1/2/2/2 warnings LengthPastEnd { offset: 102 },Truncated
+64x64-photo-3c-irr-08	prefix600	f2ff6082f4abcd722564ce70b86a5dabd5a3569eae45f195e36587758c83faec	Rgb8 64x64 layers 1/1/1/1/1/1 warnings LengthPastEnd { offset: 102 },Truncated
+64x64-photo-3c-irr-08	reduce1	897e8aead67298a6b6716aab812cdf95fd5edb159c64579d3b8b55030cc29fee	Rgb8 32x32 layers -/2/2/2/2/2
+64x64-photo-3c-irr-08	reduce3	6bc3ec531da6b4f366858d0fe7a345c356ec659a11f6cd78392028b574baf49e	Rgb8 8x8 layers -/-/-/2/2/2
+64x64-photo-3c-irr-08	reduce5	fe5c670290f38529e7d93a3111ec9191a847d7cdabbde754ce9b644818f7f459	Rgb8 2x2 layers -/-/-/-/-/2
+64x64-photo-3c-irr-08	region	99924d9b8cd93b9a41948f163a3ef362a0472ff27ecbdbbba8e01b5e31e0cec0	Rgb8 32x32 complete
+64x64-photo-3c-irr-08	rgba8	b71430c8558aa15c86dc334fa11d77020a8bf5b207aff7c8b18b0ac780885d29	Rgba8 64x64 complete
+64x64-photo-3c-irr-08	rgba8-prefix50%	a315c45fb6c6bbbaf99578a934af66fe0d9d37285a69077ef89d9f6c4b177917	Rgba8 64x64 layers 1/1/1/2/2/2 warnings LengthPastEnd { offset: 102 },Truncated
+64x64-photo-3c-irr-08	rgba8-reduce1	48a53b8c081df126637ca044562a77236f64ef9c50f46776d4adb201f3e0f320	Rgba8 32x32 layers -/2/2/2/2/2
+64x64-photo-3c-irr-08	source	de3602b2e5819f24c4303642da36f14b16aa30ffc3551b2a57ad93fb53407d83	64x64x3
+64x64-photo-3c-irr-08	strict50%	error	Strict(LengthPastEnd { offset: 102 })
+64x64-photo-3c-irr-part1-27	encode	11a20be81217c1e1de5c40c8b6c3664a32950c2d1cca3e92527226ed9982d9bc	6313 bytes
+64x64-photo-3c-irr-part1-27	flip	e2e2bfdcdcb67688eed8c52c48f33952dd0be5409b183b54711c6439758116b9	Rgb8 64x64 complete
+64x64-photo-3c-irr-part1-27	float	5b45bbd36d4a199a83cc264152905f322447e85c4f0e148daf82a9a22e947ce5	Rgb8 64x64 complete
+64x64-photo-3c-irr-part1-27	full	5b45bbd36d4a199a83cc264152905f322447e85c4f0e148daf82a9a22e947ce5	Rgb8 64x64 complete
+64x64-photo-3c-irr-part1-27	layers1	5b45bbd36d4a199a83cc264152905f322447e85c4f0e148daf82a9a22e947ce5	Rgb8 64x64 complete
+64x64-photo-3c-irr-part1-27	planes	47b922d701ca2516d9abc563a415a9026523ebf30dcb2bd7ffc1c32323e18457	planes 64x64,64x64,64x64 complete
+64x64-photo-3c-irr-part1-27	prefix2000	45c04cb9a1380bd8d7c1c2d121020c51652d1e134639eaafe217e27dae7c7c9d	Rgb8 64x64 layers 0/0/1/1/1/1 warnings LengthPastEnd { offset: 102 },Truncated
+64x64-photo-3c-irr-part1-27	prefix25%	4f756f15a8881c6cfcb5e46eaa5d03cae1e1f5aca41e1fabf2fc271cf8ab1919	Rgb8 64x64 layers 0/0/1/1/1/1 warnings LengthPastEnd { offset: 102 },Truncated
+64x64-photo-3c-irr-part1-27	prefix50%	9178649e3607c6b331905cc633ce46f04b5bde87b531137af060ca3fd3f88e9d	Rgb8 64x64 layers 0/1/1/1/1/1 warnings LengthPastEnd { offset: 102 },Truncated
+64x64-photo-3c-irr-part1-27	prefix600	251932c63a1077e1cacd010a9825c8f1f438fea4fc1ddb92d1411eeb0cb786f2	Rgb8 64x64 layers 0/0/0/1/1/1 warnings LengthPastEnd { offset: 102 },Truncated
+64x64-photo-3c-irr-part1-27	reduce1	a4f5074239edf774a3005b1e24556bae3a9dd17a21aeaf23c56ce1c65d2afb4b	Rgb8 32x32 layers -/1/1/1/1/1
+64x64-photo-3c-irr-part1-27	reduce3	1fe9f203725906abfbd68191f75382a8f972b8f842665427b46b879dee49911e	Rgb8 8x8 layers -/-/-/1/1/1
+64x64-photo-3c-irr-part1-27	reduce5	3d1f8d880243bc46bf08a5a3c124b2f8e84e258f8f52e4ae2a175ea6fb2ab7c7	Rgb8 2x2 layers -/-/-/-/-/1
+64x64-photo-3c-irr-part1-27	region	123fe1ce8ee091af42b6fa2716e87667d00bc09fa4fdf455ec7df46f23b42ae8	Rgb8 32x32 complete
+64x64-photo-3c-irr-part1-27	rgba8	f65d7bb6c02c54423daf827755d44a9447d3609803121f7d512853963fb3672e	Rgba8 64x64 complete
+64x64-photo-3c-irr-part1-27	rgba8-prefix50%	0049de727962f87a1d5a7d3a88ae02a2fd79db32dc94b6793ba8f889ee8b6de2	Rgba8 64x64 layers 0/1/1/1/1/1 warnings LengthPastEnd { offset: 102 },Truncated
+64x64-photo-3c-irr-part1-27	rgba8-reduce1	c0402184d1c65e7296fbe99c4f5ce24d2b82b560bc631c21dda1a85019972eeb	Rgba8 32x32 layers -/1/1/1/1/1
+64x64-photo-3c-irr-part1-27	source	5cd346f959c9c58d4aafc7a8749d43826dca448f23068ea57d1f1ad22e4c5349	64x64x3
+64x64-photo-3c-irr-part1-27	strict50%	error	Strict(LengthPastEnd { offset: 102 })
+64x64-photo-3c-rev-part1-28	encode	624b5faa7d601ad44adbe8ed624a542666834d671cfd9bd3a5b5e30cdbd206c5	5640 bytes
+64x64-photo-3c-rev-part1-28	flip	45533b0008a1a6199c8d77fb3bf9381edbdd49f9c94abbaa5061c6b221eb0dd8	Rgb8 64x64 complete
+64x64-photo-3c-rev-part1-28	full	ce7dc8c2edd1bbdf64ce5e50f6cfc60717d6ae725c6d30fd2ff2c8e6ce7054d2	Rgb8 64x64 complete
+64x64-photo-3c-rev-part1-28	layers1	ce7dc8c2edd1bbdf64ce5e50f6cfc60717d6ae725c6d30fd2ff2c8e6ce7054d2	Rgb8 64x64 complete
+64x64-photo-3c-rev-part1-28	planes	becfe6eafae1bda4ec2f6e6850d6dddd5784f7c47b063e3788d4baef418c2e91	planes 64x64,64x64,64x64 complete
+64x64-photo-3c-rev-part1-28	prefix2000	a189425d67bc69a219e00489da63665b568ff7839bd6d6f849a233a934af634d	Rgb8 64x64 layers 0/1/1/1/1/1 warnings LengthPastEnd { offset: 86 },Truncated
+64x64-photo-3c-rev-part1-28	prefix25%	5f81ee19d640cbbfe0bbd43f32358bdf3b0dc0a96cad354bff282ede90ae3ba0	Rgb8 64x64 layers 0/0/1/1/1/1 warnings LengthPastEnd { offset: 86 },Truncated
+64x64-photo-3c-rev-part1-28	prefix50%	d35b0de4dc26747f65a9580e67cc5b724b77b706bbd510630a8e069e274a2e69	Rgb8 64x64 layers 0/1/1/1/1/1 warnings LengthPastEnd { offset: 86 },Truncated
+64x64-photo-3c-rev-part1-28	prefix600	19d1596074ca8df653928f28c1253ad9d7dd82edf00ce30353dc2d5854e13269	Rgb8 64x64 layers 0/0/0/1/1/1 warnings LengthPastEnd { offset: 86 },Truncated
+64x64-photo-3c-rev-part1-28	reduce1	195cf81e2464e2533175bddcd0e0ecc97eeae0f834a0f874e424296eb73b3ad2	Rgb8 32x32 layers -/1/1/1/1/1
+64x64-photo-3c-rev-part1-28	reduce3	5b04fe784030f93eda282756c2d15c29f6e17f482b4b026668d7c50722ffcc60	Rgb8 8x8 layers -/-/-/1/1/1
+64x64-photo-3c-rev-part1-28	reduce5	226660eaaae569f8a35b07d7bf46142db3b522ed4b7dca5d7a2ae6f977b7a795	Rgb8 2x2 layers -/-/-/-/-/1
+64x64-photo-3c-rev-part1-28	region	e35ce088622c37b8b683050c8ece37dcd2c0c91e1dc44c5145f093f713f0b19f	Rgb8 32x32 complete
+64x64-photo-3c-rev-part1-28	rgba8	343e5c92e1b647e6882af422f91e0e28453d95aef1f084bf19a602d2427ca49f	Rgba8 64x64 complete
+64x64-photo-3c-rev-part1-28	rgba8-prefix50%	51d36614facbc99866da3a2da74452c8a523e2fe1746aafb789ba0bea5ca78a4	Rgba8 64x64 layers 0/1/1/1/1/1 warnings LengthPastEnd { offset: 86 },Truncated
+64x64-photo-3c-rev-part1-28	rgba8-reduce1	389f9f0454fdb703252065d3363e9fb5c2264430bb5a82ff314a1823bd11e178	Rgba8 32x32 layers -/1/1/1/1/1
+64x64-photo-3c-rev-part1-28	source	ce7dc8c2edd1bbdf64ce5e50f6cfc60717d6ae725c6d30fd2ff2c8e6ce7054d2	64x64x3
+64x64-photo-3c-rev-part1-28	strict50%	error	Strict(LengthPastEnd { offset: 86 })
+80x80-cutout-4c-rev-markers-37	encode	0b16b7b6672b8f8fc21a4bbad3970fe1eb13cedb5bb4a6acdcd16ee69b6a52cd	16268 bytes
+80x80-cutout-4c-rev-markers-37	flip	1c26337475bb3471e1b1d99be40478d325d62be2dfb4e2d6feeac8955d12e5f8	Rgba8 80x80 complete
+80x80-cutout-4c-rev-markers-37	full	d02846b6513bd0d51bce1a9f18cb0f83ceb1d17d520f90cb7d2a074845122ff4	Rgba8 80x80 complete
+80x80-cutout-4c-rev-markers-37	layers1	cb56424f68f20f887856a86973b2d3a374697087f1f5ce40c6769da430ce6b71	Rgba8 80x80 complete
+80x80-cutout-4c-rev-markers-37	planes	dc16f140af0f08ca7300afb180a7265a775899475d38c94fe652c41dcb967d5b	planes 80x80,80x80,80x80,80x80 complete
+80x80-cutout-4c-rev-markers-37	prefix2000	a4645ae8d3bf301c9818b737c59bffda5f968e94e6e78ec10f483d0c4af8b122	Rgba8 80x80 layers 0/0/3/4/4/4 warnings LengthPastEnd { offset: 1156 },Truncated
+80x80-cutout-4c-rev-markers-37	prefix25%	c79ba38ca40542a048c57f3e9cc81ab21b07fee1976b237d474777da7d516780	Rgba8 80x80 layers 0/3/4/4/4/4 warnings LengthPastEnd { offset: 2338 },Truncated
+80x80-cutout-4c-rev-markers-37	prefix50%	b3ae1b994f553a3bb39d5c4aa5a3994ffd89898cbd6fa526d132e383473e2e12	Rgba8 80x80 layers 3/4/4/4/4/4 warnings LengthPastEnd { offset: 5904 },Truncated
+80x80-cutout-4c-rev-markers-37	prefix600	7e8054d48a34850ba0b9c560d5354201963f3d4d876ddc3086687d309c6c65ec	Rgba8 80x80 layers 0/0/0/0/3/4 warnings LengthPastEnd { offset: 362 },Truncated
+80x80-cutout-4c-rev-markers-37	reduce1	d145677114e2ae0e514090a2c57a2b2ea52aa89ccb561b890f8cd2a2275c0dea	Rgba8 40x40 layers -/4/4/4/4/4
+80x80-cutout-4c-rev-markers-37	reduce3	5295aeec4c32f09597f13c41d5ed980b31f47d2be047ed667018c33711e975a5	Rgba8 10x10 layers -/-/-/4/4/4
+80x80-cutout-4c-rev-markers-37	reduce5	c2f24f5fe168eace4907e499e06585eef076bead21c6e9f6961632cc49b8e339	Rgba8 3x3 layers -/-/-/-/-/4
+80x80-cutout-4c-rev-markers-37	region	49dcf33f813d924d157315c202c3978c9efc4a9d5dcb0ef23676450ebb5dee4e	Rgba8 40x40 complete
+80x80-cutout-4c-rev-markers-37	source	d02846b6513bd0d51bce1a9f18cb0f83ceb1d17d520f90cb7d2a074845122ff4	80x80x4
+80x80-cutout-4c-rev-markers-37	strict50%	error	Strict(LengthPastEnd { offset: 5904 })
+8x8-flat-3c-irr-00	encode	412265936fed326968102104007a176d95da7dcca54ffaaf9cb7526224c3e85b	249 bytes
+8x8-flat-3c-irr-00	flip	e718035bc81f0cbcc15cf68bb10727bdd7d7d703918bb517961aa3d6316a59af	Rgb8 8x8 complete
+8x8-flat-3c-irr-00	float	e6f4d0d52a9ca5d20383cc3a80e5a06a2a3e2bc5d2fe513193f4a7e4bf2c2328	Rgb8 8x8 complete
+8x8-flat-3c-irr-00	full	e6f4d0d52a9ca5d20383cc3a80e5a06a2a3e2bc5d2fe513193f4a7e4bf2c2328	Rgb8 8x8 complete
+8x8-flat-3c-irr-00	layers1	e6f4d0d52a9ca5d20383cc3a80e5a06a2a3e2bc5d2fe513193f4a7e4bf2c2328	Rgb8 8x8 complete
+8x8-flat-3c-irr-00	planes	4a13b2d16b82f26d71dfae1ff788771f2d0004e8d30fd79561aa0dd7650f7df1	planes 8x8,8x8,8x8 complete
+8x8-flat-3c-irr-00	prefix25%	error	Truncated
+8x8-flat-3c-irr-00	prefix50%	bcdec8ab3811dc686b85dba700ae8c45a51fb1fcd8024340e459169163b6c389	Rgb8 8x8 layers 0/0/0/0/0/0 warnings LengthPastEnd { offset: 102 },Truncated
+8x8-flat-3c-irr-00	reduce1	2aaab2de3b0d072552c14015031d96bac1e4b87e8c262f68b977b319670e79b7	Rgb8 4x4 layers -/1/1/1/1/1
+8x8-flat-3c-irr-00	reduce3	c69c5f320fcda84982a0d5a7949006a8a6788398a659fa6342291d6d366f204b	Rgb8 1x1 layers -/-/-/1/1/1
+8x8-flat-3c-irr-00	reduce5	c69c5f320fcda84982a0d5a7949006a8a6788398a659fa6342291d6d366f204b	Rgb8 1x1 layers -/-/-/-/-/1
+8x8-flat-3c-irr-00	region	8038503f117b83bee99928292fb9bfc11c09cdbcf90b9dd32122ddde67c1da1f	Rgb8 4x4 complete
+8x8-flat-3c-irr-00	rgba8	54b28d3d928f8cb50740651fa22c24e1df540831acd73e4e01399f7a9d97a625	Rgba8 8x8 complete
+8x8-flat-3c-irr-00	rgba8-prefix50%	0113b3a978c45ca2b7ddd925dcc70603f8edcf8b8a231c0cc912a86de7631ccc	Rgba8 8x8 layers 0/0/0/0/0/0 warnings LengthPastEnd { offset: 102 },Truncated
+8x8-flat-3c-irr-00	rgba8-reduce1	79404561ed6aba53cc2b6408a36247477ed3c5ec1721625666b550b171533a4a	Rgba8 4x4 layers -/1/1/1/1/1
+8x8-flat-3c-irr-00	source	d8623381a1ad2e47de5d333dbb23aebd11254ac188ffaf5e8a180d45cd69dc78	8x8x3
+8x8-flat-3c-irr-00	strict50%	error	Strict(LengthPastEnd { offset: 102 })
+8x8-mask-1c-rev-01	encode	560ac1f6b942e3305eada6e8c3807662960ee05d8e144cc3b30de6b5dbffad15	208 bytes
+8x8-mask-1c-rev-01	flip	189bf6cc5c6fc5b912cd2e28410d1f831b7a1821c5d91880585d805b5ce03811	Gray8 8x8 complete
+8x8-mask-1c-rev-01	full	f7ee05e9eac27de4cb1976adf4e78bc59c4f16be54bf51e9501e07d2f346f450	Gray8 8x8 complete
+8x8-mask-1c-rev-01	layers1	f7ee05e9eac27de4cb1976adf4e78bc59c4f16be54bf51e9501e07d2f346f450	Gray8 8x8 complete
+8x8-mask-1c-rev-01	planes	74a62b94270bcdd24da3652d8ec8d83e07ae98ddc1d6e7e31ecb054c87632f74	planes 8x8 complete
+8x8-mask-1c-rev-01	prefix25%	error	Truncated
+8x8-mask-1c-rev-01	prefix50%	26c24409628238df6a1a21ef7ad408de044ee95310cfafeb079aaf8b75b5de80	Gray8 8x8 layers 0/0/0/1/1/1 warnings LengthPastEnd { offset: 80 },Truncated
+8x8-mask-1c-rev-01	reduce1	77148e427b4e3da7707b561e79d550044fdb742c17f16935ea83b3e5b21d47e8	Gray8 4x4 layers -/2/2/2/2/2
+8x8-mask-1c-rev-01	reduce3	d16bd22f7196c0a70f4b12aa0b290c4c4acecd5d6ba350ecc8447fbdf4c3819b	Gray8 1x1 layers -/-/-/2/2/2
+8x8-mask-1c-rev-01	reduce5	d16bd22f7196c0a70f4b12aa0b290c4c4acecd5d6ba350ecc8447fbdf4c3819b	Gray8 1x1 layers -/-/-/-/-/2
+8x8-mask-1c-rev-01	region	9731c3c5b79d0c919f4deadfeafd59022b2a26dbe846ee023e678fee380d93d1	Gray8 4x4 complete
+8x8-mask-1c-rev-01	rgba8	9d2ebc5da95faecd2757da751c7607a42ced5f5fb0026460db675a1d0fae8eb1	Rgba8 8x8 complete
+8x8-mask-1c-rev-01	rgba8-prefix50%	a447e3ac8c6bbb36309ed131be2d2be3b35cbfc2940063c7fef643cb536addb5	Rgba8 8x8 layers 0/0/0/1/1/1 warnings LengthPastEnd { offset: 80 },Truncated
+8x8-mask-1c-rev-01	rgba8-reduce1	2ee7b75f68e553dc7812deadc7600777a651df2289b4044ab9a481612b690898	Rgba8 4x4 layers -/2/2/2/2/2
+8x8-mask-1c-rev-01	source	f7ee05e9eac27de4cb1976adf4e78bc59c4f16be54bf51e9501e07d2f346f450	8x8x1
+8x8-mask-1c-rev-01	strict50%	error	Strict(LengthPastEnd { offset: 80 })
+96x64-photo-3c-irr-markers-36	encode	f168b81431d4ac2ca80da1ed05f1c473c7a49d602830642b562148a9641babbe	2304 bytes
+96x64-photo-3c-irr-markers-36	flip	3ceef811015a0ddd78ba377ae0c9f5683facf1d0447c01871983acae89c203ce	Rgb8 96x64 complete
+96x64-photo-3c-irr-markers-36	float	14997263932c1dddc26479ba537800efa5da2d7e93cf78105ad78ea537240c4a	Rgb8 96x64 complete
+96x64-photo-3c-irr-markers-36	full	14997263932c1dddc26479ba537800efa5da2d7e93cf78105ad78ea537240c4a	Rgb8 96x64 complete
+96x64-photo-3c-irr-markers-36	layers1	035951f7e7f063ba0fbf4ad8bf2181f20e39d5a5ea2143791ae42dda69393eda	Rgb8 96x64 complete
+96x64-photo-3c-irr-markers-36	planes	0a79cdb5442d8e662c6922c8691ad16dcf07d9de36e79b240f0f7dc0df384f84	planes 96x64,96x64,96x64 complete
+96x64-photo-3c-irr-markers-36	prefix2000	568b4b2f2b0b2958b2184f69011e4ec7baf500fb43aad02b1eed1bf7c4bba352	Rgb8 96x64 layers 1/3/3/3/3/3 warnings LengthPastEnd { offset: 1819 },Truncated
+96x64-photo-3c-irr-markers-36	prefix25%	9df03a74affe0ce6f464a8706f5ddda8d8c51e1a69b9064ae1adf7d6d1ddd617	Rgb8 96x64 layers 0/0/0/1/3/3 warnings LengthPastEnd { offset: 467 },Truncated
+96x64-photo-3c-irr-markers-36	prefix50%	3da48dd041b4f0de929fb5c4e4d5eab9d501bee0871c02b42f5787734586f56e	Rgb8 96x64 layers 0/0/1/3/3/3 warnings LengthPastEnd { offset: 745 },Truncated
+96x64-photo-3c-irr-markers-36	prefix600	eadd18d1d5ac51ac11003943313b15e16fd7966324b9043f212a953140af49a9	Rgb8 96x64 layers 0/0/0/1/3/3 warnings LengthPastEnd { offset: 467 },Truncated
+96x64-photo-3c-irr-markers-36	reduce1	cd905c684466a2ee64e7af26efbec62756827e0c8fc58b8758f1535d5c1e99cf	Rgb8 48x32 layers -/3/3/3/3/3
+96x64-photo-3c-irr-markers-36	reduce3	6bc0bf0dcf09f56760cecaa71f215797355886f06570d0efbff0914ec21c345a	Rgb8 12x8 layers -/-/-/3/3/3
+96x64-photo-3c-irr-markers-36	reduce5	98aeff46f53c57741eead34d24778aab03366406fa0fa0b43f40eeae85670642	Rgb8 3x2 layers -/-/-/-/-/3
+96x64-photo-3c-irr-markers-36	region	a6ecdd9b65f6148df6303390b8c1fb283a7db37eda910afb8d3f152c953bd33d	Rgb8 48x32 complete
+96x64-photo-3c-irr-markers-36	rgba8	c321ad51c32120523c7d92023cd504a0dc9b7238d1ac3d8a3e78b12632e95fe5	Rgba8 96x64 complete
+96x64-photo-3c-irr-markers-36	rgba8-prefix50%	2db1b8bfa325b060537416264782e8bfadef721c82e8c9d7e65126aa5748538c	Rgba8 96x64 layers 0/0/1/3/3/3 warnings LengthPastEnd { offset: 745 },Truncated
+96x64-photo-3c-irr-markers-36	rgba8-reduce1	221e6adddbcd295807b71c4763a1aad93ff7a5be130451c0d3f3788c9982e699	Rgba8 48x32 layers -/3/3/3/3/3
+96x64-photo-3c-irr-markers-36	source	2af0ed071ccf5c7fa0847c9f5591c542060b2ba65f3d095ee0c9ccf3ef496bb0	96x64x3
+96x64-photo-3c-irr-markers-36	strict50%	error	Strict(LengthPastEnd { offset: 745 })
+96x96-mask-1c-irr-ht-32	encode	dde77e0ea0232e4c5037b9b0b18f53bb77346f9418839d524ee8bdc3a88d1507	1152 bytes
+96x96-mask-1c-irr-ht-32	flip	792ba72fdfc5e5bc6323b6e0b14df8414b086e0813a722b04627954af9b14531	Gray8 96x96 complete
+96x96-mask-1c-irr-ht-32	float	7fbb034f4246292893c5296db05c687827b458f46d6a91ff42ce3f12cfa75f92	Gray8 96x96 complete
+96x96-mask-1c-irr-ht-32	full	7fbb034f4246292893c5296db05c687827b458f46d6a91ff42ce3f12cfa75f92	Gray8 96x96 complete
+96x96-mask-1c-irr-ht-32	layers1	506e9ffa5aae1e837151644169579dfc8c814dfec66d0d2a4055ee16c8459cf0	Gray8 96x96 complete
+96x96-mask-1c-irr-ht-32	planes	264047392cde904078499454d1eace4e612f66c8acf66eaf4f76dda60fe88ae4	planes 96x96 complete
+96x96-mask-1c-irr-ht-32	prefix25%	a5ab606e92ac24b81f0b8fccf1f0e333e960b7466366f69c802c9e547deb86c8	Gray8 96x96 layers 0/0/0/0/1/1 warnings LengthPastEnd { offset: 106 },Truncated
+96x96-mask-1c-irr-ht-32	prefix50%	8783c5b48a2412873a30c22cd760725964c1c7a88a94592ee4175ec56dbedd3a	Gray8 96x96 layers 0/0/1/1/1/1 warnings LengthPastEnd { offset: 106 },Truncated
+96x96-mask-1c-irr-ht-32	prefix600	506e9ffa5aae1e837151644169579dfc8c814dfec66d0d2a4055ee16c8459cf0	Gray8 96x96 layers 1/1/1/2/2/2 warnings LengthPastEnd { offset: 106 },Truncated
+96x96-mask-1c-irr-ht-32	reduce1	1f964c65e05937355a5b9c7cfaf923a739bc34fd0dec71c8b61291473c036771	Gray8 48x48 layers -/2/2/2/2/2
+96x96-mask-1c-irr-ht-32	reduce3	51dd5737fafa5e7b1fdf06b100244850f6a0e31b190edeee74c7d564c6b3509d	Gray8 12x12 layers -/-/-/2/2/2
+96x96-mask-1c-irr-ht-32	reduce5	ae1d1a95004cb7ad7d1c3b3a23713e81d6d467ceb7934d25a956ae3e8b859c39	Gray8 3x3 layers -/-/-/-/-/2
+96x96-mask-1c-irr-ht-32	region	da31252975a1ad8da8e1393292cb46e33bb86b042b52d78a4c03ea744b110524	Gray8 48x48 complete
+96x96-mask-1c-irr-ht-32	rgba8	884f956f8b3a349f6dd94920c06325a328c97410551cea63a1dec3324b547dc4	Rgba8 96x96 complete
+96x96-mask-1c-irr-ht-32	rgba8-prefix50%	cff842e7814741ed8514aeb1f9eb9ea3c450577d976614c7513400b7039b7f81	Rgba8 96x96 layers 0/0/1/1/1/1 warnings LengthPastEnd { offset: 106 },Truncated
+96x96-mask-1c-irr-ht-32	rgba8-reduce1	761be4344dacbd86621692a190ff6e5945d9c8f21ca8d22698e1cff4309f3272	Rgba8 48x48 layers -/2/2/2/2/2
+96x96-mask-1c-irr-ht-32	source	f9e60de5f55a37af382b45fa9463c5d3673ba61623a157e9c17c29fb71b73050	96x96x1
+96x96-mask-1c-irr-ht-32	strict50%	error	Strict(LengthPastEnd { offset: 106 })
