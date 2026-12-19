@@ -1,21 +1,33 @@
 # Architecture
 
-This document is for contributors. It explains how `pnj2k` decodes,
-encodes and transcodes to HTJ2K, stage by stage, and where each stage
-lives in `crates/pnj2k/src`. Each stage's section opens with what the
-stage does; the details after that are the design notes behind the code,
-including measurements that explain why it is built as it is.
+This page explains how pnj2k works inside, and where each part lives in
+`crates/pnj2k/src`. It is for people who want to change the code, or who are
+curious. You do not need it to use the library.
 
-- For what a decode does with truncated, damaged or hostile input, see
-  [behaviour.md](behaviour.md).
-- For speed and quality, see [performance.md](performance.md).
+**How to read it.** Start with [The stages](#the-stages), which fits on one
+screen. Then go to the stage you are working on. Each section opens with a
+short summary. What follows is the design notes behind the code, with the
+measurements that led to them. They are long and detailed, and meant to be
+read beside the source.
 
-Clause numbers are ITU-T T.800's (ISO/IEC 15444-1), and T.814's
+| If you are changing... | Read |
+|---|---|
+| How headers are read, or what is tolerated | [Parse](#parse) |
+| Streaming and prefixes | [Resumable reads](#resumable-reads), [Extending a parse](#extending-a-parse) |
+| Decoding speed | [Tier-1](#tier-1), [Inverse transform](#inverse-transform), [Output](#output) |
+| SIMD code | [Kernels and instruction sets](#kernels-and-instruction-sets) |
+| Threads | [Decoding code-blocks ahead](#decoding-code-blocks-ahead), [Encoding on threads](#encoding-on-threads) |
+| Memory use | [Memory](#memory) |
+| The encoder | [Encoding](#encoding) |
+| HTJ2K | [HT code-blocks](#ht-code-blocks), [Transcoding](#transcoding) |
+
+Other pages cover [what a decode does with bad input](behaviour.md), and
+[speed and quality](performance.md). The [glossary](glossary.md) explains the
+terms. Clause numbers are ITU-T T.800's (ISO/IEC 15444-1), and T.814's
 (ISO/IEC 15444-15, HTJ2K) where they say so.
 
 ## Contents
 
-- [Terms](#terms)
 - [The stages](#the-stages)
 - [Parse](#parse)
 - [Layout](#layout)
@@ -28,39 +40,6 @@ Clause numbers are ITU-T T.800's (ISO/IEC 15444-1), and T.814's
 - [Encoding](#encoding)
 - [Transcoding](#transcoding)
 - [Tests](#tests)
-
-## Terms
-
-The README's [JPEG 2000 in five minutes](../README.md#jpeg-2000-in-five-minutes)
-and the crate guide's [glossary](../crates/pnj2k/README.md#new-to-jpeg-2000)
-explain codestreams, resolution levels, quality layers, tiles, HTJ2K,
-components, the main header, marker segments, code-blocks, coding passes,
-precincts and packets. This document also uses:
-
-- **Reference grid.** The coordinate system every component and tile is
-  placed on (B.2). A subsampled component has a sample every few grid
-  points.
-- **Subband.** Each wavelet level splits an image into four subbands: a
-  low-pass one, which the next level splits again, and three of detail.
-- **Synthesis and lifting.** The inverse wavelet, *synthesis*, rebuilds
-  a resolution from the one below and its three detail subbands. It runs
-  as a few *lifting steps*, each updating every other sample from its
-  neighbours, first along each line (horizontal) and then down the
-  columns (vertical).
-- **Progression order.** The order of a tile's packets: LRCP, RLCP,
-  RPCL, PCRL or CPRL, for layer, resolution, component and position. A
-  POC marker segment changes it partway, in *progression volumes*.
-- **Tag tree.** The code a packet header uses to say which code-blocks
-  are included and how many zero bit-planes each has (B.10.2).
-- **Tier-2 and Tier-1.** Tier-2 reads packet headers, to learn which
-  bytes belong to which code-block. Tier-1 is the block coder: it
-  decodes a code-block's coding passes into wavelet coefficients.
-- **MQ coder.** Part 1's arithmetic coder (Annex C). Each context holds a
-  probability state, whose estimate is called Qe.
-- **HT set.** An HTJ2K code-block's cleanup pass, with the significance
-  propagation (SigProp) and magnitude refinement (MagRef) passes that
-  may follow it (T.814).
-- **Mb.** A subband's number of magnitude bit-planes (E.1).
 
 ## The stages
 

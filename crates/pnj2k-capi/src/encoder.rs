@@ -244,19 +244,19 @@ unsafe fn encode_params<'a>(
     Ok((e.build()?, over))
 }
 
-/// Encodes `image` with `params` and writes the codestream to `out`.
+/// Encodes the pixels `image` describes, and writes the file's bytes to `out`.
 ///
-/// NULL `params` selects the defaults. The encoder's allocator supplies
-/// the buffer, which `pnj2k_buffer_free` releases. Sets `data`, `len`,
-/// `capacity`, `release` and `release_user`. `enc` stores any error message.
+/// - `params` may be NULL for the defaults: a lossy Part 1 codestream with one
+///   quality layer of everything, on the caller's thread. The bytes are the same
+///   on any number of threads.
+/// - `out` receives the bytes, from the encoder's allocator. Free them with
+///   `pnj2k_buffer_free`. The call sets its `data`, `len`, `capacity`, `release`
+///   and `release_user`.
 ///
-/// The encode runs on the caller's thread, and on others beside it where
-/// `params->threads` or `params->pool` asks: to the same bytes.
-///
-/// `out` is checked first. If both `data` and `release` are set, it still
-/// holds library-owned bytes and the call returns `PNJ2K_INVALID_ARGUMENT`.
-/// Free the buffer with `pnj2k_buffer_free` before encoding again.
-/// Failure leaves `out` unchanged.
+/// `out` is checked first. If both its `data` and `release` are set, it still
+/// holds bytes of the library's, and the call returns `PNJ2K_INVALID_ARGUMENT`.
+/// Free it with `pnj2k_buffer_free` before using it again. A failure leaves `out`
+/// unchanged, and `enc` keeps its message.
 ///
 /// # Safety
 ///

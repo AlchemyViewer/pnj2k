@@ -514,44 +514,52 @@ impl Encoder {
         self.params = params;
     }
 
-    /// Encodes `image` as a codestream.
+    /// Encodes interleaved 8-bit pixels, and returns the file's bytes.
+    ///
+    /// You get a raw codestream, or a JP2 file if the parameters ask for one
+    /// ([`EncodeParamsBuilder::jp2`]). To reuse a buffer from one encode to the
+    /// next, use [`encode_into`](Self::encode_into).
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidRequest`] for:
+    /// [`Error::InvalidRequest`] for an image or a size that cannot be encoded:
     ///
-    /// - an image of no samples, of more than 32,768 per side, or of no or
-    ///   more than 16 channels;
-    /// - a buffer too short for the image's rows, or a stride whose rows no
-    ///   buffer can hold;
-    /// - a size to resize to of no samples, of more than 32,768 per side,
-    ///   or of more pixels than 64 times the image's and 2048 by 2048
-    ///   together, or whose working buffer the address space cannot hold;
+    /// - an image of no samples, of more than 32,768 a side, or of no channels or
+    ///   more than 16;
+    /// - a buffer too short for the image's rows, or a stride whose rows no buffer
+    ///   can hold;
+    /// - a size to resize to of no samples, of more than 32,768 a side, or of more
+    ///   pixels than 64 times the image's and 2048 by 2048 together, or whose
+    ///   working buffer the address space cannot hold;
     /// - coded data longer than one tile-part can hold, 4 GiB.
     ///
-    /// [`Error::InvalidParameter`] for parameters that pass Part 1's limits
-    /// with this image or do not fit it, the message naming which (each
-    /// parameter's own range is [`EncodeParamsBuilder::build`]'s to check);
-    /// for parameters that ask more memory or work than the image allows:
-    /// packets or resolutions and subbands past four for each of its
-    /// samples and 2^20 more, steps of ordering the tiles' packets, one
-    /// for each progression change and each resolution of each tile, past
-    /// 16 for each sample and 2^24 more, tile layouts of code-blocks,
-    /// precincts and
-    /// tag trees, with what the threads of an encode spread over an
-    /// executor reserve ([`on`](Self::on)), past 16 bytes for each sample
-    /// and 64 MiB more, sizings
-    /// of a code-block or a packet by the layers' allocation past 16 for
-    /// each sample and 2^24 more, or a region of interest's rectangles,
-    /// over the tile-components it applies to, past as many;
-    /// or for an image placed by [`ImageRef::offset`] whose far corner,
-    /// after any resize, is past 2^32 - 1 (T.800 Table A.9).
+    /// [`Error::InvalidParameter`] for parameters that do not suit this image. The
+    /// message names which. ([`EncodeParamsBuilder::build`] has already checked
+    /// each parameter's own range.) They are refused where:
     ///
-    /// [`Error::OutOfMemory`] where the system refuses the memory of the
-    /// encoder's working planes, which for the largest images are more
-    /// than a 32-bit address space holds, of its transform or a resize,
-    /// of a region of interest's masks, of its tiles' layouts or of the
-    /// magnitudes of a tile's largest code-block.
+    /// - they break Part 1's limits with this image, or do not fit it;
+    /// - an image placed by [`ImageRef::offset`] has its far corner, after any
+    ///   resize, past 2^32 - 1 (T.800 Table A.9);
+    /// - they ask for [far more memory or work](#the-allowance) than the image is
+    ///   worth.
+    ///
+    /// [`Error::OutOfMemory`] where the system refuses memory for the working
+    /// planes, the transform, a resize, a region of interest's masks, the tiles'
+    /// layouts or the largest code-block. The working planes of the largest images
+    /// do not fit in a 32-bit address space.
+    ///
+    /// # The allowance
+    ///
+    /// Some parameters, such as tiny code-blocks or precincts, cost far more than
+    /// the image itself. An encode refuses them past these bounds:
+    ///
+    /// | What | At most |
+    /// |---|---|
+    /// | Packets, or resolutions and subbands | 4 for each sample, and 2^20 more |
+    /// | Steps of ordering the tiles' packets, one for each progression change and each resolution of each tile | 16 for each sample, and 2^24 more |
+    /// | Memory for tile layouts: code-blocks, precincts and tag trees, with what [threads](Self::on) reserve | 16 bytes for each sample, and 64 MiB more |
+    /// | Times that a code-block or a packet is sized to fill the layers | 16 for each sample, and 2^24 more |
+    /// | A region of interest's rectangles, over the tile-components it applies to | 16 for each sample, and 2^24 more |
     pub fn encode(&mut self, image: &ImageRef<'_>) -> Result<Vec<u8>, Error> {
         let mut out = Vec::new();
         self.encode_into(image, &mut out)?;
@@ -614,7 +622,17 @@ impl Encoder {
         result
     }
 
-    /// Encodes the planar image `image` as a codestream.
+    /// Encodes separate planes, each with its own size, depth and sign, and returns
+    /// the file's bytes.
+    ///
+    /// Use it for images that interleaved pixels cannot hold: subsampled, signed or
+    /// deeper than 16 bits. It does not have the limits of 16 channels and 32,768
+    /// samples a side that interleaved pixels have.
+    ///
+    /// Some options are for interleaved 8-bit images only.
+    /// [`EncodeParamsBuilder::resize`] and [`EncodeParamsBuilder::fill_transparent`]
+    /// are refused with [`Error::InvalidParameter`], and
+    /// [`EncodeParamsBuilder::drop_opaque_alpha`] does nothing.
     ///
     /// # Examples
     ///
@@ -642,22 +660,20 @@ impl Encoder {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidRequest`] for an image of no samples, a buffer too
-    /// short for its component, a stride shorter than a row or whose rows
-    /// no buffer can hold, a sample outside its component's precision, or
-    /// coded data longer than one tile-part can hold, 4 GiB.
-    /// [`Error::InvalidParameter`] for no or more than 16,384 components,
-    /// invalid component precision, subsampling or dimensions, an image's
-    /// far corner past 2^32 - 1, or encoding parameters outside
-    /// Part 1's limits or that do not fit the image.
-    /// Planar images do not have the interleaved input's limits of 16
-    /// channels and 32,768 samples per side.
+    /// [`Error::InvalidRequest`] for:
     ///
-    /// An encode of a planar image cannot resize it, fill under its alpha or
-    /// drop an opaque alpha: [`EncodeParamsBuilder::resize`] and
-    /// [`EncodeParamsBuilder::fill_transparent`] are refused with
-    /// [`Error::InvalidParameter`], and
-    /// [`EncodeParamsBuilder::drop_opaque_alpha`] does nothing.
+    /// - an image of no samples;
+    /// - a buffer too short for its component, or a stride shorter than a row or
+    ///   whose rows no buffer can hold;
+    /// - a sample outside its component's precision;
+    /// - coded data longer than one tile-part can hold, 4 GiB.
+    ///
+    /// [`Error::InvalidParameter`] for:
+    ///
+    /// - no components, or more than 16,384;
+    /// - a component's precision, subsampling or dimensions out of range;
+    /// - an image's far corner past 2^32 - 1;
+    /// - parameters outside Part 1's limits, or that do not fit the image.
     pub fn encode_components(&mut self, image: &Components<'_>) -> Result<Vec<u8>, Error> {
         let mut out = Vec::new();
         self.encode_components_into(image, &mut out)?;
@@ -731,25 +747,30 @@ impl Encoder {
         result
     }
 
-    /// Encodes `image`, rows of interleaved 16-bit samples, as a codestream.
+    /// Encodes interleaved 16-bit samples, and returns the file's bytes.
     ///
-    /// Each channel is one component, coded as
-    /// [`encode_components`](Self::encode_components) codes a planar image's.
+    /// Use it for images of 9 to 16 bits a channel. Set the precision on the
+    /// [`ImageRef16`]. Each channel becomes one component, coded as
+    /// [`encode_components`](Self::encode_components) codes a plane.
+    ///
+    /// Some options are for 8-bit images only. [`EncodeParamsBuilder::resize`] and
+    /// [`EncodeParamsBuilder::fill_transparent`] are refused with
+    /// [`Error::InvalidParameter`], and [`EncodeParamsBuilder::drop_opaque_alpha`]
+    /// does nothing.
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidRequest`] for an image of no samples, of no or more
-    /// than 16 channels, a buffer too short for its rows, a stride shorter
-    /// than a row or whose rows no buffer can hold, a sample outside the
-    /// image's precision, or coded data longer than one tile-part can hold,
-    /// 4 GiB. [`Error::InvalidParameter`] for a precision that is not 1 to
-    /// 16 bits, an image's far corner past 2^32 - 1, or encoding
-    /// parameters outside Part 1's limits or that do not fit the image.
+    /// [`Error::InvalidRequest`] for:
     ///
-    /// As with a planar image, [`EncodeParamsBuilder::resize`] and
-    /// [`EncodeParamsBuilder::fill_transparent`] are refused with
-    /// [`Error::InvalidParameter`], and
-    /// [`EncodeParamsBuilder::drop_opaque_alpha`] does nothing.
+    /// - an image of no samples, or of no channels or more than 16;
+    /// - a buffer too short for its rows, or a stride shorter than a row or whose
+    ///   rows no buffer can hold;
+    /// - a sample outside the image's precision;
+    /// - coded data longer than one tile-part can hold, 4 GiB.
+    ///
+    /// [`Error::InvalidParameter`] for a precision that is not 1 to 16 bits, an
+    /// image's far corner past 2^32 - 1, or parameters outside Part 1's limits or
+    /// that do not fit the image.
     pub fn encode16(&mut self, image: &ImageRef16<'_>) -> Result<Vec<u8>, Error> {
         let mut out = Vec::new();
         self.encode16_into(image, &mut out)?;
@@ -784,41 +805,16 @@ impl Encoder {
         self.planar(&planar, executor, out)
     }
 
-    /// The encoder with its encodes spread over `executor`'s threads.
+    /// Spreads the encoder's work over the threads of `executor`.
     ///
-    /// What it gives encodes as the encoder does, to the same bytes: an
-    /// encode is the same on any executor, any number of threads and
-    /// whatever order its jobs run in. The library starts no thread of its
-    /// own; the executor is the caller's, as a decode's is
-    /// ([`DecodeRequest::executor`](crate::DecodeRequest::executor)):
-    /// [`ScopedThreads`](crate::encode::ScopedThreads), which starts
-    /// threads for each encode, a rayon pool with the `parallel` feature,
-    /// or any [`Executor`].
+    /// Call the same encode methods on what it returns:
+    /// `encoder.on(&threads).encode(&image)`. The bytes are the same as on one
+    /// thread. This helps with one large image. To encode many images, use an
+    /// encoder on each thread.
     ///
-    /// Each tile is spread in three steps, each over as many of the
-    /// executor's threads as it has work for and on the caller's alone
-    /// where it has little: the rows of interleaved pixels are read in and
-    /// taken through the colour transform, each component is transformed
-    /// by its wavelet, and the code-blocks are quantised and coded. What
-    /// comes before and after stays on the caller's thread: a resize or a
-    /// fill under alpha, the layers' allocation and the writing of the
-    /// codestream.
-    ///
-    /// The encoder keeps a block coder and its buffers for each thread it
-    /// has coded on, and the wavelet's working memory, as many samples
-    /// again as a component has, for each thread it has transformed on.
-    /// What the threads past the first reserve of those counts against
-    /// what the image allows its tile layouts
-    /// ([`encode`](Self::encode)'s 16 bytes a sample and 64 MiB): the
-    /// magnitudes of the largest code-block, 4 bytes a sample or 12 under
-    /// a region of interest or past 16 bits, for each thread that codes,
-    /// and the wavelet's working memory for each that transforms. So an
-    /// encode whose layouts come near that allowance may be refused on
-    /// many threads where it is taken on few, with
-    /// [`Error::InvalidParameter`]; an encode on one thread counts what it
-    /// counted before there were threads. Under Second Life's preset
-    /// sixteen threads add 8 MiB to a megapixel texture's 0.1 MiB of
-    /// layouts, of 112 MiB allowed.
+    /// The executor may be a [`ScopedThreads`](crate::encode::ScopedThreads), which
+    /// starts threads for each encode, a rayon pool with the `parallel` feature, or
+    /// any [`Executor`]. The library starts no threads of its own.
     ///
     /// # Examples
     ///
@@ -834,6 +830,35 @@ impl Encoder {
     /// assert_eq!(bytes, encoder.encode(&image)?);
     /// # Ok::<(), pnj2k::Error>(())
     /// ```
+    ///
+    /// # What runs where
+    ///
+    /// | On the threads | On the calling thread |
+    /// |---|---|
+    /// | Reading rows in, and the colour transform | Resizing, and filling under alpha |
+    /// | Each component's wavelet | Choosing what goes in each layer |
+    /// | Quantising and coding the code-blocks | Writing the codestream |
+    ///
+    /// Each step uses as many threads as it has work for. A small tile is encoded
+    /// on the calling thread alone.
+    ///
+    /// # Memory
+    ///
+    /// The encoder keeps, for each thread it has used, a block coder, and working
+    /// memory for the wavelet as large as a component. What the threads past the
+    /// first reserve counts against what the image allows its tile layouts: 16
+    /// bytes a sample and 64 MiB, as [`encode`](Self::encode) says. They
+    /// reserve:
+    ///
+    /// - for each thread that codes, the largest code-block's magnitudes: 4 bytes a
+    ///   sample, or 12 under a region of interest or past 16 bits;
+    /// - for each thread that transforms, the wavelet's working memory.
+    ///
+    /// This matters only for unusual parameters. Under the Second Life preset,
+    /// sixteen threads add 8 MiB to a megapixel texture's 0.1 MiB of layouts, of
+    /// 112 MiB allowed. An encode whose layouts come near the allowance may be
+    /// refused on many threads, with [`Error::InvalidParameter`], though one thread
+    /// would take it.
     #[must_use]
     pub fn on<'a>(&'a mut self, executor: &'a dyn Executor) -> Threaded<'a> {
         Threaded {
@@ -2634,19 +2659,26 @@ fn check(image: &ImageRef<'_>) -> Result<(), Error> {
     Ok(())
 }
 
-/// Resizes `image` to `width` by `height`, as an encode asked to resize it does.
+/// Resizes `image` to `width` by `height`, exactly as an encode asked to resize
+/// does.
 ///
-/// Colour is averaged in linear light, normal maps' vectors are
-/// renormalised, and data is averaged as it is. Shrinking averages the
-/// pixels each new pixel covers; growing interpolates linearly. Colour is
-/// averaged without weighting by alpha, so the colour under transparent
-/// pixels bleeds into the visible pixels beside them. Gives packed rows of
-/// the image's channels.
+/// Use it when you want the resized pixels themselves. To resize while
+/// encoding, use
+/// [`EncodeParamsBuilder::resize`](crate::encode::EncodeParamsBuilder::resize).
+/// The result has packed rows, with the image's channels.
 ///
-/// An encode whose JP2 file's palette looks up a component of the image
-/// ([`Jp2::palette`](crate::jp2::Jp2::palette)) resizes it otherwise, each
-/// pixel a copy of the image's nearest it, since averaged indices look up
-/// other colours.
+/// What is averaged depends on `content`: colour in linear light, normal maps
+/// with their vectors renormalised, and data as it is. Shrinking averages the
+/// pixels that each new one covers. Growing interpolates linearly.
+///
+/// **Transparent pixels count.** Colour is averaged without regard to alpha, so
+/// the colour under transparent pixels bleeds into the visible ones beside
+/// them.
+///
+/// **Palettes are different.** Where a JP2 file's palette looks up a component
+/// ([`Jp2::palette`](crate::jp2::Jp2::palette)), an encode copies the nearest
+/// pixel instead, since an average of two indices would be another colour. This
+/// function does not do that.
 ///
 /// # Examples
 ///
@@ -2661,14 +2693,15 @@ fn check(image: &ImageRef<'_>) -> Result<(), Error> {
 ///
 /// # Errors
 ///
-/// [`Error::InvalidRequest`] for an image `Encoder::encode` refuses, or a
-/// size of no samples, of more than 32,768 per side, or of more pixels
-/// than 64 times the image's and 2048 by 2048 together, or a working
-/// buffer larger than the address space can hold.
-/// [`Error::OutOfMemory`] where the system refuses the memory of the
-/// resize: the image packed, a float for each of its samples, of the
-/// samples it makes and of the image resized along one axis, and the
-/// result.
+/// - [`Error::InvalidRequest`] for:
+///   - an image that `Encoder::encode` refuses;
+///   - a size of no samples, or of more than 32,768 a side;
+///   - a size of more pixels than 64 times the image's and 2048 by 2048
+///     together;
+///   - a working buffer larger than the address space can hold.
+/// - [`Error::OutOfMemory`] where the system refuses the memory: for the packed
+///   image, a float for each of its samples, the samples it makes, the image
+///   resized along one axis, and the result.
 pub fn resize(
     image: &ImageRef<'_>,
     width: u32,

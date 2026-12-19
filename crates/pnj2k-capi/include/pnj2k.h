@@ -103,34 +103,31 @@
 #define PNJ2K_FLIP_ROWS 1
 
 /**
- * `pnj2k_decode_params.flags`: runs the irreversible (9/7) wavelet in 32-bit
- * floating point.
+ * `pnj2k_decode_params.flags`: runs the lossy (9/7) wavelet in 32-bit floating
+ * point throughout.
  *
- * It applies to components of up to 8 bits.
+ * Most programs should leave this off. By default, components of up to 8 bits
+ * use 16-bit fixed point, which is faster. For an image that decodes within its
+ * components' range, it is within about one code value of floating point. Data
+ * that decodes far outside it, as truncated or damaged data may, can saturate
+ * fixed point.
  *
- * A decode runs it in 16-bit fixed point for them by default, which is
- * faster and, for an image that decodes within its components' range,
- * within about a code value of floating point; data that decodes far
- * outside it, as truncated or damaged data may, can saturate fixed point.
- * These run in floating point either way:
+ * # What always runs in floating point
  *
- * - a component whose packets the decode reads hold data fine enough for
- *   fixed point's own rounding to count, a quantisation error of under
- *   about two code values RMS: most finely quantised whole files, and a
- *   prefix or a decode of fewer layers where what it reads is that fine
- *   (docs/behaviour.md, "Fixed or floating point");
- * - an image's alpha, the second component of two or the fourth of four,
- *   so that its 0 and 255 stay 0 and 255;
- * - a component the decode synthesises no level of, its lowest resolution
- *   alone, where `reduce` discards all its levels;
- * - every component of an image of 32 by 32 pixels or fewer at the
- *   resolution decoded (a region of a larger image keeps fixed point);
- * - planes of `PNJ2K_FLOAT_PLANES`.
+ * - Finely coded data: a component whose packets leave a quantisation error of
+ *   under about two code values RMS, where fixed point's own rounding would
+ *   show. Most finely quantised whole files are that fine. So is a prefix, or a
+ *   decode of fewer layers, if what it reads is (docs/behaviour.md, "Fixed or
+ *   floating point").
+ * - An image's alpha, the second component of two or the fourth of four, so
+ *   that its 0 and 255 stay 0 and 255.
+ * - A component whose every level `reduce` discards.
+ * - Every component of an image that decodes to 32 by 32 pixels or fewer. A
+ *   region of a larger image keeps fixed point.
+ * - Planes of `PNJ2K_FLOAT_PLANES`.
  *
- * Fixed point is so left to coarse data, a texture's first bytes among
- * them. Floating point decodes the third and fourth no slower, and fixed
- * point put up to three of their samples in a hundred a code value from
- * it.
+ * In the third and fourth cases floating point is no slower, and fixed point
+ * put up to three samples in a hundred a code value out.
  */
 #define PNJ2K_FLOATING_POINT 2
 
@@ -899,30 +896,35 @@ typedef enum pnj2k_warning_kind {
    */
   PNJ2K_WARNING_MISPLACED_BOX = 19,
   /**
-   * The JP2 box of type `code` at `offset` disagrees with the codestream.
+   * The JP2 box of type `code` at `offset` disagrees with the codestream, or
+   * breaks a rule of T.800 Annex I.
    *
-   * It is an image header box whose height, width, component count or
-   * bits per component is not SIZ's, or whose length, compression type,
-   * UnkC or IPR T.800 I.5.3.1 does not allow; a bits per component box
-   * whose bits are not SIZ's, or of components all alike (I.5.3.2); a
-   * component mapping box with a reserved mapping type, read
-   * as direct use, or that names a component or palette column the file
-   * does not have, which a decode into pixels refuses with
-   * `PNJ2K_INVALID_DATA`, or in a header box with no palette box, which
-   * is ignored; or a channel definition box that names a channel
-   * the image does not have, leaves one out, gives a colour no channel, or
-   * gives two channels one type and association or a colour two opacity
-   * channels (I.5.3.6), or makes a channel of
-   * signed values opacity (T.800 Table I.16); or a colour
-   * specification box of sRGB, greyscale or sYCC over a colour channel of
-   * signed values, which none of them takes (T.800 Table I.10). Strict
-   * mode also holds the first colour specification box to a method and
-   * enumerated space the file's format defines, the file type box to
-   * its brand, a JPH file's codestream to HTJ2K, channel definitions
-   * and component mappings to T.800 Tables I.14 to I.19, and boxes to
-   * Annex I's structure; the message names the rule. The codestream's
-   * size is used, and a definition of a channel the image lacks is
-   * ignored.
+   * The codestream's own size and depth are used. The message names the rule.
+   * The box is one of these:
+   *
+   * - An image header box whose height, width, component count or bits per
+   *   component is not SIZ's, or whose length, compression type, UnkC or IPR
+   *   T.800 I.5.3.1 does not allow.
+   * - A bits per component box whose bits are not SIZ's, or of components that
+   *   are all alike (I.5.3.2).
+   * - A component mapping box that:
+   *   - has a reserved mapping type, which is read as direct use;
+   *   - names a component or palette column the file does not have, which a
+   *     decode into pixels refuses with `PNJ2K_INVALID_DATA`;
+   *   - is in a header box with no palette box, and is ignored.
+   * - A channel definition box (I.5.3.6) that:
+   *   - names a channel the image does not have, which is ignored;
+   *   - leaves a channel out, or gives a colour no channel;
+   *   - gives two channels one type and association, or a colour two opacity
+   *     channels;
+   *   - makes a channel of signed values opacity (Table I.16).
+   * - A colour specification box of sRGB, greyscale or sYCC over a colour channel
+   *   of signed values, which none of them takes (Table I.10).
+   *
+   * Strict mode also checks the first colour specification box for a method and
+   * enumerated space that the file's format defines, the file type box for its
+   * brand, a JPH file's codestream for HTJ2K, channel definitions and component
+   * mappings against Tables I.14 to I.19, and boxes against Annex I's structure.
    */
   PNJ2K_WARNING_INVALID_BOX = 20,
   /**
@@ -2976,25 +2978,43 @@ typedef struct pnj2k_transcode_report {
 #define PNJ2K_LIMIT_EXCEEDED 5
 
 /**
- * The request cannot be met for this codestream or image.
+ * The request does not suit this codestream or image.
  *
- * For a codestream: components it does not have, more levels discarded
- * than it has, a pixel format that does not fit them. Or an image the
- * encoder or a resize cannot take: no samples, a
- * side over 32768, other than 1 to 16 channels, a source buffer or stride
- * too short, a comment over 65531 bytes, a size to resize to out of range
- * or of more pixels than 64 times the image's and 2048 by 2048 together.
- * Or encode parameters that ask more of the encoder than the image allows:
- * packets, or its tiles' resolutions and subbands, past four for each of
- * its samples and 2^20 more; steps of ordering the tiles' packets, one for
- * each progression change and each resolution of each tile, past 16 a
- * sample and 2^24 more; tile layouts of code-blocks, precincts and
- * tag trees past 16 bytes a sample and 64 MiB more; sizings of a
- * code-block or a packet by its layers' allocation past 16 a sample and
- * 2^24 more, which may be found only once the image is coded; or a region
- * of interest's rectangles, over the tile-components it applies to, past
- * as many. Or a transcode the transcoder cannot make: of a prefix that
- * holds no quality layer whole, or to a magnitude bound outside 8 to 74.
+ * The message says why. For a decode:
+ *
+ * - components the codestream does not have, more levels discarded than it has,
+ *   or a pixel format that does not fit its components.
+ *
+ * For an encode or a resize:
+ *
+ * - an image of no samples, with a side over 32768, or with other than 1 to 16
+ *   channels;
+ * - a source buffer or stride too short;
+ * - a comment over 65531 bytes;
+ * - a size to resize to that is out of range, or of more pixels than 64 times
+ *   the image's and 2048 by 2048 together;
+ * - encode parameters that ask for more than the image allows (below).
+ *
+ * For a transcode:
+ *
+ * - a prefix that holds no quality layer whole, or a magnitude bound outside 8
+ *   to 74.
+ *
+ * # What an image allows
+ *
+ * Parameters such as tiny code-blocks can cost far more than the image itself.
+ * An encode refuses more than:
+ *
+ * - 4 packets a sample, or resolutions and subbands of its tiles, and 2^20
+ *   more;
+ * - 16 steps a sample of ordering the tiles' packets, and 2^24 more: one step
+ *   for each progression change and each resolution of each tile;
+ * - 16 bytes a sample of tile layouts (code-blocks, precincts and tag trees),
+ *   and 64 MiB more;
+ * - 16 sizings a sample of a code-block or a packet to fill the layers, and
+ *   2^24 more, which may be found only once the image is coded;
+ * - 16 a sample, and 2^24 more, of a region of interest's rectangles over the
+ *   tile-components it applies to.
  */
 #define PNJ2K_INVALID_REQUEST 6
 
@@ -3140,27 +3160,25 @@ pnj2k_status pnj2k_codestream_parse(struct pnj2k_decoder *dec,
                                     struct pnj2k_codestream **out);
 
 /**
- * Parses the main header `data` begins with alone, as a codestream of no
- * tile-part, which decodes to mid-grey.
+ * Parses only the main header, so that a viewer can show an image's shape
+ * before any of its data has arrived.
  *
- * Its decodes give every tile missing, each sample at the middle of its
- * component's range, with the warning `PNJ2K_WARNING_TRUNCATED`. It is for the first bytes of a stream, which `pnj2k_codestream_parse`
- * refuses with `PNJ2K_TRUNCATED` until they hold the SOT marker that ends
- * the main header, since a longer prefix may hold more of its marker
- * segments: a viewer decodes it where it would decode the texture, at the
- * image's size and in its pixel format. The main header's marker segments
- * `data` holds whole are read, up to its first SOT or EOC marker; a
- * segment the data ends inside is not, nor anything from the first SOT
- * marker on. So its levels, registration and comments may not be those of
- * the whole codestream. `pnj2k_codestream_extend` with more of the data
- * parses it as `pnj2k_codestream_parse` does.
+ * `pnj2k_codestream_parse` refuses the first bytes of a stream with
+ * `PNJ2K_TRUNCATED` until the main header is whole. This takes the same
+ * arguments, and accepts them sooner. The codestream it gives has no data: it
+ * decodes to mid-grey, at the image's size and in its pixel format, with the
+ * warning `PNJ2K_WARNING_TRUNCATED`. Once more has arrived,
+ * `pnj2k_codestream_extend` carries on as after `pnj2k_codestream_parse`.
  *
- * A codestream whose EOC marker follows its main header parses as
- * `pnj2k_codestream_parse` gives it. The data is `PNJ2K_TRUNCATED` only
- * where it ends before the main header's SIZ, COD and QCD marker segments
- * are whole. Strict mode, which fails on every warning, refuses the rest
- * as `PNJ2K_STRICT`. Otherwise as `pnj2k_codestream_parse`, whose
- * arguments it takes.
+ * It reads the marker segments that `data` holds whole, up to the first SOT or
+ * EOC marker. A header that is still arriving may hold more of them, so the
+ * levels, registration and comments may differ from those of the whole file. A
+ * codestream whose EOC marker follows its main header parses as
+ * `pnj2k_codestream_parse` gives it.
+ *
+ * `PNJ2K_TRUNCATED` is then only for data that ends before the SIZ, COD and QCD
+ * marker segments are whole. Strict mode, which fails on every warning, refuses
+ * the rest with `PNJ2K_STRICT`.
  *
  * # Safety
  *
@@ -3208,22 +3226,29 @@ pnj2k_status pnj2k_codestream_extend(struct pnj2k_decoder *dec,
                                      size_t len);
 
 /**
- * Parses `data` in place of the data `cs` holds, with its mode and limits.
+ * Parses another file in place of the one `cs` holds, reusing its memory.
  *
- * The codestream becomes what `pnj2k_codestream_parse` gives with the mode
- * and limits `cs` was parsed with, reusing its storage. Where `data` is a
- * raw codestream (not JP2) that begins with the main header this function
- * parsed last, plus the four bytes after it, and that header fit in 4 KiB
- * and was read without warnings or PPM marker segments, the main header is
- * taken again and only what follows it is parsed. `pnj2k_codestream_parse`,
- * `pnj2k_codestream_parse_main_header` and `pnj2k_codestream_extend` keep
- * nothing for this, so the first call after any of them parses the whole
- * header and an extend in between drops what was kept. A program that
- * decodes one texture after another keeps one codestream for them all.
+ * A program that decodes one texture after another can keep one codestream for
+ * all of them. It becomes what `pnj2k_codestream_parse` would give, with the
+ * mode and limits that `cs` was parsed with.
  *
- * Comments read from the codestream before the call are no longer valid
- * after it. On failure, `cs` is left as it was, and `dec` keeps the
- * failure's message.
+ * Comments read from the codestream before the call are no longer valid after
+ * it. On failure `cs` is left as it was, and `dec` keeps the message.
+ *
+ * # When it can skip the header
+ *
+ * If the new data begins with the same main header as the last, that header is
+ * not parsed again. This needs:
+ *
+ * - a raw codestream, not a JP2 file;
+ * - the main header that this function parsed last, and the four bytes after
+ *   it, byte for byte;
+ * - that header to have fitted in 4 KiB, and to have been read without warnings
+ *   or PPM marker segments.
+ *
+ * `pnj2k_codestream_parse`, `pnj2k_codestream_parse_main_header` and
+ * `pnj2k_codestream_extend` keep nothing for this. So the first call after any
+ * of them parses the whole header, and an extend in between drops what was kept.
  *
  * # Safety
  *
@@ -3514,32 +3539,40 @@ bool pnj2k_cancel_is_raised(const struct pnj2k_cancel *token);
 void pnj2k_cancel_free(struct pnj2k_cancel *token);
 
 /**
- * Parses `data` and decodes it into `out` in one call.
+ * Parses `data` and decodes it into `out`, in one call.
  *
- * It gives what `pnj2k_codestream_parse` with `params->parse` followed by
- * `pnj2k_codestream_decode` gives. For small raw codestreams, `dec` keeps
- * the parsed codestream (its comments and, from the second decode on, up to
- * 4 KiB of the input's first bytes) between one-shot calls so subsequent
- * calls with the same mode and limits reuse it as
- * `pnj2k_codestream_parse_again` does until replaced or `pnj2k_decoder_free`.
+ * To decode one file several times, or while it is still arriving, use
+ * `pnj2k_codestream_parse` and `pnj2k_codestream_decode` instead. This gives
+ * what those two give.
  *
- * `params` may be NULL for the defaults: the whole image, every component,
- * at full resolution, in the format its components suggest.
+ * - `params` may be NULL for the defaults: the whole image, every component, at
+ *   full resolution, in the format its components suggest. `params->parse`
+ *   holds the mode and limits of the parse.
+ * - `out` says where the pixels go. With `out->pixels` NULL, the decoder
+ *   allocates them, and `pnj2k_image_free` frees them. To use your own buffer,
+ *   set `out->pixels`, `out->size` and, unless rows are packed, `out->stride`.
  *
- * To decode into a buffer of its own, the caller sets `out->pixels`,
- * `out->size` and, unless rows are packed, `out->stride`. With
- * `out->pixels` NULL, the decoder allocates the pixels from its allocator,
- * and `pnj2k_image_free` frees them. Pixels it allocates count toward
- * `max_decoded_bytes` in rows `out->stride` apart, and more of them are
- * `PNJ2K_LIMIT_EXCEEDED` before the allocator is asked; the bytes a stride
- * leaves between rows are zero. An image holding pixels the decoder
- * allocated (`pixels` and `release` set) is refused with
- * `PNJ2K_INVALID_ARGUMENT` until they are freed.
+ * The call sets `out`'s width, height, format, stride, capacity, release and
+ * release_user (NULL for your own buffer), and its pixels and size where it
+ * allocated them. On failure `out` is unchanged, but pixels in your own buffer
+ * may be partly written.
  *
- * The decode sets `out`'s width, height, format, stride, capacity,
- * release and release_user (NULL for the caller's buffer), and its pixels
- * and size where it allocated them. On failure `out` is unchanged, but the
- * caller's pixels may be partly written.
+ * # Pixels the decoder allocates
+ *
+ * - They come from the decoder's allocator, and count toward
+ *   `max_decoded_bytes` in rows `out->stride` apart. Too many are
+ *   `PNJ2K_LIMIT_EXCEEDED`, before the allocator is asked.
+ * - Bytes that a stride leaves between rows are zero.
+ * - An image that still holds such pixels (`pixels` and `release` set) is
+ *   refused with `PNJ2K_INVALID_ARGUMENT` until they are freed.
+ *
+ * # What the decoder keeps
+ *
+ * For small raw codestreams, `dec` keeps the parse for the next one-shot call:
+ * its comments and, from the second decode on, up to 4 KiB of the input's first
+ * bytes. A call with the same mode and limits reuses it, as
+ * `pnj2k_codestream_parse_again` does. It lasts until it is replaced, or until
+ * `pnj2k_decoder_free`.
  *
  * # Safety
  *
@@ -3689,19 +3722,19 @@ void pnj2k_encoder_free(struct pnj2k_encoder *enc);
 const char *pnj2k_encoder_last_error(const struct pnj2k_encoder *enc);
 
 /**
- * Encodes `image` with `params` and writes the codestream to `out`.
+ * Encodes the pixels `image` describes, and writes the file's bytes to `out`.
  *
- * NULL `params` selects the defaults. The encoder's allocator supplies
- * the buffer, which `pnj2k_buffer_free` releases. Sets `data`, `len`,
- * `capacity`, `release` and `release_user`. `enc` stores any error message.
+ * - `params` may be NULL for the defaults: a lossy Part 1 codestream with one
+ *   quality layer of everything, on the caller's thread. The bytes are the same
+ *   on any number of threads.
+ * - `out` receives the bytes, from the encoder's allocator. Free them with
+ *   `pnj2k_buffer_free`. The call sets its `data`, `len`, `capacity`, `release`
+ *   and `release_user`.
  *
- * The encode runs on the caller's thread, and on others beside it where
- * `params->threads` or `params->pool` asks: to the same bytes.
- *
- * `out` is checked first. If both `data` and `release` are set, it still
- * holds library-owned bytes and the call returns `PNJ2K_INVALID_ARGUMENT`.
- * Free the buffer with `pnj2k_buffer_free` before encoding again.
- * Failure leaves `out` unchanged.
+ * `out` is checked first. If both its `data` and `release` are set, it still
+ * holds bytes of the library's, and the call returns `PNJ2K_INVALID_ARGUMENT`.
+ * Free it with `pnj2k_buffer_free` before using it again. A failure leaves `out`
+ * unchanged, and `enc` keeps its message.
  *
  * # Safety
  *
@@ -3796,26 +3829,28 @@ pnj2k_status pnj2k_resize(struct pnj2k_encoder *enc,
 void pnj2k_buffer_free(struct pnj2k_buffer *buffer);
 
 /**
- * Makes a pool of `threads` threads for decodes, encodes and transcodes to
- * share: as many as the machine runs at once for 0, and never more than
- * that.
+ * Makes a pool of threads for decodes, encodes and transcodes to share.
  *
- * A decode whose `pnj2k_decode_params.pool` names the pool, an encode
- * whose `pnj2k_encode_params.pool` does, or a transcode whose
- * `pnj2k_transcode_params.pool` does, spreads over the pool's threads
- * rather than its decoder's, encoder's or transcoder's own, so that they
- * run no more threads between them, on however many threads they are
- * called, than the pool has. With the crate's `parallel` feature the pool keeps its threads: a
- * decode runs on its caller's thread, which writes its output, and the
- * rest of its jobs go to the pool, whose threads take them as they come
- * free, so a call that finds them busy goes on alone until they do. A
- * decode with too little to repay other threads runs on its caller's
- * thread alone and hands the pool nothing. Without the feature the pool
- * starts threads for each call, as a decoder does, and a call that finds
+ * Name it in `pnj2k_decode_params.pool`, `pnj2k_encode_params.pool` or
+ * `pnj2k_transcode_params.pool`. However many calls use it at once, they run no
+ * more threads between them than it has. Free it with `pnj2k_pool_free`.
+ *
+ * `threads` is how many, and never more than the machine runs at once. 0 is as
+ * many as it does.
+ *
+ * # How it runs
+ *
+ * With the crate's `parallel` feature, the pool keeps its threads. A decode
+ * writes its output on its caller's thread, and gives the rest of its jobs to
+ * the pool, whose threads take them as they come free. So a call that finds them
+ * busy carries on alone until they are not. A decode with too little work to
+ * repay other threads uses only its caller's.
+ *
+ * Without the feature, the pool starts threads for each call. A call that finds
  * them all taken runs on its caller's thread.
  *
- * NULL only after an internal error, a panic caught at the boundary;
- * running out of memory aborts. Free it with `pnj2k_pool_free`.
+ * NULL only after an internal error, a panic caught at the boundary. Running out
+ * of memory aborts.
  */
 struct pnj2k_pool *pnj2k_pool_new(uint32_t threads);
 
@@ -3885,45 +3920,48 @@ void pnj2k_transcoder_free(struct pnj2k_transcoder *tr);
 const char *pnj2k_transcoder_last_error(const struct pnj2k_transcoder *tr);
 
 /**
- * Transcodes the Part 1 codestream `cs`, parsed from `data`, to an HTJ2K
- * one, or a JP2 file to a JPH file, and writes it to `out`.
+ * Converts the Part 1 codestream `cs`, parsed from `data`, to HTJ2K, and
+ * writes it to `out`. A JP2 file becomes a JPH file.
  *
- * Each code-block's coding passes are decoded to the quantised magnitudes
- * they give and coded again with the HT block coder (ITU-T T.814); the
- * wavelet, quantisation, tiles, precincts and progression stay as they
- * are, so the output decodes to the samples the input decodes to. A JP2
- * file gives a JPH file of the same header. A prefix of a codestream
- * gives the quality layers it holds whole; one that holds none is
- * `PNJ2K_INVALID_REQUEST`. An input that is HTJ2K already passes through
- * as it is (`PNJ2K_TRANSCODE_PASSED_THROUGH`).
+ * The output decodes to the same samples as the input, unless `params` sets a
+ * magnitude bound. It is never decoded to pixels, so this is faster than a
+ * decode and an encode.
  *
- * The transcode keeps the codestream's mode. One parsed in strict mode is
- * refused, `PNJ2K_STRICT`, whatever a strict decode refuses. One parsed in
- * lenient mode is transcoded wherever a lenient decode of it succeeds,
- * whatever that decode works around: the output decodes, at every
- * resolution and every layer the transcode keeps, to the samples the
- * decode gives there. A flaw with a pixel-free repair is repaired, and the
- * output conforms; one with none is carried into the output, which a
- * strict decode then refuses. `report->repairs` says which, and the
- * transcoder keeps the decode's warnings. `data` is the data the
- * codestream was parsed from, or a longer prefix of it; the codestream's
- * limits hold, its `max_decoded_bytes` bounding what the transcode writes
- * too.
+ * - `data` is the data that the codestream was parsed from, or a longer
+ *   prefix of it.
+ * - `params` may be NULL for the defaults: one quality layer, on the caller's
+ *   thread. The bytes are the same on any number of threads.
+ * - `out` receives the bytes, from the transcoder's allocator. Free them with
+ *   `pnj2k_buffer_free`. The call sets its `data`, `len`, `capacity`,
+ *   `release` and `release_user`.
+ * - `report` may be NULL. Otherwise it is filled with what the transcode did.
  *
- * NULL `params` selects the defaults: one layer, on the caller's thread.
- * The transcoder's allocator supplies the bytes, which `pnj2k_buffer_free`
- * releases. Sets `out`'s `data`, `len`, `capacity`, `release` and
- * `release_user`, and fills `report`, which may be NULL, with what the
- * transcode did. `tr` keeps the failure's message, or the warnings of a
- * success.
+ * A prefix of a codestream gives the quality layers it holds whole. One that
+ * holds none is `PNJ2K_INVALID_REQUEST`. An input that is HTJ2K already comes
+ * back unchanged (`PNJ2K_TRANSCODE_PASSED_THROUGH`).
  *
- * The transcode runs on the caller's thread, and on others beside it where
- * `params->threads` or `params->pool` asks: to the same bytes.
+ * # Damaged input
  *
- * `out` is checked first. If both `data` and `release` are set, it still
- * holds library-owned bytes and the call returns `PNJ2K_INVALID_ARGUMENT`.
- * Free the buffer with `pnj2k_buffer_free` before transcoding into it
- * again. Failure leaves `out` and `report` unchanged.
+ * The transcode keeps the mode that the codestream was parsed in:
+ *
+ * - Strict: it refuses whatever a strict decode refuses, with `PNJ2K_STRICT`.
+ * - Lenient: it succeeds wherever a lenient decode does, and the output
+ *   decodes to the samples that decode gives, at every resolution and in every
+ *   layer it keeps. A problem is repaired where that leaves the samples alone,
+ *   so that the output conforms. Otherwise it is carried into the output,
+ *   which a strict decode then refuses. `report->repairs` says which, and the
+ *   transcoder keeps the decode's warnings.
+ *
+ * # Limits and failures
+ *
+ * The codestream's limits hold, and its `max_decoded_bytes` bounds what the
+ * transcode writes too.
+ *
+ * `out` is checked first. If both its `data` and `release` are set, it still
+ * holds bytes of the library's, and the call returns
+ * `PNJ2K_INVALID_ARGUMENT`. Free it with `pnj2k_buffer_free` before using it
+ * again. A failure leaves `out` and `report` unchanged, and `tr` keeps its
+ * message.
  *
  * # Safety
  *

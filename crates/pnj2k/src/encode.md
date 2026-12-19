@@ -1,70 +1,69 @@
-The parameters an encode takes, its images beyond 8-bit pixels, and the
-threads it can run on.
+The parameters an encode takes, and the kinds of image it accepts.
 
-[`EncodeParams::new`](crate::EncodeParams::new) and
-[`EncodeParams::second_life`](crate::EncodeParams::second_life) are whole
-sets of parameters. Any other set comes from an [`EncodeParamsBuilder`],
-which [`EncodeParams::builder`](crate::EncodeParams::builder) starts and
-[`EncodeParams::into_builder`](crate::EncodeParams::into_builder) starts
-from a set already made. Its [`build`](EncodeParamsBuilder::build) checks
-each parameter against its range. Most of this module is what the
-builder's methods take:
+# Setting parameters
 
-- How the codestream is laid out: [`Tiles`], [`TileParts`],
-  [`ProgressionChange`], the optional [`Markers`], and the [`Profile`]
-  the codestream declares.
-- How samples are coded: [`BlockStyle`], with [`HtSets`] for HT
-  code-blocks; [`Quantisation`] and its [`QuantisationStyle`]; a region
-  of interest, [`Roi`]; and [`ComponentParams`] for a component coded
-  unlike the rest.
-- How bytes are spent: a [`Layer`] target for each quality layer; their
-  [`TileAllocation`] among tiles; and the [`Weighting`] of error among
-  subbands.
-- What the image is: [`Content`], which decides how colour, packed data
-  and normal maps are treated.
+Start a builder, change what you need, and call
+[`build`](EncodeParamsBuilder::build), which checks each value:
 
-The progression order is the crate root's
-[`Progression`](crate::Progression), which a parse reports too, and a
-JP2 file's metadata is [`jp2::Jp2`](crate::jp2::Jp2).
+```rust
+use pnj2k::EncodeParams;
+use pnj2k::encode::Layer;
 
-An encode takes interleaved 8-bit pixels as the crate root's
-[`ImageRef`](crate::ImageRef). Its other images are here: [`ImageRef16`],
-interleaved samples of up to 16 bits, for
-[`Encoder::encode16`](crate::Encoder::encode16); and [`Components`],
-planar [`ComponentRef`]s each of its own size, depth and signedness, for
-[`Encoder::encode_components`](crate::Encoder::encode_components).
-[`ComponentSamples`] is the slice a component's samples come in.
+let params = EncodeParams::builder()
+    .layers(&[Layer::Psnr(40.0)])
+    .build()?;
+# let _ = params;
+# Ok::<(), pnj2k::Error>(())
+```
 
-[`resize`] resamples pixels as an encode told to resize them
-([`EncodeParamsBuilder::resize`]) does, for a caller that wants the
-resized image itself.
+[`EncodeParams::builder`](crate::EncodeParams::builder) starts from Part
+1's usual parameters. To start from a preset instead, call
+[`into_builder`](crate::EncodeParams::into_builder) on it, as in
+`EncodeParams::second_life().into_builder()`.
 
-An encode runs on the caller's thread unless it is made through
-[`Encoder::on`](crate::Encoder::on), which names an [`Executor`] and gives
-a [`Threaded`] encoder: the encoder's own methods, spread over the
-executor's threads. The executor is the one a decode takes
-([`DecodeRequest::executor`](crate::DecodeRequest::executor)), the same
-trait under [`decode`](crate::decode): [`ScopedThreads`] is the one the
-crate supplies, and the `parallel` feature implements the trait for
-rayon's thread pools. The bytes are the same on any executor, any number
-of threads and whatever order its jobs run in, and so is an error, with
-one exception: what each thread past the first reserves counts against
-what the image allows its tile layouts, so an encode whose layouts come
-near that may be refused on many threads where it is taken on few. A
-tile's rows are read in and taken through the colour transform, its
-components are transformed and its code-blocks are quantised and coded on
-the threads, each step on as many as it has work for: a colour image of
-about a hundred pixels a side is coded on the caller's thread alone.
-Resizing, the layers' allocation and the writing of the codestream stay
-on the caller's thread.
+Most of this module is what the builder's methods take:
 
-With the `unstable-measure` feature, `Report` says what the last encode
-made: each layer's target and size.
+| To choose | Use |
+|---|---|
+| Lossless or lossy | [`reversible`](EncodeParamsBuilder::reversible) |
+| How large, or how good, each quality layer is | [`Layer`] |
+| What the image holds: colour, data or a normal map | [`Content`] |
+| How error is weighed between parts of the image | [`Weighting`] |
+| HTJ2K, and other code-block options | [`BlockStyle`], [`HtSets`] |
+| Tiles | [`Tiles`], [`TileParts`], [`TileAllocation`] |
+| The order of the data | [`Progression`](crate::Progression), [`ProgressionChange`] |
+| How coarsely a lossy encode rounds | [`Quantisation`], [`QuantisationStyle`] |
+| An area that arrives first | [`Roi`] |
+| One component coded unlike the rest | [`ComponentParams`] |
+| Optional markers, and a declared profile | [`Markers`], [`Profile`] |
+| A JP2 file and its metadata | [`jp2::Jp2`](crate::jp2::Jp2) |
+
+# Kinds of image
+
+| Image | Type | Method |
+|---|---|---|
+| Interleaved, 8-bit | [`ImageRef`](crate::ImageRef) | [`encode`](crate::Encoder::encode) |
+| Interleaved, up to 16-bit | [`ImageRef16`] | [`encode16`](crate::Encoder::encode16) |
+| Separate planes, each with its own size, depth and sign | [`Components`] of [`ComponentRef`]s | [`encode_components`](crate::Encoder::encode_components) |
+
+[`resize`] shrinks or enlarges pixels exactly as
+[`EncodeParamsBuilder::resize`] does, for when you want the resized image
+itself.
+
+# Threads
+
+An encode runs on the thread that calls it. To spread it over several, go
+through [`Encoder::on`](crate::Encoder::on), which takes an [`Executor`]
+and gives a [`Threaded`] encoder with the same methods. The executors are
+those a decode takes: [`ScopedThreads`], a rayon pool with the `parallel`
+feature, or your own.
+
+The bytes are the same on any number of threads. A small image, such as a
+colour one of about a hundred pixels a side, stays on the calling thread.
 
 # Examples
 
-A texture under Second Life's preset, encoded on four threads to the
-bytes one thread gives:
+Encoding a texture with the streaming preset on four threads:
 
 ```rust
 use pnj2k::encode::ScopedThreads;
@@ -75,12 +74,11 @@ let image = ImageRef::new(&pixels, 256, 256, 256 * 4, 4);
 let mut encoder = Encoder::new(EncodeParams::second_life());
 let threads = ScopedThreads::new(4);
 let bytes = encoder.on(&threads).encode(&image)?;
-assert_eq!(bytes, encoder.encode(&image)?);
+assert_eq!(bytes, encoder.encode(&image)?); // the same on one thread
 # Ok::<(), pnj2k::Error>(())
 ```
 
-Twelve-bit samples as HT code-blocks, in four tiles and two quality
-layers:
+Encoding 12-bit samples as HTJ2K, in four tiles and two quality layers:
 
 ```rust
 use pnj2k::encode::{BlockStyle, ImageRef16, Layer, Tiles};
@@ -96,7 +94,7 @@ let params = EncodeParams::builder()
     .build()?;
 let bytes = Encoder::new(params).encode16(&image)?;
 
-let cs = Codestream::parse(&bytes, Mode::Strict)?;
-assert_eq!((cs.info().tiles, cs.info().layers), (4, 2));
+let codestream = Codestream::parse(&bytes, Mode::Strict)?;
+assert_eq!((codestream.info().tiles, codestream.info().layers), (4, 2));
 # Ok::<(), pnj2k::Error>(())
 ```

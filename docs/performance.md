@@ -1,9 +1,28 @@
 # Performance
 
-This document records decoding speed, encoding speed and encoded image
-quality, with the method, machine, commit and date for each measurement.
-Historical results are identified where they predate the current code.
-See [architecture.md](architecture.md) for the codec pipeline.
+This page records how fast pnj2k is, and how good its encodes are. Each
+measurement comes with its method, machine, commit and date, so that you can
+judge it or repeat it.
+
+**In short,** against OpenJPEG 2.5.4, on an AMD Zen 5 CPU:
+
+| | pnj2k | Details |
+|---|---|---|
+| Decoding on one core | 2.21 to 2.59 times as fast | [Decoding speed](#decoding-speed) |
+| Decoding photographs on 16 threads | 7.3 to 11.1 times as fast | [Over threads](#over-threads) |
+| Encoding with the streaming preset | 1.8 to 1.9 times as fast | [Encoding speed](#encoding-speed) |
+| Quality of the first 600 and 2000 bytes | 0.8 dB higher PSNR on average | [Encoded quality](#encoded-quality) |
+
+Quality depends on the size. In the larger layers, pnj2k's encodes were 3 to
+5% smaller and scored 0.2 to 1.6 dB lower at full size, under a quality cap
+that the preset has since dropped.
+
+Your images and your machine will give other numbers. To time pnj2k on your
+own files, see
+[CONTRIBUTING.md](../CONTRIBUTING.md#measuring).
+
+Some results are older than the current code, and say so.
+[architecture.md](architecture.md) explains how the codec works.
 
 ## Instruction sets
 
@@ -376,7 +395,7 @@ most: its hot code lies within one crate, and its kernels and Tier-1's
 passes are compiled for each instruction set whatever the build's
 target. One codegen unit is worth 1 to 2% to the encoder, and 2 to 3%
 with thin LTO, which alone is worth nothing to either; it makes the C
-library smaller where that is built alone (see [c-api.md](c-api.md)).
+library smaller where that is built alone (see [the C API reference](c-api-reference.md#building-for-speed)).
 Naming the machine's own CPU is worth 3 to 4% to the decoder and 9 to
 12% to the encoder, naming x86-64-v3 1% and 2%, and naming x86-64-v4 1 to
 2% to each. At commit 5e62678 the machine's own CPU was worth 9 to 10% to

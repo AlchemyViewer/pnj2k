@@ -319,15 +319,17 @@ impl MarkerLog for Markers {
     }
 }
 
-/// A parsed codestream: its headers, and where its packet data lies.
+/// A parsed file: its headers, and where its data lies.
 ///
-/// It holds no reference to the data it was parsed from: every decode is
-/// handed the data again, the same bytes or a longer prefix of them, so
-/// that a buffer that grows as bytes arrive can be reallocated between
-/// decodes. Each call that takes the data checks that it begins with every
-/// byte parsed, by a 64-bit digest of them all, and fails with
-/// [`Error::DataMismatch`] otherwise. One parse serves any number of
-/// decodes, on any thread.
+/// Make one with [`parse`](Self::parse), then give it to a
+/// [`Decoder`](crate::Decoder). One parse serves any number of decodes, on any
+/// number of threads.
+///
+/// **It does not hold the data.** You pass the data again to each decode: the
+/// same bytes, or a longer prefix of the same file. So a buffer that grows as
+/// bytes arrive can move in memory between decodes. Each call checks the data
+/// against a 64-bit digest of every byte parsed, and fails with
+/// [`Error::DataMismatch`] if it is not the same.
 ///
 /// # Examples
 ///
@@ -579,15 +581,22 @@ impl Codestream {
         (len == self.data_len).then_some(self.cache_identity)
     }
 
-    /// Parses a raw codestream or a JP2 file, with the default [`Limits`].
+    /// Parses a raw codestream, or a JP2 or JPH file, with the default
+    /// [`Limits`].
+    ///
+    /// `data` may be the start of a file that is still arriving, once it holds
+    /// the whole main header.
     ///
     /// # Errors
     ///
-    /// [`Error::NotJpeg2000`]; [`Error::Truncated`] where the data ends
-    /// inside the main header or before the SOT or EOC marker that ends it,
-    /// or, in a JP2 file, before the codestream box begins; [`Error::Invalid`] and [`Error::Unsupported`] for headers or
-    /// JP2 boxes that cannot be decoded; [`Error::LimitExceeded`]; and in
-    /// strict mode [`Error::Strict`].
+    /// - [`Error::Truncated`] where the main header is not whole yet: the data
+    ///   ends inside it, or before the SOT or EOC marker that ends it, or, in a
+    ///   JP2 file, before the codestream box begins. More data may fix it.
+    /// - [`Error::NotJpeg2000`] for another kind of file.
+    /// - [`Error::Invalid`] and [`Error::Unsupported`] for headers or JP2 boxes
+    ///   that cannot be decoded.
+    /// - [`Error::LimitExceeded`] for an image over the limits.
+    /// - [`Error::Strict`], in strict mode.
     pub fn parse(data: &[u8], mode: Mode) -> Result<Self, Error> {
         Self::parse_with_limits(data, mode, Limits::default())
     }
@@ -605,29 +614,15 @@ impl Codestream {
         Parser::<()>::new(data, mode, limits)?.run(None)
     }
 
-    /// Parses the main header `data` begins with alone, as a codestream of
-    /// no tile-part, which decodes to mid-grey.
+    /// Parses only the main header, so that a viewer can show an image's shape
+    /// before any of its data has arrived.
     ///
-    /// Its decodes give every tile missing, each sample at the middle of
-    /// its component's range, with [`Warning::Truncated`]. It is for the first bytes of a stream, which [`parse`](Self::parse)
-    /// refuses as [`Error::Truncated`] until they hold the SOT marker that
-    /// ends the main header, since a longer prefix may hold more of its
-    /// marker segments: a viewer shows such a decode at the image's size,
-    /// in its pixel format, where it would show a decode of the texture.
-    /// The main header's marker segments that `data` holds whole are read,
-    /// up to its first SOT or EOC marker; a segment the data ends inside is
-    /// not, nor anything from the first SOT marker on. So its levels,
-    /// [registration](Self::registration) and [comments](Self::comments)
-    /// may not be those of a parse of the whole codestream, whose main
-    /// header can hold more segments. Once more of the data has come,
-    /// [`extend`](Self::extend) and [`parse_again`](Self::parse_again)
-    /// parse it as `parse` does.
-    ///
-    /// A codestream whose EOC marker follows its main header parses as it
-    /// does with `parse`, with [`Warning::NoTileParts`]. Strict mode, which
-    /// fails on every warning, refuses the rest as
-    /// `Error::Strict(Warning::Truncated)`, as it refuses a prefix that holds
-    /// the SOT marker.
+    /// [`parse`](Self::parse) refuses the first bytes of a stream with
+    /// [`Error::Truncated`] until the main header is whole. This accepts them
+    /// sooner. The codestream it gives has no data: it decodes to mid-grey, at the
+    /// image's size and in its pixel format, with [`Warning::Truncated`]. Once
+    /// more has arrived, [`extend`](Self::extend) and
+    /// [`parse_again`](Self::parse_again) carry on as after `parse`.
     ///
     /// # Examples
     ///
@@ -652,12 +647,21 @@ impl Codestream {
     /// # Ok::<(), pnj2k::Error>(())
     /// ```
     ///
+    /// # What it reads
+    ///
+    /// It reads the marker segments that `data` holds whole, up to the first SOT
+    /// or EOC marker. A header that is still arriving may hold more of them, so
+    /// the levels, [registration](Self::registration) and
+    /// [comments](Self::comments) may differ from those of the whole file.
+    ///
+    /// A codestream whose EOC marker follows its main header parses as it does
+    /// with `parse`, with [`Warning::NoTileParts`]. Strict mode, which fails on
+    /// every warning, refuses the rest with `Error::Strict(Warning::Truncated)`.
+    ///
     /// # Errors
     ///
-    /// As [`parse`](Self::parse), but for a prefix that ends before the
-    /// SOT marker that ends the main header, which is
-    /// [`Error::Truncated`] only where the data ends before its SIZ, COD
-    /// and QCD marker segments are whole.
+    /// As [`parse`](Self::parse), except that [`Error::Truncated`] is only for
+    /// data that ends before its SIZ, COD and QCD marker segments are whole.
     pub fn parse_main_header(data: &[u8], mode: Mode) -> Result<Self, Error> {
         Self::parse_main_header_with_limits(data, mode, Limits::default())
     }
@@ -796,19 +800,18 @@ impl Codestream {
         levels
     }
 
-    /// The code-block style flags of a tile-component, by bit as
-    /// [`Info::code_block_style`] gives the main header's: those of
-    /// component `component` in tile `tile`, the tiles numbered in raster
-    /// order from 0. `None` where the codestream has no such tile or
-    /// component.
+    /// The code-block style flags of one component in one tile. `None` where there
+    /// is no such tile or component.
     ///
-    /// The style is the one a decode uses, under the precedence of T.800
-    /// A.6.1: of the tile's COC for the component, the tile's COD, the main
-    /// header's COC for it and the main header's COD, the first there is. A
-    /// tile whose tile-part headers set none of their own, or that the data
-    /// does not reach, has the main header's. So a tile-component may code
-    /// HT code-blocks (bit 6, 0x40) where the main header's COD does not,
-    /// or Part 1 ones where it gives HT code-blocks.
+    /// Tiles are numbered in raster order from 0. The bits are those that
+    /// [`Info::code_block_style`] lists for the main header.
+    ///
+    /// Tiles and components may have styles of their own, so a tile-component may
+    /// use HT code-blocks (bit 6, 0x40) where the main header does not, or the
+    /// other way round. This gives the style a decode uses, by T.800 A.6.1's
+    /// precedence: the tile's COC for the component, then the tile's COD, then the
+    /// main header's COC, then its COD. A tile that sets none of its own, or that
+    /// the data does not reach, has the main header's.
     ///
     /// # Examples
     ///
@@ -836,18 +839,13 @@ impl Codestream {
         (c < comps.len()).then(|| comps[c].style.block_style)
     }
 
-    /// Extends the parsed codestream with a longer prefix of the same data.
+    /// Takes a longer prefix of the same file, once more of it has arrived.
     ///
-    /// Headers are parsed again. Packet reading resumes at each tile's first
-    /// incomplete packet. Completed packets are reused unless parameters,
-    /// tile-parts or packed-header placement changed, in which case the tile
-    /// is read again from its start. Decodes and [`reach`](Self::reach) with
-    /// exactly `data` reuse the cached packets, and give what they give for
-    /// `data` parsed afresh: samples, reach and warnings alike, whatever the
-    /// decode discards.
-    ///
-    /// Beside the packets, the codestream keeps the working memory of their
-    /// reading for the next extension; a clone takes none of it.
+    /// Pass the data from its start, not only the new bytes. The headers are read
+    /// again, and packets from where reading stopped, so this is faster than
+    /// parsing afresh. A decode or a [`reach`](Self::reach) of exactly `data` then
+    /// gives what it would after a new parse: the same samples, reach and
+    /// warnings.
     ///
     /// # Examples
     ///
@@ -864,11 +862,21 @@ impl Codestream {
     /// # Ok::<(), pnj2k::Error>(())
     /// ```
     ///
+    /// # What is read again
+    ///
+    /// A tile is read from its start if its parameters, its tile-parts or the
+    /// place of its packed headers have changed. Otherwise the packets already
+    /// read are kept.
+    ///
+    /// The codestream also keeps the working memory of reading packets, for the
+    /// next call. A clone does not take it.
+    ///
     /// # Errors
     ///
-    /// [`Error::DataMismatch`] where `data` does not begin with the data
-    /// already parsed; as [`parse`](Self::parse); and in strict mode
-    /// [`Error::Strict`] for damaged packets.
+    /// - [`Error::DataMismatch`] where `data` does not begin with the data already
+    ///   parsed.
+    /// - Those of [`parse`](Self::parse).
+    /// - [`Error::Strict`], in strict mode, for damaged packets.
     pub fn extend(&mut self, data: &[u8]) -> Result<(), Error> {
         self.check_data(data)?;
         let mut next = Self::parse_with_limits(data, self.mode, self.limits)?;
@@ -884,25 +892,11 @@ impl Codestream {
         Ok(())
     }
 
-    /// Parses `data` in place of the data parsed, with the mode and limits
-    /// the codestream was parsed with: it is then what
-    /// [`parse_with_limits`](Self::parse_with_limits) gives with them, made
-    /// with what can be taken again of this parse. A program that decodes
-    /// one texture after another, as a viewer does, keeps one codestream
-    /// for them all.
+    /// Parses another file in place of this one, reusing its memory.
     ///
-    /// Where `data` begins with the main header this method parsed last,
-    /// and the four bytes after it, and that parse read the main header
-    /// from its own bytes, warning of nothing, the main header is taken
-    /// again and only what follows it is parsed: so it is for the longer
-    /// prefixes of a texture as they arrive, and for textures that share
-    /// their main header. The bytes themselves are compared, never a
-    /// digest of them. As after any parse, decodes are handed `data` or a
-    /// longer prefix of it, and nothing a decoder keeps for one parse is
-    /// taken for another.
-    ///
-    /// Beside the parse, the codestream keeps those bytes, up to 4 KiB, and
-    /// the storage of a tile or two for the next parse.
+    /// It gives what [`parse_with_limits`](Self::parse_with_limits) would, with
+    /// the same mode and limits. A program that decodes one texture after another
+    /// can keep one codestream for all of them.
     ///
     /// # Examples
     ///
@@ -924,6 +918,20 @@ impl Codestream {
     /// }
     /// # Ok::<(), pnj2k::Error>(())
     /// ```
+    ///
+    /// # When it can skip the header
+    ///
+    /// If the new data begins with the same main header as the last, that header
+    /// is not parsed again. This suits longer prefixes of one texture as they
+    /// arrive, and textures that were encoded alike. It needs:
+    ///
+    /// - the main header, and the four bytes after it, to match those of the last
+    ///   parse by this method, byte for byte;
+    /// - that parse to have read its header from its own bytes, without a warning.
+    ///
+    /// The codestream keeps those bytes, up to 4 KiB, and the storage of a tile or
+    /// two for the next parse. Nothing that a decoder keeps for one parse is used
+    /// for another.
     ///
     /// # Errors
     ///
@@ -1041,25 +1049,22 @@ impl Codestream {
         crate::decoder::layer_ends(self, data)
     }
 
-    /// The markers the codestream holds outside its packet data, as the
-    /// parse met them, each in the order it was first met with how many
-    /// times. That is SOC, SIZ and the main header's marker segments; each
-    /// tile-part's SOT, header segments and SOD; the codes 0xFF30 to
-    /// 0xFF3F, which carry no segment; markers a header may not hold; and
-    /// EOC. A codestream of four tile-parts holds SOT and SOD four times.
+    /// Lists the markers in the codestream's headers, with how many there are of
+    /// each.
     ///
-    /// Where damage leads the parse past bytes, as a length that lands on
-    /// no marker does, the list is of the markers the parse met, as its
-    /// [`warnings`](Self::warnings) describe what it passed over. A prefix
-    /// gives those its bytes hold.
+    /// They are in the order each was first met: SOC, SIZ and the main header's
+    /// marker segments; each tile-part's SOT, header segments and SOD; the codes
+    /// 0xFF30 to 0xFF3F, which carry no segment; markers that a header may not
+    /// hold; and EOC. A codestream of four tile-parts has SOT and SOD four times.
+    /// Markers inside packet data are not listed.
     ///
-    /// A parse keeps no such list: this parses `data` again, as far as the
-    /// codestream was parsed and as it was, a main header read alone
-    /// ([`parse_main_header`](Self::parse_main_header)) alone again, noting
-    /// each marker. It costs a parse. It
-    /// comes with the `markers` feature: that parse is a second
-    /// instantiation of the parser, and without the feature every other
-    /// parse and decode compiles as though it did not exist.
+    /// This needs the `markers` feature, and costs as much as a parse: no parse
+    /// keeps such a list, so this parses `data` again, just as the codestream was
+    /// parsed.
+    ///
+    /// Where damage leads the parse past some bytes, the list holds the markers it
+    /// met. Its [`warnings`](Self::warnings) describe what it passed over. A prefix
+    /// gives the markers it holds.
     ///
     /// # Examples
     ///
@@ -1091,11 +1096,11 @@ impl Codestream {
         Ok(log.0)
     }
 
-    /// The pixel format, width and height a decode of `req` gives.
+    /// The pixel format, width and height that a decode of `req` would give.
     ///
-    /// They are worked out from the headers without decoding: what
-    /// [`Decoder::decode`](crate::Decoder::decode) gives, and the size of
-    /// buffer [`Decoder::decode_into`](crate::Decoder::decode_into) needs.
+    /// Use it to size the buffer for
+    /// [`Decoder::decode_into`](crate::Decoder::decode_into). It reads only the
+    /// headers, and decodes nothing.
     ///
     /// # Examples
     ///
@@ -1115,17 +1120,22 @@ impl Codestream {
     ///
     /// # Errors
     ///
-    /// The [`Error::InvalidRequest`] and [`Error::Invalid`] a decode of
-    /// `req` fails with before it decodes anything: components that are not
-    /// in the image, a format whose channels differ from them, channels of
-    /// different sizes, more than four with no format, more levels
-    /// discarded than a codestream can have. A decode can still fail where
-    /// a tile-component has fewer levels than `req` discards; a `reduce` no
-    /// larger than [`min_levels`](Self::min_levels) never fails this way.
-    /// For a request that asks for [sRGB](crate::DecodeRequest::srgb), also
-    /// the errors it lists, [`Error::Unsupported`] among them; and
-    /// [`Error::OutOfMemory`] where the system refuses memory for a JP2
-    /// file's channel order or the tables of its ICC profile.
+    /// Those that a decode of `req` fails with before it decodes anything:
+    ///
+    /// - [`Error::InvalidRequest`] for components that are not in the image, a
+    ///   format with another number of channels, channels of different sizes, more
+    ///   than four channels and no format, or more levels discarded than a
+    ///   codestream can have;
+    /// - [`Error::Invalid`], as [`Decoder::decode`](crate::Decoder::decode) gives
+    ///   it;
+    /// - for [sRGB](crate::DecodeRequest::srgb), also the errors it lists, such as
+    ///   [`Error::Unsupported`];
+    /// - [`Error::OutOfMemory`] where the system refuses memory for a JP2 file's
+    ///   channel order, or for the tables of its ICC profile.
+    ///
+    /// The decode can still fail where a tile-component has fewer levels than
+    /// `req` discards. Discarding no more than [`min_levels`](Self::min_levels)
+    /// avoids that.
     pub fn decoded_shape(
         &self,
         req: &crate::DecodeRequest<'_>,

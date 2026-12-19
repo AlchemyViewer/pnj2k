@@ -742,26 +742,31 @@ impl EncodeParams {
         }
     }
 
-    /// Uses Second Life's upload profile.
+    /// A preset for streamed textures: the profile that Second Life and OpenSim
+    /// viewers expect of an upload.
     ///
-    /// Writes one tile with LRCP progression, 64x64 code-blocks and 5
-    /// decomposition levels at every image size. Colour content uses the
-    /// irreversible colour transform, or the reversible transform when lossless.
+    /// It writes one tile in LRCP order, with 64x64 code-blocks and 5 decomposition
+    /// levels at every image size. Its quality layers end at 600 bytes, at 2000
+    /// bytes, then at four times more each, up to an eighth of the raw image
+    /// ([`EncodeParamsBuilder::rate`]). Each layer is filled to its target: there is
+    /// no [quality cap](EncodeParamsBuilder::quality_cap).
     ///
-    /// Uses Second Life's layer schedule ([`EncodeParamsBuilder::rate`]) at
-    /// an eighth of the raw image size. Every layer is filled to its
-    /// target: the preset has no
-    /// [quality cap](EncodeParamsBuilder::quality_cap).
+    /// An alpha channel that is opaque everywhere is dropped.
     ///
-    /// Weights colour by [`Weighting::NEAR`] at
-    /// [half strength](EncodeParamsBuilder::weighting_strength) and
-    /// [alpha](EncodeParamsBuilder::alpha_weight) by 1.5: of the weightings
-    /// measured, the one whose layers score at or above an OpenJPEG-based
-    /// viewer's uploads in the PSNR of colour and of alpha and in
-    /// SSIMULACRA 2, at full size and at the sizes a viewer shows a
-    /// prefix at. Fully opaque alpha channels are dropped. Builder methods
-    /// can override the preset, but changes may break Second Life and
-    /// OpenSim viewer expectations.
+    /// To change something, call [`into_builder`](Self::into_builder). Take care
+    /// that viewers may not accept a file that strays from the profile.
+    ///
+    /// # How it spends bytes
+    ///
+    /// Colour is weighted by [`Weighting::NEAR`] at
+    /// [half strength](EncodeParamsBuilder::weighting_strength), and
+    /// [alpha](EncodeParamsBuilder::alpha_weight) by 1.5. Of the weightings
+    /// measured, this is the one whose layers score at or above an OpenJPEG-based
+    /// viewer's uploads, in the PSNR of colour and of alpha and in SSIMULACRA 2, at
+    /// full size and at the sizes a viewer shows a prefix at.
+    ///
+    /// Colour goes through the irreversible colour transform, or the reversible one
+    /// when lossless.
     #[must_use]
     pub fn second_life() -> Self {
         Self {
@@ -801,31 +806,29 @@ pub struct EncodeParamsBuilder {
 }
 
 impl EncodeParamsBuilder {
-    /// The parameters, each checked against its own range.
+    /// Checks each parameter against its own range, and gives the finished
+    /// parameters.
+    ///
+    /// Whether they suit an image is checked when you encode one.
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidParameter`], its message naming which, for a
-    /// parameter outside its own range whatever the image:
+    /// [`Error::InvalidParameter`], whose message names the parameter, for:
     ///
-    /// - tiles of no samples, more than 32 decomposition levels, code-blocks
-    ///   or precincts outside the sizes Part 1 has, a quantisation step that
-    ///   is not finite and positive or more than 7 guard bits, for the image
-    ///   or a component;
-    /// - no or more than 65,535 layers, a layer's slope or PSNR that is not
-    ///   a finite number, a negative slope, or a rate that is not finite
-    ///   and positive;
-    /// - a progression change that holds no packet or passes Part 1's
-    ///   limits, or more changes than one POC marker segment holds;
-    /// - packed packet headers in both the main header and the tile-part
-    ///   headers;
-    /// - a quality cap that is negative or not finite;
-    /// - a comment with a character ISO/IEC 8859-15 does not have, or
-    ///   longer than 65,531 bytes;
-    /// - a region of interest mask whose values are not its width times its
-    ///   height.
-    ///
-    /// What depends on the image is checked when it is encoded.
+    /// - **Tiles and blocks:** tiles of no samples, more than 32 decomposition
+    ///   levels, or code-blocks or precincts outside Part 1's sizes;
+    /// - **Quantisation:** a step that is not finite and positive, or more than 7
+    ///   guard bits, for the image or for a component;
+    /// - **Layers:** none, or more than 65,535; a slope or PSNR that is not a finite
+    ///   number; a negative slope; or a rate that is not finite and positive;
+    /// - **Progression changes:** one that holds no packet or passes Part 1's
+    ///   limits, or more than one POC marker segment holds;
+    /// - **Packed headers** in both the main header and the tile-part headers;
+    /// - **The quality cap,** if it is negative or not finite;
+    /// - **Comments** with a character that ISO/IEC 8859-15 (Latin-9) does not have,
+    ///   or longer than 65,531 bytes;
+    /// - **A region of interest's mask** with a number of values other than its
+    ///   width times its height.
     pub fn build(self) -> Result<EncodeParams, Error> {
         self.params.check()?;
         Ok(self.params)
@@ -979,17 +982,18 @@ impl EncodeParamsBuilder {
         self
     }
 
-    /// Second Life's layer schedule, its last lossy layer `rate` times the
-    /// raw image's bytes.
+    /// Uses the streaming preset's quality layers, with the last lossy one at
+    /// `rate` times the raw image's size.
     ///
-    /// The layers are of 600 and 2000 bytes, then each four times larger, up
-    /// to `rate`'s share of the raw image, which is the last lossy layer;
-    /// then, when lossless, comes one more with every pass. Where the share
-    /// is under 2000 bytes the lossy layers are 600 bytes and the share, and
-    /// where it is under 600 the only lossy layer is 600 bytes.
+    /// The layers end at 600 bytes, at 2000 bytes, then at four times more each, up
+    /// to `rate`'s share of the raw image. A lossless encode adds one more layer,
+    /// with everything. The preset's rate is an eighth (0.125).
     ///
-    /// The preset's rate is an eighth. The rate must be finite and positive.
-    /// The schedule takes the place of targets [`layers`](Self::layers) set.
+    /// Small shares have fewer layers. Under 2000 bytes, the lossy layers are 600
+    /// bytes and the share. Under 600, there is one, of 600 bytes.
+    ///
+    /// The rate must be finite and positive. This replaces any targets that
+    /// [`layers`](Self::layers) set.
     #[must_use]
     pub fn rate(mut self, rate: f64) -> Self {
         self.params.layers = Layers::SecondLife { rate };
@@ -1111,41 +1115,48 @@ impl EncodeParamsBuilder {
         self
     }
 
-    /// How strongly the [`Weighting`] is applied, from 0 to 1: the power
-    /// each of its weights is raised to.
+    /// How strongly the [`Weighting`] is applied: from 0, not at all, to 1, in
+    /// full.
     ///
-    /// 1, the default of [`EncodeParams::new`], applies the weights as they
-    /// are; 0 applies none, as [`Weighting::Off`] does. At 0.5, the Second
-    /// Life preset's, a band's squared error is weighted by T.800's
-    /// contrast sensitivity weight itself, where
-    /// [`Weighting::Distance`] at full strength weights it by that
-    /// weight's square.
+    /// Weighting spends bytes where they show most. A stronger one makes a texture
+    /// look better at its smaller sizes, and lowers its PSNR at full size.
     ///
-    /// The weights buy a texture's look at its smaller sizes with its
-    /// PSNR. On Second Life textures, each quarter weaker gave colour 0.05
-    /// to 0.2 dB of PSNR at full size and took 0.1 to 0.9 of SSIMULACRA 2,
-    /// from 8,000 to 512,000 bytes; at full strength the PSNR of colour
-    /// fell under that of an OpenJPEG-based viewer's uploads at the larger
-    /// layers, and with no weights SSIMULACRA 2 did.
+    /// 1 is the default of [`EncodeParams::new`]. 0.5 is the Second Life preset's.
+    /// 0 is the same as [`Weighting::Off`].
+    ///
+    /// # Details
+    ///
+    /// Each weight is raised to the power `strength`. At 0.5, a band's squared error
+    /// is weighted by T.800's contrast sensitivity weight itself. At full strength,
+    /// [`Weighting::Distance`] weights it by the square of that.
+    ///
+    /// On Second Life textures of 8,000 to 512,000 bytes, each quarter weaker gave
+    /// colour 0.05 to 0.2 dB of PSNR at full size, and took 0.1 to 0.9 of
+    /// SSIMULACRA 2. At full strength, the PSNR of colour fell below that of an
+    /// OpenJPEG-based viewer's uploads at the larger layers. With no weights,
+    /// SSIMULACRA 2 did.
     #[must_use]
     pub fn weighting_strength(mut self, strength: f64) -> Self {
         self.params.weighting_strength = strength;
         self
     }
 
-    /// How many times alpha's squared error counts against colour's when
-    /// each layer's passes are chosen, from 1/64 to 64.
+    /// How much alpha's error counts against colour's, from 1/64 to 64.
     ///
-    /// 1, the default of [`EncodeParams::new`], counts them alike. The
-    /// Second Life preset takes 1.5, which gives alpha a larger share of a
-    /// layer, and most of all of the first layers a viewer fetches: there
-    /// alpha's PSNR was 0.3 to 1.0 dB under that of an OpenJPEG-based
-    /// viewer's uploads at 1, and level with it or above at 1.5, for 0.2
-    /// to 0.8 dB of colour's.
+    /// Raise it if a texture's transparency matters more than its colour: alpha
+    /// then gets a larger share of each layer. 1 is the default of
+    /// [`EncodeParams::new`], and counts them alike. The Second Life preset uses
+    /// 1.5.
     ///
-    /// The alpha is the second component of two or the fourth of four, as
-    /// for [`quality_cap`](Self::quality_cap). Lossy colour content only:
-    /// data, normal maps and lossless encodes weigh every component alike.
+    /// It applies to lossy colour content only. Data, normal maps and lossless
+    /// encodes weigh every component alike. Alpha is the second component of two or
+    /// the fourth of four, as for [`quality_cap`](Self::quality_cap).
+    ///
+    /// # Why the preset uses 1.5
+    ///
+    /// It matters most in the first layers that a viewer fetches. There, at 1,
+    /// alpha's PSNR was 0.3 to 1.0 dB below that of an OpenJPEG-based viewer's
+    /// uploads. At 1.5 it was level or above, and cost colour 0.2 to 0.8 dB.
     #[must_use]
     pub fn alpha_weight(mut self, weight: f64) -> Self {
         self.params.alpha_weight = weight;
@@ -1159,98 +1170,108 @@ impl EncodeParamsBuilder {
         self
     }
 
-    /// Whether an alpha channel that is opaque everywhere is left out.
+    /// Whether to leave out an alpha channel that is opaque everywhere.
     ///
-    /// The Second Life preset leaves it out. The alpha channel is the second
-    /// of two channels or the fourth of four. Interleaved 8-bit images only.
-    /// An alpha that a JP2 file's palette looks up ([`Jp2::palette`]) is
-    /// kept: its samples are indices, which the file cannot give without it.
-    /// So is one the JP2 header's channel definitions ([`Jp2::channels`]),
-    /// as a written header completes them, make a colour, or an
-    /// application's own (T.800 I.5.3.6, T.814 D.6.3): it is no opacity.
+    /// This saves bytes, and the Second Life preset does it. The alpha channel is
+    /// the second of two channels or the fourth of four. It works on interleaved
+    /// 8-bit images only.
     ///
-    /// What the parameters say of the alpha alone then applies to nothing,
-    /// and is passed over: its [component parameters](Self::component), its
-    /// [registration](Self::registration) offset, its place among a
-    /// [region of interest](Self::roi)'s components and a
-    /// [progression change](Self::progression_changes) that starts at it.
-    /// The same parameters so encode an image whatever its alpha holds.
+    /// # What is kept
+    ///
+    /// In a JP2 file, the last channel may not be opacity. It is kept where:
+    ///
+    /// - the file's palette looks it up ([`Jp2::palette`]): its samples are
+    ///   indices, which the file needs;
+    /// - the channel definitions ([`Jp2::channels`]), as a written header completes
+    ///   them, make it a colour, or an application's own (T.800 I.5.3.6, T.814
+    ///   D.6.3).
+    ///
+    /// # Other parameters for the alpha
+    ///
+    /// Where the alpha is dropped, anything you set for it alone is passed over: its
+    /// [component parameters](Self::component), its
+    /// [registration](Self::registration) offset, its place in a
+    /// [region of interest](Self::roi), and a
+    /// [progression change](Self::progression_changes) that starts at it. So the
+    /// same parameters work whatever the alpha holds.
     #[must_use]
     pub fn drop_opaque_alpha(mut self, drop: bool) -> Self {
         self.params.drop_opaque_alpha = drop;
         self
     }
 
-    /// Fills fully transparent pixels with colour from their neighbours
-    /// before encoding.
+    /// Fills fully transparent pixels with colour from their neighbours before
+    /// encoding.
     ///
-    /// This saves bytes and avoids halos during filtering. Uses a pyramid of
-    /// alpha-weighted averages, with bilinear interpolation for lossy
-    /// encoding and constant colour per pyramid pixel for lossless encoding.
+    /// This saves bytes, and avoids halos when the texture is filtered. It is off by
+    /// default because it changes pixels that show if the texture is ever used as
+    /// opaque or masked. It works on interleaved 8-bit images only, whose alpha is
+    /// the second of two channels or the fourth of four.
     ///
-    /// Off by default because these pixels may be visible if the texture is
-    /// used as opaque or masked content. Applies only to interleaved 8-bit images.
+    /// # How it fills
     ///
-    /// The alpha is the second of two channels or the fourth of four. One
-    /// that a JP2 file's palette looks up ([`Jp2::palette`]) holds indices,
-    /// not opacity, and nothing is filled. Nor is anything filled under one
-    /// the JP2 header's channel definitions ([`Jp2::channels`]) make a
-    /// colour; premultiplied opacity, whose colours T.800 Table I.16 has 0
-    /// where it is; or opacity of some colours alone, beside which the
-    /// others stay seen. Under an alpha taken as it is,
-    /// the components such a palette looks up hold indices too, whose
-    /// averages look up colours of none of the pixels around: a pixel filled
-    /// copies them whole from a pixel with alpha near it.
+    /// It uses a pyramid of averages weighted by alpha: interpolated between for a
+    /// lossy encode, and with one colour for each pyramid pixel for a lossless one.
+    /// Where a JP2 file's palette looks up a component, its samples are indices,
+    /// which cannot be averaged. A filled pixel then copies them whole, from a pixel
+    /// with alpha near it.
+    ///
+    /// # When nothing is filled
+    ///
+    /// In a JP2 file, the last channel may not be ordinary opacity. Nothing is
+    /// filled where:
+    ///
+    /// - the palette looks it up ([`Jp2::palette`]), so that it holds indices;
+    /// - the channel definitions ([`Jp2::channels`]) make it a colour;
+    /// - it is premultiplied opacity, whose colours are 0 wherever it is (T.800
+    ///   Table I.16);
+    /// - it is the opacity of some colours alone, beside which the others still
+    ///   show.
     #[must_use]
     pub fn fill_transparent(mut self, fill: bool) -> Self {
         self.params.fill_transparent = fill;
         self
     }
 
-    /// Resizes the image to `width` by `height` before coding.
+    /// Resizes the image to `width` by `height` before encoding it.
     ///
-    /// Colour is averaged in linear light, normal maps are renormalised, and
-    /// data is averaged as it is. Interleaved 8-bit images only, to no more
-    /// pixels than 64 times the image's and 2048 by 2048 together.
+    /// Colour is averaged in linear light, normal maps are renormalised, and data is
+    /// averaged as it is: see [`Content`]. It works on interleaved 8-bit images
+    /// only, up to 64 times the image's pixels and 2048 by 2048 together.
     ///
-    /// An image a JP2 file's palette looks up a component of
-    /// ([`Jp2::palette`]) holds indices, whose averages look up colours of
-    /// none of the pixels they came from: it is resized as image editors
-    /// resize an indexed image, each pixel made a copy of the image's pixel
-    /// nearest it, its indices and any other channels together.
+    /// Where a JP2 file's palette looks up a component ([`Jp2::palette`]), the image
+    /// holds indices, whose averages would be unrelated colours. Each new pixel is
+    /// then a copy of the nearest one, as image editors resize an indexed image.
     #[must_use]
     pub fn resize(mut self, width: u32, height: u32) -> Self {
         self.params.size = Some((width, height));
         self
     }
 
-    /// Sets the mean squared error per sample at which the encoder stops
-    /// adding passes.
+    /// Stops adding data once the image is good enough, even where a layer has room
+    /// for more.
     ///
-    /// The error is in 8-bit code values, and the encoder stops there
-    /// regardless of remaining layer space. The estimate uses rate-distortion
-    /// slopes. Measured errors fall within about a factor of two of the
-    /// estimate: a cap of 0.5, half a code value squared, aims at about
-    /// 51 dB, and 49 to 52 dB were measured.
+    /// Use it if you would rather save bytes than fill every layer. `mse` is a mean
+    /// squared error for each sample, in 8-bit code values. A cap of 0.5 aims at
+    /// about 51 dB, and 49 to 52 dB were measured. Smooth images then come out
+    /// smaller than their targets allow, and further from their source.
     ///
-    /// No set of parameters has a cap unless this sets one. An image
-    /// whose layers a cap ends is shorter than its targets allow and
-    /// further from its source than an encode that fills them, so a cap
-    /// is for a caller that would rather have the bytes.
+    /// `None`, the default everywhere, fills each layer to its target. The value
+    /// must be finite and not negative. A lossless encode ignores it.
     ///
-    /// The cap is colour's, under every set of parameters. An image's
-    /// alpha is left out of it: the second component of two or the fourth
-    /// of four, whatever the [`Content`] and however the image is handed
-    /// in. Its passes are added up to each layer's target, as with no cap.
-    /// The cap is where an error stops being seen, and alpha is not looked
-    /// at: a mask's cutoff and a test for opacity turn on its exact 0s and
-    /// 255s, of which a capped alpha lost more. An image with an alpha
-    /// that varies so comes out longer than the cap alone would leave it.
+    /// # How exact it is
     ///
-    /// The cap uses unweighted image error, independent of [`Weighting`].
-    /// `None`, the default of [`EncodeParams::new`] and of the Second Life
-    /// preset, fills layers to their targets.
-    /// The value must be finite and non-negative. Lossless encoding ignores it.
+    /// The encoder estimates the error from rate-distortion slopes. Measured errors
+    /// fall within about a factor of two of the estimate. The estimate is of plain
+    /// image error, whatever the [`Weighting`].
+    ///
+    /// # Alpha is not capped
+    ///
+    /// The cap is where an error stops being seen. Alpha is not looked at: masks
+    /// depend on its exact 0s and 255s, and a capped alpha lost more of them. So an
+    /// image's alpha, the second component of two or the fourth of four, keeps
+    /// filling each layer to its target, whatever the [`Content`]. An image whose
+    /// alpha varies comes out larger than the cap alone would leave it.
     #[must_use]
     pub fn quality_cap(mut self, mse: Option<f64>) -> Self {
         self.params.quality_cap = mse;

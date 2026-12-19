@@ -11,49 +11,35 @@ and write JPEG 2000 and HTJ2K images from Rust, C or C++, JavaScript or
 the command line.
 
 pnj2k was built for streaming: decoding thousands of images, often at
-reduced size, often from files that have not finished downloading. It is
-fast at that job, and it handles JPEG 2000 images in general too.
+reduced size, often before they have finished downloading. It handles
+JPEG 2000 images in general too.
 
-- **Fast.** On one core it decodes 2.2 to 2.6 times as many megapixels a
-  second as OpenJPEG 2.5.4, and encodes 1.8 to 1.9 times as many
-  ([measurements](docs/performance.md)). It picks SSE2 up to AVX-512,
-  NEON or WebAssembly SIMD at run time, and gives the same output on
-  every one of them.
-- **Progressive.** It decodes a file before the whole file has arrived,
-  and at any resolution: from a thumbnail made of the first few hundred
-  bytes up to the full image.
-- **Safe on untrusted input.** The codec and the command-line tool
-  contain no `unsafe` code. Fuzz targets cover parsing, decoding,
-  encoding, transcoding and the C API, and
-  [`Limits`](https://docs.rs/pnj2k/latest/pnj2k/struct.Limits.html) caps
-  the memory a hostile file can make it ask for.
-- **Thorough.** It decodes and encodes JPEG 2000 Part 1 and HTJ2K, and
-  turns Part 1 files into HTJ2K without decoding them to pixels. It is
-  tested against the ISO/IEC 15444-4 conformance suite
-  ([compliance statement](docs/compliance.md)).
-- **Usable from many languages.** It ships as a Rust crate, a C library
-  with a stable ABI, an npm package compiled to WebAssembly, and a
-  command-line tool.
+- **Fast.** On one core it decodes more than twice as fast as OpenJPEG
+  2.5.4, and encodes 1.8 to 1.9 times as fast
+  ([measurements](#performance)).
+- **Progressive.** Show an image from its first few hundred bytes, then
+  sharpen it as more arrive. Decode at any resolution, from a thumbnail
+  to full size.
+- **Safe on untrusted files.** The codec contains no `unsafe` code, is
+  fuzzed throughout, and lets you cap the memory a file can ask for.
+- **Thorough.** It reads and writes JPEG 2000 Part 1 and HTJ2K, and is
+  tested against the official conformance suite.
 
 > [!NOTE]
 > Version 0.3 is a beta: the Rust API may change in 0.4. The C API has a
 > separate ABI version, currently 6.
 
-## Contents
+## Where to start
 
-- [Try it in a minute](#try-it-in-a-minute)
-- [Use it from Rust](#use-it-from-rust)
-- [Use it from C or C++](#use-it-from-c-or-c)
-- [Use it from JavaScript](#use-it-from-javascript)
-- [JPEG 2000 in five minutes](#jpeg-2000-in-five-minutes)
-- [What it supports](#what-it-supports)
-- [Performance](#performance)
-- [Compliance](#compliance)
-- [Known limits](#known-limits)
-- [Safety and security](#safety-and-security)
-- [What's in the repository](#whats-in-the-repository)
-- [Getting help and contributing](#getting-help-and-contributing)
-- [Licence](#licence)
+| I want to... | Go to |
+|---|---|
+| Convert or inspect a file | [Try it in a minute](#try-it-in-a-minute) |
+| Use pnj2k from Rust | [Use it from Rust](#use-it-from-rust), then the [Rust guide](crates/pnj2k/README.md) |
+| Use pnj2k from C or C++ | [Use it from C or C++](#use-it-from-c-or-c), then the [C guide](docs/c-api.md) |
+| Use pnj2k from JavaScript | [Use it from JavaScript](#use-it-from-javascript), then the [JavaScript guide](crates/pnj2k-wasm/README.md) |
+| Learn what JPEG 2000 is | [JPEG 2000 in five minutes](#jpeg-2000-in-five-minutes) |
+| Check that my files are supported | [What pnj2k supports](docs/support.md) |
+| Report a problem, or help out | [Getting help and contributing](#getting-help-and-contributing) |
 
 ## Try it in a minute
 
@@ -86,9 +72,8 @@ pnj2k encode photo.png -o layered.j2c --layers 600,2000,psnr:40
 pnj2k transcode photo.j2c -o photo.jhc --check
 ```
 
-Run `pnj2k help`, or `pnj2k help <command>`, for every option.
-[crates/pnj2k-cli/README.md](crates/pnj2k-cli/README.md) documents each
-command in full, with its exit codes and JSON output.
+Run `pnj2k help`, or `pnj2k help <command>`, for every option. The
+[tool's guide](crates/pnj2k-cli/README.md) has more recipes.
 
 ## Use it from Rust
 
@@ -99,7 +84,8 @@ Add the crate to `Cargo.toml` (Rust 1.89 or later):
 pnj2k = "0.3"
 ```
 
-To decode a file, parse it, then hand it to a `Decoder`:
+Decoding takes two steps. You *parse* the file, which reads its headers,
+then you *decode* it, as many times and at as many sizes as you like:
 
 ```rust
 use pnj2k::{Codestream, DecodeRequest, Decoder, Mode};
@@ -157,10 +143,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Where to go next:
 
-- [crates/pnj2k/README.md](crates/pnj2k/README.md) is the guide to the
-  crate. It covers decoding into your own buffer, component planes,
-  decoding a file that is still arriving, limits, the encoder's options
-  and threads.
+- The [Rust guide](crates/pnj2k/README.md) has a recipe for each common
+  task: thumbnails, streaming, your own buffers, untrusted files,
+  lossless and lossy encoding, and threads.
 - [docs.rs/pnj2k](https://docs.rs/pnj2k) is the API reference.
 - [crates/pnj2k/examples](crates/pnj2k/examples) holds small programs
   you can run, for example
@@ -214,18 +199,15 @@ int decode_half(const uint8_t *data, size_t len) {
 }
 ```
 
-[docs/c-api.md](docs/c-api.md) describes the whole C API. It covers the
-ABI, who owns what, threads, custom allocators, warnings, cancellation,
-the encoder and the transcoder.
+The [C guide](docs/c-api.md) builds on this example. The
+[C reference](docs/c-api-reference.md) describes every struct, flag and
+status.
 
 ## Use it from JavaScript
 
-`cargo xtask wasm` builds an npm package into `target/wasm/pkg`. The
-package holds the codec compiled to WebAssembly with SIMD. It runs in
-browsers, web workers, bundlers, Deno and Node. It decodes, encodes,
-resizes and transcodes as the C API does, and it can decode a stream as
-the stream arrives. It runs on one thread, so it has no thread pools and
-no cancellation: spread decodes over workers instead.
+`cargo xtask wasm` builds an npm package into `target/wasm/pkg`. It runs
+in browsers, web workers, bundlers, Deno and Node. This decodes an image
+while it downloads, sharper with each chunk:
 
 ```js
 import init, { Codestream, Decoder } from "pnj2k";
@@ -243,15 +225,14 @@ for await (const chunk of response.body) {
 }
 ```
 
-A page that only decodes can import `pnj2k/decode` instead: the decoder
-alone, at about three fifths of the size.
-[crates/pnj2k-wasm/README.md](crates/pnj2k-wasm/README.md) covers
-building and loading the package, decoding, streaming, encoding,
-transcoding and errors.
+The [JavaScript guide](crates/pnj2k-wasm/README.md) covers building and
+loading the package, a smaller decode-only module, encoding, transcoding
+and errors.
 
 ## JPEG 2000 in five minutes
 
-New to JPEG 2000? These are the terms the rest of the documentation uses.
+New to JPEG 2000? These are the ideas the rest of the documentation
+builds on. The [glossary](docs/glossary.md) has every other term.
 
 - **Codestream or file.** A *codestream* (`.j2c`, `.j2k`) is the
   compressed image alone. A *JP2 file* (`.jp2`) wraps a codestream in
@@ -285,144 +266,65 @@ New to JPEG 2000? These are the terms the rest of the documentation uses.
 
 ## What it supports
 
-### Decoding
+- **Decoding** JPEG 2000 Part 1 and HTJ2K, as codestreams or JP2 and JPH
+  files. Samples may have 1 to 38 bits, and files may be incomplete.
+- **Encoding** the same formats, lossless or lossy, with full control of
+  quality layers, tiles and the other coding parameters. There is a
+  preset for streamed textures.
+- **Transcoding** Part 1 to HTJ2K without decoding to pixels, several
+  times as fast as a decode and an encode.
+- **Platforms:** Windows, Linux and macOS, on x86-64 (SSE2 to AVX-512)
+  and AArch64 (NEON), and WebAssembly. The output is the same on all of
+  them, bit for bit.
 
-- JPEG 2000 Part 1 (ISO/IEC 15444-1, [ITU-T T.800]), within the
-  [known limits](#known-limits): every progression order, progression
-  changes, tiles, precincts, packed packet headers, SOP and EPH markers,
-  every code-block style, maxshift regions of interest, both wavelets and
-  both colour transforms. Components may be signed or unsigned,
-  subsampled or full size, with 1 to 38 bits per sample. JP2 decoding
-  applies palettes and channel definitions.
-- HTJ2K (ISO/IEC 15444-15, [ITU-T T.814]): codestreams of HT
-  code-blocks, alone or mixed with Part 1 code-blocks in one
-  tile-component, and JPH files.
-- Truncated files, once the main header is complete. Each result reports
-  which quality layers were complete at each resolution. A parsed
-  codestream can take a longer prefix and carry on reading packets from
-  where it stopped.
-- Lenient and strict modes, as described above.
-
-### Encoding
-
-- Part 1 images of 1 to 38 bits per sample, with subsampling and image
-  offsets. Options include tiles, tile-parts, decomposition levels,
-  code-block sizes and styles, precincts, progression changes,
-  per-component quantisation, optional markers, Profiles 0 and 1, ROI
-  and JP2 output.
-- Quality layers that target a size in bytes, a slope or a PSNR, or that
-  include every pass. Byte targets count codestream headers and packet
-  data. Required overhead, or earlier layers, can exceed a target. JP2
-  boxes are on top.
-- HTJ2K code-blocks (the `ht` code-block style). On one thread they
-  encode two to three times as fast as Part 1 code-blocks at an eighth of
-  the raw image's size. Lossless, they encode five to six times as fast
-  and take 8% more bytes
-  ([measurements](docs/performance.md#ht-code-blocks)).
-- A preset for streamed textures (colour, data and normal maps), lossy
-  or lossless. It uses one tile, five decomposition levels, and
-  cumulative layer targets of 600 and 2000 bytes, then four times larger
-  up to an eighth of the raw image.
-
-### Transcoding to HTJ2K
-
-- `transcode` turns a Part 1 codestream into an HTJ2K codestream, and a
-  JP2 file into a JPH file with the same header. Each code-block's
-  passes are decoded to their quantised values and coded again with the
-  HT block coder, so the output decodes to the input's samples. This is
-  several times as fast as a decode and an encode.
-- It writes one quality layer, or keeps the input's layers and packets
-  as T.814 8.8 transcodes do, or keeps every layer exact in more HT sets.
-  It can hold the output to a decoder's magnitude bound, as T.803's HTJ2K
-  codestreams were made. A prefix gives the layers it holds whole.
-
-### Platforms
-
-- SSE2 to AVX-512 on x86-64, NEON on AArch64 and simd128 on WebAssembly,
-  chosen at run time through [`fearless_simd`], with a scalar fallback
-  elsewhere. Every path gives the same results, bit for bit.
-- CI tests Windows, Linux on x86-64 and AArch64, and macOS.
+JPEG 2000 Part 2, Motion JPEG 2000 and JPIP are not supported.
+[What pnj2k supports](docs/support.md) has the details and the limits.
 
 ## Performance
 
-[docs/performance.md](docs/performance.md) gives every measurement with
-its machine, commit and method. The measurements use streamed textures
-from one viewer's cache:
+These figures compare pnj2k with OpenJPEG 2.5.4 on textures from a
+streaming viewer's cache, on an AMD Zen 5 CPU:
 
-- **Decoding.** Timed on one core of an AMD Zen 5 CPU at commit 26743ae,
-  over 508 textures, pnj2k decoded 2.21 to 2.59 times as many megapixels
-  per second as OpenJPEG 2.5.4 at full resolution: 2.24 to 2.59 times on
-  irreversible textures, and 1.90 to 2.19 times on lossless ones. Over
-  16 threads at commit 79af434, on photographs of 9.2 and 25.6
-  megapixels, it decoded 7.3 to 11.1 times as many.
-- **Encoding.** At the same commit, over every fifth of those textures,
-  pnj2k encoded 1.8 to 1.9 times as many megapixels per second with its
-  streaming preset as OpenJPEG 2.5.4 does with the settings an
-  OpenJPEG-based viewer uses.
-- **Quality.** Over every fifth texture of an earlier sample of 526
-  (106), at commit f809ad8, both encodes were cut at the 600 and
-  2000-byte layers a streaming client fetches first and decoded at full
-  size. pnj2k's scored 0.8 dB higher in PSNR on average than OpenJPEG
-  2.5.4's. At larger layers pnj2k's encodes came out 3 to 5% smaller
-  under the quality cap the preset then had. They scored 0.2 to 1.6 dB
-  lower in PSNR at full size, and 0.03 to 0.9 dB higher with two levels
-  discarded.
+| | pnj2k against OpenJPEG 2.5.4 |
+|---|---|
+| Decoding lossy textures, one core | 2.24 to 2.59 times as fast |
+| Decoding lossless textures, one core | 1.90 to 2.19 times as fast |
+| Decoding large photographs, 16 threads | 7.3 to 11.1 times as fast |
+| Encoding with the streaming preset, one core | 1.8 to 1.9 times as fast |
+| Quality of the first 600 and 2000 bytes | 0.8 dB higher PSNR on average |
+
+Quality depends on the size. In the larger layers of the same test, pnj2k's
+encodes were 3 to 5% smaller, because the preset then had a quality cap. They
+scored 0.2 to 1.6 dB lower than OpenJPEG's at full size, and 0.03 to 0.9 dB
+higher at a quarter of the width and height.
+
+HTJ2K is faster again. On one thread, HT code-blocks encode two to three
+times as fast as Part 1's at an eighth of the raw image's size. Lossless,
+they encode five to six times as fast and take 8% more bytes.
+
+[docs/performance.md](docs/performance.md) has every measurement, with
+its method and the version measured.
 
 ## Compliance
 
-[docs/compliance.md](docs/compliance.md) records the supported compliance
-points and their tests, in ITU-T T.803's implementation statement format.
-It covers Profile-0 and Profile-1 codestreams at Cclass 0 and Cclass 1,
-the 2024 edition's HiFi classes 1HF and 1HFh, JP2 conversion to sRGB
-under Annex G, and HTJ2K's test codestreams and JPH reader test. The
-tests run in lenient and strict mode against the ISO/IEC 15444-4
-conformance files.
-
-## Known limits
-
-- Part 2 capabilities, and file types without JP2 or JPH compatibility,
-  are unsupported. Errors name the unsupported feature. This includes
-  Motion JPEG 2000 and incompatible JPX files. A Part 2 marker segment in
-  a codestream that flags no Part 2 capability is skipped by its length,
-  with a warning, as T.800 A.1 asks, and strict mode refuses it. JPIP is
-  outside the project's scope.
-- Blocks deeper than 62 bit-planes decode their 62 most significant
-  planes and discard lower passes. Such depths require a large ROI shift.
-  T.803 A.1.6 permits partial decoding beyond the compliance class's
-  guarantee, which is 30 planes in the highest class.
-- JP2 output contains header boxes and the codestream, without XML, UUID
-  or intellectual property boxes.
-- Encoding fails if lossless coefficients require more than Part 1's 37
-  magnitude bit-planes, if an ROI shift pushes a block beyond 62 planes,
-  or if an all-pass layer cannot include every pass. A packet can add at
-  most 164 passes per block, as T.800 Table B.4 specifies.
-- Coding parameters are chosen per image and component, and written in
-  the main header for all tiles. Tile-part headers have no separate COD,
-  COC, QCD, QCC, RGN or POC. The encoder declares at most Profile 0 or
-  Profile 1. Cinema, broadcast and IMF profiles describe frame sequences
-  whose limits cannot be established from one image.
-- The C API uses 64-bit struct layouts and builds only for 64-bit
-  targets.
-- The JavaScript bindings decode and encode on one thread: a page spreads
-  its decodes over workers, one decoder in each.
-- The codec, the C API and the tool build only for little-endian
-  targets. The vector kernels read memory in a little-endian target's
-  byte order, so a big-endian build is refused at compile time, rather
-  than left to give other bytes and samples.
+pnj2k is tested against the conformance files of ISO/IEC 15444-4, in both
+lenient and strict mode. [docs/compliance.md](docs/compliance.md) is the
+formal compliance statement, in ITU-T T.803's format.
 
 ## Safety and security
 
-The codec crate and the command-line tool forbid `unsafe` code. The C API
-is the only shipped crate that uses it, with a safety comment for each
-block. The JavaScript bindings write none of their own; the glue that
-wasm-bindgen generates for them has its own. No input should cause a
-panic or an out-of-bounds access. Fuzz targets check parsing, decoding,
-extension, colour conversion, encoding and transcoding against that
-requirement.
+No input should cause a crash, a panic or an out-of-bounds access. The
+codec and the command-line tool forbid `unsafe` code, and fuzz targets
+check that promise for parsing, decoding, encoding, transcoding and the
+C API.
 
-`Limits` bounds the allocations that headers drive, and the number of
-progression volumes read per tile. [SECURITY.md](SECURITY.md) says what
-counts as a security bug, and how to report one privately.
+If you decode files from people you do not trust, set
+[`Limits`](https://docs.rs/pnj2k/latest/pnj2k/struct.Limits.html) to cap
+the memory a file can ask for. The Rust guide shows
+[how](crates/pnj2k/README.md#decode-files-you-do-not-trust).
+
+[SECURITY.md](SECURITY.md) says what counts as a security bug, and how to
+report one privately.
 
 ## What's in the repository
 
@@ -435,14 +337,26 @@ counts as a security bug, and how to report one privately.
 | [`pnj2k-oracle`](crates/pnj2k-oracle) | Development only: reference decoders and encoders for differential tests and measurements. |
 | [`xtask`](xtask) | Development tasks: `cargo xtask help`. |
 
+Documents for people using pnj2k:
+
 | Document | What it covers |
 |---|---|
-| [docs/architecture.md](docs/architecture.md) | How a decode, an encode and a transcode work, stage by stage, and where each stage lives in the source. |
-| [docs/behaviour.md](docs/behaviour.md) | What happens with truncated, damaged and hostile input, and with requests past the caller's limits. |
-| [docs/c-api.md](docs/c-api.md) | The C API in full. |
-| [docs/compliance.md](docs/compliance.md) | The compliance statement and the tests behind each claim. |
-| [docs/performance.md](docs/performance.md) | Speed and quality measurements, each with its method. |
-| [CHANGELOG.md](CHANGELOG.md) | What changed in each release. |
+| [Rust guide](crates/pnj2k/README.md) | Recipes for common tasks in Rust |
+| [C guide](docs/c-api.md) and [C reference](docs/c-api-reference.md) | The C API, by task and in full |
+| [JavaScript guide](crates/pnj2k-wasm/README.md) | The npm package |
+| [Command-line guide](crates/pnj2k-cli/README.md) | The `pnj2k` tool |
+| [docs/support.md](docs/support.md) | What pnj2k reads and writes, and its limits |
+| [docs/behaviour.md](docs/behaviour.md) | What happens with truncated, damaged and hostile files |
+| [docs/glossary.md](docs/glossary.md) | The terms these documents use |
+| [CHANGELOG.md](CHANGELOG.md) | What changed in each release |
+
+Documents that go deeper:
+
+| Document | What it covers |
+|---|---|
+| [docs/performance.md](docs/performance.md) | Speed and quality measurements, each with its method |
+| [docs/compliance.md](docs/compliance.md) | The compliance statement, and the tests behind each claim |
+| [docs/architecture.md](docs/architecture.md) | How the codec works inside, for contributors |
 
 ## Getting help and contributing
 

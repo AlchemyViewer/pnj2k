@@ -33,54 +33,57 @@ use crate::{Error, Mode, Warning, limits};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Layers {
-    /// One layer: each code-block's passes in its precinct's first packet,
-    /// as one HT set.
+    /// A single quality layer. This is the default.
     ///
-    /// The fewest packets, and a codestream in the order of its
-    /// resolutions where the input's progression puts layers first, so
-    /// that a prefix holds the lowest resolutions whole.
+    /// It has the fewest packets: each code-block's passes go in its precinct's
+    /// first packet, as one HT set. Where the input puts layers first in its
+    /// progression, the output is in the order of its resolutions, so that a prefix
+    /// holds the lowest resolutions whole.
     #[default]
     One,
-    /// The input's layers and packets, one HT set to a code-block, at its
-    /// last cleanup pass: the transcoding of T.814 8.8, named in a CPF
-    /// marker segment.
+    /// The input's layers and packets, with each code-block written once. This is
+    /// the transcoding that T.814 8.8 defines.
     ///
-    /// A layer before a block's last cleanup pass gives the block's place
-    /// in its packets and nothing more. The bit-planes above a block's HT
-    /// set are its zero bit-planes, but for the placeholder passes that
-    /// keep it in the packets that held it, as T.803's HTJ2K codestreams
-    /// have them.
+    /// Each code-block's one HT set goes in the layer of its last cleanup pass. A
+    /// decode of fewer layers than that lacks the block: those layers hold only its
+    /// place in their packets. A CPF marker segment names the input's profile.
+    ///
+    /// The bit-planes above a block's HT set count as its zero bit-planes, except
+    /// for the placeholder passes that keep it in the packets that held it, as in
+    /// T.803's HTJ2K codestreams.
     Kept,
-    /// The input's layers and packets, each layer decoding to what the
-    /// input's does: a layer that takes a code-block past the HT set it
-    /// has sends another, whole (T.814 Annex B). Named in a CPF marker
-    /// segment.
+    /// The input's layers and packets, each layer decoding to what it did before.
     ///
-    /// Each set is coded from a decode of the input's layers up to the
-    /// last that takes it. A decoder of fewer layers reads a codeword
-    /// segment that a layer ends inside from fewer bytes, the 1 bits fed
-    /// past its end standing in for the next layer's (T.800 D.4.1), and
-    /// where an encoder cut the segment short there (D.4.3 leaves the
-    /// length to it) it decodes the last symbols before the cut otherwise.
-    /// So a code-block is decoded again for each layer that ends inside a
-    /// segment later layers bring more bytes of and takes a set of its
-    /// own. A layer that ends within a bit-plane's passes, whose set a
-    /// later layer goes on refining, takes that set as the later layer
-    /// decodes it: where a short cut makes the two read it otherwise, no
-    /// one set decodes as both, and the later one, and the full quality,
-    /// are kept. [`TranscodeReport::code_blocks_inexact`] counts the
-    /// code-blocks where that happens.
+    /// Where a layer adds to a code-block that an earlier one already holds, the
+    /// block is sent again, whole, in another HT set (T.814 Annex B). With many
+    /// layers this takes several times the bytes. Some decoders read only one HT
+    /// set of a code-block, so check yours. A CPF marker segment names the input's
+    /// profile.
     ///
-    /// Those last symbols may hold a segmentation symbol the decoder of
-    /// fewer layers reads wrong, which ends its decode short of the passes
-    /// they take (T.800 D.5): each layer then ends where its decode ends,
-    /// as a lenient decode of those layers does. Where a layer's decode
-    /// holds more passes than a later layer's, it takes the later layer's
-    /// passes, and the block is counted too.
+    /// # When a layer cannot be exact
     ///
-    /// Each set codes the block over again, so a codestream of many layers
-    /// takes several times the bytes. Some decoders read one HT set of a
-    /// code-block only.
+    /// In rare cases a layer decodes slightly differently from the input's.
+    /// [`TranscodeReport::code_blocks_inexact`] counts the code-blocks where that
+    /// happens. Full quality is always the input's.
+    ///
+    /// It comes of encoders that cut a codeword segment short. Where a layer ends
+    /// inside a segment, a decoder of only those layers reads 1 bits in place of the
+    /// bytes that the next layer brings (T.800 D.4.1). If the encoder cut the
+    /// segment short there, which D.4.3 allows, that decoder reads the last symbols
+    /// before the cut differently. To match it, the transcoder decodes a code-block
+    /// again for each layer that ends inside such a segment and takes a set of its
+    /// own.
+    ///
+    /// Two layers may have to share a set, though: where one ends within a
+    /// bit-plane's passes, and a later layer goes on to refine them. If a short cut
+    /// makes the two read it differently, no one set decodes as both, and the later
+    /// layer's is kept.
+    ///
+    /// The last symbols may also hold a segmentation symbol that the decoder of
+    /// fewer layers reads wrong, which ends its decode early (T.800 D.5). Each layer
+    /// then ends where its own decode does, as a lenient decode of those layers
+    /// ends. Where a layer holds more passes than a later one, it takes the later
+    /// one's, and the block is counted too.
     Exact,
 }
 
@@ -105,21 +108,28 @@ impl TranscodeParams {
         self
     }
 
-    /// Holds the HT cleanup magnitudes to the MAGB set of parameter `b`
-    /// (T.814 8.7.3), as a decoder that claims a bound of `b` reads them,
-    /// dropping as few of each code-block's last passes as that takes
-    /// (T.814 8.8); `None` drops none.
+    /// Holds the output to the largest magnitudes that a decoder says it can
+    /// handle.
     ///
-    /// A cleanup pass is held to the bit-planes from its subband's Mb down
-    /// to it, as T.803's HTJ2K codestreams count them: `b` of them in a
-    /// subband of the reversible wavelet, and `b` and the subband's
-    /// decomposition level of the irreversible, 31 at most where `b` is.
-    /// Its magnitudes, which lie within the bit-planes below its block's
-    /// zero bit-planes, are held to 8.7.3's bound as printed besides,
-    /// which allows the irreversible one bit fewer: the two differ only
-    /// where a magnitude reaches its subband's top bit-plane.
-    /// `b` lies from 8 to 74; between the values Ccap15 can say (8 to 27,
-    /// then 31 to 71 in fours, and 74), it is taken down to the one below.
+    /// Set this only if your decoder claims such a bound: it is the parameter B of
+    /// its MAGB set (T.814 8.7.3). `b` is from 8 to 74. As few of each code-block's
+    /// last passes as possible are dropped to meet it (T.814 8.8), so the output may
+    /// then differ slightly from the input. `None`, the default, drops nothing.
+    ///
+    /// # How magnitudes are counted
+    ///
+    /// A cleanup pass may use the bit-planes from its subband's Mb down to its own,
+    /// as T.803's HTJ2K codestreams count them. There may be `b` of them in a
+    /// subband of the reversible wavelet. In one of the irreversible wavelet there
+    /// may be `b` and the subband's decomposition level together, and 31 at most
+    /// where `b` is.
+    ///
+    /// Its magnitudes are also held to 8.7.3's bound as printed, which allows the
+    /// irreversible wavelet one bit fewer. The two differ only where a magnitude
+    /// reaches its subband's top bit-plane.
+    ///
+    /// CAP's Ccap15 can express only some values: 8 to 27, then 31 to 71 in fours,
+    /// and 74. One in between is taken down to the next that it can.
     #[must_use]
     pub fn magnitude_bound(mut self, b: Option<u8>) -> Self {
         self.magnitude_bound = b;
@@ -145,39 +155,29 @@ pub struct TranscodeReport {
     pub code_blocks_dropping: u64,
     /// The HT sets written beyond one a code-block.
     pub extra_ht_sets: u64,
-    /// The code-blocks of which a layer of [`Layers::Exact`] decodes
-    /// otherwise than the input's layer, beyond the passes
-    /// [`passes_dropped`](Self::passes_dropped) counts.
+    /// The code-blocks of which some layer decodes differently from the input's,
+    /// under [`Layers::Exact`]. 0 where every layer matches.
     ///
-    /// A layer that ends within a bit-plane's passes takes the HT set of
-    /// that plane that a later layer goes on to take: T.814 8.8 keeps each
-    /// pass in its packet, so the two share the set's cleanup pass. The set
-    /// is coded as the later layer decodes it. Where the input's encoder
-    /// cut the codeword segment the earlier layer ends inside short, so
-    /// that a decoder of the layers up to it reads the passes it takes
-    /// otherwise, no one set decodes as both, and the earlier layer
-    /// decodes otherwise than the input's. So does a layer that holds more
-    /// passes of a block of segmentation symbols than a later layer, whose
-    /// decode a wrong symbol ends sooner. The full quality is the input's;
-    /// 0 where every layer decodes as the input's does.
+    /// Full quality is always the input's. [`Layers::Exact`] explains how this can
+    /// happen. Code-blocks that lost passes to the magnitude bound are counted by
+    /// [`passes_dropped`](Self::passes_dropped) instead.
     pub code_blocks_inexact: u64,
     /// The MAGB parameter B that CAP gives (T.814 8.7.3): the least that
     /// holds every HT cleanup pass written, as
     /// [`TranscodeParams::magnitude_bound`] holds them.
     pub magnitude_bound: u8,
-    /// What a lenient decode of the input warns of, of the layers the
-    /// transcode keeps: the parse's warnings, then each tile's, in the
-    /// tiles' order, as the decode gives them, and as it does each once and
-    /// no more than 256. Empty for a transcode of a codestream parsed in
-    /// [`Mode::Strict`], which refuses what a strict decode refuses.
+    /// What a lenient decode of the input would warn of, in the layers the
+    /// transcode keeps.
     ///
-    /// A tile's warnings come as a decode gives them: those of its packets,
-    /// then of its colour transform, then of its code-blocks, of which a
-    /// decode gives each kind the first time a code-block it decodes has
-    /// it. The transcode looks at the code-blocks in the order the tile
-    /// lays them out, by component, resolution, subband and place, and a
-    /// decode, whose wavelet takes them by rows, may meet two kinds the
-    /// other way round.
+    /// As in a decode, each warning is given once, and there are no more than 256.
+    /// It is empty for a codestream parsed in [`Mode::Strict`], where any of them
+    /// makes the transcode fail.
+    ///
+    /// The parse's warnings come first, then each tile's, in the tiles' order: those
+    /// of its packets, its colour transform, then its code-blocks. Two kinds of
+    /// code-block warning may come the other way round from a decode's. A transcode
+    /// meets the blocks by component, resolution, subband and place, and a decode
+    /// meets them by rows.
     pub warnings: Vec<Warning>,
     /// What the transcode repaired of what [`warnings`](Self::warnings)
     /// says, so that the output conforms and decodes as the input does, and
@@ -186,138 +186,152 @@ pub struct TranscodeReport {
     pub repairs: Repairs,
 }
 
-/// What a lenient transcode repaired, or carried into its output, of what a
-/// lenient decode of its input works around ([`TranscodeReport::repairs`]).
+/// What a lenient transcode did about problems in its input
+/// ([`TranscodeReport::repairs`]).
 ///
-/// It is a set of flags, each a bit of [`bits`](Self::bits), which stay as
-/// they are from release to release. Bit 12 is reserved.
+/// It is a set of flags. Most say that something was **repaired**: the output
+/// conforms, and decodes to the same samples as the input, at every resolution
+/// and in every layer kept. A few say that something was **carried** into the
+/// output, because repairing it would have changed the samples. Lenient
+/// decoders read such an output as they read the input, and strict ones refuse
+/// it. [`carried`](Self::carried) tells you whether there were any.
 ///
-/// Each repair is pixel-free: the output decodes, at every resolution and
-/// every layer the transcode keeps, to the samples a lenient decode of the
-/// input gives there, and conforms where nothing is carried, so that a
-/// strict decode reads it with no warning.
+/// Each flag is a bit of [`bits`](Self::bits), and keeps it from release to
+/// release. Bit 12 is reserved.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Repairs(u32);
 
 impl Repairs {
     /// Nothing repaired or carried.
     pub const NONE: Self = Self(0);
-    /// Marker segments written again from what a lenient parse took of the
-    /// input's, where the parse worked around damage to them: SIZ, the
-    /// coding parameters of the main header and of each tile whose own
-    /// differ, comments and registration offsets, in segments that conform;
-    /// a segment the parse skipped (misplaced, unknown, superseded or of a
-    /// value it does not take) left out, and a bit or value it reads as
-    /// another written as it reads it; each tile's tile-parts in the order
-    /// a decode reads them, numbered and of lengths as they are written.
-    /// Also where some tiles apply the main header's colour transform and
-    /// others skip it, which a tile COD that names none then says (Ccap15
-    /// bit 11 set to match). The pointer marker segments (TLM, PLM, PLT)
-    /// are written where the walk of the input's segments by their lengths
-    /// finds them.
+    /// Repaired: damaged headers, written again from what the parse read.
+    ///
+    /// This covers SIZ, the coding parameters of the main header and of each tile
+    /// whose own differ, comments and registration offsets:
+    ///
+    /// - A segment that the parse skipped is left out: one that was misplaced,
+    ///   unknown, superseded, or had a value it does not take.
+    /// - A bit or value that the parse reads as another is written as it reads it.
+    /// - Each tile's tile-parts are written in the order a decode reads them,
+    ///   numbered, and with their lengths as written.
+    /// - The pointer marker segments (TLM, PLM, PLT) are written where a walk of the
+    ///   input's segments by their lengths finds them.
+    ///
+    /// It is also set where some tiles apply the main header's colour transform and
+    /// others skip it. Each that skips it then gets a COD that names none, and
+    /// Ccap15's bit 11 is set to match.
     pub const HEADERS: Self = Self(1);
-    /// Tiles the codestream holds no tile-part of
-    /// ([`Warning::MissingTile`], [`Warning::NoTileParts`]), each written as
-    /// a tile-part of no packets, which decodes as the missing tile does, to
-    /// the middle of each component's range.
+    /// Repaired: tiles that the codestream holds no tile-part of
+    /// ([`Warning::MissingTile`], [`Warning::NoTileParts`]).
+    ///
+    /// Each is written as a tile-part of no packets. It decodes as the missing tile
+    /// does, to the middle of each component's range.
     pub const MISSING_TILES: Self = Self(1 << 1);
     /// A colour transform that a decode of a tile skips
     /// ([`Warning::ColourTransformSkipped`]), written as none: in the main
     /// header's COD where every tile that takes it skips it, and otherwise
     /// in a COD of the tile's own.
     pub const COLOUR_TRANSFORM: Self = Self(1 << 4);
-    /// Carried: a colour transform of components of other bit depths
-    /// ([`Warning::ColourTransformDepth`]), which T.800 G.2 and G.3 do not
-    /// allow and a lenient decode applies all the same. No marker segment
-    /// says what that decode does but the one the input has, which the
-    /// output keeps: a lenient decode of the output applies it as one of
-    /// the input does, and a strict decode refuses it.
+    /// Carried: a colour transform of components of different bit depths
+    /// ([`Warning::ColourTransformDepth`]).
+    ///
+    /// T.800 G.2 and G.3 do not allow it, and a lenient decode applies it all the
+    /// same. No other marker segment would say what that decode does, so the output
+    /// keeps it.
     pub const COLOUR_TRANSFORM_DEPTH: Self = Self(1 << 5);
-    /// Code-blocks coded again from what a lenient decode recovers of
-    /// them, conforming: of data that holds a marker
-    /// ([`Warning::MarkerInCodeBlock`]) or a raw segment that ends with
-    /// 0xFF ([`Warning::BadTermination`]), as the decode reads them; of more
-    /// passes than their bit-planes allow ([`Warning::TooManyPasses`]), or a
-    /// wrong segmentation symbol ([`Warning::BadSegmentationSymbol`]), ended
-    /// where the decode ends them, and a block of no bit-plane left out;
-    /// and of background coefficients with bits from 2^Mb under a
-    /// region-of-interest shift ([`Warning::BackgroundPastMb`]), those bits
-    /// cut, as the decode cuts them (T.800 H.1).
+    /// Repaired: damaged code-blocks, coded again from what a lenient decode
+    /// recovers of them.
+    ///
+    /// | Damage | How the block is coded |
+    /// |---|---|
+    /// | Data that holds a marker ([`Warning::MarkerInCodeBlock`]), or a raw segment that ends with 0xFF ([`Warning::BadTermination`]) | As the decode reads it. |
+    /// | More passes than its bit-planes allow ([`Warning::TooManyPasses`]), or a wrong segmentation symbol ([`Warning::BadSegmentationSymbol`]) | Ended where the decode ends it. A block of no bit-plane is left out. |
+    /// | Background coefficients with bits from 2^Mb, under a region-of-interest shift ([`Warning::BackgroundPastMb`]) | With those bits cut, as the decode cuts them (T.800 H.1). |
     pub const CODE_BLOCKS: Self = Self(1 << 3);
-    /// Packets written again from what a lenient read of them recovers:
-    /// one damage leaves unread ([`Warning::BadPacketHeader`]), and each
-    /// the read passes over to take up again at a later tile-part's SOP
-    /// marker segment, written empty, as a decode gives them nothing, so
-    /// that those read after them keep their places; bytes that no packet
-    /// takes ([`Warning::TrailingPacketData`]) left out; an EPH marker the
-    /// coding style promises ([`Warning::MissingEph`]) put in; and packed
-    /// headers' marker segments ended with whole headers
-    /// ([`Warning::PackedHeaderSplit`]).
+    /// Repaired: damaged packets, written again from what a lenient decode reads of
+    /// them.
+    ///
+    /// - A packet that damage leaves unread ([`Warning::BadPacketHeader`]) is
+    ///   written empty. So is each one that the decode passes over, to take up again
+    ///   at a later tile-part's SOP marker segment. The packets after them then keep
+    ///   their places.
+    /// - Bytes that no packet takes ([`Warning::TrailingPacketData`]) are left out.
+    /// - An EPH marker that the coding style promises ([`Warning::MissingEph`]) is
+    ///   put in.
+    /// - Marker segments of packed headers end with whole headers
+    ///   ([`Warning::PackedHeaderSplit`]).
     pub const PACKETS: Self = Self(1 << 2);
 
-    /// A tile's packets in RPCL or PCRL order over a component whose
-    /// samples are not a power of two apart
-    /// ([`Warning::ProgressionSampling`]), which T.800 B.12.1.3 and B.12.1.4
-    /// do not allow and a decode reads in the order B.12's loops give all
-    /// the same: the output's headers are made again, the tile given a
-    /// progression of CPRL alone (a POC of one volume, B.12.1.5 asking
-    /// nothing of the sampling), and its packets written in that order in
-    /// its first tile-part, each the read took as it was and the rest
-    /// empty, as a decode gives them nothing.
+    /// Repaired: a tile's packets in an order its sampling does not allow
+    /// ([`Warning::ProgressionSampling`]).
+    ///
+    /// RPCL and PCRL need each component's samples to be a power of two apart
+    /// (T.800 B.12.1.3 and B.12.1.4). A decode reads the packets all the same, in
+    /// the order B.12's loops give. The output writes them in CPRL order, which
+    /// allows any sampling (B.12.1.5): its headers are made again, with a POC of one
+    /// volume for the tile, and the tile's packets go in its first tile-part.
+    /// Packets that were not read are written empty.
     pub const PROGRESSION_SAMPLING: Self = Self(1 << 6);
-    /// A tile whose progression changes give more volumes than the
-    /// codestream's limits allow ([`Warning::TooManyVolumes`]), of which a
-    /// decode walks the first the limits allow: the output's headers are
-    /// made again with those alone, and the packets the decode read.
+    /// Repaired: a tile with more progression changes than the codestream's limits
+    /// allow ([`Warning::TooManyVolumes`]).
+    ///
+    /// A decode reads only as many as the limits allow. The output's headers are
+    /// made again with those alone, and it holds the packets the decode read.
     pub const PROGRESSION_VOLUMES: Self = Self(1 << 7);
-    /// JP2 boxes a lenient parse read past ([`Warning::MissingBox`],
-    /// [`Warning::MisplacedBox`], [`Warning::InvalidBox`]): the JPH file's
-    /// boxes are written afresh from what the parse read of the input's
-    /// header box, and say what a lenient decode uses of it, so that a
-    /// decode into pixels gives what one of the input does: a palette the
-    /// decode does not apply (without a component mapping, or of one that
-    /// names what the file lacks) goes, and the channel definitions say the
-    /// channels in the order the decode gives them, which leaves out a
-    /// definition of a channel the image lacks.
+    /// Repaired: JP2 boxes that the parse read past ([`Warning::MissingBox`],
+    /// [`Warning::MisplacedBox`], [`Warning::InvalidBox`]).
+    ///
+    /// The JPH file's boxes are written from what the parse read of the input's
+    /// header box. They say what a lenient decode uses of it, so that a decode into
+    /// pixels gives the same:
+    ///
+    /// - A palette that the decode does not apply is left out: one without a
+    ///   component mapping, or whose mapping names something the file lacks.
+    /// - The channel definitions give the channels in the order the decode does,
+    ///   without any for channels the image lacks.
     pub const BOXES: Self = Self(1 << 8);
-    /// The input is HTJ2K already, an HTJ2K codestream or a JPH file (of a
-    /// tile-component of HT code-blocks), and the output is the input as
-    /// it is, after a decode in the codestream's mode, whose warnings the
-    /// report gives. It carries what the input has: a strict decode of it
-    /// refuses what one of the input refuses.
+    /// Carried: the input is already HTJ2K, so the output is the input, unchanged.
+    ///
+    /// That is an HTJ2K codestream or a JPH file, with a tile-component of HT
+    /// code-blocks. It is decoded first, in the codestream's mode, and the report
+    /// gives the warnings. Any problem it has, the output has too.
     pub const PASSED_THROUGH: Self = Self(1 << 9);
-    /// Carried: what a JP2 file's header box says that a JPH file has no
-    /// way to say, left out of the output's boxes: channel definitions of a
-    /// kind Table I.16 reserves, a second definition of one channel, opacity
-    /// a JPH file cannot hold (T.814 D.6.1: one channel at most, of the
-    /// whole image), a colour specification the JP2 file writer cannot
-    /// write (an enumerated space other than sRGB, greyscale and sYCC, an
-    /// ICC profile that cannot be read: the colour space is then said to be
-    /// unknown), and, where the writer refuses the rest, every channel
-    /// definition and the palette. The codestream's samples are as they
-    /// were; a decode into pixels may give them otherwise than one of the
-    /// input.
+    /// Carried: something a JP2 file's header says that a JPH file cannot, left out
+    /// of the output.
+    ///
+    /// The codestream's samples are unchanged, but a decode into pixels may differ
+    /// from the input's. What is left out:
+    ///
+    /// - channel definitions of a kind that Table I.16 reserves, or a second
+    ///   definition of one channel;
+    /// - opacity that a JPH file cannot hold: it may have one opacity channel, of
+    ///   the whole image (T.814 D.6.1);
+    /// - a colour specification that the JP2 file writer cannot write: an enumerated
+    ///   space other than sRGB, greyscale and sYCC, or an ICC profile that cannot be
+    ///   read. The colour space is then said to be unknown;
+    /// - where the writer refuses the rest, every channel definition, and the
+    ///   palette.
     pub const BOXES_LEFT_OUT: Self = Self(1 << 10);
-    /// A region-of-interest shift past T.814 A.5's 37, which HTJ2K does not
-    /// allow, lowered to the least that still sets the region apart from
-    /// the background, every subband's Mb (T.800 H.2), which is 37 at the
-    /// most (7 guard bits and an exponent of 31, less one): the output
-    /// takes the region's coefficients down by the difference before it
-    /// codes them, which a decode under the lower shift gives back as one
-    /// under the input's does, and its RGN marker segments say the lower
-    /// shift.
+    /// Repaired: a region-of-interest shift larger than HTJ2K allows, which is 37
+    /// (T.814 A.5).
+    ///
+    /// It is lowered to the least that still sets the region apart from the
+    /// background: every subband's Mb (T.800 H.2). That is 37 at most, from 7 guard
+    /// bits and an exponent of 31, less one. The region's coefficients are taken
+    /// down by the difference before they are coded, so a decode gives the same
+    /// samples. The RGN marker segments say the new shift.
     pub const REGION_SHIFT: Self = Self(1 << 11);
 
-    /// Carried: background coefficients' bits from 2^Mb under a
-    /// region-of-interest shift past Mb ([`Warning::BackgroundPastMb`]) in a
-    /// code-block where, cut as [`CODE_BLOCKS`](Self::CODE_BLOCKS) cuts
-    /// them, they leave a coefficient no HT set codes: one a SigProp pass
-    /// made significant, whose significant neighbours the cut took to zero,
-    /// beside others decoded to a bit-plane above it. An HT set's SigProp
-    /// pass reaches no sample without a significant neighbour. The block is
-    /// coded as it was, its passes in an HT set, so that a lenient decode of
-    /// the output cuts those bits as one of the input does (T.800 H.1); a
-    /// strict decode refuses it.
+    /// Carried: damage under a region of interest that no HT set can code once it is
+    /// repaired ([`Warning::BackgroundPastMb`]).
+    ///
+    /// [`CODE_BLOCKS`](Self::CODE_BLOCKS) cuts bits from 2^Mb out of background
+    /// coefficients. In a few code-blocks, that would leave a coefficient with no
+    /// significant neighbour. A SigProp pass had made it significant, and the cut
+    /// took its neighbours to zero, beside others decoded to a bit-plane above it.
+    /// An HT set's SigProp pass cannot reach such a sample. So the block is coded as
+    /// it was, and a lenient decode of the output cuts those bits as it does the
+    /// input's (T.800 H.1).
     pub const BACKGROUND_BITS: Self = Self(1 << 13);
 
     /// What is carried rather than repaired.
@@ -843,36 +857,16 @@ impl Transcoder {
         }
     }
 
-    /// The transcoder with its transcodes spread over `executor`'s
-    /// threads.
+    /// Spreads the transcoder's work over the threads of `executor`.
     ///
-    /// What it gives transcodes as the transcoder does, to the same bytes:
-    /// a transcode is the same on any executor, any number of threads and
-    /// whatever order its jobs run in. The library starts no thread of its
-    /// own; the executor is the caller's, as an encode's is
-    /// ([`Encoder::on`](crate::Encoder::on)):
-    /// [`ScopedThreads`](crate::transcode::ScopedThreads), which starts
-    /// threads for each transcode, a rayon pool with the `parallel`
-    /// feature, or any [`Executor`].
+    /// Call the same methods on what it returns:
+    /// `transcoder.on(&threads).transcode(&codestream, &data)`. The bytes are the
+    /// same as on one thread.
     ///
-    /// Each tile's code-blocks are decoded and coded again over as many of
-    /// the executor's threads as they have work for, and on the caller's
-    /// alone where they have little: a tile of fewer than about 32,000
-    /// samples. What comes before and after stays on the caller's thread:
-    /// reading the packet headers, and writing the packets and marker
-    /// segments.
-    ///
-    /// The transcoder keeps a code-block decoder, an HT block coder and
-    /// their buffers for each thread it has transcoded on. What the
-    /// threads past the first reserve of those, a code-block decoder's
-    /// buffers and the magnitudes of the largest code-block, counts
-    /// against the codestream's
-    /// [`Limits::max_decoded_bytes`](crate::Limits::max_decoded_bytes), as
-    /// a decode's code-block decoders do: a transcode is refused on many
-    /// threads only where that limit is below a few hundred kilobytes a
-    /// thread, and a transcode on one thread reserves nothing against it.
-    /// What a transcode writes counts against the limit on its own, alike
-    /// on any number of threads ([`transcode_into`](Transcoder::transcode_into)).
+    /// The executor may be a
+    /// [`ScopedThreads`](crate::transcode::ScopedThreads), which starts threads for
+    /// each transcode, a rayon pool with the `parallel` feature, or any
+    /// [`Executor`]. The library starts no threads of its own.
     ///
     /// # Examples
     ///
@@ -891,6 +885,23 @@ impl Transcoder {
     /// assert_eq!(ht, transcoder.transcode(&cs, &part1)?);
     /// # Ok::<(), pnj2k::Error>(())
     /// ```
+    ///
+    /// # What runs where
+    ///
+    /// The threads decode each tile's code-blocks and code them again. Reading the
+    /// packet headers, and writing the packets and marker segments, stay on the
+    /// calling thread. So does a whole tile of fewer than about 32,000 samples.
+    ///
+    /// # Memory
+    ///
+    /// The transcoder keeps a code-block decoder, an HT block coder and their
+    /// buffers for each thread it has used. What the threads past the first
+    /// reserve, a decoder's buffers and the largest code-block's magnitudes, counts
+    /// toward the codestream's
+    /// [`Limits::max_decoded_bytes`](crate::Limits::max_decoded_bytes). That
+    /// refuses a transcode only where the limit is below a few hundred kilobytes a
+    /// thread. What a transcode writes counts on its own, on any number of threads
+    /// ([`transcode_into`](Transcoder::transcode_into)).
     #[must_use]
     pub fn on<'a>(&'a mut self, executor: &'a dyn Executor) -> Threaded<'a> {
         Threaded {
@@ -911,141 +922,118 @@ impl Transcoder {
         Ok(out)
     }
 
-    /// Transcodes the Part 1 codestream `cs`, parsed from `data`, onto the
-    /// end of `out`, and says what it did.
+    /// Transcodes the codestream `cs`, parsed from `data`, onto the end of `out`,
+    /// and reports what it did.
     ///
-    /// A prefix of a codestream gives the layers it holds whole; one that
-    /// holds none whole is refused, in either mode.
+    /// The output decodes to the same samples as the input, unless you set a
+    /// [magnitude bound](TranscodeParams::magnitude_bound). The
+    /// [`TranscodeReport`] says how many layers there were, and what had to be
+    /// repaired. If you do not need the report, [`transcode`](Self::transcode)
+    /// returns the bytes.
     ///
-    /// The transcode keeps the codestream's [`mode`](Codestream::mode). A
-    /// codestream parsed in [`Mode::Strict`] is refused what a strict
-    /// decode refuses. One parsed in [`Mode::Lenient`] is transcoded
-    /// wherever a lenient decode of it succeeds, whatever that decode works
-    /// around, and the output decodes, at every resolution and every layer
-    /// the transcode keeps, to the samples the decode gives there. Where a
-    /// flaw has a pixel-free repair, the output is repaired, and conforms:
+    /// | Input | Output |
+    /// |---|---|
+    /// | A Part 1 codestream | An HTJ2K codestream |
+    /// | A JP2 file | A JPH file ([below](#jp2-files)) |
+    /// | A prefix of either | The quality layers it holds whole. One that holds none is refused, in either mode. |
+    /// | An HTJ2K codestream or a JPH file | The input, unchanged, once a decode of it succeeds ([`Repairs::PASSED_THROUGH`]) |
     ///
-    /// - What a lenient decode does not look for: codeword segments that
-    ///   end otherwise than the predictable termination their style
-    ///   declares (T.800 D.4.2), a code-block's bytes in a packet that end
-    ///   with 0xFF (B.10.7), and SOP marker segments numbered otherwise than
-    ///   their packets (A.8.1). The output's code-blocks are coded afresh,
-    ///   and SOP numbers the packets written.
-    /// - Damaged marker segments and tile-parts, which a lenient parse
-    ///   works around ([`Repairs::HEADERS`]): the output's headers are made
-    ///   again from what the parse took, which is what the decode reads, and
-    ///   its tile-parts written in the order the decode reads them; a tile
-    ///   the codestream holds no tile-part of becomes a tile-part of no
-    ///   packets ([`Repairs::MISSING_TILES`]). An undamaged codestream's
-    ///   headers are copied but for what a transcode changes.
-    /// - A colour transform that a lenient decode of a tile skips
-    ///   ([`Warning::ColourTransformSkipped`]): one named for fewer than
-    ///   three components, or for three that differ in their separation on
-    ///   the reference grid or in their wavelets, which T.800 G.2 and G.3 do
-    ///   not allow. The output's COD names none: the main header's, where
-    ///   every tile that takes it skips it, and a tile's own; and where some
-    ///   tiles take the main header's and apply it and others skip it, the
-    ///   headers are made again, a COD of the tile's own naming none in each
-    ///   that skips it.
-    /// - Damaged packets, written again from what a lenient read of them
-    ///   recovers ([`Repairs::PACKETS`]): one damage leaves unread, and each
-    ///   the read passes over to take up again at a later tile-part's SOP
-    ///   marker segment, written empty, as a decode gives them nothing, so
-    ///   that those read after them keep their places; bytes no packet
-    ///   takes left out; a missing EPH marker put in; and packed headers in
-    ///   marker segments that each end with a whole header.
-    /// - A region-of-interest shift past T.814 A.5's 37, which HTJ2K does
-    ///   not allow, lowered to the least that still sets the region apart
-    ///   from the background, every subband's Mb, where that is 37 or less
-    ///   ([`Repairs::REGION_SHIFT`]): the region's coefficients are taken
-    ///   down by the difference, as a decode under the lower shift gives
-    ///   them back.
-    /// - Damaged code-blocks, which are coded again from what a lenient
-    ///   decode recovers of them ([`Repairs::CODE_BLOCKS`]): data that
-    ///   holds a marker or a raw segment that ends with 0xFF, read as the
-    ///   decode reads it; more passes than a block's bit-planes allow, or a
-    ///   wrong segmentation symbol, the block ended where the decode ends
-    ///   it, and a block of no bit-plane left out; and background
-    ///   coefficients with bits from 2^Mb under a region-of-interest shift
-    ///   past Mb, those bits cut as the decode cuts them (T.800 H.1).
+    /// # Damaged input
     ///
-    /// A flaw with no pixel-free repair is carried into the output, which a
-    /// lenient decode then reads as one of the input does, and a strict
-    /// decode refuses ([`Repairs::carried`]): a colour transform of three
-    /// components of other bit depths, which G.2 and G.3 do not allow
-    /// either and a lenient decode applies all the same
-    /// ([`Repairs::COLOUR_TRANSFORM_DEPTH`]). Packets in RPCL or PCRL order
-    /// over a component whose samples are not a power of two apart are
-    /// written in CPRL order, which any sampling allows
-    /// ([`Repairs::PROGRESSION_SAMPLING`]), and progression changes past
-    /// the codestream's limits cut to those a decode walks
-    /// ([`Repairs::PROGRESSION_VOLUMES`]), each in headers made again.
+    /// The transcode keeps the codestream's [`mode`](Codestream::mode). One parsed
+    /// in [`Mode::Strict`] is refused whatever a strict decode refuses. One parsed
+    /// in [`Mode::Lenient`] is transcoded wherever a lenient decode succeeds, and
+    /// the output decodes to the samples that decode gives, at every resolution and
+    /// in every layer kept.
     ///
-    /// The [`TranscodeReport`] gives what a lenient decode of the input
-    /// warns of and what the transcode repaired or carried. A transcode of
-    /// an undamaged codestream does nothing it did not do before, and
-    /// writes the same bytes.
+    /// The flags in [`Repairs`] describe each repair in full:
     ///
-    /// An input that is HTJ2K already, an HTJ2K codestream or a JPH file,
-    /// passes through as it is ([`Repairs::PASSED_THROUGH`]), once a decode
-    /// of it in its codestream's mode succeeds: a strict transcode refuses
-    /// what a strict decode refuses, and the report gives a lenient decode's
-    /// warnings.
+    /// | Problem | What is done | Flag |
+    /// |---|---|---|
+    /// | Damaged marker segments and tile-parts | The headers are made again from what the parse read | [`HEADERS`](Repairs::HEADERS) |
+    /// | A tile with no tile-part | A tile-part of no packets is written | [`MISSING_TILES`](Repairs::MISSING_TILES) |
+    /// | Damaged packets | They are written again, or left empty | [`PACKETS`](Repairs::PACKETS) |
+    /// | Damaged code-blocks | They are coded again from what decodes | [`CODE_BLOCKS`](Repairs::CODE_BLOCKS) |
+    /// | A colour transform that a decode skips ([below](#colour-transforms)) | It is written as none | [`COLOUR_TRANSFORM`](Repairs::COLOUR_TRANSFORM) |
+    /// | RPCL or PCRL order over sampling that does not allow it | The packets are written in CPRL order | [`PROGRESSION_SAMPLING`](Repairs::PROGRESSION_SAMPLING) |
+    /// | More progression changes than the limits allow | Those a decode reads are kept | [`PROGRESSION_VOLUMES`](Repairs::PROGRESSION_VOLUMES) |
+    /// | A region-of-interest shift past 37 | It is lowered | [`REGION_SHIFT`](Repairs::REGION_SHIFT) |
+    /// | JP2 boxes that the writer refuses | They are written again from what a decode uses | [`BOXES`](Repairs::BOXES) |
     ///
-    /// A JP2 file, or a prefix of one, gives a JPH file (T.814 Annex D):
-    /// its codestream transcoded, after the boxes the JP2 file writer
-    /// ([`Jp2`](crate::jp2::Jp2)) writes for the header the input's header
-    /// box gives. That is the JPH brand in the file type box, and the
-    /// image header, bits per component, colour specification, palette,
-    /// component mapping, channel definition and resolution boxes, which
-    /// say what the input's do. Of several colour specifications the first
-    /// is kept, the one a JP2 reader uses (T.800 I.5.3.3). Boxes outside
-    /// the header box, as XML, UUID and IPR boxes, are not carried. Where
-    /// the writer refuses what a leniently parsed file's header says, a
-    /// lenient transcode writes what a lenient decode uses of it, so that a
-    /// decode into pixels gives what one of the input does
-    /// ([`Repairs::BOXES`]), and leaves out what a JPH file has no way to
-    /// say, as two opacity channels, and says so
-    /// ([`Repairs::BOXES_LEFT_OUT`]).
+    /// A few problems cannot be repaired without changing the samples. They are
+    /// carried into the output, which lenient decoders still read and strict ones
+    /// refuse ([`Repairs::carried`]).
+    ///
+    /// Some departures from the standard that a lenient decode does not look for
+    /// are put right without a flag, because the code-blocks and SOP marker segments
+    /// are written afresh: codeword segments that do not end as predictable
+    /// termination declares (T.800 D.4.2), a code-block's bytes in a packet that end
+    /// with 0xFF (B.10.7), and SOP marker segments numbered otherwise than their
+    /// packets (A.8.1).
+    ///
+    /// An undamaged codestream's headers are copied, but for what a transcode
+    /// changes.
+    ///
+    /// # Colour transforms
+    ///
+    /// A decode skips a colour transform ([`Warning::ColourTransformSkipped`]) that
+    /// is named for fewer than three components, or for three that differ in their
+    /// wavelets or in their separation on the reference grid. T.800 G.2 and G.3 do
+    /// not allow either.
+    ///
+    /// The output's COD then names none: the main header's, where every tile that
+    /// uses it skips it, or else the tile's own. Where some tiles apply the main
+    /// header's and others skip it, the headers are made again, with a COD that
+    /// names none in each tile that skips it.
+    ///
+    /// # JP2 files
+    ///
+    /// The JPH file (T.814 Annex D) is written as [`Jp2`](crate::jp2::Jp2) writes
+    /// one: the JPH brand, then the image header, bits per component, colour
+    /// specification, palette, component mapping, channel definition and resolution
+    /// boxes, saying what the input's do.
+    ///
+    /// - Only the first colour specification is kept, the one a JP2 reader uses
+    ///   (T.800 I.5.3.3).
+    /// - Boxes outside the header box, such as XML, UUID and IPR boxes, are not
+    ///   kept.
+    /// - A lenient transcode leaves out anything a JPH file cannot say, such as a
+    ///   second opacity channel, and reports it
+    ///   ([`Repairs::BOXES_LEFT_OUT`]).
     ///
     /// # Errors
     ///
-    /// - [`Error::DataMismatch`] where `data` is not what `cs` was parsed
-    ///   from.
-    /// - [`Error::Unsupported`] for a code-block of more bit-planes than
-    ///   the decoder holds, a PLM marker segment the transcoded packets'
-    ///   lengths outgrow, and, in a strict transcode, an RGN marker segment
-    ///   whose region-of-interest shift passes T.814 A.5's 37, one that
-    ///   tiles of their own override among them, and a JP2 file of more
-    ///   than one opacity channel or of one of a single colour, which a JPH
-    ///   file cannot hold (T.814 D.6.1); and for an output its marker
-    ///   segments cannot
-    ///   say: a tile of more than 4 GiB of code-block bytes, a tile-part
-    ///   longer than Psot can say, a packet header longer than a marker
-    ///   segment holds, packet headers, packet lengths or tile-part
-    ///   lengths past the 256 segments their index numbers, and, of headers
-    ///   made again, progression changes, comments or registration offsets
-    ///   longer than their marker segment holds.
-    /// - [`Error::Strict`], with the warning a strict decode gives, for
-    ///   anything a strict decode would fail at, in a transcode of a
-    ///   codestream parsed strictly.
-    /// - [`Error::InvalidRequest`] for a prefix that holds no layer whole,
-    ///   and on an executor that does not run every job it is given.
-    /// - [`Error::InvalidParameter`] for a magnitude bound outside 8 to 74,
-    ///   and for a JP2 file whose header the JP2 file writer does not
-    ///   write, as [`EncodeParamsBuilder::jp2`] says, the message saying
-    ///   why: in a lenient transcode, one it does not write even with what
-    ///   it refuses left out.
-    /// - [`Error::LimitExceeded`] as a decode gives it, and where what the
-    ///   transcode writes passes the codestream's
-    ///   [`max_decoded_bytes`](crate::Limits::max_decoded_bytes): the HT
-    ///   bytes of a tile's code-blocks with the packets of the tiles before
-    ///   it, counted block by block, the tile's packets beside those bytes,
-    ///   and then the output beside the packets it is made of. A
-    ///   codestream of many layers takes [`Layers::Exact`] to several times
-    ///   its bytes, which this bounds.
-    /// - [`Error::OutOfMemory`] as a decode gives it, and where the system
-    ///   refuses the memory of what the transcode writes.
+    /// - [`Error::DataMismatch`] where `data` is not what `cs` was parsed from.
+    /// - [`Error::InvalidRequest`] for a prefix that holds no layer whole, and for
+    ///   an executor that does not run every job it is given.
+    /// - [`Error::Strict`], with the warning a strict decode gives, for anything a
+    ///   strict decode would fail at, where the codestream was parsed strictly.
+    /// - [`Error::InvalidParameter`] for a magnitude bound outside 8 to 74, and for
+    ///   a JP2 file whose header cannot be written, as [`EncodeParamsBuilder::jp2`]
+    ///   says. The message says why. In a lenient transcode, that is one that cannot
+    ///   be written even with what is refused left out.
+    /// - [`Error::Unsupported`] for:
+    ///   - a code-block of more bit-planes than the decoder holds;
+    ///   - a PLM marker segment that the new packets' lengths outgrow;
+    ///   - in a strict transcode, a region-of-interest shift past 37 in any RGN
+    ///     marker segment, even one that tiles override (T.814 A.5);
+    ///   - in a strict transcode, a JP2 file with more than one opacity channel, or
+    ///     one for a single colour (T.814 D.6.1);
+    ///   - an output that its marker segments cannot describe: a tile of more than 4
+    ///     GiB of code-block bytes; a tile-part longer than Psot can say; a packet
+    ///     header longer than a marker segment holds; packet headers, packet lengths
+    ///     or tile-part lengths past the 256 segments their index numbers; or, in
+    ///     headers made again, progression changes, comments or registration offsets
+    ///     longer than their marker segment holds.
+    /// - [`Error::LimitExceeded`] as a decode gives it, and where what is written
+    ///   passes the codestream's
+    ///   [`max_decoded_bytes`](crate::Limits::max_decoded_bytes). That counts the HT
+    ///   bytes of a tile's code-blocks with the packets of the tiles before it, block
+    ///   by block; then the tile's packets beside those bytes; then the output beside
+    ///   its packets. It bounds [`Layers::Exact`], which can take several times the
+    ///   input's bytes.
+    /// - [`Error::OutOfMemory`] as a decode gives it, and where the system refuses
+    ///   memory for what is written.
     ///
     /// [`EncodeParamsBuilder::jp2`]: crate::encode::EncodeParamsBuilder::jp2
     pub fn transcode_into(

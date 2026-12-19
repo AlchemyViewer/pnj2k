@@ -6,7 +6,18 @@ use std::fmt;
 
 use crate::few::Few;
 
-/// Why a call failed: a parse, decode, encode or resize.
+/// Why a call failed.
+///
+/// Each error's message says what went wrong, in words you can log or show.
+/// These are often worth handling on their own:
+///
+/// - [`Truncated`](Self::Truncated): the file has not arrived far enough. Try
+///   again with more of it.
+/// - [`LimitExceeded`](Self::LimitExceeded): the image is larger than your
+///   [`Limits`](crate::Limits) allow.
+/// - [`Unsupported`](Self::Unsupported): the file is valid, but needs something
+///   this crate does not do.
+/// - [`Cancelled`](Self::Cancelled): you asked it to stop.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
@@ -124,15 +135,20 @@ impl From<TryReserveError> for Error {
     }
 }
 
-/// Something lenient mode worked around, and strict mode refuses.
+/// Something wrong with a file that lenient mode worked around. Strict mode
+/// refuses it instead.
 ///
-/// Offsets count bytes from the start of the data passed in, a JP2 file's
-/// boxes included.
+/// Most programs only need to log these, as each displays as a message.
+/// [`Truncated`](Self::Truncated) is the common one: the file was cut short, or
+/// is still arriving.
 ///
-/// A parse or a decode records each warning once: a warning equal to one
-/// already recorded, of the same kind with the same offset or tile, adds
-/// nothing. It records at most 256 distinct warnings, the first it meets,
-/// and drops the rest.
+/// Offsets count bytes from the start of the data you passed in, including a
+/// JP2 file's boxes. A `tile` is the number of the tile affected, in raster
+/// order from 0.
+///
+/// A parse or a decode records each warning once: the same kind at the same
+/// offset, or in the same tile, is not repeated. It keeps the first 256
+/// distinct warnings, and drops the rest.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Warning {
@@ -153,14 +169,17 @@ pub enum Warning {
         /// Where the tile-part's SOT marker starts.
         offset: usize,
     },
-    /// A tile-part's length (Psot) does not end on an SOT or EOC marker.
+    /// A tile-part's length (Psot) is wrong.
     ///
-    /// Or it is zero on a tile-part other than the last, or it ends on one
-    /// of those markers past another in the tile-part's packet data, which
-    /// can hold neither (it spans the tile-parts after it), or inside the
-    /// tile-part's header, whose segments run on by their lengths to SOD
-    /// past it. The tile-part runs to the next SOT or EOC marker found by
-    /// searching forward.
+    /// The tile-part is read up to the next SOT or EOC marker, found by searching
+    /// forward. The length is wrong where:
+    ///
+    /// - it does not end on an SOT or EOC marker;
+    /// - it is zero on a tile-part other than the last;
+    /// - it ends on such a marker, but passes another in the tile-part's packet
+    ///   data, which can hold neither: it spans the tile-parts after it;
+    /// - it ends inside the tile-part's own header, whose segments run on past it
+    ///   to SOD.
     LengthMismatch {
         /// Where the tile-part's SOT marker starts.
         offset: usize,
@@ -195,35 +214,21 @@ pub enum Warning {
         /// Where the marker starts.
         offset: usize,
     },
-    /// A marker segment's length is wrong:
+    /// A marker segment's length is wrong.
     ///
-    /// - In a main header, it ends neither on a marker nor at the end of the
-    ///   data. The segment is taken to run to the next marker valid there,
-    ///   found by searching forward; where there is none, the length is
-    ///   kept, and nothing after it is read.
-    /// - In a tile-part header, it ends on bytes that are not a marker. The
-    ///   next marker valid there is searched for from them.
-    /// - An SOT marker segment's length is not 10. Its tile-part is skipped
-    ///   to the next SOT or EOC marker found by searching forward.
-    /// - It counts bytes past the segment's last field: SIZ's length is more
-    ///   than 38 + 3 * Csiz, or a COD, COC, QCD, QCC, RGN or POC segment
-    ///   holds bytes after its last field. They are ignored.
-    /// - PPM's marker segments together hold fewer bytes than the Nppm of
-    ///   the tile-parts the codestream holds call for, or, in a codestream
-    ///   whole, more (T.800 A.7.4). Each tile-part takes what they hold of
-    ///   its headers, and bytes left over are ignored. The offset is that
-    ///   of the last PPM segment, by Zppm.
-    /// - It is below the least its segment can have: a COM of less than 5,
-    ///   a TLM of less than 6, a PLM, a PLT or a PPT of less than 4 (Tables
-    ///   A.43, A.33, A.35, A.37 and A.39). What the segment does hold is
-    ///   read.
-    /// - A CRG marker segment's length is not 2 + 4 * Csiz (Table A.42). Its
-    ///   registration offsets are left unread.
-    /// - A PRF or CPF marker segment holds no number: an odd count of
-    ///   bytes, no 16-bit word, or a last word of zero (T.800 A.5.3, T.814
-    ///   A.6). It says nothing.
-    /// - In strict mode alone, an SOP marker segment's length (Lsop) is
-    ///   not 4 (T.800 Table A.40). Lenient mode reads it as its six bytes.
+    /// What is done about it depends on the segment:
+    ///
+    /// | Where, and what is wrong | What happens |
+    /// |---|---|
+    /// | **Main header:** the length ends neither on a marker nor at the end of the data | The segment is taken to run to the next marker valid there. If there is none, the length is kept, and nothing after it is read. |
+    /// | **Tile-part header:** the length ends on bytes that are not a marker | The next marker valid there is searched for. |
+    /// | **SOT:** the length is not 10 | The tile-part is skipped, to the next SOT or EOC marker. |
+    /// | **SIZ, COD, COC, QCD, QCC, RGN, POC:** there are bytes after the last field (for SIZ, a length over 38 + 3 * Csiz) | The extra bytes are ignored. |
+    /// | **PPM:** together, the segments hold fewer bytes than the tile-parts call for (Nppm), or, in a whole codestream, more (T.800 A.7.4) | Each tile-part takes what there is of its headers. Bytes left over are ignored. The offset is that of the last segment, by Zppm. |
+    /// | **COM** under 5, **TLM** under 6, or **PLM, PLT, PPT** under 4: shorter than the segment can be (Tables A.43, A.33, A.35, A.37, A.39) | What the segment holds is read. |
+    /// | **CRG:** the length is not 2 + 4 * Csiz (Table A.42) | Its registration offsets are not read. |
+    /// | **PRF, CPF:** there is no number: an odd count of bytes, no 16-bit word, or a last word of zero (T.800 A.5.3, T.814 A.6) | The segment is ignored. |
+    /// | **SOP:** the length (Lsop) is not 4 (T.800 Table A.40) | Reported in strict mode only. Lenient mode reads the segment as its six bytes. |
     BadSegmentLength {
         /// The marker code.
         code: u16,
@@ -232,117 +237,99 @@ pub enum Warning {
     },
     /// A marker segment holds a value the standard does not allow.
     ///
-    /// A tile-part header ends at such a segment, and with it the
-    /// tile-part: the tile-part has no packet data. Or a POC marker
-    /// segment, in a main or tile-part header, holds a progression whose
-    /// bounds T.800 Table A.32 does not
-    /// allow: a start resolution past 32, an end resolution past 33 or not
-    /// past its start, an end component not past its start, or no layer. It
-    /// gives the packets its bounds cover, if any. Or SIZ's Rsiz sets bit
-    /// 14, which says the main header holds a CAP marker segment (T.800
-    /// A.5.2, Table A.10), and it holds none; nothing else changes. Or a
-    /// COD, COC, QCD or QCC marker segment, in a main or tile-part header,
-    /// sets a bit T.800 A.1.3 marks "x", assigned to no field, which a
-    /// codestream holds at zero: one of the four high bits of a code-block
-    /// exponent's byte (Table A.18) or of the three low bits of a
-    /// reversible step's (Table A.29). The bit is ignored, as A.1.3 has a
-    /// decoder do, and nothing else changes. So is a bit T.814 A.1 marks
-    /// "r", which a codestream holds at zero: in a COD or COC marker
-    /// segment's code-block style of HT code-blocks, any but the
-    /// vertically causal bit (Table A.3), or under both kinds the bypass
-    /// and termination bits (Table A.4), each read as clear; or in a CAP
-    /// marker segment's Ccap15, bits 6 to 10, or bits 15 and 14 as 01
-    /// (Table A.2).
+    /// In a tile-part header, the header ends at such a segment, and the tile-part
+    /// then has no packet data. These cases are milder:
     ///
-    /// Or one of the segments a decoder does not read holds a value T.800
-    /// does not allow, and nothing changes: SIZ's Rsiz a value Table A.10
-    /// reserves; a COM marker segment's registration (Rcom) other than 0
-    /// and 1 (Table A.44); a CAP marker segment that gives no part's
-    /// capabilities (Pcap 0); a PLT or PLM marker segment, or a
-    /// tile-part's series of lengths in PLM, that ends inside a packet
-    /// length (A.7.2, A.7.3); or, in a codestream whole, TLM marker
-    /// segments that do not give each tile-part the codestream holds its
-    /// tile and length (Psot), in order (A.7.1), the first that differs
-    /// named. The packet lengths PLT and PLM give are not held to the
-    /// packets.
+    /// **The segment is used, and the bad value ignored:**
     ///
-    /// In strict mode alone, also an SOP marker segment whose packet number
-    /// (Nsop) is not its packet's, counted from 0 in its tile modulo 65,536
-    /// (T.800 A.8.1). Lenient mode reads past it.
+    /// - A POC progression's bounds break T.800 Table A.32: a start resolution past
+    ///   32, an end resolution past 33 or not past its start, an end component not
+    ///   past its start, or no layer. It gives whatever packets its bounds cover.
+    /// - A COD, COC, QCD or QCC sets a bit that T.800 A.1.3 marks "x", which must
+    ///   be zero: one of the four high bits of a code-block exponent's byte (Table
+    ///   A.18), or of the three low bits of a reversible step's (Table A.29).
+    /// - A bit that T.814 A.1 marks "r" is set, which must be zero too. It reads as
+    ///   clear:
+    ///   - in the style of HT code-blocks in a COD or COC, any but the vertically
+    ///     causal bit (Table A.3), or, with both kinds of code-block, the bypass
+    ///     and termination bits (Table A.4);
+    ///   - in CAP's Ccap15, bits 6 to 10, or bits 15 and 14 as 01 (Table A.2).
+    ///
+    /// **Nothing changes, since a decode does not need the value:**
+    ///
+    /// - SIZ's Rsiz sets bit 14, which promises a CAP marker segment, and there is
+    ///   none (T.800 A.5.2, Table A.10); or it is a value that Table A.10 reserves.
+    /// - A COM's registration (Rcom) is neither 0 nor 1 (Table A.44).
+    /// - A CAP gives no part's capabilities (Pcap 0).
+    /// - A PLT or PLM, or a tile-part's lengths in PLM, ends inside a packet length
+    ///   (A.7.2, A.7.3). The packet lengths themselves are not checked against the
+    ///   packets.
+    /// - In a whole codestream, the TLM segments do not give each tile-part's tile
+    ///   and length (Psot), in order (A.7.1). The offset is that of the first that
+    ///   differs.
+    ///
+    /// **In strict mode only:**
+    ///
+    /// - An SOP's packet number (Nsop) is not its packet's, counted from 0 in its
+    ///   tile, modulo 65,536 (T.800 A.8.1). Lenient mode reads past it.
     InvalidSegment {
         /// The marker code.
         code: u16,
         /// Where the marker starts.
         offset: usize,
     },
-    /// A PPM or PPT marker segment does not end with a completed packet
-    /// header, as T.800 A.7.4 and A.7.5 have each one do.
+    /// A PPM or PPT marker segment ends partway through a packet header.
     ///
-    /// It ends inside a packet header, or between one and its EPH marker,
-    /// which B.10 keeps together with its header; or, a PPM segment, inside
-    /// a tile-part's Nppm, of which A.7.4 lets the next segment carry on
-    /// only the packet headers. The header or Nppm is read across the
-    /// segment's end all the same. A packet header's is found as the
-    /// packets are read, so in those a decode reads; an Nppm's as the
-    /// codestream is parsed.
+    /// The header is read across the segments all the same. T.800 A.7.4 and A.7.5
+    /// have each segment end with a whole one. The segment may end:
+    ///
+    /// - inside a packet header;
+    /// - between a packet header and its EPH marker, which B.10 keeps together;
+    /// - for PPM, inside a tile-part's Nppm. A.7.4 lets only the packet headers
+    ///   carry on into the next segment.
+    ///
+    /// A split packet header is found as a decode reads the packets. A split Nppm
+    /// is found by the parse.
     PackedHeaderSplit {
         /// The marker code: PPM (0xFF60) or PPT (0xFF61).
         code: u16,
         /// Where the segment starts.
         offset: usize,
     },
-    /// A marker or marker segment appears where the standard does not allow
-    /// it.
+    /// A marker or marker segment is somewhere the standard does not allow.
     ///
-    /// A segment is skipped; an SOT or EOC marker in a tile-part header ends
-    /// the header, and the tile-part has no packet data.
+    /// Usually a segment is skipped. An SOT or EOC marker in a tile-part header
+    /// ends the header, and the tile-part then has no packet data. These cases have
+    /// rules of their own:
     ///
-    /// Also, in strict mode alone, a PPT marker segment in the header of a
-    /// tile-part after one whose data holds a packet whose header it holds,
-    /// which T.800 A.7.5 puts in that tile-part's header or an earlier one.
-    /// It is found as the packets are read, so in those a decode reads, and
-    /// lenient mode reads the segment with no warning.
+    /// | What is misplaced | What happens |
+    /// |---|---|
+    /// | CAP, PRF or CPF after a segment it should come before. The order is SIZ, CAP (T.800 A.5.2), PRF (A.5.3), CPF (T.814 A.6), then the rest. | It is read all the same. |
+    /// | PRF, where Rsiz already names a profile (T.800 A.5.3) | Its number is not read. |
+    /// | A second POC in one header (T.800 A.6.6). Other repeats are [`DuplicateSegment`](Self::DuplicateSegment). | It is skipped. |
+    /// | A tile's first POC in a tile-part header other than its first tile-part's (A.6.6, B.12.3) | It is read all the same. |
     ///
-    /// Also a PRF marker segment in a codestream whose Rsiz names a
-    /// profile itself, which T.800 A.5.3 allows none: its number is left
-    /// unread. And a CAP, PRF or CPF marker segment after a main header
-    /// segment it should come before: CAP straight after SIZ (T.800 A.5.2),
-    /// then PRF (A.5.3), then CPF (T.814 A.6), before any other segment
-    /// Part 1 defines. It is read all the same.
+    /// In strict mode only, found as a decode reads the packets:
     ///
-    /// And a second POC marker segment in one header, which T.800 A.6.6
-    /// allows one: it is skipped. Other repeats are
-    /// [`DuplicateSegment`](Self::DuplicateSegment). And a tile's first
-    /// POC marker segment in a tile-part header other than its first
-    /// tile-part's (TPsot above 0), where A.6.6 and B.12.3 put it: it is
-    /// read all the same. In strict mode alone, also a POC marker segment
-    /// in a later tile-part's header than one that holds a packet of the
-    /// progression it describes, which B.12.3 has described before them,
-    /// found as a decode reads the packets.
+    /// - a POC in a later tile-part's header than one that holds a packet of the
+    ///   progression it describes, which B.12.3 has described first;
+    /// - a PPT in a later tile-part's header than the packet whose header it holds
+    ///   (A.7.5). Lenient mode reads the segment with no warning.
     MisplacedMarker {
         /// The marker code.
         code: u16,
         /// Where the marker starts.
         offset: usize,
     },
-    /// A header repeats COD or QCD.
+    /// A header repeats a marker segment that it may hold only once.
     ///
-    /// T.800 allows only one of each per header; the later segment takes
-    /// precedence.
-    ///
-    /// Also a COC, QCC or RGN marker segment that names a component one
-    /// before it in the same header names, of which T.800 A.6.2, A.6.5 and
-    /// A.6.3 allow one per component: as for COD and QCD, the later
-    /// segment's values take precedence for that component.
-    ///
-    /// Also reports repeated TLM, PLM, PLT, PPM or PPT indices. Ztlm, Zplm,
-    /// Zplt, Zppm and Zppt distinguish at most 256 segments of each kind per
-    /// header. Segments sharing an index are read in file order. See T.800
-    /// A.7.
-    ///
-    /// And a main header's second CRG, of which T.800 A.9.1 allows one: the
-    /// first one's registration offsets stand. Likewise its second PRF or
-    /// CPF: the first one's number stands.
+    /// | What is repeated | Which one counts |
+    /// |---|---|
+    /// | COD or QCD | The later one. |
+    /// | COC, QCC or RGN for one component (T.800 A.6.2, A.6.5, A.6.3) | The later one, for that component. |
+    /// | TLM, PLM, PLT, PPM or PPT with the same index (Ztlm, Zplm, Zplt, Zppm, Zppt; A.7) | Both, read in file order. An index tells apart at most 256 segments of a kind in a header. |
+    /// | CRG in the main header (A.9.1) | The first one. |
+    /// | PRF or CPF in the main header | The first one. |
     DuplicateSegment {
         /// The marker code.
         code: u16,
@@ -365,18 +352,19 @@ pub enum Warning {
         /// The tile.
         tile: u32,
     },
-    /// A tile-part's index (TPsot) is not the number of its tile's tile-parts
-    /// before it.
+    /// A tile's tile-parts are out of order, or one is missing or repeated.
     ///
-    /// The tile-parts are out of order, or one is missing or repeated; or
-    /// the index is 255, past the 254 T.800 Table A.5 allows. Where the
-    /// indices of the tile's tile-parts the data holds are 0 to one less
-    /// than their number, each once, the tile's packet data is read in the
-    /// order of those indices, as T.800 has the tile-parts appear;
-    /// otherwise in the order the codestream holds it. Or, in a
-    /// codestream whole, its count of its tile's tile-parts (TNsot) is
-    /// neither 0 nor how many the codestream holds (T.800 A.4.2); the count
-    /// is not used.
+    /// That is, a tile-part's index (TPsot) is not the number of its tile's
+    /// tile-parts before it. An index of 255 is reported too: T.800 Table A.5
+    /// allows up to 254.
+    ///
+    /// If the indices that the data holds are complete, from 0 up and each once,
+    /// the packets are read in the order of the indices, as T.800 has the
+    /// tile-parts appear. Otherwise they are read in the order of the file.
+    ///
+    /// Also reported, in a whole codestream: a count of tile-parts (TNsot) that is
+    /// neither 0 nor the number the codestream holds (A.4.2). The count is not
+    /// used.
     TilePartOrder {
         /// Where the tile-part's SOT marker starts.
         offset: usize,
@@ -386,19 +374,22 @@ pub enum Warning {
         /// Where the tile-part's SOT marker starts.
         offset: usize,
     },
-    /// A packet has invalid header values, encounters a marker, or extends
-    /// past a complete tile-part that a later tile-part of its tile
-    /// follows.
+    /// A packet is damaged, so the rest of its tile may be missing.
     ///
-    /// The tile's last packet may be cut short by the end of its last
-    /// tile-part, as its length gives it: T.800 B.11 allows that, and it is
-    /// not this. A PPM header is damaged if packed headers end inside it. PPT
-    /// exhaustion is damage only when the codestream is complete.
+    /// Its header has invalid values, it runs into a marker, or it runs past the
+    /// end of a complete tile-part that another of the same tile follows.
     ///
-    /// Reading stops for this tile unless SOP markers are enabled and
-    /// headers are outside PPT. In that case, reading can resume at the
-    /// first SOP in a later tile-part. Precincts with missing earlier
-    /// packets cannot resume because their header state is unknown.
+    /// Reading stops for this tile. If SOP markers are on, and the packet headers
+    /// are not in PPT, it can resume at the first SOP of a later tile-part. Even
+    /// then, a precinct that lost an earlier packet cannot resume, because the
+    /// state of its headers is unknown.
+    ///
+    /// # What is not reported here
+    ///
+    /// - A tile's last packet may be cut short by the end of its last tile-part.
+    ///   T.800 B.11 allows that.
+    /// - PPT headers that run out count as damage only when the codestream is
+    ///   complete. Packed headers that end inside a PPM header always do.
     BadPacketHeader {
         /// The tile.
         tile: u32,
@@ -447,14 +438,15 @@ pub enum Warning {
         /// The tile.
         tile: u32,
     },
-    /// A code-block under a region-of-interest shift larger than its
-    /// sub-band's Mb gives a coefficient of the background a bit at or
-    /// above 2^Mb.
+    /// Damage under a region of interest: a coefficient outside the region has a
+    /// bit that only the region may use.
     ///
-    /// Mb is the coefficients' width (T.800 E-2), so no conforming encoder
-    /// writes such a bit. T.800 H.1 discards it (step 4): a background
-    /// coefficient keeps its Mb lowest bit-planes, and is zero where it
-    /// has no bit decoded among them, as it is here.
+    /// That is a bit at or above 2^Mb, where the region-of-interest shift is
+    /// larger than the subband's Mb. Mb is how many bit-planes a coefficient may
+    /// have (T.800 E-2), so no conforming encoder writes one.
+    ///
+    /// The bit is discarded, as T.800 H.1 says (step 4). The coefficient keeps its
+    /// Mb lowest bit-planes. If none of those were decoded, as here, it is zero.
     BackgroundPastMb {
         /// The tile.
         tile: u32,
@@ -467,53 +459,58 @@ pub enum Warning {
         /// The tile.
         tile: u32,
     },
-    /// A code-block's codeword segment does not end as T.800 has it end.
+    /// A code-block's codeword segment does not end as T.800 says it must.
     ///
-    /// A raw segment of selective arithmetic coding bypass ends with 0xFF,
-    /// which D.6 forbids: one that holds its last pass as Table D.9 ends
-    /// it, the refinement pass, or under termination on every pass its
-    /// one. Its passes are decoded as they would be without that byte,
-    /// for which the 0xFF bytes a decoder supplies past a segment's end
-    /// (D.4.1) stand in.
+    /// **In either mode:** a raw segment, from selective arithmetic coding bypass,
+    /// ends with 0xFF, which D.6 forbids. This is reported for a segment that
+    /// holds its last pass, as Table D.9 ends it: the refinement pass, or, with
+    /// termination on every pass, its only one. Its passes are decoded as if the
+    /// byte were absent, since a decoder supplies 0xFF bytes past a segment's end
+    /// anyway (D.4.1).
     ///
-    /// Or, which a strict decode alone looks for, a segment of a code-block
-    /// under predictable termination ends otherwise than D.4.2's procedure
-    /// ends an arithmetic one, or D.6's padding of alternating bits a raw
-    /// one: one that holds its last pass as Tables D.8 and D.9 end it, or
-    /// the code-block's last; or a packet gives a code-block bytes that
-    /// end with 0xFF, which B.10.7 says they must not, decoded as without
-    /// it.
+    /// **In strict mode only:**
+    ///
+    /// - With predictable termination, an arithmetic segment does not end as
+    ///   D.4.2's procedure ends it, or a raw one is not padded with D.6's
+    ///   alternating bits. This is checked for a segment that holds its last pass,
+    ///   as Tables D.8 and D.9 end it, or the code-block's last.
+    /// - A packet gives a code-block bytes that end with 0xFF, which B.10.7
+    ///   forbids. They are decoded as if it were absent.
     BadTermination {
         /// The tile.
         tile: u32,
     },
-    /// An HT code-block's data is not as T.814 clause 7 has it.
+    /// An HT code-block's data is damaged, or breaks one of T.814's rules.
     ///
-    /// Its cleanup segment is too short or too long, or gives an impossible
-    /// length for its MEL and VLC byte-streams; its VLC or MagSgn
-    /// bit-stream runs out; or the passes that hold its first bytes do not
-    /// end with a cleanup pass. T.814 gives such data no meaning, and the
-    /// code-block's coefficients are all zero. So are they where a
-    /// magnitude reaches past the 62 bit-planes a decoder holds of a
-    /// code-block, or has a bit above its sub-band's Mb and
-    /// region-of-interest shift, which 7.6 gives no place. One that
-    /// reaches into its zero bit-planes is no damage: T.814 7.6 gives
-    /// those planes an HT set's magnitude bits.
+    /// **Damage that cannot be decoded.** T.814 gives such data no meaning, so the
+    /// code-block's coefficients are all zero:
     ///
-    /// Or it breaks a rule of T.814 that leaves it decodable, and is
-    /// decoded all the same: a refinement segment of 2047 bytes or more,
-    /// or that ends with 0xFF, or a cleanup segment with 0xFF at byte
-    /// Pcup-1 (7.1.1); a byte after one of 0xFF, with its stuffed bit set,
-    /// that the MagSgn or SigProp bit-stream reads bits from (7.1.2,
-    /// 7.1.5); or a refinement segment that holds bytes in an HT set whose
-    /// cleanup segment holds none (B.3). An HT set that the one decoded
-    /// supersedes is held to 7.1.1's rules too. A strict decode looks
-    /// further, where a lenient one does not: at a cleanup magnitude past
-    /// the bound of the MAGBP set the codestream's CAP marker segment
-    /// declares (A.3.7, 8.7.3); and at a quad whose
-    /// exponent bound lies above its predictor and above every exponent of
-    /// its samples, where 7.3.2 has it the largest and 7.3.7 its residual
-    /// the least that holds them.
+    /// - its cleanup segment is too short or too long, or gives an impossible
+    ///   length for its MEL and VLC byte-streams;
+    /// - its VLC or MagSgn bit-stream runs out;
+    /// - the passes that hold its first bytes do not end with a cleanup pass;
+    /// - a magnitude reaches past the 62 bit-planes a decoder holds, or has a bit
+    ///   above its subband's Mb and region-of-interest shift, where 7.6 gives it no
+    ///   place. (A magnitude that reaches into the block's zero bit-planes is not
+    ///   damage: 7.6 allows it.)
+    ///
+    /// **Broken rules that leave the data readable.** It is decoded all the same:
+    ///
+    /// - a refinement segment of 2047 bytes or more, or that ends with 0xFF, or a
+    ///   cleanup segment with 0xFF at byte Pcup-1 (7.1.1). HT sets that a later
+    ///   one supersedes are checked for this too;
+    /// - a byte after 0xFF, with its stuffed bit set, that the MagSgn or SigProp
+    ///   bit-stream reads from (7.1.2, 7.1.5);
+    /// - a refinement segment that holds bytes, in an HT set whose cleanup segment
+    ///   holds none (B.3).
+    ///
+    /// **In strict mode only:**
+    ///
+    /// - a cleanup magnitude past the bound that the CAP marker segment declares
+    ///   (the MAGBP set; A.3.7, 8.7.3);
+    /// - a quad whose exponent bound is above both its predictor and every exponent
+    ///   of its samples. 7.3.2 has it the largest of them, and 7.3.7 its residual
+    ///   the least that holds them.
     BadHtCodeBlock {
         /// The tile.
         tile: u32,
@@ -582,11 +579,11 @@ pub enum Warning {
         /// "tile-parts" or "precinct size".
         restriction: &'static str,
     },
-    /// The codestream breaks a restriction T.814 Annex A places on an HTJ2K
-    /// codestream.
+    /// An HTJ2K codestream breaks one of T.814 Annex A's restrictions. It is
+    /// decoded all the same.
     ///
-    /// It is one: SIZ's Rsiz declares it (bit 14), or a COD or COC marker
-    /// segment gives HT code-blocks. It is decoded all the same.
+    /// A codestream counts as HTJ2K where SIZ's Rsiz declares it (bit 14), or
+    /// where a COD or COC marker segment gives HT code-blocks.
     HtRestriction {
         /// The restriction broken: "RGN marker segment", whose shift
         /// (SPrgn) is at most 37 (A.5); or the set of T.814 clause 8 its
@@ -605,119 +602,146 @@ pub enum Warning {
         /// code-blocks and the irreversible transform).
         restriction: &'static str,
     },
-    /// A box a JP2 file must hold is missing (T.800 I.2.2 and I.5).
+    /// A JP2 file lacks a box it must have (T.800 I.2.2 and I.5). It is read
+    /// without it.
     ///
-    /// It is the file type box, the header box, or the header box's image
-    /// header or colour specification box, or its component mapping box
-    /// where it holds a palette box (I.5.3.4), whose palette is then
-    /// ignored, or its bits per component box where it holds an image
-    /// header box and the codestream's components differ in depth or sign
-    /// (I.5.3.1), or its channel definition box where the image has
-    /// channels past the colours of a colour space the decoder knows
-    /// (I.5.3.6). The file is read without it.
+    /// | Missing box | When it is needed |
+    /// |---|---|
+    /// | File type, header, image header, colour specification | Always. |
+    /// | Component mapping | With a palette box (I.5.3.4). Without it, the palette is ignored. |
+    /// | Bits per component | Where there is an image header box, and the components differ in depth or sign (I.5.3.1). |
+    /// | Channel definition | Where the image has more channels than its colour space has colours, for a space the decoder knows (I.5.3.6). |
     MissingBox {
         /// The box's type, such as `*b"ftyp"`.
         kind: [u8; 4],
     },
-    /// A JP2 box lies where T.800 I.2.2 and I.5 do not allow it.
+    /// A JP2 box is somewhere T.800 I.2.2 and I.5 do not allow it.
     ///
-    /// A file type box that does not follow the signature is read; so is a
-    /// header box after the codestream box, where none comes before it, an
-    /// image header box that is not the first in its header box, and a
-    /// colour specification box that another box parts from the colour
-    /// specification boxes before it (I.5.3 has them contiguous). A second
-    /// signature box, before the codestream box, is passed over (I.5.1
-    /// allows one). A second
-    /// header box, or a second image header, bits per component, palette,
-    /// component mapping, channel definition or resolution box in one header
-    /// box, or a second capture or display resolution box in one resolution
-    /// box, is ignored.
+    /// **Read all the same:**
+    ///
+    /// - a file type box that does not follow the signature;
+    /// - a header box after the codestream box, where there is none before it;
+    /// - an image header box that is not the first in its header box;
+    /// - a colour specification box that another box separates from those before it
+    ///   (I.5.3 has them together).
+    ///
+    /// **Ignored:**
+    ///
+    /// - a second signature box, before the codestream box (I.5.1 allows one);
+    /// - a second header box;
+    /// - a second image header, bits per component, palette, component mapping,
+    ///   channel definition or resolution box in one header box;
+    /// - a second capture or display resolution box in one resolution box.
     MisplacedBox {
         /// The box's type.
         kind: [u8; 4],
         /// Where the box starts.
         offset: usize,
     },
-    /// A JP2 box disagrees with the codestream or has invalid channel metadata.
+    /// A JP2 box disagrees with the codestream, or holds something the standard
+    /// does not allow.
     ///
-    /// - Image header dimensions, component count or bits per component
-    ///   (BPC) differ from SIZ, or the box is not 22 bytes long, or its
-    ///   compression type is not 7 or its UnkC or IPR is past 1. The
-    ///   decoder uses SIZ. See T.800 I.5.3.1 and Table I.5.
-    /// - The bits per component box gives other bits than SIZ, or not one
-    ///   for each component, or lies in the header of components all
-    ///   alike, where I.5.3.2 has it not found. The decoder uses SIZ.
-    /// - The component mapping uses a reserved type above 1, which the
-    ///   decoder treats as direct use (Table I.14), or a palette column
-    ///   other than 0 for direct use, or ends with a part of an entry,
-    ///   which is not read, or holds no entry, which makes no channel and
-    ///   is ignored with its palette (I.5.3.5).
-    /// - A component mapping box lies in a header box without a palette
-    ///   box, which I.5.3.5 does not allow. The decoder ignores it.
-    /// - The mapping names a missing component or palette column. Pixel
-    ///   decoding returns [`Error::Invalid`] when applying that mapping.
-    /// - Channel definitions name a missing channel, omit a channel or
-    ///   colour, assign the same type and association to distinct
-    ///   channels without an unspecified field, or give a colour two
-    ///   opacity channels, of either kind, its own or the whole image's;
-    ///   give a type Table I.16 reserves (of which T.814 Table D.4 gives a
-    ///   JPH file 3), or associate a channel with a colour the colour
-    ///   space lacks, where the decoder knows it (Tables I.17 and I.18);
-    ///   only restate the colours in their order, where the box "shall not
-    ///   exist"; hold no description, or bytes past them (Table I.19); or,
-    ///   in a JPH file without a colour specification, describe a colour
-    ///   channel (T.814 D.2). See I.5.3.6.
-    /// - The first colour specification gives sRGB, greyscale or sYCC, and
-    ///   a colour channel carries signed values, which none of them takes
-    ///   (Table I.10). The colour specification box is named.
-    /// - With no channel definitions, the first colour specification gives
-    ///   a colour space the decoder knows of more colours than the image
-    ///   has channels, which leaves a colour without one (I.5.3.6). The
-    ///   colour specification box is named.
-    /// - The first colour specification box is of a method neither T.800
-    ///   nor, in a JPH file, T.814 defines (I.3.3; T.814 Table D.1), of an
-    ///   enumerated space other than sRGB, greyscale and sYCC (I.5.3.3),
-    ///   or holds bytes after its enumerated space or its H.273 code
-    ///   points; or, read in strict mode alone, gives a restricted ICC
-    ///   profile (method 2) of a class Table I.9 does not allow, without
-    ///   the tags its class needs, or that cannot be read. The decoder
-    ///   reads the first box of a method it knows.
-    /// - The channel definitions make a channel of signed values opacity or
-    ///   premultiplied opacity, which Table I.16 has come of unsigned
-    ///   components alone.
-    /// - A JP2 header box after the codestream box cannot be read. The
-    ///   decoder ignores it.
-    /// - The file type box of a JP2 brand lists no 'jp2\x20' among the
-    ///   brands it is compatible with, or lists 'jph\x20', which goes only
-    ///   with a JPH brand; or of a JPH brand lists no 'jph\x20' (T.800
-    ///   I.5.2, T.814 D.3). The file is read as its brands say.
-    /// - The file type box lists 'J2P0' and the codestream's Rsiz is not
-    ///   Profile 0's (1), or 'J2P1' and it is neither Profile 0's nor
-    ///   Profile 1's (2): either says the codestream keeps to the profile
-    ///   (T.800 I.5.2, Table A.45).
-    /// - The palette box holds bytes after its values, or a value with bits
-    ///   set above its column's, which I.5.3.4 has padded with zeros. The
-    ///   values are read from their columns' bits.
-    /// - A JPH file's codestream is not an HTJ2K one: its Rsiz lacks bit
-    ///   14 (T.814 D.5 and A.2). The codestream box is named, and the
-    ///   codestream decoded.
-    /// - A box in the header box, or in its resolution box, gives a length
-    ///   of 0 where the box around it gives another (I.4); it is read to
-    ///   that box's end. A resolution box holds neither a capture nor a
-    ///   display resolution box (I.5.3.7), or bytes that are not whole
-    ///   boxes (I.4), which are not read; a capture or display resolution
-    ///   box holds other than its six fields, or a numerator or denominator
-    ///   of 0 (Tables I.20 and I.21), and is read where it holds them.
-    /// - In strict mode alone, which reads past the codestream box: bytes
-    ///   after a whole codestream box are not whole boxes, each byte of a
-    ///   file being in one and its last box ending it (I.2.2), the first
-    ///   named by its type as far as the data holds it; or the image
-    ///   header's IPR says the file holds an intellectual property box at
-    ///   the top level where it holds none, or none where it holds one
-    ///   (I.5.3.1), the image header box named.
+    /// The image still decodes, with one exception: a component mapping that names
+    /// a component or a palette column the file does not have. A decode to pixels
+    /// then fails with [`Error::Invalid`].
     ///
-    /// Definitions are read as supplied. Definitions for missing channels
-    /// are ignored.
+    /// # Boxes that describe the samples
+    ///
+    /// The decoder uses what SIZ says of the size, the depth and the components.
+    ///
+    /// - **Image header** (I.5.3.1, Table I.5): its dimensions, component count or
+    ///   bits per component (BPC) differ from SIZ's; it is not 22 bytes long; its
+    ///   compression type is not 7; or its UnkC or IPR is past 1.
+    /// - **Bits per component** (I.5.3.2): it gives other bits than SIZ, or not one
+    ///   for each component; or the components are all alike, where there should be
+    ///   no such box.
+    ///
+    /// # Palettes and component mappings
+    ///
+    /// - **Palette** (I.5.3.4): it holds bytes after its values, or a value with
+    ///   bits set above its column's. The values are read from their columns' bits.
+    /// - **Component mapping** (I.5.3.5):
+    ///   - It uses a reserved type, above 1. It is treated as direct use (Table
+    ///     I.14).
+    ///   - It gives a palette column other than 0 for direct use.
+    ///   - It ends partway through an entry, which is not read.
+    ///   - It holds no entry. It is ignored, and its palette with it.
+    ///   - It is in a header box that has no palette box. It is ignored.
+    ///   - It names a missing component or palette column, as above.
+    ///
+    /// # Channel definitions
+    ///
+    /// They are read as given (I.5.3.6). Definitions of channels that do not exist
+    /// are ignored. The box is reported where it:
+    ///
+    /// - names a missing channel, or leaves out a channel or a colour;
+    /// - gives two channels the same type and association, neither of them
+    ///   unspecified;
+    /// - gives a colour two opacity channels, of either kind, its own or the whole
+    ///   image's;
+    /// - makes a channel of signed values opacity, premultiplied or not, which
+    ///   Table I.16 has come only of unsigned components;
+    /// - gives a type that Table I.16 reserves. T.814 Table D.4 defines type 3 for a
+    ///   JPH file;
+    /// - ties a channel to a colour that the colour space lacks, where the decoder
+    ///   knows the space (Tables I.17 and I.18);
+    /// - only restates the colours in their order, where the box "shall not exist";
+    /// - holds no description, or bytes past them (Table I.19);
+    /// - describes a colour channel in a JPH file without a colour specification
+    ///   (T.814 D.2).
+    ///
+    /// # Colour specifications
+    ///
+    /// The decoder uses the first box whose method it knows. The colour
+    /// specification box is the one named.
+    ///
+    /// - The first one gives sRGB, greyscale or sYCC, and a colour channel has
+    ///   signed values, which none of them takes (Table I.10).
+    /// - There are no channel definitions, and the first one gives a colour space,
+    ///   known to the decoder, of more colours than the image has channels
+    ///   (I.5.3.6).
+    /// - The first box:
+    ///   - has a method that neither T.800 nor, in a JPH file, T.814 defines (I.3.3;
+    ///     T.814 Table D.1);
+    ///   - gives an enumerated space other than sRGB, greyscale and sYCC (I.5.3.3);
+    ///   - holds bytes after its enumerated space or its H.273 code points;
+    ///   - in strict mode only, gives a restricted ICC profile (method 2) of a class
+    ///     that Table I.9 does not allow, without the tags its class needs, or that
+    ///     cannot be read.
+    ///
+    /// # File type
+    ///
+    /// The file is read as its brands say (I.5.2, T.814 D.3).
+    ///
+    /// - A JP2 brand does not list 'jp2\x20' as compatible, or lists 'jph\x20',
+    ///   which goes only with a JPH brand.
+    /// - A JPH brand does not list 'jph\x20'.
+    /// - It lists 'J2P0', and the codestream's Rsiz is not Profile 0's (1). Or it
+    ///   lists 'J2P1', and Rsiz is neither Profile 0's nor Profile 1's (2). Each
+    ///   promises that the codestream keeps to that profile (Table A.45).
+    /// - A JPH file's codestream is not HTJ2K: its Rsiz lacks bit 14 (T.814 D.5 and
+    ///   A.2). The codestream box is the one named.
+    ///
+    /// # Structure
+    ///
+    /// - A box in the header box, or in its resolution box, gives a length of 0,
+    ///   where the box around it gives another (I.4). It is read to the end of that
+    ///   box.
+    /// - A resolution box holds neither a capture nor a display resolution box
+    ///   (I.5.3.7), or bytes that are not whole boxes (I.4), which are not read.
+    /// - A capture or display resolution box holds other than its six fields, or a
+    ///   numerator or denominator of 0 (Tables I.20 and I.21). It is read where it
+    ///   holds them.
+    /// - A header box after the codestream box cannot be read. It is ignored.
+    ///
+    /// **In strict mode only**, which reads past the codestream box:
+    ///
+    /// - The bytes after a whole codestream box are not whole boxes. Each byte of a
+    ///   file should be in one, and the last should end the file (I.2.2). The first
+    ///   bad one is named by its type, as far as the data holds it.
+    /// - The image header's IPR says that the file holds an intellectual property
+    ///   box at the top level, and it does not, or the other way round (I.5.3.1).
+    ///   The image header box is the one named.
     InvalidBox {
         /// The box's type.
         kind: [u8; 4],

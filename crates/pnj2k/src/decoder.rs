@@ -142,15 +142,16 @@ impl<'a> DecodeRequest<'a> {
     /// Sets the pixel format for [`Decoder::decode`] and
     /// [`Decoder::decode_into`].
     ///
-    /// Its channel count must match the selected components or JP2 channels.
-    /// Samples are scaled to the format's depth with rounding. Signed samples
-    /// are first offset to unsigned values. A sample that is not a whole
-    /// number, of a lossy component deeper than the format or one that an
-    /// [interpolating](Self::interpolate) upsampling blends, is rounded
-    /// once, to the format's depth, not to its component's first.
+    /// Without one, you get grey, grey and alpha, RGB or RGBA, for one to four
+    /// channels, with 16 bits a channel if any channel is deeper than 8.
     ///
-    /// Without a format, one to four channels select grey, grey and alpha, RGB
-    /// or RGBA. Output uses 16 bits per channel if any channel is deeper than 8.
+    /// The format must have as many channels as the image, or as the components
+    /// you asked for. Samples are scaled to its depth, with rounding. Signed
+    /// samples are first offset to unsigned values.
+    ///
+    /// A sample that is not a whole number is rounded once, straight to the
+    /// format's depth. Such samples come from lossy components deeper than the
+    /// format, and from [interpolation](Self::interpolate).
     #[must_use]
     pub fn format(mut self, format: PixelFormat) -> Self {
         self.format = Some(format);
@@ -188,59 +189,53 @@ impl<'a> DecodeRequest<'a> {
         self
     }
 
-    /// Runs the irreversible (9/7) wavelet in 16-bit fixed point, or in
-    /// floating point.
+    /// Chooses the arithmetic of the lossy (9/7) wavelet: 16-bit fixed point
+    /// where it suits, or floating point throughout.
     ///
-    /// Fixed point is a decode's default for components of up to 8 bits,
-    /// but for those listed below, which run in floating point whatever
-    /// `fixed` says. Where `fixed` is false, all of them run in 32-bit
-    /// floating point. Deeper components always use floating point, as do
-    /// [floating-point planes](Self::float_planes).
+    /// Leave this alone unless you need floating point's extra precision. By
+    /// default, components of up to 8 bits use fixed point, which is faster,
+    /// except in [the cases below](#what-always-runs-in-floating-point), where
+    /// its rounding would show. `fixed_point(false)` uses 32-bit floating point
+    /// for all of them. Lossless images are not affected.
     ///
-    /// Fixed point has twice the samples per vector instruction and is
-    /// the faster. Where a codestream's image lies within its components'
-    /// range, as an image does, fixed point's samples lie within about a
-    /// code value of the floating point's, about 0.1 code values RMS with
-    /// no shift in the mean, and within the limits ITU-T T.803 sets its
-    /// class 1 test codestreams, as floating point's are.
+    /// # How close the two are
     ///
-    /// A codestream may decode to samples far outside a component's range:
-    /// a truncated one often does, and so may a damaged one, or one whose
-    /// coefficients were made for another image's geometry, though it
-    /// parses without a warning. Fixed point holds a flat area out to
-    /// about 1.3 times the range from its middle and saturates past that:
-    /// the area keeps its end of the range, as it does in floating point,
-    /// and samples beside such an area may lie tens of code values from
-    /// the floating point's.
+    /// For an image that decodes within its components' range, as images do,
+    /// fixed point lies within about one code value of floating point: about 0.1
+    /// code values RMS, with no shift in the mean. Both meet the limits that
+    /// ITU-T T.803 sets for its class 1 test codestreams.
     ///
-    /// These run in floating point whatever `fixed` says:
+    /// Some codestreams decode to samples far outside that range. Truncated ones
+    /// often do. So may damaged ones, or ones whose coefficients were made for an
+    /// image of another shape, even if they parse without a warning. Fixed point
+    /// saturates past about 1.3 times the range from its middle. A flat area
+    /// beyond that keeps its end of the range, as it does in floating point, but
+    /// samples beside it may differ from floating point's by tens of code
+    /// values.
     ///
-    /// - A component whose packets, once read, hold data fine enough for
-    ///   fixed point's own rounding to count: where the quantisation error
-    ///   its code-blocks leave, as estimated from the bit-planes their
-    ///   passes reach and their bytes, comes to under about two code values
-    ///   RMS. Fixed point rounds at every lifting step, and under data that
-    ///   fine its error is a measurable part of the decode's. It is judged
-    ///   from the data a decode holds, so most finely quantised whole files
-    ///   decode in floating point, as does a prefix, or a decode of fewer
-    ///   [layers](Self::layers), whose data is that fine; a texture's first
-    ///   bytes, whose data is coarser, keep fixed point. The three
-    ///   components the colour transform joins are judged together.
-    /// - An image's alpha, the second component of two or the fourth of
-    ///   four. Over a flat area fixed point's error is alike from sample to
-    ///   sample, and it turned much of a transparent area's 0 into 1 and of
-    ///   an opaque area's 255 into 254: the values a mask's cutoff and a
-    ///   check for opacity decide on. That costs a decode of RGBA pixels
-    ///   about 2%.
-    /// - A component a decode synthesises no level of, its lowest
-    ///   resolution alone, where [`reduce`](Self::reduce) discards all its
-    ///   levels, and every component of an image of 32 by 32 pixels or
-    ///   fewer at the resolution decoded (a region of a larger image keeps
-    ///   fixed point). The one goes from dequantisation to the output
-    ///   with nothing between and the other has little to synthesise,
-    ///   which is no faster in fixed point, and fixed point holds each
-    ///   sample to a 32nd of a code value: up to three in a hundred came
-    ///   out a code value from floating point's.
+    /// # What always runs in floating point
+    ///
+    /// Whatever `fixed` says:
+    ///
+    /// - **Deeper components**, of more than 8 bits, and
+    ///   [floating-point planes](Self::float_planes).
+    /// - **Finely coded data.** Fixed point rounds at every step, which
+    ///   matters once the data itself is precise enough: where the error its
+    ///   quantisation leaves is under about two code values RMS, as estimated
+    ///   from the bit-planes the passes reach and their bytes. Most finely
+    ///   quantised whole files are that fine. The first bytes of a texture are
+    ///   not, and keep fixed point. The decode judges the data it holds, so a
+    ///   prefix, or a decode of fewer [layers](Self::layers), is judged on its
+    ///   own. The three components a colour transform joins are judged together.
+    /// - **Alpha**, the second component of two or the fourth of four. Fixed
+    ///   point turned many of a transparent area's 0s into 1s, and an opaque
+    ///   area's 255s into 254s, and masks depend on those exact values. This
+    ///   costs a decode of RGBA pixels about 2%.
+    /// - **Components with no wavelet level left to run**, because
+    ///   [`reduce`](Self::reduce) discards them all, and every component of an
+    ///   image that decodes to 32 by 32 pixels or fewer. Fixed point is no faster
+    ///   there, and up to three samples in a hundred came out one code value
+    ///   away. A [region](Self::region) of a larger image keeps fixed point.
     ///
     /// # Examples
     ///
@@ -255,10 +250,11 @@ impl<'a> DecodeRequest<'a> {
         self
     }
 
-    /// A flag that, once raised, ends the decode with [`Error::Cancelled`].
+    /// Lets another thread stop the decode: once you raise the flag, it ends
+    /// with [`Error::Cancelled`].
     ///
-    /// It is checked before each tile and each code-block; a decode it ends
-    /// leaves the caller's buffer partly written.
+    /// The flag is checked before each tile and each code-block. A cancelled
+    /// decode may leave your buffer partly written.
     #[must_use]
     pub fn cancel(mut self, flag: &'a AtomicBool) -> Self {
         self.cancel = Some(flag);
@@ -267,20 +263,23 @@ impl<'a> DecodeRequest<'a> {
 
     /// Decodes only a rectangle of `width` by `height` pixels at `x`, `y`.
     ///
-    /// The rectangle is of the image as decoded, after
-    /// [`reduce`](Self::reduce), and is clipped to the image. The output is
-    /// that rectangle, the same pixels a decode of the whole image has there.
-    /// Tiles the rectangle misses are not read, and of the others only the
-    /// code-blocks and transform samples its pixels depend on are decoded.
-    /// [`Reach`], and the warnings of packets, then cover the tiles the
+    /// The rectangle is in pixels of the image as decoded, so after
+    /// [`reduce`](Self::reduce). It is clipped to the image. You get the same
+    /// pixels that a decode of the whole image has there, for less work: tiles
+    /// the rectangle misses are not read, and only the code-blocks and samples
+    /// that its pixels depend on are decoded.
+    ///
+    /// [`Reach`], and the warnings about packets, then cover only the tiles the
     /// rectangle touches.
     ///
-    /// The rectangle is in the samples of the first component asked for,
-    /// which are the pixels wherever the components asked for are of one
-    /// size, or in the image's pixels where the request
-    /// [upsamples](Self::upsample). With [`Decoder::decode_planes`] and
-    /// components subsampled otherwise, each plane holds its component's
-    /// samples that lie where the rectangle does on the image.
+    /// # Subsampled components
+    ///
+    /// The rectangle is measured in samples of the first component you ask for.
+    /// Those are the pixels wherever the components are of one size. Where the
+    /// request [upsamples](Self::upsample), it is measured in the image's
+    /// pixels. With [`Decoder::decode_planes`] and components subsampled
+    /// differently, each plane holds its component's samples from where the
+    /// rectangle lies on the image.
     ///
     /// # Examples
     ///
@@ -300,34 +299,42 @@ impl<'a> DecodeRequest<'a> {
         self
     }
 
-    /// Uses `executor` to spread a decode over threads.
+    /// Spreads the decode over the threads of `executor`.
     ///
-    /// The first thread writes the output. The others decode code-blocks
-    /// ahead of the inverse transform, and as many of them as there are
-    /// components each run a component's transform ahead of the output.
-    /// Output, warnings and errors match a single-threaded decode. A
-    /// tile-component too deep for the line-based paths, which is decoded
-    /// whole, is decoded on the caller's thread, and the tile's other
-    /// components then over the threads.
+    /// This helps when you decode one large image at a time. To get through many
+    /// images, use a decoder on each thread instead. The pixels, warnings and
+    /// errors are the same as on one thread.
     ///
-    /// An image of many tiles is decoded with its tiles at once: a tile
-    /// to each thread, or, of fewer tiles, a few tiles at a time, each
-    /// spread over a share of the threads. Each thread, or share, decodes
-    /// its tile into samples of its own and copies them into the output.
+    /// # How the work is split
     ///
-    /// Memory charged to [`Limits::max_decoded_bytes`](crate::Limits::max_decoded_bytes)
-    /// grows with the thread count. It includes rows decoded ahead, a few
-    /// lines of each component synthesised ahead and one code-block decoder
-    /// per thread, and each thread's copy of the codewords for the tile's
-    /// largest code-block. Tiles decoded at once count a decode's working
-    /// memory and a tile's samples for each of them, and lay their tiles
-    /// out in equal shares of
-    /// [`Limits::max_layout_bytes`](crate::Limits::max_layout_bytes); where
-    /// either limit does not hold that, the tiles are decoded in turn. A
-    /// decode the limit on decoded bytes refuses on the executor's threads
-    /// is made again on half as many, and so on down to the caller's thread
-    /// alone, so that the limit refuses no decode over threads that it lets
-    /// through on one.
+    /// The first thread writes the output. The others decode code-blocks ahead
+    /// of the inverse transform, and as many of them as there are components
+    /// each run one component's transform ahead of the output.
+    ///
+    /// An image of many tiles is decoded several tiles at a time: one to each
+    /// thread, or, where there are fewer tiles, each spread over a share of the
+    /// threads. Each is decoded into samples of its own, then copied into the
+    /// output.
+    ///
+    /// A tile-component too deep to decode line by line is decoded whole on the
+    /// calling thread, and the tile's other components then over the threads.
+    ///
+    /// # Memory
+    ///
+    /// What the threads hold counts toward
+    /// [`Limits::max_decoded_bytes`](crate::Limits::max_decoded_bytes), and
+    /// grows with their number. It includes rows decoded ahead, a few lines of
+    /// each component transformed ahead, a code-block decoder for each thread,
+    /// and each thread's copy of the codewords of the tile's largest code-block.
+    ///
+    /// Tiles decoded at once each count a decode's working memory and a tile's
+    /// samples, and share
+    /// [`Limits::max_layout_bytes`](crate::Limits::max_layout_bytes) equally.
+    /// Where either limit does not allow that, the tiles are decoded in turn.
+    ///
+    /// A decode that needs too much memory on many threads is tried again on
+    /// half as many, and so on down to one. So the limit never refuses, on many
+    /// threads, a decode it allows on one.
     #[must_use]
     pub fn executor(mut self, executor: &'a dyn Executor) -> Self {
         self.executor = Some(Exec(executor));
@@ -336,70 +343,15 @@ impl<'a> DecodeRequest<'a> {
 
     /// Converts the image's colours to sRGB, and grey to sRGB's greyscale.
     ///
-    /// The greyscale is that of T.800 Table I.10, and the colours are read as
-    /// T.800 Annex I has a JP2 reader interpret them and ITU-T T.803 Annex G
-    /// tests. It is for [`Decoder::decode`] and [`Decoder::decode_into`]:
-    /// [`decode_planes`](Decoder::decode_planes) refuses it, since its planes
-    /// are the components.
+    /// Use it when you want to show a JP2 or JPH file whose colours may not be
+    /// sRGB already. It also brings subsampled components to full size. Files
+    /// that are already sRGB or greyscale, and raw codestreams, keep their
+    /// values.
     ///
-    /// It upsamples, as [`upsample`](Self::upsample) does, to T.800
-    /// I.5.3.1.1's default image size, at which an image is rendered
-    /// "lacking other rendering or expansion directives": the reference
-    /// grid divided by M, the greatest common divisor of every component's
-    /// subsampling either way (Formulas I-1 and I-2). That is the grid
-    /// itself wherever a component is not subsampled, and otherwise the
-    /// size a decode gives of components subsampled alike; a
-    /// [`region`](Self::region) is in its pixels. Asked to upsample too,
-    /// an expansion directive, it upsamples to the grid.
-    ///
-    /// The colour space is the first colour specification box's (T.800
-    /// I.3.3), applied to the channels the palette and the channel
-    /// definitions make, the colours in their order and opacity left as it
-    /// is:
-    ///
-    /// - sYCC (enumerated space 18) is converted by the inverse of IEC
-    ///   61966-2-1 Amd 1's matrix.
-    /// - A restricted ICC profile, a monochrome or three-component
-    ///   matrix-based input or display profile (I.3.2), takes the channels
-    ///   through its curves, and matrix, to XYZ under D50, whence the
-    ///   linear Bradford adaptation to D65 and IEC 61966-2-1's matrix and
-    ///   curve give sRGB (J.8.3).
-    /// - A JPH file's parameterised colour space (method 5, T.814 D.4.3)
-    ///   converts as Rec. ITU-T H.273's code points say, over the whole
-    ///   range or video's narrow one: ColourPrimaries 1, 4 to 9, 11, 12 and
-    ///   22, their white adapted to D65 by Bradford's method;
-    ///   TransferCharacteristics 1, 4 to 8, 11 and 13 to 15, undone to
-    ///   linear light, whence sRGB's curve; MatrixCoefficients 0, 1, 4 to
-    ///   7, 9 and 12. One channel, the one colour the channel definitions
-    ///   name or the image's one channel, is luma alone. sRGB by its code
-    ///   points (primaries 1 and transfer 13 over the whole range, of
-    ///   matrix 0 or one channel) is left as it is.
-    /// - sRGB (16) and greyscale (17) are left as they are, as are the
-    ///   channels of a raw codestream or of a JP2 file with no colour
-    ///   specification.
-    ///
-    /// A JPH file may give a colour several channels (T.814 D.6.2), as a
-    /// Bayer pattern's two greens. The conversion takes the first of them
-    /// by channel number and leaves the others out of the image, so that
-    /// none is read as another colour or given as opacity; a decode that
-    /// does not convert gives them all, the colours in their order.
-    ///
-    /// Samples are mapped to the colour space as T.800 I.5.3.3 maps them:
-    /// unsigned ones over their range, signed ones (which T.800 discourages)
-    /// from the space's zero over their positive half, the rest clipped.
-    /// The arithmetic is in `f64` and each pixel is rounded once, to the
-    /// depth of the request's format or, without one, to 16 bits where a
-    /// channel is deeper than 8 and to 8 otherwise. The decode fails with
-    /// [`Error::Unsupported`] for another enumerated space, other H.273
-    /// code points (high dynamic range and logarithmic transfers, constant
-    /// luminance, and those H.273 leaves unspecified or reserved), an ICC
-    /// profile outside the restricted set, or one that also holds a transform by
-    /// lookup tables for rendering intent 0 (an A2B0, B2A0, D2B0 or B2D0
-    /// tag), which colour management would take in place of its curves and
-    /// matrix, a JPH file's of any class among them; [`Error::Invalid`]
-    /// for a profile that cannot be read or fewer channels than the space
-    /// has colours, and [`Error::InvalidRequest`] where the request names
-    /// [`components`](Self::components), which turns the channels off.
+    /// It works with [`Decoder::decode`] and [`Decoder::decode_into`].
+    /// [`Decoder::decode_planes`] refuses it, since planes are the components as
+    /// they are. A decode fails with [`Error::Unsupported`] for a colour space
+    /// that cannot be converted. You can then decode again without `srgb`.
     ///
     /// # Examples
     ///
@@ -413,66 +365,103 @@ impl<'a> DecodeRequest<'a> {
     /// assert_eq!(image.format(), pnj2k::decode::PixelFormat::Gray8);
     /// # Ok::<(), pnj2k::Error>(())
     /// ```
+    ///
+    /// # Which colour spaces convert
+    ///
+    /// The file's first colour specification is used, as a JP2 reader does
+    /// (T.800 I.3.3). It applies to the channels that the palette and the channel
+    /// definitions make. Opacity is left alone.
+    ///
+    /// | Colour space | Conversion |
+    /// |---|---|
+    /// | sRGB (16) and greyscale (17) | None needed. |
+    /// | No colour specification, or a raw codestream | None. |
+    /// | sYCC (18) | The inverse of IEC 61966-2-1 Amd 1's matrix. |
+    /// | A restricted ICC profile (T.800 I.3.2): monochrome, or a three-component matrix-based input or display profile | Through the profile's curves and matrix to XYZ under D50, then the linear Bradford adaptation to D65, then IEC 61966-2-1's matrix and curve (J.8.3). |
+    /// | A JPH file's parameterised colour space (method 5, T.814 D.4.3) | As ITU-T H.273's code points say, for the ones listed below. |
+    ///
+    /// The H.273 code points that convert, over the full range or video's narrow
+    /// one:
+    ///
+    /// - ColourPrimaries 1, 4 to 9, 11, 12 and 22, their white adapted to D65 by
+    ///   Bradford's method;
+    /// - TransferCharacteristics 1, 4 to 8, 11 and 13 to 15, undone to linear
+    ///   light, then given sRGB's curve;
+    /// - MatrixCoefficients 0, 1, 4 to 7, 9 and 12.
+    ///
+    /// A single channel is luma alone: the image's one channel, or the one colour
+    /// that the channel definitions name. Code points that describe sRGB itself
+    /// (primaries 1 and transfer 13, full range, with matrix 0 or one channel)
+    /// need no conversion.
+    ///
+    /// # Size and rounding
+    ///
+    /// The image is upsampled to T.800 I.5.3.1.1's default size, at which an
+    /// image is shown "lacking other rendering or expansion directives". That is
+    /// the reference grid, unless every component is subsampled: then it is the
+    /// grid divided by the greatest common divisor of their subsampling (Formulas
+    /// I-1 and I-2). A [`region`](Self::region) is measured in those pixels. To
+    /// upsample to the grid instead, ask for [`upsample`](Self::upsample) too.
+    ///
+    /// The arithmetic is in `f64`. Each pixel is rounded once: to the depth of
+    /// the format you ask for or, without one, to 16 bits where a channel is
+    /// deeper than 8 and to 8 otherwise. Unsigned samples are mapped over their
+    /// range (T.800 I.5.3.3). Signed ones, which T.800 discourages, are mapped
+    /// from the space's zero over their positive half, and the rest clipped.
+    ///
+    /// A JPH file may give one colour several channels (T.814 D.6.2), such as a
+    /// Bayer pattern's two greens. A conversion takes the first by channel
+    /// number, and leaves the others out, so that none is mistaken for another
+    /// colour or for opacity. A decode without a conversion gives them all.
+    ///
+    /// # When a conversion fails
+    ///
+    /// - [`Error::Unsupported`] for:
+    ///   - any other enumerated colour space;
+    ///   - any other H.273 code point: high dynamic range and logarithmic
+    ///     transfers, constant luminance, and those that H.273 leaves
+    ///     unspecified or reserved;
+    ///   - an ICC profile outside the restricted set, or one that also holds
+    ///     lookup tables for rendering intent 0 (an A2B0, B2A0, D2B0 or B2D0
+    ///     tag), in a JPH file of any class too. Colour management would use
+    ///     those in place of the curves and matrix.
+    /// - [`Error::Invalid`] for a profile that cannot be read, or fewer channels
+    ///   than the colour space has colours.
+    /// - [`Error::InvalidRequest`] where the request names
+    ///   [`components`](Self::components), which turns the channels off.
+    ///
+    /// ITU-T T.803 Annex G tests this conversion.
     #[must_use]
     pub fn srgb(mut self, srgb: bool) -> Self {
         self.srgb = srgb;
         self
     }
 
-    /// Upsamples components to the image's size at the decoded resolution.
+    /// Brings subsampled components to the image's full size, so that they fit
+    /// in one image.
     ///
-    /// Each pixel takes the component sample at or before its reference-grid
-    /// position, clamped to the component's bounds, or, where the request
-    /// [interpolates](Self::interpolate), a blend of the samples about it.
-    /// Repeated samples take no account of CRG registration offsets.
+    /// Each pixel takes the nearest sample at or before it. To blend the samples
+    /// around it instead, add [`interpolate`](Self::interpolate). Repeated
+    /// samples take no account of registration offsets (CRG).
     ///
-    /// [`region`](Self::region) then uses image-pixel coordinates, and
-    /// [`Decoder::decode_planes`] returns every plane at the image's size.
-    /// The image's size is its reference grid's, where an
-    /// [sRGB](Self::srgb) decode not asked to upsample renders at T.800
-    /// I.5.3.1.1's default size, smaller where every component is
-    /// subsampled.
+    /// With this on, [`region`](Self::region) is measured in the image's pixels,
+    /// and [`Decoder::decode_planes`] gives every plane at the image's size.
+    ///
+    /// The size is the reference grid's, at the resolution decoded. An
+    /// [sRGB](Self::srgb) decode that is not also asked to upsample may give a
+    /// smaller image, where every component is subsampled.
     #[must_use]
     pub fn upsample(mut self, upsample: bool) -> Self {
         self.upsample = upsample;
         self
     }
 
-    /// Interpolates between a subsampled component's samples, rather than
-    /// repeating them.
+    /// Blends between a subsampled component's samples, rather than repeating
+    /// them.
     ///
-    /// It applies where a decode [upsamples](Self::upsample) or converts to
-    /// [sRGB](Self::srgb).
-    ///
-    /// A component's samples lie on the reference grid at their index
-    /// times the subsampling (T.800 B.2). A pixel on a sample takes it,
-    /// and a pixel between samples is interpolated linearly from the two
-    /// about it along each axis, four in all: integer samples exactly,
-    /// rounded once to the nearest and a half upwards. Past a component's
-    /// first or last sample, that sample stands.
-    ///
-    /// A registration offset ([`Codestream::registration`], from CRG)
-    /// moves a component's samples by a fraction of their separation. Each
-    /// component is placed by its offset against that of the first
-    /// component asked for, whose own samples are the pixels and are never
-    /// moved; a pixel's place among offset samples is taken to the nearest
-    /// 256th of their separation. Centred chroma, a quarter of its
-    /// separation on from luma in a 4:2:0 image, then gives each pixel
-    /// three parts of its nearer sample and one of its farther.
-    ///
-    /// A component a JP2 file's palette looks up (T.800 I.5.3.5) holds
-    /// indices, not samples to blend: two indices blended name a third
-    /// entry, the colour of neither. It is repeated, unless the request
-    /// names components, which turns the palette off.
-    ///
-    /// The picture is the smoother, and its colour lies where the samples
-    /// do: repeated, a sample is drawn as a block that reaches right of and
-    /// below it. It takes no longer than repeating. A
-    /// [`region`](Self::region) then decodes, of each subsampled
-    /// component, the samples after its last pixel that its pixels blend.
-    /// The reference image ITU-T T.803 Annex G compares a subsampled file
-    /// with repeats samples, so a decode held to its limits does not
-    /// interpolate.
+    /// This gives a smoother picture, with the colour where it belongs, and takes
+    /// no longer. Use it with [`upsample`](Self::upsample) or
+    /// [`srgb`](Self::srgb): on its own it does nothing.
     ///
     /// # Examples
     ///
@@ -500,6 +489,35 @@ impl<'a> DecodeRequest<'a> {
     /// assert_eq!(second(&req.interpolate(true))?, [0, 50, 100, 100]);
     /// # Ok::<(), pnj2k::Error>(())
     /// ```
+    ///
+    /// # How samples are placed
+    ///
+    /// A component's samples lie on the reference grid at their index times the
+    /// subsampling (T.800 B.2). A pixel that lies on a sample takes it. A pixel
+    /// between samples is interpolated linearly along each axis, from four
+    /// samples in all. Integer samples are blended exactly, then rounded once to
+    /// the nearest, with halves rounded up. Past a component's first or last
+    /// sample, that sample is used.
+    ///
+    /// A registration offset ([`Codestream::registration`], from CRG) moves a
+    /// component's samples by a fraction of the distance between them. Each
+    /// component is placed by its offset against that of the first component you
+    /// ask for, whose samples are the pixels and never move. Positions are taken
+    /// to the nearest 256th. For example, the centred chroma of a 4:2:0 image
+    /// lies a quarter of its separation on from luma, so each pixel is three
+    /// parts of its nearer sample and one of its farther.
+    ///
+    /// # Palettes
+    ///
+    /// A component that a JP2 file's palette looks up (T.800 I.5.3.5) holds
+    /// indices. Blending two indices would name a third, unrelated colour, so
+    /// such a component is always repeated, unless the request names
+    /// [components](Self::components), which turns the palette off.
+    ///
+    /// # With a region
+    ///
+    /// A [`region`](Self::region) also decodes the samples just past its last
+    /// pixel, which its pixels blend.
     #[must_use]
     pub fn interpolate(mut self, interpolate: bool) -> Self {
         self.interpolate = interpolate;
@@ -530,23 +548,11 @@ impl<'a> DecodeRequest<'a> {
     }
 }
 
-/// Decodes codestreams one at a time and reuses working buffers between
-/// calls.
+/// Decodes codestreams, one at a time.
 ///
-/// Buffers are released if retaining them would exceed the next decode's
-/// limits.
-///
-/// Repeated successful decodes into a caller's buffer allocate nothing if
-/// the parsed codestream, data and request are unchanged, lines go directly
-/// into pixels, no tile-component is too deep for the line-based paths
-/// (one that is, is decoded whole), and there are no more than two
-/// warnings: from the second decode on, or for an image of more than five
-/// tiles from the sixth at the latest. A decoder keeps the layouts of five
-/// tiles, its tile's and four beside it, and the tiles of a larger image
-/// take turns in their storage, which grows to the largest tile's over
-/// those decodes. See [`decode_into`](Self::decode_into). A decode that
-/// reports more warnings allocates a list of them, and one over threads
-/// that takes an image's tiles at once a list of the output's rows.
+/// Make one and keep it. It reuses its working memory from one decode to the
+/// next, which makes decoding many images faster. It serves one thread at a
+/// time, so a program that decodes on several threads makes one for each.
 ///
 /// # Examples
 ///
@@ -563,6 +569,25 @@ impl<'a> DecodeRequest<'a> {
 /// assert!(image.as_u8().unwrap().iter().all(|&v| v == 128));
 /// # Ok::<(), pnj2k::Error>(())
 /// ```
+///
+/// # What it keeps
+///
+/// A decoder keeps its buffers unless they would exceed the next decode's
+/// limits. It then releases them.
+///
+/// Decoding the same image again can allocate nothing at all. That needs
+/// [`decode_into`](Self::decode_into), with the same parsed codestream, data
+/// and request, and:
+///
+/// - rows that go straight into your pixels, as `decode_into` describes;
+/// - no tile-component too deep to decode line by line;
+/// - no more than two warnings, since a longer list is allocated;
+/// - not several tiles at once over threads, which allocates a list of the
+///   output's rows.
+///
+/// This holds from the second decode on. For an image of more than five
+/// tiles it holds from the sixth at the latest, because a decoder keeps the
+/// layouts of five tiles, and the image's tiles take turns in them.
 pub struct Decoder {
     /// The instruction set the kernels use, found once.
     level: Level,
@@ -1990,44 +2015,58 @@ impl Decoder {
 
     /// Decodes into an image of interleaved pixels.
     ///
-    /// For a JP2 file whose header has a palette or channel definitions,
-    /// and a request that names no components, the pixels are the file's
-    /// channels: palette indices are looked up and colour channels put in
-    /// the order the channel definitions give, opacity after them. A
-    /// channel defined as several colours gives each, so one grey channel
-    /// defined as red, green and blue decodes as RGB. A request for
-    /// [sRGB](DecodeRequest::srgb) then converts the colours.
+    /// You get grey, grey and alpha, RGB or RGBA, depending on the image. To
+    /// choose the format, the size or the part to decode, set it on the
+    /// [`DecodeRequest`].
     ///
-    /// Each decode allocates its image's pixels, which the caller frees. A
-    /// program that decodes texture after texture, as a viewer streams
-    /// them, decodes into a buffer it keeps with
-    /// [`decode_into`](Self::decode_into) instead: an allocator may hand a
-    /// freed image's pages back to the system and take new ones for the
-    /// next, which the Windows heap did once enough of it lay free. A
-    /// 512 by 512 texture's 600-byte prefix then took 169 page faults a
-    /// decode and a third more time, and into one buffer none.
+    /// `data` must be the bytes that `cs` was parsed from, or a longer prefix of
+    /// the same file.
+    ///
+    /// # JP2 files
+    ///
+    /// If the file has a palette or channel definitions, they are applied:
+    /// palette indices are looked up, and colour channels are put in order with
+    /// opacity after them. A channel defined as several colours gives each of
+    /// them, so one grey channel defined as red, green and blue decodes as RGB.
+    /// Naming [components](DecodeRequest::components) in the request turns this
+    /// off. Colours are converted only if you ask for
+    /// [sRGB](DecodeRequest::srgb).
+    ///
+    /// # Decoding many images
+    ///
+    /// Each call allocates new pixels. A program that decodes one texture after
+    /// another is better served by [`decode_into`](Self::decode_into) and a
+    /// buffer it keeps. An allocator may hand a freed image's pages back to the
+    /// system and fetch new ones for the next, as the Windows heap did once
+    /// enough of it lay free: a 512 by 512 texture's 600-byte prefix then took
+    /// 169 page faults a decode, and a third more time.
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidRequest`] where the request does not fit the
-    /// codestream: components not in the image, more levels discarded than
-    /// 32 or than a tile-component decoded has, a format whose channels are
-    /// not as many as the image's, more than four channels with no format,
-    /// channels of different sizes, or a region, or a decode that
-    /// upsamples, where a component asked for holds no sample; and where
-    /// the request's [executor](DecodeRequest::executor) returns without
-    /// having run every job to its end.
-    /// [`Error::OutOfMemory`] where the system refuses memory for the
-    /// samples or the working planes.
-    /// [`Error::DataMismatch`] where `data` is not the data parsed or a
-    /// longer prefix of it; [`Error::LimitExceeded`] where the output and
-    /// the working memory together pass
-    /// [`Limits::max_decoded_bytes`](crate::Limits::max_decoded_bytes);
-    /// [`Error::Invalid`] for a JP2 component mapping that names a component
-    /// or palette column the file does not have; [`Error::Cancelled`]; in
-    /// strict mode [`Error::Strict`]; and for a request that asks for
-    /// [sRGB](DecodeRequest::srgb), the errors it lists, checked before
-    /// anything is decoded.
+    /// - [`Error::InvalidRequest`] where the request does not fit the image:
+    ///   - components it does not have;
+    ///   - more levels discarded than 32, or than a decoded tile-component has;
+    ///   - a format with another number of channels, or more than four channels
+    ///     and no format;
+    ///   - channels of different sizes, with no upsampling;
+    ///   - a region, or a decode that upsamples, where a component asked for
+    ///     holds no sample.
+    ///
+    ///   Also where the [executor](DecodeRequest::executor) returns without
+    ///   running every job to its end.
+    /// - [`Error::DataMismatch`] where `data` is not the data parsed, or a longer
+    ///   prefix of it.
+    /// - [`Error::LimitExceeded`] where the output and the working memory
+    ///   together pass
+    ///   [`Limits::max_decoded_bytes`](crate::Limits::max_decoded_bytes).
+    /// - [`Error::OutOfMemory`] where the system refuses memory for the samples
+    ///   or the working planes.
+    /// - [`Error::Invalid`] for a JP2 component mapping that names a component or
+    ///   a palette column the file does not have.
+    /// - [`Error::Cancelled`] where the request's flag was raised.
+    /// - [`Error::Strict`], in strict mode.
+    /// - For [sRGB](DecodeRequest::srgb), the errors it lists, checked before
+    ///   anything is decoded.
     pub fn decode(
         &mut self,
         cs: &Codestream,
@@ -2149,35 +2188,32 @@ impl Decoder {
         })
     }
 
-    /// Decodes into a caller's buffer, whose width and height are the image's
-    /// ([`Codestream::decoded_shape`]).
+    /// Decodes into a buffer you supply, such as a texture or a frame buffer.
     ///
-    /// The buffer counts toward
-    /// [`Limits::max_decoded_bytes`](crate::Limits::max_decoded_bytes) as the
-    /// output [`decode`](Self::decode) would allocate.
+    /// [`Codestream::decoded_shape`] gives the width, height and format that the
+    /// [`ImageMut`] must have. The buffer counts toward
+    /// [`Limits::max_decoded_bytes`](crate::Limits::max_decoded_bytes), as the
+    /// output of [`decode`](Self::decode) does.
     ///
-    /// Where the format is 8-bit and the pixels are the components, each of
-    /// 8 bits, unsigned and not subsampled, with no JP2 palette or channel
-    /// definitions to apply, the lines go straight into the buffer; decoding
-    /// the same parsed codestream and its parsed data again with the same
-    /// request then allocates nothing unless a tile-component is
-    /// decoded whole, the decode warns, or it is spread over threads and
-    /// takes the image's tiles at once; an image of more than five tiles
-    /// may allocate in the four decodes after the first too, as its tiles'
-    /// layouts take turns in the five the decoder keeps ([`Decoder`]).
-    /// Where the format is 16-bit and the pixels are the components, each
-    /// of up to 16 bits and not subsampled, with no JP2 palette or channel
-    /// definitions to apply, and the decode does not take tiles at once
-    /// over threads, the lines go straight into the buffer too, through two
-    /// lines of the image's width that each decode allocates. Other decodes
-    /// make planes first, and allocate them on every decode.
+    /// # When rows go straight into your buffer
+    ///
+    /// This is the fastest path. It needs pixels that are simply the components:
+    /// not subsampled, with no JP2 palette or channel definitions to apply.
+    ///
+    /// - **8-bit formats:** where each component is 8-bit and unsigned. Decoding
+    ///   the same image again then [allocates nothing](Decoder#what-it-keeps) in
+    ///   most cases.
+    /// - **16-bit formats:** where each component has up to 16 bits, and the
+    ///   decode does not take several tiles at once over threads. Each decode
+    ///   allocates two lines of the image's width.
+    ///
+    /// Other decodes make planes first, and allocate them each time.
     ///
     /// # Errors
     ///
     /// As [`decode`](Self::decode), and [`Error::InvalidRequest`] where the
-    /// buffer's size, stride, length or sample width does not fit, checked
-    /// before anything is decoded. On error the buffer may be partly
-    /// written.
+    /// buffer's size, stride, length or sample width does not fit, checked before
+    /// anything is decoded. After an error the buffer may be partly written.
     pub fn decode_into(
         &mut self,
         cs: &Codestream,
@@ -2271,29 +2307,33 @@ impl Decoder {
         })
     }
 
-    /// Decodes into one plane per component, at its own size, precision and
+    /// Decodes into one plane for each component, at its own size, precision and
     /// signedness.
     ///
-    /// Samples are not scaled to a pixel format. Complete reversible inputs
-    /// reconstruct exactly within the supported code-block precision. For
-    /// code-blocks deeper than 62 bit-planes, lower passes are discarded in
-    /// either mode without a warning. Irreversible decoding is approximate,
-    /// and by default uses an integer approximation of the irreversible
-    /// wavelet for components of up to 8 bits, but for fine data, an
-    /// image's alpha and the other cases
-    /// [fixed point](DecodeRequest::fixed_point) lists.
+    /// Use it for images that no pixel format holds, such as subsampled, signed
+    /// or deep ones, or when you want the components untouched. Samples are not
+    /// scaled, and a JP2 file's palette and channels are not applied.
     ///
-    /// Where the request [upsamples](DecodeRequest::upsample), every plane
-    /// is at the image's size. A component subsampled so far that it holds
-    /// no sample of the image at the resolution decoded, which T.800 B.2
-    /// allows, gives an empty plane.
+    /// With [`upsample`](DecodeRequest::upsample), every plane is at the image's
+    /// size. A component subsampled so far that it holds no sample at the
+    /// resolution decoded, which T.800 B.2 allows, gives an empty plane.
+    ///
+    /// # Precision
+    ///
+    /// Complete lossless images come back exactly. The one exception is a
+    /// code-block deeper than 62 bit-planes, which only a large region-of-interest
+    /// shift can make: its lowest passes are dropped, in either mode and without
+    /// a warning.
+    ///
+    /// Lossy images are approximate. See
+    /// [`fixed_point`](DecodeRequest::fixed_point) for how close, and
+    /// [`float_planes`](DecodeRequest::float_planes) for unrounded samples.
     ///
     /// # Errors
     ///
-    /// As [`decode`](Self::decode), less the errors about pixel formats,
-    /// and [`Error::InvalidRequest`] where the request asks for
-    /// [sRGB](DecodeRequest::srgb), which converts channels, not
-    /// components.
+    /// As [`decode`](Self::decode), less the errors about pixel formats.
+    /// [`Error::InvalidRequest`] where the request asks for
+    /// [sRGB](DecodeRequest::srgb), which converts channels, not components.
     pub fn decode_planes(
         &mut self,
         cs: &Codestream,

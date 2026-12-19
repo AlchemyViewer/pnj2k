@@ -160,26 +160,28 @@ impl Executor for Share<'_> {
     }
 }
 
-/// Makes a pool of `threads` threads for decodes, encodes and transcodes to
-/// share: as many as the machine runs at once for 0, and never more than
-/// that.
+/// Makes a pool of threads for decodes, encodes and transcodes to share.
 ///
-/// A decode whose `pnj2k_decode_params.pool` names the pool, an encode
-/// whose `pnj2k_encode_params.pool` does, or a transcode whose
-/// `pnj2k_transcode_params.pool` does, spreads over the pool's threads
-/// rather than its decoder's, encoder's or transcoder's own, so that they
-/// run no more threads between them, on however many threads they are
-/// called, than the pool has. With the crate's `parallel` feature the pool keeps its threads: a
-/// decode runs on its caller's thread, which writes its output, and the
-/// rest of its jobs go to the pool, whose threads take them as they come
-/// free, so a call that finds them busy goes on alone until they do. A
-/// decode with too little to repay other threads runs on its caller's
-/// thread alone and hands the pool nothing. Without the feature the pool
-/// starts threads for each call, as a decoder does, and a call that finds
+/// Name it in `pnj2k_decode_params.pool`, `pnj2k_encode_params.pool` or
+/// `pnj2k_transcode_params.pool`. However many calls use it at once, they run no
+/// more threads between them than it has. Free it with `pnj2k_pool_free`.
+///
+/// `threads` is how many, and never more than the machine runs at once. 0 is as
+/// many as it does.
+///
+/// # How it runs
+///
+/// With the crate's `parallel` feature, the pool keeps its threads. A decode
+/// writes its output on its caller's thread, and gives the rest of its jobs to
+/// the pool, whose threads take them as they come free. So a call that finds them
+/// busy carries on alone until they are not. A decode with too little work to
+/// repay other threads uses only its caller's.
+///
+/// Without the feature, the pool starts threads for each call. A call that finds
 /// them all taken runs on its caller's thread.
 ///
-/// NULL only after an internal error, a panic caught at the boundary;
-/// running out of memory aborts. Free it with `pnj2k_pool_free`.
+/// NULL only after an internal error, a panic caught at the boundary. Running out
+/// of memory aborts.
 #[unsafe(no_mangle)]
 pub extern "C" fn pnj2k_pool_new(threads: u32) -> *mut pnj2k_pool {
     catch(|| {
