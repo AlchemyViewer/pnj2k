@@ -2145,3 +2145,47 @@ fn encode_reads_one_bit_pngs_and_refuses_sides_past_the_encoders() {
     assert_exit(&out, 1);
     assert!(stderr(&out).contains("32768"), "{}", stderr(&out));
 }
+
+/// `bench` times every codestream of a folder, by size.
+#[test]
+fn bench_times_a_folder_of_codestreams() {
+    let dir = scratch("bench");
+    let input = dir.join("in.png");
+    for (name, width, height, channels) in [("a", 64, 48, 3), ("b", 33, 20, 4), ("c", 128, 128, 1)]
+    {
+        let pixels = gradient(width, height, channels);
+        write_png(&input, width, height, channels, &pixels);
+        let j2c = dir.join(format!("{name}.j2c"));
+        let out = pnj2k([
+            "encode",
+            path_str(&input),
+            "-o",
+            path_str(&j2c),
+            "--second-life",
+        ]);
+        assert_exit(&out, 0);
+    }
+    std::fs::write(dir.join("notes.txt"), "not a codestream").unwrap();
+    let out = pnj2k([
+        "bench",
+        path_str(&dir),
+        "--runs",
+        "1",
+        "--decode",
+        "--encode",
+    ]);
+    assert_exit(&out, 0);
+    let text = stdout(&out);
+    for field in ["1 thread(s)", "3 read, 0 failed"] {
+        assert!(text.contains(field), "{field} in {text}");
+    }
+    let out = pnj2k(["bench", path_str(&dir), "--runs", "1", "--decode"]);
+    assert_exit(&out, 0);
+    assert!(
+        stdout(&out).contains("Megapixels a second"),
+        "{}",
+        stdout(&out)
+    );
+    let out = pnj2k(["bench", path_str(&dir), "--runs", "0"]);
+    assert_exit(&out, 2);
+}

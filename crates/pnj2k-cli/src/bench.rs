@@ -1,0 +1,411 @@
+//! `pnj2k bench`: decode and encode throughput over a folder of
+//! codestreams, by image size.
+//!
+//! Every measurement is a file's least time over its runs, after one run
+//! that is not timed, and is guarded: a fixed piece of arithmetic is timed
+//! before and after it, and a measurement taken while that reads more
+//! than 5% over the least of its last 512 readings is taken again, up to
+//! three times, and flagged where it stays disturbed. A busy SMT sibling
+//! of the core the tool runs on slows it by 10 to 25% for seconds at a
+//! time, which the guard sees where a figure alone does not; a core held
+//! busy for minutes settles a few per cent below the clock it starts at,
+//! which the recent least follows.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use clap::Args;
+use pnj2k::decode::{ImageMut, PixelFormat};
+use pnj2k::{Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, ImageRef, Mode};
+
+use crate::failure::{self, Failure};
+
+/// The files the bench reads.
+const EXTENSIONS: [&str; 7] = ["j2c", "j2k", "jpc", "jp2", "jph", "jhc", "texture"];
+
+/// The largest side of each size class.
+const CLASSES: [u32; 8] = [32, 64, 128, 256, 512, 1024, 2048, u32::MAX];
+
+#[derive(Args)]
+pub(crate) struct BenchArgs {
+    /// Codestreams, JP2 or JPH files, or folders of them, searched
+    /// throughout: .j2c, .j2k, .jpc, .jp2, .jph, .jhc and .texture.
+    #[arg(value_name = "PATH", required = true)]
+    paths: Vec<PathBuf>,
+    /// Time decodes into pixels. With neither --decode nor --encode, both
+    /// are timed.
+    #[arg(long)]
+    decode: bool,
+    /// Time encodes of each decoded image with Second Life's preset,
+    /// lossless where the file is.
+    #[arg(long)]
+    encode: bool,
+    /// Discard N resolution levels in every decode.
+    #[arg(long, value_name = "N", default_value_t = 0)]
+    reduce: u8,
+    /// Decode and encode threads.
+    #[arg(long, value_name = "N", default_value_t = 1)]
+    threads: usize,
+    /// Timed runs of each file, after one that is not timed.
+    #[arg(long, value_name = "N", default_value_t = 5)]
+    runs: u32,
+}
+
+/// What one file gave.
+#[derive(Debug, Default)]
+struct Row {
+    path: String,
+    width: u32,
+    height: u32,
+    channels: u16,
+    /// The least time of each measurement, and whether it stayed
+    /// disturbed.
+    decode: Option<(Duration, bool)>,
+    encode: Option<(Duration, bool)>,
+    error: Option<String>,
+}
+
+impl Row {
+    fn megapixels(&self) -> f64 {
+        f64::from(self.width) * f64::from(self.height) / 1e6
+    }
+
+    fn class(&self) -> u32 {
+        let side = self.width.max(self.height);
+        CLASSES.into_iter().find(|&c| side <= c).unwrap_or(u32::MAX)
+    }
+}
+
+pub(crate) fn run(args: &BenchArgs) -> Result<(), Failure> {
+    if args.runs == 0 {
+        return Err(Failure::usage("--runs takes at least 1"));
+    }
+    let all = !(args.decode || args.encode);
+    let (decode, encode) = (all || args.decode, all || args.encode);
+    let files = collect(&args.paths)?;
+    if files.is_empty() {
+        return Err(Failure::usage("no codestream found in the paths given"));
+    }
+    let threads = (args.threads > 1).then(|| pnj2k::decode::ScopedThreads::new(args.threads));
+    let mut guard = Guard::new();
+    let mut rows = Vec::with_capacity(files.len());
+    let mut decoder = Decoder::new();
+    let mut pixels = Vec::new();
+    for (i, path) in files.iter().enumerate() {
+        eprint!("\r[{}/{}] {}", i + 1, files.len(), path.display());
+        let data = failure::read_file(path)?;
+        let mut row = Row {
+            path: path.display().to_string(),
+            ..Row::default()
+        };
+        let mut req = DecodeRequest::new().reduce(args.reduce);
+        if let Some(t) = &threads {
+            req = req.executor(t);
+        }
+        let opts = Opts {
+            runs: args.runs,
+            decode,
+            encode,
+        };
+        let executor = threads.as_ref().map(|t| t as &dyn pnj2k::decode::Executor);
+        if let Err(e) = measure(
+            &data,
+            &req,
+            executor,
+            &opts,
+            &mut decoder,
+            &mut pixels,
+            &mut guard,
+            &mut row,
+        ) {
+            row.error = Some(e.to_string());
+        }
+        rows.push(row);
+    }
+    eprintln!();
+    failure::print(text(&guard, &rows, args))
+}
+
+/// The options each file's measurement takes.
+struct Opts {
+    runs: u32,
+    decode: bool,
+    encode: bool,
+}
+
+/// Every codestream in `paths`, folders searched throughout, in order.
+fn collect(paths: &[PathBuf]) -> Result<Vec<PathBuf>, Failure> {
+    let mut out = Vec::new();
+    for p in paths {
+        if p.is_dir() {
+            walk(p, &mut out)?;
+        } else {
+            out.push(p.clone());
+        }
+    }
+    Ok(out)
+}
+
+fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), Failure> {
+    let entries = std::fs::read_dir(dir).map_err(|e| Failure::failed(dir, "reading", e))?;
+    let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    paths.sort();
+    for p in paths {
+        if p.is_dir() {
+            walk(&p, out)?;
+        } else if p
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
+        {
+            out.push(p);
+        }
+    }
+    Ok(())
+}
+
+/// The probe readings a guard compares a new one with.
+const WINDOW: usize = 512;
+
+/// A fixed piece of arithmetic, under half a millisecond, whose time tells
+/// whether the core runs as it did: the guard of every measurement.
+struct Guard {
+    /// The least reading, and the last [`WINDOW`].
+    least: Duration,
+    recent: VecDeque<Duration>,
+    /// Measurements that stayed disturbed through their retries.
+    disturbed: u32,
+}
+
+impl Guard {
+    /// A guard whose core has run the arithmetic for a second, so that
+    /// its readings start from the clock the core keeps.
+    fn new() -> Self {
+        let mut g = Self {
+            least: Duration::MAX,
+            recent: VecDeque::with_capacity(WINDOW + 1),
+            disturbed: 0,
+        };
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(1) {
+            g.probe();
+        }
+        g
+    }
+
+    /// Times the arithmetic, keeping the reading.
+    fn probe(&mut self) -> Duration {
+        let start = Instant::now();
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        for _ in 0..400_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+        }
+        std::hint::black_box(x);
+        let t = start.elapsed();
+        self.least = self.least.min(t);
+        self.recent.push_back(t);
+        if self.recent.len() > WINDOW {
+            self.recent.pop_front();
+        }
+        t
+    }
+
+    /// The least of the last readings.
+    fn baseline(&self) -> Duration {
+        self.recent.iter().copied().min().unwrap_or(self.least)
+    }
+
+    /// Whether a reading now is within 5% of the recent least.
+    fn quiet(&mut self) -> bool {
+        let base = self.baseline();
+        let t = self.probe();
+        t.as_nanos() * 100 <= base.as_nanos() * 105
+    }
+
+    /// The least time of `runs` runs of `f`, after one that is not timed,
+    /// each between two quiet probes where it can be; and whether one of
+    /// them stayed disturbed through three tries.
+    fn time<E>(
+        &mut self,
+        runs: u32,
+        mut f: impl FnMut() -> Result<(), E>,
+    ) -> Result<(Duration, bool), E> {
+        f()?;
+        let (mut least, mut disturbed) = (Duration::MAX, false);
+        for _ in 0..runs {
+            let mut tries = 0;
+            loop {
+                let before = self.quiet();
+                let start = Instant::now();
+                f()?;
+                let t = start.elapsed();
+                let after = self.quiet();
+                tries += 1;
+                if before && after {
+                    least = least.min(t);
+                    break;
+                }
+                if tries == 3 {
+                    least = least.min(t);
+                    disturbed = true;
+                    self.disturbed += 1;
+                    break;
+                }
+            }
+        }
+        Ok((least, disturbed))
+    }
+}
+
+/// Times what `opts` asks of one file.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a file's measurement and what it reuses"
+)]
+fn measure(
+    data: &[u8],
+    req: &DecodeRequest<'_>,
+    threads: Option<&dyn pnj2k::decode::Executor>,
+    opts: &Opts,
+    decoder: &mut Decoder,
+    pixels: &mut Vec<u8>,
+    guard: &mut Guard,
+    row: &mut Row,
+) -> Result<(), pnj2k::Error> {
+    let cs = Codestream::parse(data, Mode::Lenient)?;
+    let info = cs.info();
+    row.channels = info.components;
+    // Pixels of 8 bits; the first four components of an image of more.
+    let req = if info.components > 4 {
+        req.clone().components(0..4)
+    } else {
+        req.clone()
+    };
+    let shape = cs.decoded_shape(&req.clone().format(eight_bits(&cs, &req)?))?;
+    let req = req.format(shape.format);
+    (row.width, row.height) = (shape.width, shape.height);
+    let stride = shape.width as usize * shape.format.channels();
+    let len = stride * shape.height as usize;
+    pixels.resize(len, 0);
+    let decode_into = |data: &[u8], decoder: &mut Decoder, pixels: &mut Vec<u8>| {
+        let cs = Codestream::parse(data, Mode::Lenient)?;
+        let (w, h) = (shape.width, shape.height);
+        let out = ImageMut::new(&mut pixels[..len], w, h, stride);
+        decoder.decode_into(&cs, data, &req, out).map(|_| ())
+    };
+    if opts.decode {
+        row.decode = Some(guard.time(opts.runs, || decode_into(data, decoder, pixels))?);
+    }
+    if opts.encode {
+        decode_into(data, decoder, pixels)?;
+        let channels = shape.format.channels() as u8;
+        let params = EncodeParams::second_life()
+            .into_builder()
+            .reversible(info.reversible)
+            .build()
+            .expect("the preset's parameters are in range");
+        let mut encoder = Encoder::new(params);
+        let image = ImageRef::new(&pixels[..len], shape.width, shape.height, stride, channels);
+        row.encode = Some(match threads {
+            Some(t) => guard.time(opts.runs, || encoder.on(t).encode(&image).map(|_| ()))?,
+            None => guard.time(opts.runs, || encoder.encode(&image).map(|_| ()))?,
+        });
+    }
+    Ok(())
+}
+
+/// The 8-bit format of the channels `req` gives of `cs`.
+fn eight_bits(cs: &Codestream, req: &DecodeRequest<'_>) -> Result<PixelFormat, pnj2k::Error> {
+    let shape = cs.decoded_shape(req)?;
+    Ok(PixelFormat::from_channels(shape.format.channels(), 8).unwrap_or(shape.format))
+}
+
+/// Megapixels a second of the rows each measurement of `get` gives, from
+/// each file's least time.
+fn rate(rows: &[&Row], get: impl Fn(&Row) -> Option<Duration>) -> Option<f64> {
+    let (mut mp, mut secs) = (0.0, 0.0);
+    for r in rows {
+        if let Some(t) = get(r) {
+            mp += r.megapixels();
+            secs += t.as_secs_f64();
+        }
+    }
+    (secs > 0.0).then(|| mp / secs)
+}
+
+fn class_name(c: u32) -> String {
+    if c == u32::MAX {
+        "over 2048".into()
+    } else {
+        format!("<= {c}")
+    }
+}
+
+/// The rows by size class and channels.
+fn groups(rows: &[Row]) -> BTreeMap<(u32, u16), Vec<&Row>> {
+    let mut g: BTreeMap<(u32, u16), Vec<&Row>> = BTreeMap::new();
+    for r in rows.iter().filter(|r| r.error.is_none()) {
+        g.entry((r.class(), r.channels)).or_default().push(r);
+    }
+    g
+}
+
+fn mps(v: Option<f64>) -> String {
+    v.map_or_else(|| "-".into(), |v| format!("{v:.1}"))
+}
+
+fn text(guard: &Guard, rows: &[Row], args: &BenchArgs) -> String {
+    let mut s = String::new();
+    let _ = writeln!(s, "pnj2k {} bench", env!("CARGO_PKG_VERSION"));
+    let _ = writeln!(
+        s,
+        "Runs       least of {} after one, {} thread(s), reduce {}; guard {:.0} us at least, {:.0} at the end; {} measurement(s) stayed disturbed",
+        args.runs,
+        args.threads,
+        args.reduce,
+        guard.least.as_secs_f64() * 1e6,
+        guard.baseline().as_secs_f64() * 1e6,
+        guard.disturbed
+    );
+    let failed: Vec<&Row> = rows.iter().filter(|r| r.error.is_some()).collect();
+    let _ = writeln!(s, "Files      {} read, {} failed", rows.len(), failed.len());
+    for r in &failed {
+        let _ = writeln!(s, "  {}: {}", r.path, r.error.as_deref().unwrap_or(""));
+    }
+    let _ = writeln!(s, "\nMegapixels a second, by largest side and channels:");
+    let _ = writeln!(
+        s,
+        "{:<10} {:>3} {:>6} {:>9} {:>9} {:>9}",
+        "side", "ch", "files", "MP", "decode", "encode"
+    );
+    let g = groups(rows);
+    for ((class, ch), rs) in &g {
+        let mp: f64 = rs.iter().map(|r| r.megapixels()).sum();
+        let _ = writeln!(
+            s,
+            "{:<10} {:>3} {:>6} {:>9.2} {:>9} {:>9}",
+            class_name(*class),
+            ch,
+            rs.len(),
+            mp,
+            mps(rate(rs, |r| r.decode.map(|d| d.0))),
+            mps(rate(rs, |r| r.encode.map(|d| d.0))),
+        );
+    }
+    let all: Vec<&Row> = rows.iter().filter(|r| r.error.is_none()).collect();
+    let _ = writeln!(
+        s,
+        "{:<10} {:>3} {:>6} {:>9.2} {:>9} {:>9}",
+        "all",
+        "",
+        all.len(),
+        all.iter().map(|r| r.megapixels()).sum::<f64>(),
+        mps(rate(&all, |r| r.decode.map(|d| d.0))),
+        mps(rate(&all, |r| r.encode.map(|d| d.0))),
+    );
+    s
+}

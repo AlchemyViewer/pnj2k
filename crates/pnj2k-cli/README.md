@@ -511,6 +511,44 @@ check: the output decodes to the input's samples
   | A region-of-interest shift past 37 bit-planes, which HTJ2K does not allow | refused | the shift is lowered to the least that still sets the region apart, which HTJ2K always allows |
   | A JP2 file of more than one opacity channel, or of one of a single colour, which a JPH file cannot hold | refused | those channel definitions are left out |
 
+### `pnj2k bench <path>...`
+
+Times decodes and encodes of every codestream, JP2 or JPH file in the
+paths given (folders searched throughout), and reports megapixels a
+second by size class and channel count:
+
+    $ pnj2k bench corpus --runs 3
+    pnj2k 0.3.0 bench
+    Runs       least of 3 after one, 1 thread(s), reduce 0; guard 432 us at least, 436 at the end; 219 measurement(s) stayed disturbed
+    Files      160 read, 0 failed
+
+    Megapixels a second, by largest side and channels:
+    side        ch  files        MP    decode    encode
+    ...
+    <= 512       3     19      4.59      71.2      75.5
+    <= 1024      3     51     51.64     116.9     118.9
+    <= 1024      4     14     14.68      94.8      87.9
+    <= 2048      3     25    102.76     120.4     132.2
+    ...
+
+Each figure is a file's least time over its runs, after one that is not
+timed, summed over the files of a size class: a decode takes parsing the
+codestream and decoding it into a buffer kept from one decode to the
+next, as a viewer does. Each measurement is guarded: a fixed piece of
+arithmetic is timed before and after it, and a measurement taken while
+that reads more than 5% over the least of its last 512 readings is
+taken again, up to three times; the report counts those that stayed
+disturbed, as a busy SMT sibling of the CPU the tool runs on leaves them.
+
+Options:
+
+- `--decode`, `--encode` say what to time; with neither, both. An encode
+  is of each decoded image, with Second Life's preset, lossless where the
+  file is.
+- `--threads N` decodes and encodes on N threads; one by default.
+- `--runs N` times each file N times after one untimed run; 5 by default.
+- `--reduce N` discards N resolution levels in every decode.
+
 ## Image formats
 
 `decode` writes, by the output's extension:
