@@ -191,6 +191,29 @@ fn main() -> Result<(), pnj2k::Error> {
 }
 ```
 
+### The shortest prefix
+
+A prefix that ends before the first tile-part's SOT marker and the two
+bytes after it gives `Error::Truncated`, since a longer one may hold more
+of the main header. `Codestream::parse_main_header` takes it, and decodes
+to every component's mid-level.
+
+### Rows from a prefix
+
+The rows a decode hands out as it makes them (`Decoder::decode_rows`,
+feature `rows`) take prefixes as a decode into pixels does. So a texture
+can be put on screen at each step of its arrival:
+
+- The first level is the pixels `decode_into` gives of the same prefix,
+  byte for byte, with the same `Reach` and warnings.
+- Each mip level the codestream has a resolution for is, within a code
+  value, what a decode of the prefix discarding as many levels gives.
+  Those below are the means of the level above, as for a whole
+  codestream.
+- A codestream parsed once and extended as its bytes arrive hands out the
+  rows a parse of each prefix afresh does, on one thread or over several.
+- A main header read alone hands out mid-level rows.
+
 ## Lenient and strict modes
 
 | Mode | On truncation or damage |
