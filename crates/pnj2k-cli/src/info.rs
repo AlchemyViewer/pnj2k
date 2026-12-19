@@ -846,7 +846,7 @@ mod tests {
         let params = pnj2k::EncodeParams::second_life()
             .into_builder()
             .comment("sample")
-            .packet_lengths(true)
+            .markers(pnj2k::encode::Markers::PLT)
             .build()
             .unwrap();
         pnj2k::Encoder::new(params).encode(&image).unwrap()

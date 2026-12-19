@@ -62,7 +62,11 @@ fn second_life(input: &[u8]) {
         .reversible(reversible)
         .content(content)
         .weighting(weighting)
-        .packet_lengths(f & 32 != 0)
+        .markers(if f & 32 != 0 {
+            Markers::PLT
+        } else {
+            Markers::NONE
+        })
         .fill_transparent(f & 64 != 0)
         .flip_rows(f & 128 != 0)
         .comment("fuzz");

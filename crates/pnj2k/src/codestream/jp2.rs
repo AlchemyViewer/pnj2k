@@ -4000,17 +4000,15 @@ mod tests {
                 .block_style(style)
                 .jp2(crate::jp2::Jp2::new().colour(colour.clone()))
                 .build()
-                .unwrap()
         };
         // A JP2 file holds no parameterised colour specification.
-        let refused =
-            crate::Encoder::new(params(crate::encode::BlockStyle::NONE, &colour)).encode(&image);
+        let refused = params(crate::encode::BlockStyle::NONE, &colour);
         assert!(matches!(refused, Err(Error::InvalidParameter(_))));
         for (style, brand, colour) in [
             (crate::encode::BlockStyle::HT, b"jph ", colour),
             (crate::encode::BlockStyle::NONE, b"jp2 ", Colour::SRGB),
         ] {
-            let f = crate::Encoder::new(params(style, &colour))
+            let f = crate::Encoder::new(params(style, &colour).unwrap())
                 .encode(&image)
                 .unwrap();
             let ftyp = [&brand[..], &[0; 4], brand].concat();

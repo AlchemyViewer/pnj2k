@@ -262,20 +262,32 @@ impl Jp2 {
         self
     }
 
-    /// The boxes before the codestream box, for a codestream of `siz`
-    /// whose encode dropped an opaque alpha channel where `dropped`.
-    pub(crate) fn boxes(&self, siz: &Siz, dropped: bool) -> Result<Vec<u8>, Error> {
-        let h = self.header(siz, dropped)?;
-        let mut out = SIGNATURE.to_vec();
-        // An HTJ2K codestream makes the file a JPH file (T.814 D.3, D.5).
-        let jph = siz.rsiz & RSIZ_HT != 0;
-        if !jph && matches!(h.colour[0], Colour::Parameterised { .. }) {
+    /// Refuses a header no codestream can be given: a palette or mapping
+    /// T.800 does not allow, or a parameterised colour specification where
+    /// the file is a JP2 one, of a codestream with no HT code-blocks (`ht`).
+    pub(super) fn check(&self, ht: bool) -> Result<(), Error> {
+        if !ht && matches!(self.colour, Some(Colour::Parameterised { .. })) {
             return Err(Error::InvalidParameter(
                 "a parameterised colour specification in a JP2 file: only a JPH file, of HT \
                  code-blocks, holds one (T.814 D.4.3)"
                     .to_owned(),
             ));
         }
+        self.palette
+            .as_ref()
+            .map_or(Ok(()), |(palette, mapping)| check_palette(palette, mapping))
+    }
+
+    /// The boxes before the codestream box, for a codestream of `siz`
+    /// whose encode dropped an opaque alpha channel where `dropped`.
+    pub(crate) fn boxes(&self, siz: &Siz, dropped: bool) -> Result<Vec<u8>, Error> {
+        // An HTJ2K codestream makes the file a JPH file (T.814 D.3, D.5).
+        let jph = siz.rsiz & RSIZ_HT != 0;
+        // An encode's parameters were checked when they were built; a
+        // transcode's header comes here first.
+        self.check(jph)?;
+        let h = self.header(siz, dropped)?;
+        let mut out = SIGNATURE.to_vec();
         let brand = if jph { b"jph " } else { b"jp2 " };
         write_box(&mut out, b"ftyp", |b| {
             // The brand, minor version 0, and a compatibility list of the
@@ -461,7 +473,7 @@ impl Jp2 {
         // else the components.
         let channels = match (&self.palette, mapping) {
             (Some((palette, _)), Some(mapping)) => {
-                check_palette(palette, &mapping, n)?;
+                check_mapped(&mapping, n)?;
                 h.palette = Some(palette.clone());
                 h.mapping = mapping;
                 h.mapping.len()
@@ -752,9 +764,9 @@ fn complete_channels(
     Ok(())
 }
 
-/// Refuses a palette or mapping T.800 I.5.3.4 and I.5.3.5 do not allow, for
-/// a codestream of `n` components.
-fn check_palette(p: &Palette, mapping: &[ComponentMapping], n: usize) -> Result<(), Error> {
+/// Refuses a palette or mapping T.800 I.5.3.4 and I.5.3.5 do not allow,
+/// whatever components the codestream has ([`check_mapped`]).
+fn check_palette(p: &Palette, mapping: &[ComponentMapping]) -> Result<(), Error> {
     let columns = p.columns.len();
     if !(1..=1024).contains(&p.entries)
         || !(1..=255).contains(&columns)
@@ -802,19 +814,27 @@ fn check_palette(p: &Palette, mapping: &[ComponentMapping], n: usize) -> Result<
         )));
     }
     for m in mapping {
-        if usize::from(m.component) >= n
-            || m.palette_column.is_some_and(|c| usize::from(c) >= columns)
+        if let Some(c) = m.palette_column
+            && usize::from(c) >= columns
         {
             return Err(invalid(format!(
-                "a mapping of component {} of {n}{} (T.800 I.5.3.5)",
-                m.component,
-                m.palette_column.map_or(String::new(), |c| format!(
-                    " through palette column {c} of {columns}"
-                ))
+                "a mapping of component {} through palette column {c} of {columns} (T.800 I.5.3.5)",
+                m.component
             )));
         }
     }
     Ok(())
+}
+
+/// Refuses a mapping of a component past the codestream's `n`.
+fn check_mapped(mapping: &[ComponentMapping], n: usize) -> Result<(), Error> {
+    match mapping.iter().find(|m| usize::from(m.component) >= n) {
+        Some(m) => Err(invalid(format!(
+            "a mapping of component {} of {n} (T.800 I.5.3.5)",
+            m.component
+        ))),
+        None => Ok(()),
+    }
 }
 
 fn invalid(what: impl std::fmt::Display) -> Error {

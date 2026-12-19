@@ -585,7 +585,9 @@ fn params(o: &Options) -> Result<EncodeParams, JsValue> {
             b = b.component(component, params);
         }
     }
-    if let Some(names) = o.choices("markers", MARKERS)? {
+    let names = o.choices("markers", MARKERS)?;
+    let lengths = o.bool("packetLengths")?;
+    if names.is_some() || lengths.is_some() {
         let all = [
             Markers::SOP,
             Markers::EPH,
@@ -595,14 +597,19 @@ fn params(o: &Options) -> Result<EncodeParams, JsValue> {
             Markers::PPM,
             Markers::PPT,
         ];
-        let markers = names
+        let named = |m: &str| names.iter().flatten().any(|n| n == m);
+        // `packetLengths` says whether there are PLT marker segments,
+        // whatever `markers` names.
+        let asked = |m: &str| match (m, lengths) {
+            ("plt", Some(on)) => on,
+            _ => named(m),
+        };
+        let markers = MARKERS
             .iter()
-            .filter_map(|n| MARKERS.iter().position(|m| m == n))
-            .fold(Markers::NONE, |markers, i| markers | all[i]);
+            .zip(all)
+            .filter(|(m, _)| asked(m))
+            .fold(Markers::NONE, |markers, (_, m)| markers | m);
         b = b.markers(markers);
-    }
-    if let Some(plt) = o.bool("packetLengths")? {
-        b = b.packet_lengths(plt);
     }
     if let Some(profile) = o.choice("profile", &["unrestricted", "profile0", "profile1"])? {
         b = b.profile(match profile.as_str() {

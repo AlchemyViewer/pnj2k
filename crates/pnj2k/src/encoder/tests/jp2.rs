@@ -845,7 +845,10 @@ fn headers_t800_does_not_allow_are_refused() {
     let rgb = texture(w, h, 3, 4);
     let refused = |px: &[u8], n: u8, jp2: Jp2| {
         let image = ImageRef::new(px, w, h, (w * u32::from(n)) as usize, n);
-        match Encoder::new(EncodeParams::builder().jp2(jp2).build().unwrap()).encode(&image) {
+        // A palette's own faults when the parameters are built, the rest
+        // with the image.
+        let built = EncodeParams::builder().jp2(jp2).build();
+        match built.and_then(|params| Encoder::new(params).encode(&image)) {
             Err(Error::InvalidParameter(m)) => {
                 assert!(m.starts_with("JP2: ") && !m.contains("  "), "{m}");
             }
@@ -924,15 +927,8 @@ fn headers_t800_does_not_allow_are_refused() {
     // More channels than a channel definition box can describe, refused
     // as that rather than as a missing mapping.
     let long = vec![ComponentMapping::palette(0, 0); 65_536];
-    let image = ImageRef::new(&grey, w, h, w as usize, 1);
-    match Encoder::new(
-        EncodeParams::builder()
-            .jp2(Jp2::new().palette(palette(), &long))
-            .build()
-            .unwrap(),
-    )
-    .encode(&image)
-    {
+    let jp2 = Jp2::new().palette(palette(), &long);
+    match EncodeParams::builder().jp2(jp2).build() {
         Err(Error::InvalidParameter(m)) => {
             assert!(m.contains("65536 channels"), "{m}");
         }

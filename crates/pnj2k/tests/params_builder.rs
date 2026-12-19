@@ -1,11 +1,12 @@
 //! Encoding parameters, checked when they are built.
 
 use pnj2k::{
-    EncodeParams, Error, Progression,
+    EncodeParams, Encoder, Error, ImageRef, Progression,
     encode::{
-        ComponentParams, EncodeParamsBuilder, Layer, Markers, ProgressionChange, Quantisation, Roi,
-        Tiles,
+        BlockStyle, ComponentParams, EncodeParamsBuilder, Layer, Markers, Profile,
+        ProgressionChange, Quantisation, Roi, Tiles,
     },
+    jp2::{Colour, ComponentMapping, Jp2, Palette},
 };
 
 #[test]
@@ -84,6 +85,129 @@ fn a_parameter_out_of_its_range_is_refused_by_the_build() {
                 assert!(message.contains(what), "{what}: {message}");
             }
             other => panic!("{what}: {other:?}"),
+        }
+    }
+}
+
+/// What no image could be encoded with, though each value is in its range,
+/// is refused by the build too, naming what it is.
+#[test]
+fn parameters_no_image_can_take_are_refused_by_the_build() {
+    let b = EncodeParams::builder;
+    let zero = || b().profile(Profile::Zero);
+    let palette = |columns: &[(u8, bool)], values: &[i64], mapping: &[ComponentMapping]| {
+        b().jp2(Jp2::new().palette(Palette::new(columns, values.to_vec()), mapping))
+    };
+    let one = [ComponentMapping::palette(0, 0)];
+    let luma = Colour::Parameterised {
+        primaries: 1,
+        transfer: 13,
+        matrix: 0,
+        full_range: true,
+    };
+    let late = ProgressionChange::new(Progression::Lrcp, 1..33, 0..1, 1);
+    let cases: Vec<(&str, EncodeParamsBuilder)> = vec![
+        ("a resize to 0x8", b().resize(0, 8)),
+        ("a resize to 8x32769", b().resize(8, 32_769)),
+        // The last pair given repeats.
+        (
+            "component 0's precinct exponents (0, 0) at resolution 1",
+            b().precincts(&[(0, 0)]),
+        ),
+        (
+            "component 0's precinct exponents (0, 3)",
+            b().precincts(&[(0, 3)]),
+        ),
+        (
+            "component 2's precinct exponents (0, 0)",
+            b().component(2, ComponentParams::new().precincts(&[(0, 0)])),
+        ),
+        // Of the image's, which the component before it takes.
+        (
+            "component 0's precinct exponents (0, 0)",
+            b().precincts(&[(0, 0)])
+                .component(1, ComponentParams::new().levels(0)),
+        ),
+        (
+            "Profile 0: component 0's code-blocks of 16x16",
+            zero().code_blocks(16, 16),
+        ),
+        (
+            "Profile 1: component 3's code-blocks of 128x8",
+            b().profile(Profile::One)
+                .component(3, ComponentParams::new().code_blocks(128, 8)),
+        ),
+        (
+            "Profile 0: component 0's bypass",
+            zero().block_style(BlockStyle::BYPASS),
+        ),
+        (
+            "Profile 0: packed packet headers",
+            zero().markers(Markers::PPT),
+        ),
+        (
+            "Profile 0: a first progression change",
+            zero().progression_changes(&[late]),
+        ),
+        ("a palette of 0 values", palette(&[], &[], &one)),
+        (
+            "palette column 0 holding 300",
+            palette(&[(8, false)], &[0, 300], &one),
+        ),
+        (
+            "palette column 0 of 39 bits",
+            palette(&[(39, false)], &[0], &one),
+        ),
+        (
+            "a palette without a component mapping",
+            palette(&[(8, false)], &[0], &[]),
+        ),
+        (
+            "through palette column 1 of 1",
+            palette(&[(8, false)], &[0], &[ComponentMapping::palette(0, 1)]),
+        ),
+        (
+            "a parameterised colour specification",
+            b().jp2(Jp2::new().colour(luma.clone())),
+        ),
+    ];
+    for (what, params) in cases {
+        match params.build() {
+            Err(Error::InvalidParameter(message)) => {
+                assert!(message.contains(what), "{what}: {message}");
+            }
+            other => panic!("{what}: {other:?}"),
+        }
+    }
+
+    // Beside each, what an image can take still builds, and encodes.
+    let grey = [9u8; 64 * 64];
+    let none = ComponentParams::new().levels(0);
+    for (what, params) in [
+        ("a resize", b().resize(32, 8)),
+        (
+            "precincts of a sample at the one resolution",
+            b().precincts(&[(0, 0)]).levels(0),
+        ),
+        (
+            "the image's precincts, which its one component does not take",
+            b().precincts(&[(0, 0)]).component(0, none),
+        ),
+        ("a profile's code-blocks", zero().code_blocks(32, 32)),
+        (
+            "bypass under Profile 1",
+            b().profile(Profile::One).block_style(BlockStyle::BYPASS),
+        ),
+        ("a palette", palette(&[(8, false)], &[0; 10], &one)),
+        (
+            "a parameterised colour in a JPH file",
+            b().block_style(BlockStyle::HT).jp2(Jp2::new().colour(luma)),
+        ),
+    ] {
+        let params = params.build().unwrap_or_else(|e| panic!("{what}: {e}"));
+        let image = ImageRef::new(&grey, 64, 64, 64, 1);
+        if let Err(e) = Encoder::new(params).encode(&image) {
+            panic!("{what}: {e}");
         }
     }
 }

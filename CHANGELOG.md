@@ -105,6 +105,15 @@ Notable changes to the pnj2k crates. The format follows
 - **Breaking.** `Codestream::min_levels` is `Codestream::max_reduce`: the
   most a decode can discard, as the C API's `pnj2k_info.max_reduce` is
   called.
+- **Breaking.** `EncodeParamsBuilder::packet_lengths` is gone: it was
+  `Markers::PLT`, and a call of `markers` after it took it away. Write
+  `.markers(Markers::PLT)`, with any others, `Markers::SOP | Markers::PLT`.
+- `EncodeParamsBuilder::build` refuses what no image could be encoded with,
+  which an encode refused before: a resize to no pixels or past 32,768 a
+  side, precincts of a sample above the lowest resolution, code-blocks,
+  packed packet headers and progression changes the declared profile does
+  not allow, and a JP2 palette, mapping or parameterised colour no file can
+  hold.
 - **Breaking, C API:** ABI 7. `pnj2k_sample_type` names the sample types
   of decoded planes and of components to encode alike:
   `PNJ2K_SAMPLES_U8` 0, `PNJ2K_SAMPLES_U16` 1, `PNJ2K_SAMPLES_I32` 2,
