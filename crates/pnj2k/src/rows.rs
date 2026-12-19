@@ -1,11 +1,10 @@
 //! Rows a decode hands out as it makes them
 //! ([`Decoder::decode_rows`](crate::Decoder::decode_rows)).
 //!
-//! Where the decode writes lines straight into 8-bit pixels and the image
-//! is one tile across, the rows of the resolution decoded are written a
-//! band of four at a time into a buffer of four rows, and handed out as
-//! each band is done. Other decodes make the image first, and hand out its
-//! rows from there.
+//! Under the conditions that method lists, the rows of the resolution
+//! decoded are written a band of four at a time into a buffer of four rows,
+//! and handed out as each band is done. Other decodes make the image first,
+//! and hand out its rows from there.
 //!
 //! Without the `rows` feature a [`RowTap`] holds nothing and its calls do
 //! nothing, so the decoder's code is what it was.

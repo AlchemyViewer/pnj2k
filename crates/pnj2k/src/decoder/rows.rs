@@ -12,8 +12,9 @@ use crate::{DecodeRequest, Error};
 impl Decoder {
     /// Decodes as [`decode_into`](Self::decode_into) does, handing the
     /// image's rows to `sink` four at a time, top to bottom. Most decodes
-    /// into 8-bit pixels hold four rows at a time and make no image of the
-    /// decode's size; the others, listed below, make it first.
+    /// of an image one tile across hold four rows at a time and make no
+    /// image of the decode's size; the others make it first. The conditions
+    /// are below.
     ///
     /// Every row comes once, a band of four rows from a row that is a
     /// multiple of four. The sink is called on one thread at a time, in that
@@ -21,13 +22,20 @@ impl Decoder {
     /// [cancel flag](DecodeRequest::cancel) is checked before each band too.
     ///
     /// The rows are 8-bit pixels of the format the request asks for or its
-    /// components give ([`Codestream::decoded_shape`]). Where the decode
-    /// writes lines straight into pixels (each component asked for of 8
-    /// bits, unsigned and not subsampled, with no JP2 palette or channel
-    /// definitions to apply), the image is one tile across, and no
-    /// tile-component is too deep for line-based decoding, a band of four
-    /// rows is all the decode holds of it. Otherwise the image is decoded
-    /// first and handed out from there.
+    /// components give ([`Codestream::decoded_shape`]). A band of four rows
+    /// is all the decode holds of the image where all of these hold:
+    ///
+    /// - Each component asked for is of 8 bits, unsigned and not
+    ///   subsampled, with no JP2 palette, channel definitions, conversion to
+    ///   sRGB or component registration to apply: the decode writes its lines
+    ///   straight into pixels.
+    /// - The image is one tile across, and the data has a tile-part of every
+    ///   tile. A prefix of an image of several tiles may lack some.
+    /// - The request asks for all three components of the colour transform,
+    ///   where a tile has one.
+    /// - No tile-component is too deep for line-based decoding.
+    ///
+    /// Otherwise the image is decoded first and handed out from there.
     ///
     /// A decode that holds four rows does not decode tiles at once over
     /// threads, nor rows in two bands; with an executor, code-blocks are
