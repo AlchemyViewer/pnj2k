@@ -2,10 +2,11 @@
 //! pnj2k's golden-output tests and benchmarks.
 //!
 //! Real Second Life textures are their owners' work and are not shared,
-//! so this crate lists textures of the same kinds to make from a seed:
-//! colour photographs, normal maps, alpha cut-outs and blends, flat
-//! graphics with glyphs, grey masks, near-flat colours and strips. Each is
-//! to be encoded with pnj2k's Second Life preset (some with other
+//! so this crate makes textures of the same kinds from a seed: colour
+//! photographs, normal maps, alpha cut-outs and blends, flat graphics with
+//! glyphs, grey masks, near-flat colours and strips. Their pixels are made
+//! in integer arithmetic alone, so every platform makes the same bytes,
+//! and they are encoded with pnj2k's Second Life preset (some with other
 //! parameters, to cover more of the decoder).
 //!
 //! [`Scale::Full`] follows the mix read from the main headers of the
@@ -20,10 +21,12 @@
 use std::fmt;
 
 use pnj2k::encode::{BlockStyle, Content, Markers, TileParts, Tiles};
-use pnj2k::{EncodeParams, Progression};
+use pnj2k::{EncodeParams, Encoder, Error, ImageRef, Progression};
 
+mod generate;
 mod mix;
 
+pub use generate::pixels;
 pub use mix::{Scale, entries};
 
 /// What a texture is of.
@@ -164,6 +167,26 @@ impl Entry {
             .content(content)
             .build()
             .expect("the corpus's parameters are in range")
+    }
+
+    /// The texture's codestream.
+    ///
+    /// # Errors
+    ///
+    /// What [`Encoder::encode`] gives, which for these textures is nothing.
+    pub fn encode(&self) -> Result<Vec<u8>, Error> {
+        self.encode_pixels(&pixels(self))
+    }
+
+    /// The codestream of `pixels`, the texture's [`pixels`].
+    ///
+    /// # Errors
+    ///
+    /// What [`Encoder::encode`] gives.
+    pub fn encode_pixels(&self, pixels: &[u8]) -> Result<Vec<u8>, Error> {
+        let stride = self.width as usize * usize::from(self.channels);
+        let image = ImageRef::new(pixels, self.width, self.height, stride, self.channels);
+        Encoder::new(self.params()).encode(&image)
     }
 
     /// The largest side's size class: the least power of two from 32 at
