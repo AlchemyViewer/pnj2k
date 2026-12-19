@@ -5,7 +5,8 @@
 #![forbid(unsafe_code)]
 
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::{env, fs};
 
@@ -16,7 +17,11 @@ const USAGE: &str = "\
 usage: pnj2k-corpus [--scale small|full] [--out <dir>]
 
 Writes each texture of the corpus as <dir>/<name>.j2c, and manifest.tsv
-and manifest.json beside them (default: --scale full, --out corpus).";
+and manifest.json beside them (default: --scale full, --out corpus).
+<dir> may hold no codestream but the corpus's own.";
+
+/// The extensions of the codestreams the repository's tools read.
+const EXTENSIONS: [&str; 6] = ["j2c", "j2k", "jpc", "jp2", "jph", "jhc"];
 
 fn main() -> ExitCode {
     match run() {
@@ -51,6 +56,13 @@ fn run() -> Result<(), String> {
     }
     fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
     let all = entries(scale);
+    let tsv = out.join("manifest.tsv");
+    let json = out.join("manifest.json");
+    holds_no_other(&out, &all)?;
+    // The manifests are written last, so a run cut short leaves none.
+    for manifest in [&tsv, &json] {
+        remove(manifest).map_err(|e| format!("{}: {e}", manifest.display()))?;
+    }
     let mut rows = Vec::with_capacity(all.len());
     for (i, e) in all.iter().enumerate() {
         let px = pixels(e);
@@ -75,9 +87,7 @@ fn run() -> Result<(), String> {
         Scale::Small => "small",
         Scale::Full => "full",
     };
-    let tsv = out.join("manifest.tsv");
     fs::write(&tsv, tsv_of(&all, &rows)).map_err(|e| format!("{}: {e}", tsv.display()))?;
-    let json = out.join("manifest.json");
     fs::write(&json, json_of(scale, &all, &rows))
         .map_err(|e| format!("{}: {e}", json.display()))?;
     eprintln!(
@@ -87,6 +97,38 @@ fn run() -> Result<(), String> {
         out.display()
     );
     Ok(())
+}
+
+/// Fails if `dir` holds a codestream that is none of `all`'s. Some tools
+/// read every codestream of a corpus's directory, whatever its manifest
+/// lists.
+fn holds_no_other(dir: &Path, all: &[Entry]) -> Result<(), String> {
+    let failed = |e: std::io::Error| format!("{}: {e}", dir.display());
+    for file in fs::read_dir(dir).map_err(failed)? {
+        let path = file.map_err(failed)?.path();
+        let codestream = path
+            .extension()
+            .is_some_and(|x| EXTENSIONS.iter().any(|e| x.eq_ignore_ascii_case(e)));
+        let own = path.extension().is_some_and(|x| x == "j2c")
+            && path
+                .file_stem()
+                .is_some_and(|s| all.iter().any(|e| s == e.name.as_str()));
+        if codestream && !own {
+            return Err(format!(
+                "{} is not of this corpus: name an empty directory",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Removes the file at `path`, if there is one.
+fn remove(path: &Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        done => done,
+    }
 }
 
 /// What the manifest says of a texture besides its entry's fields.
