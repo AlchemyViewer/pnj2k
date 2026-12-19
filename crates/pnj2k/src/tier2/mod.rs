@@ -52,7 +52,7 @@ pub(crate) use bits::Bits;
 pub(crate) use tagtree::TagTrees;
 
 use crate::codestream::{Codestream, PPM, PPT, Rect, block_style};
-use crate::error::Warnings;
+use crate::error::{Mark, Warnings};
 use crate::tile::{CodeBlock, Contribution, Kind, NONE, Precinct, Tile, TileParams, items};
 use crate::{Error, Mode, Warning, limits};
 use bits::Bad;
@@ -349,7 +349,7 @@ pub(crate) struct Resume {
     /// The contributions and warnings there were before the packet `at`
     /// names, or at the end of the read where none was cut.
     contributions: usize,
-    warnings: usize,
+    warnings: Mark,
     /// Whether every packet of the tile has been read, or damage ended the
     /// tile's reading.
     pub(crate) done: bool,
@@ -607,7 +607,7 @@ struct Reader<'a, 'w> {
     contributions_before: usize,
     /// The warnings there were before the packet being read, or before the
     /// one `reread` names.
-    warnings_before: usize,
+    warnings_before: Mark,
     /// The sequence number of the next packet the walk gives: how many it
     /// has given before, which an SOP marker segment's Nsop counts modulo
     /// 65536 (T.800 A.8.1).
@@ -718,7 +718,7 @@ pub(crate) fn read(
             let others = s.others(t as usize);
             tile.layout_within(cs, rect, p, limit.saturating_sub(others))
                 .map_err(|e| across_tiles(e, others, limit))?;
-            w.truncate(0);
+            w.truncate(Mark::default());
             *r = Resume::default();
         }
         let held = tile.layout_bytes();
@@ -738,7 +738,7 @@ pub(crate) fn read(
                 && let Some(offset) = trailing_at(&s.parts, part, pos, r.unread)
             {
                 w.push(Warning::TrailingPacketData { offset })?;
-                r.warnings = w.len();
+                r.warnings = w.mark();
             }
             return Ok(());
         }
@@ -782,7 +782,7 @@ pub(crate) fn read(
                 && let Some(offset) = trailing_at(&s.parts, part, pos, r.unread)
             {
                 w.push(Warning::TrailingPacketData { offset })?;
-                r.warnings = w.len();
+                r.warnings = w.mark();
             }
         }
         return Ok(());
@@ -850,7 +850,7 @@ pub(crate) fn read(
         past_first_set: false,
         reread: None,
         contributions_before: 0,
-        warnings_before: 0,
+        warnings_before: Mark::default(),
         seq: tile.precincts.iter().map(|p| u64::from(p.visited)).sum(),
         ended: false,
         lost,
@@ -910,7 +910,7 @@ pub(crate) fn read(
             res.lost = false;
         } else {
             res.contributions = tile.contributions.len();
-            res.warnings = r.w.len();
+            res.warnings = r.w.mark();
             res.done = walked.is_continue() || r.ended;
             if (walked.is_continue() || r.drained) && !r.ended && !r.lost && !limited {
                 res.walked = Some((r.part, r.pos));
@@ -1481,7 +1481,7 @@ impl Reader<'_, '_> {
             self.s.log.push(Change::Precinct(pkt.index, before));
             if self.reread.is_none() {
                 self.contributions_before = tile.contributions.len();
-                self.warnings_before = self.w.len();
+                self.warnings_before = self.w.mark();
             }
             if let Some(stops) = self.stops.as_deref_mut() {
                 let levels = tile.comps[usize::from(pkt.comp)].levels;

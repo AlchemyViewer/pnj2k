@@ -650,7 +650,8 @@ for (size_t i = 0; i < pnj2k_planes_count(planes); i++) {
 pnj2k_planes_free(planes);
 ```
 
-The sample types:
+The sample types, which `pnj2k_plane.sample_type` names by a
+`pnj2k_sample_type`:
 
 | Component | Samples | With `PNJ2K_FLOAT_PLANES` |
 |---|---|---|
@@ -1010,7 +1011,9 @@ T.814) in place of Part 1's.
   giving the image's area on the reference grid, and an array of
   `pnj2k_component_source`. Each component's samples are `uint8_t`,
   `uint16_t`, `int32_t` or `int64_t`, at its own size, precision (1 to
-  38 bits), signedness and subsampling.
+  38 bits), signedness and subsampling. A decoded plane's integer samples
+  go back in by copying the plane's fields, `sample_type` among them. The
+  encoder refuses `PNJ2K_FLOAT_PLANES`' floating-point samples.
 - Resizing and filling under alpha take 8-bit interleaved images only.
   An opaque alpha channel of other images is kept.
 
@@ -1354,6 +1357,29 @@ only where that limit is below a few hundred kilobytes a thread.
 Each ABI version changed something a program built for the one before
 may rely on. A program built against an earlier header checks what
 changed since.
+
+### ABI 7
+
+**What changed.** `pnj2k_sample_type` names the sample types of both
+`pnj2k_plane.sample_type` and `pnj2k_component_source.sample_type`, with
+new values, and `pnj2k_source_samples` is gone. The two fields used to
+number the types apart. So a decoded plane's `sample_type` copied to a
+component source meant another type, and an 8-bit plane was encoded, with
+success, as another picture.
+
+| Samples | ABI 7, either field | ABI 6, a plane | ABI 6, a source |
+|---|---|---|---|
+| `uint8_t` | `PNJ2K_SAMPLES_U8`, 0 | | `PNJ2K_SOURCE_U8`, 0 |
+| `uint16_t` | `PNJ2K_SAMPLES_U16`, 1 | | `PNJ2K_SOURCE_U16`, 1 |
+| `int32_t` | `PNJ2K_SAMPLES_I32`, 2 | `PNJ2K_SAMPLES_I32`, 0 | `PNJ2K_SOURCE_I32`, 2 |
+| `int64_t` | `PNJ2K_SAMPLES_I64`, 3 | `PNJ2K_SAMPLES_I64`, 1 | `PNJ2K_SOURCE_I64`, 3 |
+| `float` | `PNJ2K_SAMPLES_F32`, 4 | `PNJ2K_SAMPLES_F32`, 2 | |
+| `double` | `PNJ2K_SAMPLES_F64`, 5 | `PNJ2K_SAMPLES_F64`, 3 | |
+
+**A program built for ABI 6** that reads planes is built again, its names
+unchanged. One that encodes components writes `PNJ2K_SAMPLES_` where it
+wrote `PNJ2K_SOURCE_`. Those values are the same, and a zeroed
+`sample_type` still means `uint8_t`.
 
 ### ABI 6
 

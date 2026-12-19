@@ -160,6 +160,8 @@ pub(crate) struct Done {
     /// own being then of whole blocks.
     pub(crate) last: u16,
     pub(crate) plt_bytes: u64,
+    /// Where the first packet written begins in the output, whose main
+    /// header comes before it.
     pub(crate) header_bytes: u64,
 }
 

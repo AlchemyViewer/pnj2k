@@ -928,6 +928,38 @@ fn a_profile_in_prf_goes_to_cpf() {
     }
 }
 
+/// A PRF marker segment names its profile in every word it holds, as a
+/// parse reads it, where the output's headers are the input's and where
+/// they are made again alike: one past what CPF is written for gives no
+/// CPF, not that of the profile its first words name.
+#[test]
+fn a_profile_prf_names_in_more_words_gives_no_other_in_cpf() {
+    let params = EncodeParams::builder()
+        .layers(&[Layer::Bytes(800), Layer::Bytes(3000)])
+        .build()
+        .unwrap();
+    let mut a = take_apart(&encode(params, 64, 64, 3, 1));
+    a.main[1][4..6].copy_from_slice(&0x0FFFu16.to_be_bytes());
+    // Pprf1 1 and Pprf3 1, from the least significant.
+    a.main.insert(2, vec![0xFF, 0x56, 0, 8, 0, 1, 0, 0, 0, 1]);
+    let sound = put_together(&a);
+    // An unknown marker segment, which has the headers made again.
+    a.main.push(vec![0xFF, 0x6F, 0, 3, 0]);
+    let damaged = put_together(&a);
+    for (what, bytes, mode) in [
+        ("sound", &sound, Mode::Strict),
+        ("damaged", &damaged, Mode::Lenient),
+    ] {
+        let cs = Codestream::parse(bytes, mode).unwrap();
+        assert_eq!(cs.info().profile_number, Some(u32::MAX), "{what}");
+        for form in [Layers::Kept, Layers::Exact] {
+            let mut transcoder = Transcoder::new(TranscodeParams::new().layers(form));
+            let ht = transcoder.transcode(&cs, bytes).unwrap();
+            assert_eq!(segment(&ht, 0xFF59), None, "{what}, {form:?}");
+        }
+    }
+}
+
 /// The colour transform (SGcod's last byte) of the main header's COD
 /// marker segment, and of each tile-part header's with its tile.
 fn colour_transforms(bytes: &[u8]) -> (u8, Vec<(u16, u8)>) {

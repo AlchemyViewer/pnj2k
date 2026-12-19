@@ -98,7 +98,6 @@ include = [
     "pnj2k_profile",
     "pnj2k_quantisation_style",
     "pnj2k_layer_kind",
-    "pnj2k_source_samples",
     "pnj2k_transcode_layers",
 ]
 

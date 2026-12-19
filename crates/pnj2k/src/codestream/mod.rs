@@ -101,7 +101,7 @@ pub(crate) use segments::{
 };
 pub use segments::{Component, Progression};
 
-use crate::error::Warnings;
+use crate::error::{Kind, Kinds, Warnings};
 use crate::few::Few;
 use crate::output::Reach;
 use crate::tier2::Packets;
@@ -369,6 +369,10 @@ pub struct Codestream {
     /// holds it to as it reads the packets.
     pub(crate) single_ht: bool,
     warnings: Few<Warning>,
+    /// The kinds of warning the parse met, of those `warnings` had no room
+    /// for too: what is decided from what the parse worked around is
+    /// decided from these.
+    pub(crate) kinds: Kinds,
     /// Whether the data ends before the codestream does, so that a longer
     /// prefix may hold more of it: what [`Warning::Truncated`] says, kept
     /// apart from the warnings, of which only so many are kept.
@@ -980,6 +984,7 @@ impl Codestream {
         self.tiles = rest.tiles;
         self.tile_parts = rest.tile_parts;
         self.truncated = parser.truncated;
+        self.kinds = parser.w.kinds();
         self.warnings = parser.w.into_few();
         self.comments.truncate(again.head.comments);
         for comment in parser.comments.into_vec() {
@@ -1179,27 +1184,26 @@ impl Codestream {
     ///   segment's end splits. So it read the main header from its own
     ///   bytes alone: every marker segment ends where its length says and
     ///   holds what its marker allows, and the header ends where an SOT
-    ///   marker begins. A warning that says otherwise comes before any of
-    ///   those, so that it is among the warnings kept.
+    ///   marker begins.
     ///
     /// `None` otherwise, where a decoder works the estimate out each time.
     pub(crate) fn estimate_end(&self) -> Option<usize> {
-        let plain = |w: &Warning| {
+        let plain = |kind: Kind| {
             matches!(
-                w,
-                Warning::Truncated
-                    | Warning::LengthPastEnd { .. }
-                    | Warning::TrailingData { .. }
-                    | Warning::TilePartOrder { .. }
-                    | Warning::ProfileRestriction { .. }
-                    | Warning::HtRestriction { .. }
-                    | Warning::HtNotDeclared
-                    | Warning::PackedHeaderSplit { .. }
+                kind,
+                Kind::Truncated
+                    | Kind::LengthPastEnd
+                    | Kind::TrailingData
+                    | Kind::TilePartOrder
+                    | Kind::ProfileRestriction
+                    | Kind::HtRestriction
+                    | Kind::HtNotDeclared
+                    | Kind::PackedHeaderSplit
             )
         };
         let tile = self.tiles.first()?.as_deref()?;
         let one = self.siz.tiles() == 1 && !tile.parts.is_empty() && tile.own.is_none();
-        (one && self.warnings.iter().all(plain)).then_some(self.main_end)
+        (one && self.kinds.iter().all(plain)).then_some(self.main_end)
     }
 
     /// Checks that `data` begins with the data the codestream was parsed
@@ -2012,6 +2016,7 @@ impl<'a, L: MarkerLog> Parser<'a, L> {
             data_digest: digest(data),
             packets: None,
             truncated: self.truncated,
+            kinds: self.w.kinds(),
             warnings: self.w.into_few(),
             again: Kept::default(),
         })

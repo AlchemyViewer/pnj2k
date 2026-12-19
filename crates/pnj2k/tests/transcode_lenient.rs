@@ -31,6 +31,7 @@ use pnj2k::encode::{
     Quantisation, Roi, TileParts, Tiles,
 };
 use pnj2k::jp2::Jp2;
+use pnj2k::transcode::{Layers, Repairs, TranscodeParams, Transcoder};
 use pnj2k::{
     Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, ImageRef, Limits, Mode, Progression,
     Warning,
@@ -964,6 +965,16 @@ fn ht_and_region_inputs() -> Vec<Input> {
         together(&taken_back),
         &["HtNotDeclared"],
     ));
+    // An HTJ2K codestream whose Rsiz says it is none: a parse warns, and it
+    // passes through.
+    let mut undeclared = ht.clone();
+    assert_eq!(be16(&undeclared, 2), 0xFF51);
+    undeclared[6] &= !0x40;
+    out.push(Input::new(
+        "an HTJ2K codestream that does not declare itself",
+        undeclared,
+        &["HtNotDeclared"],
+    ));
     // An HTJ2K codestream whose SIZ gives a length six bytes past its own:
     // a parse warns and reads on, finding the CAP marker segment after
     // it, so that the input declares itself HTJ2K as it did, and passes
@@ -977,6 +988,60 @@ fn ht_and_region_inputs() -> Vec<Input> {
         &["BadSegmentLength FF51"],
     ));
     out
+}
+
+/// Headers damaged by a marker segment shorter or longer than it may be,
+/// where a copy of its bytes would be read past its end, or would lose the
+/// segments after it.
+fn segment_length_inputs() -> Vec<Input> {
+    let clean = apart(&encode(
+        layered().markers(Markers::TLM).comment("hello"),
+        40,
+        32,
+        3,
+        90,
+    ));
+    // A TLM of its index alone, which lacks the Stlm that says how wide its
+    // entries are.
+    let mut short = clean.clone();
+    *seg_mut(&mut short.main, 0xFF55) = segment(0xFF55, &[0]);
+    // A COM whose length is one too many.
+    let mut long = clean;
+    seg_mut(&mut long.main, 0xFF64)[3] += 1;
+    vec![
+        Input::new(
+            "a TLM without its Stlm",
+            together(&short),
+            &["BadSegmentLength FF55"],
+        ),
+        Input::new(
+            "a COM one byte too long",
+            together(&long),
+            &["BadSegmentLength FF64"],
+        ),
+    ]
+}
+
+/// The codestream `code` as the last box of a JP2 file without a header
+/// box, after as many spare signature boxes as a parse keeps warnings:
+/// each is a warning, so that none of the codestream's own is kept.
+fn crowded(code: &[u8]) -> Vec<u8> {
+    let mut file = Vec::new();
+    let mut boxed = |kind: &[u8; 4], contents: &[u8]| {
+        file.extend_from_slice(&(contents.len() as u32 + 8).to_be_bytes());
+        file.extend_from_slice(kind);
+        file.extend_from_slice(contents);
+    };
+    boxed(b"jP  ", &[0x0D, 0x0A, 0x87, 0x0A]);
+    boxed(b"ftyp", b"jp2 \0\0\0\0jp2 ");
+    for _ in 0..transcode_check::MOST_WARNINGS {
+        boxed(b"jP  ", &[]);
+    }
+    // A length of 0: to the file's end, as a raw codestream runs.
+    file.extend_from_slice(&[0; 4]);
+    file.extend_from_slice(b"jp2c");
+    file.extend_from_slice(code);
+    file
 }
 
 /// JP2 files whose boxes a lenient parse works around.
@@ -1151,6 +1216,7 @@ fn built_inputs() -> Vec<Input> {
     all.extend(block_inputs());
     all.extend(colour_inputs());
     all.extend(jp2_inputs());
+    all.extend(segment_length_inputs());
     all.extend(ht_and_region_inputs());
     all.extend(mutant_inputs(40));
     all
@@ -1377,6 +1443,67 @@ fn lenient_transcodes_of_built_inputs_decode_as_the_input_does() {
     };
     found.add(run(&[volumes], &how, 1));
     found.assert();
+}
+
+/// A parse keeps so many warnings and drops the rest, and what a transcode
+/// repairs does not turn on which it kept. Each built codestream, in a JP2
+/// file whose boxes fill the list before the codestream is read, holds to
+/// the check as it does alone, and becomes the codestream it becomes
+/// alone, of the same repairs but the boxes'. Such files made the
+/// transcoder copy damaged headers as though they were sound, which
+/// panicked on a TLM too short for its Stlm, and refuse an HTJ2K
+/// codestream that does not declare itself.
+#[test]
+fn warnings_past_those_kept_are_repaired_alike() {
+    let inputs: Vec<Input> = built_inputs()
+        .into_iter()
+        .filter(|i| i.bytes.starts_with(&[0xFF, 0x4F]))
+        .collect();
+    let files: Vec<Input> = inputs
+        .iter()
+        .map(|i| Input::new(format!("{}, crowded", i.name), crowded(&i.bytes), &[]))
+        .collect();
+    run(&files, &How::default(), 4).assert();
+
+    let transcode = |data: &[u8], form: Layers| {
+        let cs = Codestream::parse(data, Mode::Lenient).ok()?;
+        let mut out = Vec::new();
+        Transcoder::new(TranscodeParams::new().layers(form))
+            .transcode_into(&cs, data, &mut out)
+            .ok()
+            .map(|report| (out, report.repairs, cs.warnings().len()))
+    };
+    let mut compared = 0;
+    for (input, file) in inputs.iter().zip(&files) {
+        for form in [Layers::One, Layers::Kept, Layers::Exact] {
+            let alone = transcode(&input.bytes, form);
+            let boxed = transcode(&file.bytes, form);
+            let Some((alone, repairs, _)) = alone else {
+                assert!(boxed.is_none(), "{}, {form:?}", file.name);
+                continue;
+            };
+            let (boxed, boxed_repairs, warned) =
+                boxed.unwrap_or_else(|| panic!("{}, {form:?}: refused", file.name));
+            assert_eq!(warned, transcode_check::MOST_WARNINGS, "{}", file.name);
+            compared += 1;
+            if repairs.contains(Repairs::PASSED_THROUGH) {
+                assert_eq!(boxed_repairs, repairs, "{}, {form:?}", file.name);
+                assert!(boxed == file.bytes, "{}, {form:?}", file.name);
+                continue;
+            }
+            assert_eq!(
+                boxed_repairs,
+                repairs | Repairs::BOXES,
+                "{}, {form:?}",
+                file.name
+            );
+            // The codestream box is the last, and holds it whole.
+            assert!(boxed.ends_with(&alone), "{}, {form:?}", file.name);
+            let at = boxed.len() - alone.len();
+            assert_eq!(&boxed[at - 4..at], b"jp2c", "{}, {form:?}", file.name);
+        }
+    }
+    assert!(compared > 100, "{compared}");
 }
 
 /// Each input under `fuzz/regressions/transcode`, shrunk from one that
