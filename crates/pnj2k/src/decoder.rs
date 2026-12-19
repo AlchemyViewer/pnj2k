@@ -3187,7 +3187,8 @@ impl Decoder {
             return Ok(false);
         };
         // The warnings before the tile's code-blocks.
-        let before = w.len();
+        let before = w.mark();
+        let warned = w.len();
         let n = p.comps.len();
         let lined = |c: usize| self.needed[c] && self.paths[c] != Path::Deep;
         self.first.ready(n)?;
@@ -3458,7 +3459,7 @@ impl Decoder {
         // thread meets them where they are of one thing at the most, and
         // else the one band's.
         ctx.w.extend_from(w1.since(0));
-        if ctx.w.len() > before + 1 {
+        if ctx.w.len() > warned + 1 {
             ctx.w.truncate(before);
             return Ok(false);
         }

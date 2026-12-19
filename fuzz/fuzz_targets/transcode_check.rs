@@ -354,7 +354,7 @@ fn rsiz_says_ht(data: &[u8]) -> bool {
 /// give a tile-component HT code-blocks where the main header's COD gives
 /// Part 1 ones, and Part 1 ones where it gives HT.
 fn is_htj2k(cs: &Codestream, data: &[u8]) -> bool {
-    let declared = rsiz_says_ht(data) || cs.warnings().contains(&Warning::HtNotDeclared);
+    let declared = rsiz_says_ht(data) || may_hold(cs.warnings(), &Warning::HtNotDeclared);
     let info = cs.info();
     let ht = (0..info.tiles).any(|t| {
         (0..info.components).any(|c| cs.code_block_style(t, c).is_some_and(|s| s & 0x40 != 0))
@@ -474,7 +474,13 @@ fn subsequence(inner: &[Warning], outer: &[Warning]) -> bool {
 
 /// The most warnings a parse and a decode record, the first they meet
 /// ([`Warning`]'s documentation).
-const MOST_WARNINGS: usize = 256;
+pub(crate) const MOST_WARNINGS: usize = 256;
+
+/// Whether `warnings` holds `w`, or may have dropped it: a list that is
+/// full says nothing of what came after.
+fn may_hold(warnings: &[Warning], w: &Warning) -> bool {
+    warnings.contains(w) || warnings.len() == MOST_WARNINGS
+}
 
 /// A code-block's warning: its tile, and its place in the order a decode
 /// gives one code-block's. `None` for any other warning.
@@ -586,7 +592,10 @@ fn lenient(data: &[u8], how: &How) -> Result<(Checked, Option<Transcoded>), Fail
             return Ok((Checked::NotAsked(why), None));
         }
     };
-    let truncated = cs.warnings().contains(&Warning::Truncated);
+    // Where the list is full, an input may be a prefix, and is decoded at
+    // the layers held, which are every layer where it is none.
+    let truncated = may_hold(cs.warnings(), &Warning::Truncated);
+    let crowded = full.warnings().len() == MOST_WARNINGS;
     let htj2k = is_htj2k(&cs, data);
     // The input's colour transform over other bit depths, which a
     // transcode carries rather than mends.
@@ -691,8 +700,8 @@ fn lenient(data: &[u8], how: &How) -> Result<(Checked, Option<Transcoded>), Fail
         let depth_carried = repairs.contains(Repairs::COLOUR_TRANSFORM_DEPTH);
         let background_carried = repairs.contains(Repairs::BACKGROUND_BITS);
         if passed != htj2k
-            || !passed && depth_carried != depth_warned
-            || background_carried && !background_warned
+            || !passed && !crowded && depth_carried != depth_warned
+            || background_carried && !background_warned && !crowded
         {
             let detail = format!(
                 "the report's repairs {repairs:?}, of an input {}HTJ2K whose decode warns {:?}",

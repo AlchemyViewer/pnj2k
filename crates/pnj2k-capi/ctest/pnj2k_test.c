@@ -1062,7 +1062,7 @@ static void test_encode_part1(void) {
     comp.struct_size = sizeof comp;
     comp.samples = deep;
     comp.size = sizeof deep;
-    comp.sample_type = PNJ2K_SOURCE_U16;
+    comp.sample_type = PNJ2K_SAMPLES_U16;
     comp.width = W;
     comp.height = H;
     comp.precision = 12;
@@ -1078,6 +1078,7 @@ static void test_encode_part1(void) {
     if (out.data) {
         pnj2k_planes *planes = NULL;
         pnj2k_plane plane;
+        pnj2k_buffer again;
         CHECK_STATUS(dec, pnj2k_decode_planes(dec, out.data, out.len, NULL, &planes), PNJ2K_OK);
         memset(&plane, 0, sizeof plane);
         plane.struct_size = sizeof plane;
@@ -1091,6 +1092,23 @@ static void test_encode_part1(void) {
             }
             CHECK(same);
         }
+        /* The plane encodes to the same bytes by copying its fields. */
+        comp.samples = plane.samples;
+        comp.size = plane.stride * plane.height;
+        comp.stride = plane.stride;
+        comp.sample_type = plane.sample_type;
+        comp.width = plane.width;
+        comp.height = plane.height;
+        comp.precision = plane.precision;
+        comp.is_signed = plane.is_signed;
+        memset(&again, 0, sizeof again);
+        again.struct_size = sizeof again;
+        CHECK_STATUS(NULL, pnj2k_encode_components(enc, &planar, &params, &again), PNJ2K_OK);
+        CHECK(again.len == out.len && again.data
+              && memcmp(again.data, out.data, out.len) == 0);
+        pnj2k_buffer_free(&again);
+        comp.sample_type = PNJ2K_SAMPLES_F32;
+        CHECK(pnj2k_encode_components(enc, &planar, &params, &again) == PNJ2K_INVALID_ARGUMENT);
         pnj2k_planes_free(planes);
     }
     pnj2k_buffer_free(&out);

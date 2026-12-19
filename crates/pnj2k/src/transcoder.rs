@@ -19,7 +19,7 @@ use std::sync::atomic::AtomicU64;
 use crate::codestream::markers::COD;
 use crate::codestream::{Codestream, MAGNITUDE_BOUNDS, RSIZ_HT, Siz, block_style, jp2};
 use crate::encoder::{self, Jp2};
-use crate::error::Warnings;
+use crate::error::{Kind, Warnings};
 use crate::executor::Executor;
 use crate::jp2::{ChannelDefinition, Jp2Header};
 use crate::tier2::{self, Keep};
@@ -579,11 +579,7 @@ fn is_htj2k(cs: &Codestream) -> bool {
     if cs.jp2_header().is_some_and(|h| h.jph) {
         return true;
     }
-    let declared = cs.siz.rsiz & RSIZ_HT != 0
-        || cs
-            .warnings()
-            .iter()
-            .any(|w| matches!(w, Warning::HtNotDeclared));
+    let declared = cs.siz.rsiz & RSIZ_HT != 0 || cs.kinds.contains(Kind::HtNotDeclared);
     let ht = |p: &TileParams| {
         p.comps
             .iter()
@@ -693,24 +689,24 @@ fn past_37(cs: &Codestream) -> bool {
             .any(|t| t.own.as_ref().is_some_and(past))
 }
 
-/// Whether a JP2 box's warning is `w`: the output's boxes are written
+/// Whether a JP2 box's warning is of `kind`: the output's boxes are written
 /// afresh from what the parse read of the input's header box.
-fn is_box(w: &Warning) -> bool {
+fn is_box(kind: Kind) -> bool {
     matches!(
-        w,
-        Warning::MissingBox { .. } | Warning::MisplacedBox { .. } | Warning::InvalidBox { .. }
+        kind,
+        Kind::MissingBox | Kind::MisplacedBox | Kind::InvalidBox
     )
 }
 
 /// Whether a lenient transcode of `cs` makes its headers again
-/// ([`rewrite`]) where its parse warned of `w`: of anything but the end of
-/// a prefix, a tile-part a prefix cuts short, bytes after EOC, which the
-/// output does not hold, and a JP2 box's warning.
-fn rewrites(w: &Warning, cs: &Codestream) -> bool {
-    match w {
-        Warning::Truncated | Warning::TrailingData { .. } => false,
-        Warning::LengthPastEnd { .. } => !cs.truncated,
-        w => !is_box(w),
+/// ([`rewrite`]) where its parse gave a warning of `kind`: of anything but
+/// the end of a prefix, a tile-part a prefix cuts short, bytes after EOC,
+/// which the output does not hold, and a JP2 box's warning.
+fn rewrites(kind: Kind, cs: &Codestream) -> bool {
+    match kind {
+        Kind::Truncated | Kind::TrailingData => false,
+        Kind::LengthPastEnd => !cs.truncated,
+        kind => !is_box(kind),
     }
 }
 
@@ -752,24 +748,24 @@ fn mixed_colour(cs: &Codestream, scan: &markers::Scan) -> bool {
 }
 
 /// What a lenient transcode repairs of a tile whose packets a lenient read
-/// warns of `w`, or `None` where it cannot: a code-block given more passes
-/// than its bit-planes allow, which the block's transcode ends where a
-/// decode ends it; and the packets, written again from what the read
+/// gives a warning of `kind` of, or `None` where it cannot: a code-block
+/// given more passes than its bit-planes allow, which the block's transcode
+/// ends where a decode ends it; and the packets, written again from what the read
 /// recovers, which leaves out bytes no packet takes, puts in each EPH
 /// marker the coding style promises, ends each packed header's marker
 /// segment with a whole header, and writes a packet damage leaves unread,
 /// and each the read passes over to take up again after it, empty
 /// ([`tier2::LOST`]). A progression the read takes as it is, though T.800
 /// does not allow it or the limits stop it, is carried.
-fn read_through(w: &Warning) -> Option<Repairs> {
-    match w {
-        Warning::TooManyPasses { .. } => Some(Repairs::CODE_BLOCKS),
-        Warning::BadPacketHeader { .. }
-        | Warning::TrailingPacketData { .. }
-        | Warning::MissingEph { .. }
-        | Warning::PackedHeaderSplit { .. } => Some(Repairs::PACKETS),
-        Warning::ProgressionSampling { .. } => Some(Repairs::PROGRESSION_SAMPLING),
-        Warning::TooManyVolumes { .. } => Some(Repairs::PROGRESSION_VOLUMES),
+fn read_through(kind: Kind) -> Option<Repairs> {
+    match kind {
+        Kind::TooManyPasses => Some(Repairs::CODE_BLOCKS),
+        Kind::BadPacketHeader
+        | Kind::TrailingPacketData
+        | Kind::MissingEph
+        | Kind::PackedHeaderSplit => Some(Repairs::PACKETS),
+        Kind::ProgressionSampling => Some(Repairs::PROGRESSION_SAMPLING),
+        Kind::TooManyVolumes => Some(Repairs::PROGRESSION_VOLUMES),
         _ => None,
     }
 }
@@ -1095,7 +1091,7 @@ impl Transcoder {
         let mut repairs = Repairs::NONE;
         warned.extend_from(cs.warnings());
         repairs |= box_repairs;
-        if cs.warnings().iter().any(is_box) {
+        if cs.kinds.iter().any(is_box) {
             repairs |= Repairs::BOXES;
         }
         let bound = match self.params.magnitude_bound {
@@ -1121,7 +1117,7 @@ impl Transcoder {
         // made again from what the parse took ([`rewrite`]).
         let codestream = &data[..code.end];
         let mut rewrite = mode == Mode::Lenient
-            && (cs.warnings().iter().any(|w| rewrites(w, cs))
+            && (cs.kinds.iter().any(|kind| rewrites(kind, cs))
                 || past_volumes(cs)
                 || past_37(cs)
                 || (off_powers_of_two(cs) && (0..cs.siz.tiles()).any(|t| resampled(cs, t))));
@@ -1319,14 +1315,10 @@ impl Transcoder {
             };
             // In the codestream's mode, so that a strict transcode holds the
             // packets to what a strict decode does: SOP's Lsop and Nsop
-            // (T.800 A.8.1). A lenient one notes what the read warns of.
-            let mut strict = Warnings::new(Mode::Strict);
-            let w = if mode == Mode::Strict {
-                &mut strict
-            } else {
-                &mut warned
-            };
-            let before = w.len();
+            // (T.800 A.8.1). A lenient one notes what the read warns of, the
+            // tile's apart from the others', so that it knows them where
+            // `warned` has no room left.
+            let mut met = Warnings::new(mode);
             self.record.clear();
             self.t2.record = Some(std::mem::take(&mut self.record));
             let read = tier2::read(
@@ -1338,15 +1330,20 @@ impl Transcoder {
                 &mut self.tile,
                 &keep,
                 &self.styles,
-                w,
+                &mut met,
                 &mut self.t2,
                 None,
             );
             self.record = self.t2.record.take().unwrap_or_default();
             read?;
-            for w in w.since(before) {
-                repairs |= read_through(w).ok_or_else(|| Error::Strict(w.clone()))?;
+            let unmended = |w: &&Warning| read_through(w.kind()).is_none();
+            if let Some(w) = met.since(0).iter().find(unmended) {
+                return Err(Error::Strict(w.clone()));
             }
+            for repair in met.kinds().iter().filter_map(read_through) {
+                repairs |= repair;
+            }
+            warned.extend_from(met.since(0));
             if let Some(w) = colour_after {
                 warned.push(w)?;
             }
@@ -1541,18 +1538,12 @@ impl Transcoder {
         // CPF names the input's profile where the output is its T.814 8.8
         // transcoding, packet for packet; one layer is not. Of an input that
         // breaks the profile it declares, none: Rsiz 0's, of Part 1 alone.
-        let profile = if rewrite {
-            let breaks = cs
-                .warnings()
-                .iter()
-                .any(|w| matches!(w, Warning::ProfileRestriction { .. }));
-            match u32::from(cs.siz.rsiz & 0x0FFF) {
-                _ if breaks => 0,
-                4095 => cs.info().profile_number.unwrap_or(4095),
-                n => n,
-            }
-        } else {
-            markers::corresponding_profile(data, scan, cs.siz.rsiz)
+        // Where Rsiz says 4095, PRF's as the parse read it (A.5.3).
+        let breaks = cs.kinds.contains(Kind::ProfileRestriction);
+        let profile = match u32::from(cs.siz.rsiz & 0x0FFF) {
+            _ if breaks => 0,
+            4095 => cs.info().profile_number.unwrap_or(4095),
+            n => n,
         };
         let cpf = match layers {
             Layers::One => None,

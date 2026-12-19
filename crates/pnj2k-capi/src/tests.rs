@@ -4479,7 +4479,7 @@ fn encoder_panics_are_caught_at_the_boundary() {
         samples: plane.as_ptr().cast(),
         size: plane.len(),
         stride: 0,
-        sample_type: pnj2k_source_samples::PNJ2K_SOURCE_U8 as u32,
+        sample_type: pnj2k_sample_type::PNJ2K_SAMPLES_U8 as u32,
         width: 8,
         height: 8,
         precision: 8,
@@ -5192,7 +5192,7 @@ fn planar_components_encode() {
     let c: Vec<i64> = (0..w * h)
         .map(|i| i64::from(i) * 1_000_003 % (1 << 37))
         .collect();
-    let comp = |samples: *const c_void, size: usize, t: pnj2k_source_samples| {
+    let comp = |samples: *const c_void, size: usize, t: pnj2k_sample_type| {
         move |width: u32, height: u32, precision: u32, signed: bool, d: u32| {
             pnj2k_component_source {
                 struct_size: size_of::<pnj2k_component_source>(),
@@ -5214,17 +5214,17 @@ fn planar_components_encode() {
         comp(
             a.as_ptr().cast(),
             a.len(),
-            pnj2k_source_samples::PNJ2K_SOURCE_U8,
+            pnj2k_sample_type::PNJ2K_SAMPLES_U8,
         )(w, h, 8, false, 0),
         comp(
             b.as_ptr().cast(),
             b.len() * 4,
-            pnj2k_source_samples::PNJ2K_SOURCE_I32,
+            pnj2k_sample_type::PNJ2K_SAMPLES_I32,
         )(bw, bh, 16, true, 2),
         comp(
             c.as_ptr().cast(),
             c.len() * 8,
-            pnj2k_source_samples::PNJ2K_SOURCE_I64,
+            pnj2k_sample_type::PNJ2K_SAMPLES_I64,
         )(w, h, 37, false, 1),
     ];
     let image = pnj2k_components {
@@ -5258,7 +5258,7 @@ fn planar_components_encode() {
     // An unknown sample type, a stride of part of a sample, and no
     // components.
     let mut bad = sources;
-    bad[0].sample_type = 4;
+    bad[0].sample_type = 6;
     let image_of = |s: &[pnj2k_component_source]| pnj2k_components {
         components: s.as_ptr(),
         count: s.len(),
@@ -5276,6 +5276,149 @@ fn planar_components_encode() {
     // SAFETY: valid encoder, image, params and buffer.
     let s = unsafe { pnj2k_encode_components(enc.0, &image_of(&[]), &raw const p, &raw mut buf) };
     assert_eq!(s, PNJ2K_INVALID_ARGUMENT);
+}
+
+/// Components of 8 bits, of 16 signed bits at half size, and of 37 bits,
+/// coded losslessly.
+fn three_depths() -> Vec<u8> {
+    use pnj2k::encode::{ComponentRef, Components};
+    let (w, h, bw, bh) = (18u32, 11u32, 9u32, 6u32);
+    let a: Vec<u8> = (0..w * h).map(|i| (i * 4 % 256) as u8).collect();
+    let b: Vec<i32> = (0..bw * bh)
+        .map(|i| (i as i32 * 911 % 60_000) - 30_000)
+        .collect();
+    let c: Vec<i64> = (0..w * h)
+        .map(|i| i64::from(i) * 1_000_003 % (1 << 37))
+        .collect();
+    let params = pnj2k::EncodeParams::builder().reversible(true);
+    let components = [
+        ComponentRef::new(&*a, w, h, w as usize),
+        ComponentRef::new(&*b, bw, bh, bw as usize)
+            .precision(16, true)
+            .subsampling(2, 2),
+        ComponentRef::new(&*c, w, h, w as usize).precision(37, false),
+    ];
+    pnj2k::Encoder::new(params.build().unwrap())
+        .encode_components(&Components::new(w, h, &components))
+        .unwrap()
+}
+
+/// The planes of `data` decoded with `flags`, held until freed, and each
+/// one's description.
+fn planes_of(dec: &Dec, data: &[u8], flags: u32) -> (*mut pnj2k_planes, Vec<pnj2k_plane>) {
+    let mut p = params();
+    p.flags = flags;
+    let mut planes = null_mut();
+    // SAFETY: a valid decoder, data, params and planes, which then hold as
+    // many as they say.
+    unsafe {
+        let s = pnj2k_decode_planes(
+            dec.0,
+            data.as_ptr(),
+            data.len(),
+            &raw const p,
+            &raw mut planes,
+        );
+        assert_eq!(s, PNJ2K_OK, "{}", dec.error());
+        let each = (0..pnj2k_planes_count(planes)).map(|i| {
+            let mut p = plane();
+            assert_eq!(pnj2k_planes_get(planes, i, &raw mut p), PNJ2K_OK);
+            p
+        });
+        (planes, each.collect())
+    }
+}
+
+/// Encodes plane `p` losslessly as the one component of an image, its
+/// source made by copying the plane's fields, `sample_type` among them.
+fn encode_plane(enc: &Enc, p: &pnj2k_plane) -> (pnj2k_status, pnj2k_buffer) {
+    let one = pnj2k_component_source {
+        struct_size: size_of::<pnj2k_component_source>(),
+        samples: p.samples,
+        size: p.stride * p.height as usize,
+        stride: p.stride,
+        sample_type: p.sample_type,
+        width: p.width,
+        height: p.height,
+        precision: p.precision,
+        is_signed: u32::from(p.is_signed),
+        dx: 0,
+        dy: 0,
+        reserved: 0,
+    };
+    let image = pnj2k_components {
+        struct_size: size_of::<pnj2k_components>(),
+        width: p.width,
+        height: p.height,
+        x0: 0,
+        y0: 0,
+        components: &raw const one,
+        count: 1,
+    };
+    let mut params = encode_params();
+    params.flags = PNJ2K_ENCODE_REVERSIBLE;
+    let mut buf = buffer();
+    // SAFETY: a valid encoder, params and buffer, and an image whose
+    // samples are the plane's, which its planes still hold.
+    let s = unsafe {
+        pnj2k_encode_components(enc.0, &raw const image, &raw const params, &raw mut buf)
+    };
+    (s, buf)
+}
+
+/// Each plane a decode gives of integer samples goes back to the encoder by
+/// copying its fields, and decodes to the samples it held: the two sides
+/// give a sample's type one number. An 8-bit plane's `int32_t` was once the
+/// encoder's `uint8_t`, and encoded, with success, as another picture.
+#[test]
+fn decoded_planes_encode_again_by_copying_their_fields() {
+    let (dec, enc) = (Dec::new(), Enc::new());
+    // SAFETY: a plane of planes still held, whose rows lie `stride` bytes
+    // apart.
+    let samples = |p: &pnj2k_plane| unsafe {
+        std::slice::from_raw_parts(p.samples.cast::<u8>(), p.stride * p.height as usize)
+    };
+    let (planes, each) = planes_of(&dec, &three_depths(), 0);
+    assert_eq!(each.len(), 3);
+    for (i, p) in each.iter().enumerate() {
+        let (s, mut buf) = encode_plane(&enc, p);
+        assert_eq!(s, PNJ2K_OK, "plane {i}: {}", enc.error());
+        let (again, back) = planes_of(&dec, &contents(&buf), 0);
+        assert_eq!(back[0].sample_type, p.sample_type, "plane {i}");
+        assert!(
+            samples(&back[0]) == samples(p),
+            "plane {i} decodes to other samples"
+        );
+        // SAFETY: each freed once.
+        unsafe {
+            pnj2k_buffer_free(&raw mut buf);
+            pnj2k_planes_free(again);
+        }
+    }
+    // SAFETY: freed once.
+    unsafe { pnj2k_planes_free(planes) };
+}
+
+/// A plane of floating-point samples, which the encoder does not take, is
+/// refused by its type's name rather than read as integers.
+#[test]
+fn floating_point_planes_are_refused_by_the_encoder() {
+    let (dec, enc) = (Dec::new(), Enc::new());
+    let (planes, each) = planes_of(&dec, &three_depths(), PNJ2K_FLOAT_PLANES);
+    let names = [
+        "PNJ2K_SAMPLES_F32",
+        "PNJ2K_SAMPLES_F32",
+        "PNJ2K_SAMPLES_F64",
+    ];
+    assert_eq!(each.len(), names.len());
+    for (i, (p, name)) in each.iter().zip(names).enumerate() {
+        let (s, buf) = encode_plane(&enc, p);
+        assert_eq!(s, PNJ2K_INVALID_ARGUMENT, "plane {i}");
+        assert!(enc.error().contains(name), "plane {i}: {}", enc.error());
+        assert!(buf.data.is_null(), "plane {i}");
+    }
+    // SAFETY: freed once.
+    unsafe { pnj2k_planes_free(planes) };
 }
 
 /// The main header of a codestream of `components` components of
@@ -5783,7 +5926,7 @@ fn null_pointers_the_header_gives_a_meaning_are_taken() {
         samples: null(),
         size: 1,
         stride: 0,
-        sample_type: pnj2k_source_samples::PNJ2K_SOURCE_U16 as u32,
+        sample_type: pnj2k_sample_type::PNJ2K_SAMPLES_U16 as u32,
         width: 1,
         height: 1,
         precision: 12,

@@ -1282,7 +1282,7 @@ fn a_jp2_header_the_writer_refuses_is_written_without_what_it_refuses() {
     ] {
         let cs = Codestream::parse(&file, Mode::Lenient).unwrap();
         assert!(
-            cs.warnings().iter().any(super::is_box),
+            cs.kinds.iter().any(super::is_box),
             "{what}: {:?}",
             cs.warnings()
         );

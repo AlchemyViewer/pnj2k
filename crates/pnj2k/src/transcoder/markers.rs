@@ -351,29 +351,6 @@ fn put_poc(out: &mut Vec<u8>, seg: &[u8], h: &Header) {
     }
 }
 
-/// The PRF marker segment's profile number (T.800 A.5.3), where the main
-/// header has one.
-fn profile_number(d: &[u8], main: &[Seg]) -> Option<u32> {
-    let seg = main.iter().find(|s| s.marker == PRF)?;
-    let (words, _) = d[seg.at.start + 4..seg.at.end].as_chunks::<2>();
-    let mut num = 4095u32;
-    for (i, w) in words.iter().enumerate().take(2) {
-        num = num.saturating_add(u32::from(u16::from_be_bytes(*w)) << (16 * i));
-    }
-    Some(num)
-}
-
-/// The CPFnum of a codestream transcoded from the one of Rsiz `rsiz`
-/// (T.814 A.6): its profile, from PRF where Rsiz says 4095.
-pub(super) fn corresponding_profile(d: &[u8], scan: &Scan, rsiz: u16) -> u32 {
-    let num = u32::from(rsiz & 0x0FFF);
-    if num == 4095 {
-        profile_number(d, &scan.main).unwrap_or(num)
-    } else {
-        num
-    }
-}
-
 /// What writing the output's marker segments keeps from transcode to
 /// transcode, so that it takes no allocation where the codestreams are
 /// alike.
@@ -489,7 +466,9 @@ pub(super) fn prepare(
             }
             COD | COC => put_coding_style(out, bytes, seg.marker, h, h.mct_off),
             POC => put_poc(out, bytes, h),
-            TLM if !std::mem::replace(&mut tlm, true) => {
+            // One too short for its Stlm, at which a strict parse fails and
+            // a lenient one has the headers made again, lists nothing.
+            TLM if bytes.len() > 5 && !std::mem::replace(&mut tlm, true) => {
                 write_tlm(out, bytes[5] >> 4 & 3, scan, parts, &s.psots)?;
             }
             PLM if !std::mem::replace(&mut plm, true) => write_plm(out, parts, &mut s.units)?,
@@ -683,6 +662,36 @@ mod tests {
         assert_eq!(bytes(128), [0x81, 0x00]);
         assert_eq!(bytes(16_383), [0xFF, 0x7F]);
         assert_eq!(bytes(16_384), [0x81, 0x80, 0x00]);
+    }
+
+    /// A TLM marker segment too short to hold its Stlm, which no parse lets
+    /// through to here unrepaired, is left out, and not read past its end.
+    #[test]
+    fn a_tlm_too_short_for_its_stlm_is_left_out() {
+        for tlm in [&[][..], &[0]] {
+            let mut d = SOC.to_be_bytes().to_vec();
+            put_segment(&mut d, SIZ, &[0; 38]);
+            put_segment(&mut d, TLM, tlm);
+            d.extend_from_slice(&EOC.to_be_bytes());
+            let mut found = Scan::default();
+            scan(&d, 0, &mut found).unwrap();
+            assert!(found.main_has(TLM));
+            let h = Header {
+                ccap15: 0,
+                cpf: None,
+                one_layer: true,
+                held: 1,
+                wide: false,
+                mct_off: false,
+            };
+            let mut s = Scratch::default();
+            let len = prepare(&d, &found, &[], &h, &mut s).unwrap();
+            let mut out = Vec::new();
+            put(&d, &found, &[], &s, &mut out);
+            assert_eq!(out.len(), len);
+            scan(&out, 0, &mut found).unwrap();
+            assert!(found.main_has(CAP) && !found.main_has(TLM));
+        }
     }
 
     /// A series ends each segment with a whole unit and numbers them.

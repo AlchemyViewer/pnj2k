@@ -22,7 +22,7 @@ use crate::types::{
     PNJ2K_ALIGNMENT, PNJ2K_ENCODE_FILL_TRANSPARENT, PNJ2K_ENCODE_FLIP_ROWS,
     PNJ2K_ENCODE_NO_QUALITY_CAP, PNJ2K_ENCODE_PACKET_LENGTHS, PNJ2K_ENCODE_REVERSIBLE,
     pnj2k_allocator, pnj2k_buffer, pnj2k_component_source, pnj2k_components, pnj2k_encode_params,
-    pnj2k_image, pnj2k_pixel_format, pnj2k_source, pnj2k_status,
+    pnj2k_image, pnj2k_pixel_format, pnj2k_sample_type, pnj2k_source, pnj2k_status,
 };
 
 /// An encoder: the working memory encodes reuse, and the last call's failure.
@@ -431,16 +431,25 @@ pub unsafe extern "C" fn pnj2k_encode_components(
 ///
 /// `c.samples` points to `c.size` readable bytes aligned for its samples.
 unsafe fn component_ref<'a>(c: &pnj2k_component_source) -> Result<ComponentRef<'a>, Fail> {
+    const U8: u32 = pnj2k_sample_type::PNJ2K_SAMPLES_U8 as u32;
+    const U16: u32 = pnj2k_sample_type::PNJ2K_SAMPLES_U16 as u32;
+    const I32: u32 = pnj2k_sample_type::PNJ2K_SAMPLES_I32 as u32;
+    const I64: u32 = pnj2k_sample_type::PNJ2K_SAMPLES_I64 as u32;
+    const F32: u32 = pnj2k_sample_type::PNJ2K_SAMPLES_F32 as u32;
+    const F64: u32 = pnj2k_sample_type::PNJ2K_SAMPLES_F64 as u32;
+    let floating = |name: &str| {
+        Err(arg(format!(
+            "sample_type is {name}: an encoder takes integer samples, not floating-point ones"
+        )))
+    };
     let unit = match c.sample_type {
-        0 => 1,
-        1 => 2,
-        2 => 4,
-        3 => 8,
-        t => {
-            return Err(arg(format!(
-                "sample_type {t} is not a pnj2k_source_samples"
-            )));
-        }
+        U8 => 1,
+        U16 => 2,
+        I32 => 4,
+        I64 => 8,
+        F32 => return floating("PNJ2K_SAMPLES_F32"),
+        F64 => return floating("PNJ2K_SAMPLES_F64"),
+        t => return Err(arg(format!("sample_type {t} is not a pnj2k_sample_type"))),
     };
     if !c.stride.is_multiple_of(unit) {
         return Err(arg(format!(
@@ -452,9 +461,9 @@ unsafe fn component_ref<'a>(c: &pnj2k_component_source) -> Result<ComponentRef<'
     // SAFETY: as this function's contract.
     let samples = unsafe {
         match c.sample_type {
-            0 => ComponentSamples::U8(elements(c.samples.cast::<u8>(), n, "samples")?),
-            1 => ComponentSamples::U16(elements(c.samples.cast::<u16>(), n, "samples")?),
-            2 => ComponentSamples::I32(elements(c.samples.cast::<i32>(), n, "samples")?),
+            U8 => ComponentSamples::U8(elements(c.samples.cast::<u8>(), n, "samples")?),
+            U16 => ComponentSamples::U16(elements(c.samples.cast::<u16>(), n, "samples")?),
+            I32 => ComponentSamples::I32(elements(c.samples.cast::<i32>(), n, "samples")?),
             _ => ComponentSamples::I64(elements(c.samples.cast::<i64>(), n, "samples")?),
         }
     };

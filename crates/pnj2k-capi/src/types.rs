@@ -162,20 +162,36 @@ pub enum pnj2k_progression {
     PNJ2K_PROGRESSION_CPRL = 4,
 }
 
-/// The type of a plane's samples, for `pnj2k_plane.sample_type`.
+/// The type of a component's samples, for `pnj2k_plane.sample_type` and
+/// `pnj2k_component_source.sample_type`.
+///
+/// A type has one value in both, so a decoded plane's integer samples are
+/// encoded again by copying its fields.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum pnj2k_sample_type {
-    /// `int32_t`: integer samples of components up to 31 bits.
-    PNJ2K_SAMPLES_I32 = 0,
-    /// `int64_t`: integer samples of deeper components.
-    PNJ2K_SAMPLES_I64 = 1,
+    /// `uint8_t`: source samples of unsigned components of up to 8 bits.
+    ///
+    /// No decode gives it.
+    PNJ2K_SAMPLES_U8 = 0,
+    /// `uint16_t`: source samples of unsigned components of up to 16 bits.
+    ///
+    /// No decode gives it.
+    PNJ2K_SAMPLES_U16 = 1,
+    /// `int32_t`: a decode's integer samples of components up to 31 bits,
+    /// and source samples of components of up to 32 bits, signed or not.
+    PNJ2K_SAMPLES_I32 = 2,
+    /// `int64_t`: a decode's integer samples of deeper components, and
+    /// source samples of any component.
+    PNJ2K_SAMPLES_I64 = 3,
     /// `float`: unrounded, unclamped samples of components up to 16 bits.
     ///
-    /// Given where the request asked for `PNJ2K_FLOAT_PLANES`.
-    PNJ2K_SAMPLES_F32 = 2,
-    /// `double`: unrounded, unclamped samples of deeper components.
-    PNJ2K_SAMPLES_F64 = 3,
+    /// Given where the request asked for `PNJ2K_FLOAT_PLANES`. No encode
+    /// takes it.
+    PNJ2K_SAMPLES_F32 = 4,
+    /// `double`: unrounded, unclamped samples of deeper components, given
+    /// as `float` is.
+    PNJ2K_SAMPLES_F64 = 5,
 }
 
 /// What a parse or decode worked around, for `pnj2k_warning.kind`.
@@ -1635,21 +1651,6 @@ pub struct pnj2k_jp2_params {
     pub display_resolution: *const pnj2k_resolution,
 }
 
-/// The type of a planar component's samples, for
-/// `pnj2k_component_source.sample_type`.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum pnj2k_source_samples {
-    /// `uint8_t`, for unsigned components of up to 8 bits.
-    PNJ2K_SOURCE_U8 = 0,
-    /// `uint16_t`, for unsigned components of up to 16 bits.
-    PNJ2K_SOURCE_U16 = 1,
-    /// `int32_t`, for components of up to 32 bits, signed or not.
-    PNJ2K_SOURCE_I32 = 2,
-    /// `int64_t`, for any component.
-    PNJ2K_SOURCE_I64 = 3,
-}
-
 /// One component of a planar image to encode, at its own size.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -1664,7 +1665,7 @@ pub struct pnj2k_component_source {
     ///
     /// It is at least a row's; 0 for rows packed together.
     pub stride: usize,
-    /// A `pnj2k_source_samples`.
+    /// A `pnj2k_sample_type` of integers.
     pub sample_type: u32,
     /// Width in samples.
     pub width: u32,
