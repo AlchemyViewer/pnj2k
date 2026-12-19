@@ -133,9 +133,14 @@ impl TranscodeParams {
 pub struct TranscodeReport {
     /// The quality layers the input held whole: as many as it has, unless
     /// it is a prefix; of a codestream whose tiles have layers of their
-    /// own, the most a tile has.
+    /// own, the most a tile has. 0 only for a prefix of an HTJ2K input that
+    /// holds none whole, which passes through all the same
+    /// ([`Repairs::PASSED_THROUGH`]).
     pub layers_held: u16,
-    /// The quality layers written: of the most any tile has.
+    /// The quality layers written: of the most any tile has. Of an input
+    /// passed through, those its headers give, more than
+    /// [`layers_held`](Self::layers_held) where it is a prefix that holds
+    /// some of them in part or not at all.
     pub layers: u16,
     /// The code-blocks that held a coding pass.
     pub code_blocks: u64,
@@ -593,6 +598,11 @@ fn is_htj2k(cs: &Codestream) -> bool {
 /// resolution in the codestream's mode has succeeded, which refuses what a
 /// strict decode refuses of a strictly parsed codestream, and whose
 /// warnings the report gives.
+///
+/// The report counts the layers held as a Part 1 input's are: of a prefix,
+/// those the decode found whole at full size, which may be none; of a whole
+/// codestream, all it has, damaged or not. The layers written are those the
+/// headers copied give.
 fn pass_through(cs: &Codestream, data: &[u8], out: &mut Vec<u8>) -> Result<TranscodeReport, Error> {
     let decoded = crate::Decoder::new().decode_planes(cs, data, &crate::DecodeRequest::new())?;
     out.try_reserve(data.len())?;
@@ -601,8 +611,13 @@ fn pass_through(cs: &Codestream, data: &[u8], out: &mut Vec<u8>) -> Result<Trans
         .map(|t| cs.tile_params(t).layers)
         .max()
         .unwrap_or(cs.main_params.layers);
+    let held = if cs.truncated {
+        decoded.reach().layers(0).unwrap_or(0)
+    } else {
+        u16::MAX
+    };
     Ok(TranscodeReport {
-        layers_held: layers,
+        layers_held: layers.min(held),
         layers,
         magnitude_bound: cs.magnitude_bound.unwrap_or(0),
         warnings: decoded.warnings().to_vec(),
@@ -986,7 +1001,9 @@ impl Transcoder {
     /// passes through as it is ([`Repairs::PASSED_THROUGH`]), once a decode
     /// of it in its codestream's mode succeeds: a strict transcode refuses
     /// what a strict decode refuses, and the report gives a lenient decode's
-    /// warnings.
+    /// warnings. So does a prefix of one, whatever it holds whole, and the
+    /// report counts the layers it does
+    /// ([`TranscodeReport::layers_held`]).
     ///
     /// A JP2 file, or a prefix of one, gives a JPH file (T.814 Annex D):
     /// its codestream transcoded, after the boxes the JP2 file writer
@@ -1026,7 +1043,8 @@ impl Transcoder {
     ///   anything a strict decode would fail at, in a transcode of a
     ///   codestream parsed strictly.
     /// - [`Error::InvalidRequest`] for a prefix that holds no layer whole,
-    ///   and on an executor that does not run every job it is given.
+    ///   unless it is of an HTJ2K input, and on an executor that does not
+    ///   run every job it is given.
     /// - [`Error::InvalidParameter`] for a magnitude bound outside 8 to 74,
     ///   and for a JP2 file whose header the JP2 file writer does not
     ///   write, as [`EncodeParamsBuilder::jp2`] says, the message saying

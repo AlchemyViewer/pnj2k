@@ -1991,3 +1991,118 @@ fn a_report_counts_the_layers_tiles_have_of_their_own() {
         assert!(planes(&ht, report.layers) == planes(&data, 3), "{form:?}");
     }
 }
+
+/// A report counts the layers an HTJ2K input held whole as it counts a
+/// Part 1 one's: of a prefix those [`Codestream::reach`] finds at full
+/// size, and of a whole codestream, damaged or not, the most a tile has.
+/// The two differ where a prefix holds no layer whole: a Part 1 one is
+/// refused, and an HTJ2K one passes through, with a count of none. The
+/// layers written stay those the output's headers give.
+#[test]
+fn a_prefix_passed_through_counts_the_layers_it_holds_whole() {
+    use crate::jp2::Jp2;
+    let styles = [BlockStyle::NONE, BlockStyle::HT];
+    let three = |style| {
+        EncodeParams::builder()
+            .block_style(style)
+            .tiles(Tiles::new(32, 32))
+            .layers(&[Layer::Bytes(900), Layer::Bytes(2400), Layer::All])
+            .tile_parts(TileParts::Layers)
+    };
+    for style in styles {
+        let ht = style == BlockStyle::HT;
+        // The most layers a tile has, of each codestream or file.
+        let preset = || {
+            EncodeParams::second_life()
+                .into_builder()
+                .block_style(style)
+        };
+        let plain = encode(preset().build().unwrap(), 64, 64, 4, 51);
+        let boxed = preset().jp2(Jp2::new()).build().unwrap();
+        let boxed = encode(boxed, 64, 64, 4, 51);
+        // Three layers in each tile's own COD, where the main header's
+        // gives two.
+        let tiled = encode(three(style).build().unwrap(), 64, 64, 3, 52);
+        let mut own = take_apart(&tiled);
+        let cod = tile_cod(&own, 1);
+        let mut begun = Vec::new();
+        for p in &mut own.parts {
+            if !begun.contains(&p.tile) {
+                begun.push(p.tile);
+                p.header.insert(0, cod.clone());
+            }
+        }
+        let main = own.main.iter_mut().find(|s| marker_of(s) == 0xFF52);
+        main.unwrap()[6..8].copy_from_slice(&2u16.to_be_bytes());
+        let own = put_together(&own);
+        assert_eq!(layers_of(&own), 2);
+
+        for (what, bytes) in [("codestream", &plain), ("file", &boxed), ("tiles", &own)] {
+            let what = format!("{what}, HT {ht}");
+            let cs = Codestream::parse(bytes, Mode::Lenient).unwrap();
+            let ends = cs.layer_ends(bytes).unwrap();
+            assert_eq!(ends.len(), 3, "{what}");
+            // Each layer's last byte missing, and there.
+            let sot = if cs.jp2_header().is_some() {
+                let (code, _) = jp2::find_codestream_box(bytes).unwrap();
+                segment_at(bytes, code.start + 2, 0xFF90)
+            } else {
+                segment_at(bytes, 2, 0xFF90)
+            };
+            let mut cuts = vec![(sot + 2, 0)];
+            for (l, &end) in (0u16..).zip(&ends) {
+                cuts.extend([(end as usize - 1, l), (end as usize, l + 1)]);
+            }
+            cuts.push((bytes.len(), 3));
+            for (cut, held) in cuts {
+                let data = &bytes[..cut];
+                let cs = Codestream::parse(data, Mode::Lenient).unwrap();
+                let reach = cs.reach(data).unwrap();
+                assert_eq!(reach.layers(0), Some(held), "{what}, {cut} bytes");
+                // The first cut ends before any tile's own COD.
+                let given = if cut == sot + 2 { layers_of(data) } else { 3 };
+                for form in FORMS {
+                    let got = transcode(data, TranscodeParams::new().layers(form));
+                    if !ht && held == 0 {
+                        let e = got.unwrap_err();
+                        assert!(matches!(e, Error::InvalidRequest(_)), "{what}: {e}");
+                        continue;
+                    }
+                    let (out, report) = got.unwrap();
+                    let counted = report.layers_held;
+                    assert_eq!(counted, held, "{what}, {form:?}, {cut} bytes");
+                    if ht {
+                        assert!(out == data, "{what}, {form:?}, {cut} bytes");
+                        assert_eq!(report.layers, given, "{what}, {form:?}, {cut} bytes");
+                        assert_eq!(report.repairs, Repairs::PASSED_THROUGH, "{what}");
+                    }
+                }
+            }
+        }
+
+        // One tile of one layer among tiles of three, and a tile's
+        // tile-parts missing: whole codestreams, of which the count is the
+        // most a tile has, whatever the fewest, or the missing tile's none,
+        // that `reach` finds.
+        let mut mixed = take_apart(&tiled);
+        let one = three(style).layers(&[Layer::All]).build().unwrap();
+        let one = take_apart(&encode(one, 64, 64, 3, 52));
+        let mut alone = one.parts.iter().find(|p| p.tile == 1).unwrap().clone();
+        alone.header.insert(0, tile_cod(&one, 1));
+        mixed.parts.retain(|p| p.tile != 1);
+        mixed.parts.push(alone);
+        let mut missing = take_apart(&tiled);
+        missing.parts.retain(|p| p.tile != 2);
+        for (what, a, fewest) in [("mixed", &mixed, 1), ("missing", &missing, 0)] {
+            let data = put_together(a);
+            let cs = Codestream::parse(&data, Mode::Lenient).unwrap();
+            assert!(!cs.warnings().contains(&Warning::Truncated), "{what}");
+            let reach = cs.reach(&data).unwrap();
+            assert_eq!(reach.layers(0), Some(fewest), "{what}, HT {ht}");
+            let params = TranscodeParams::new().layers(Layers::Kept);
+            let (_, report) = transcode(&data, params).unwrap();
+            let counts = (report.layers_held, report.layers);
+            assert_eq!(counts, (3, 3), "{what}, HT {ht}");
+        }
+    }
+}

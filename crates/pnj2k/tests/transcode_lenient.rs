@@ -907,6 +907,17 @@ fn ht_and_region_inputs() -> Vec<Input> {
     let mut damaged = ht.clone();
     let at = damaged.len() * 2 / 3;
     damaged[at] ^= 0x5A;
+    // Prefixes of both, which pass through too, whatever they hold whole:
+    // no layer, or the first of the two.
+    for eighths in [1, 3, 5, 7] {
+        for (what, whole) in [("", &ht), (" damaged", &damaged)] {
+            out.push(Input::new(
+                format!("a prefix of {eighths} eighths of an HTJ2K codestream{what}"),
+                whole[..whole.len() * eighths / 8].to_vec(),
+                &["Truncated"],
+            ));
+        }
+    }
     out.push(Input::new("an HTJ2K codestream", ht.clone(), &[]));
     out.push(Input::new("an HTJ2K codestream damaged", damaged, &[]));
     out.push(Input::new(

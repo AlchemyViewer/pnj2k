@@ -58,6 +58,26 @@ test("a JP2 file transcodes to a JPH file", () => {
   assert.deepEqual(decode(data).data, rgba);
 });
 
+test("a prefix passed through counts the layers it holds whole", () => {
+  const ht = encode(rgba, W, H, { preset: "secondLife", blockStyle: ["ht"] });
+  const layers = probe(ht).layers;
+  const counts = new Set();
+  // From the main header and the first tile-part's SOT marker on.
+  const sot = ht.findIndex((b, i) => b === 0xff && ht[i + 1] === 0x90);
+  for (const end of [sot + 2, 1000, 2500, ht.length]) {
+    const prefix = ht.subarray(0, end);
+    const cs = new Codestream(prefix);
+    const { data, report } = transcode(prefix);
+    assert.deepEqual(data, prefix);
+    assert.deepEqual(report.repairs, ["passedThrough"]);
+    assert.equal(report.layersHeld, cs.reach().layers[0], `${end} bytes`);
+    assert.equal(report.layers, layers);
+    counts.add(report.layersHeld);
+    cs.free();
+  }
+  assert.ok(counts.has(0) && counts.has(layers), [...counts].join());
+});
+
 test("a Transcoder transcodes the layers a stream's prefix holds whole", () => {
   const transcoder = new Transcoder();
   const cs = new Codestream(secondLife.subarray(0, 2500));

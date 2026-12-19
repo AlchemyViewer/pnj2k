@@ -100,7 +100,8 @@ it did before, to the same bytes: the repairs belong to the damaged.
 
 An input that is HTJ2K already, an HTJ2K codestream or a JPH file,
 passes through as it is, once a decode of it succeeds in its mode, and
-the report says so.
+the report says so. So does a prefix of one, even one that holds no layer
+whole: [`TranscodeReport::layers_held`] counts the layers it does.
 
 A JP2 file gives a JPH file (T.814 Annex D): its codestream transcoded,
 in a file of the JPH brand whose header box says what the input's does,

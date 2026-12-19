@@ -110,7 +110,12 @@ pub(crate) fn run(args: &TranscodeArgs) -> Result<(), Failure> {
     print_warnings(&args.input, &report.warnings[parsed..]);
     write_file(&args.output, &out)?;
     let declared = cs.info().layers;
-    let held = if report.layers_held < declared {
+    // An HTJ2K input is written as it is, the layers it holds in part
+    // among them.
+    let passed = report.repairs.contains(Repairs::PASSED_THROUGH);
+    let held = if passed && report.layers_held < report.layers {
+        format!(", of which the input holds {} whole", report.layers_held)
+    } else if !passed && report.layers_held < declared {
         format!(
             ", from the {} of {declared} the input holds whole",
             report.layers_held
@@ -154,8 +159,15 @@ pub(crate) fn run(args: &TranscodeArgs) -> Result<(), Failure> {
         ))?;
     }
     if args.check {
-        let before = planes(&cs, &data, report.layers_held)
-            .map_err(|e| Failure::codec(&args.input, "cannot decode", &e))?;
+        // Of the input, the layers the output was made of: those it held
+        // whole, or every one of an input passed through.
+        let of = if passed {
+            report.layers
+        } else {
+            report.layers_held
+        };
+        let before =
+            planes(&cs, &data, of).map_err(|e| Failure::codec(&args.input, "cannot decode", &e))?;
         let mode = if report.repairs.carried() {
             Mode::Lenient
         } else {

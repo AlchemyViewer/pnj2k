@@ -2910,11 +2910,15 @@ typedef struct pnj2k_transcode_report {
   /**
    * The quality layers the input held whole: as many as it has, unless
    * it is a prefix; of a codestream whose tiles have layers of their
-   * own, the most a tile has.
+   * own, the most a tile has. 0 only for a prefix of an HTJ2K input that
+   * holds none whole, which passes through all the same
+   * (`PNJ2K_TRANSCODE_PASSED_THROUGH`).
    */
   uint32_t layers_held;
   /**
-   * The quality layers written: of the most any tile has.
+   * The quality layers written: of the most any tile has. Of an input
+   * passed through, those its headers give, more than `layers_held`
+   * where it is a prefix that holds some of them in part or not at all.
    */
   uint32_t layers;
   /**
@@ -3894,7 +3898,8 @@ const char *pnj2k_transcoder_last_error(const struct pnj2k_transcoder *tr);
  * file gives a JPH file of the same header. A prefix of a codestream
  * gives the quality layers it holds whole; one that holds none is
  * `PNJ2K_INVALID_REQUEST`. An input that is HTJ2K already passes through
- * as it is (`PNJ2K_TRANSCODE_PASSED_THROUGH`).
+ * as it is (`PNJ2K_TRANSCODE_PASSED_THROUGH`), and so does a prefix of
+ * one, whatever it holds whole.
  *
  * The transcode keeps the codestream's mode. One parsed in strict mode is
  * refused, `PNJ2K_STRICT`, whatever a strict decode refuses. One parsed in

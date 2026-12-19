@@ -30,7 +30,10 @@
 //! 5. The report's warnings are a lenient decode's at full resolution of
 //!    the layers transcoded, in its order: of every layer, or of the
 //!    layers a prefix holds whole where it holds fewer, whose decode of
-//!    every layer reads the next one's partial packets too. A decode's
+//!    every layer reads the next one's partial packets too. An input
+//!    passed through is written as it is, so its warnings are every
+//!    layer's, and the report counts those a prefix of it holds whole, as
+//!    the decode's reach gives them, none included. A decode's
 //!    order hangs on what it is asked (a discard of levels can change it),
 //!    so it is held at full resolution alone. A tile's code-block warnings,
 //!    each kind given the first time a code-block has it, may come in
@@ -667,10 +670,12 @@ fn lenient(data: &[u8], how: &How) -> Result<(Checked, Option<Transcoded>), Fail
         // resolution of the layers transcoded, in its order but for each
         // tile's code-block warnings, which are every layer's where the
         // input holds them all and the layers held's where it is a prefix
-        // that holds fewer; the colour transform carried where the decode
-        // warns of it; and the input passed through where it is HTJ2K.
-        let held =
-            (truncated || report.layers_held < cs.info().layers).then_some(report.layers_held);
+        // that holds fewer, but every layer's of an input passed through;
+        // the colour transform carried where the decode warns of it; and
+        // the input passed through where it is HTJ2K.
+        let passed = repairs.contains(Repairs::PASSED_THROUGH);
+        let fewer = truncated || report.layers_held < cs.info().layers;
+        let held = (fewer && !passed).then_some(report.layers_held);
         let of_held = match held {
             None => Some(full.warnings().to_vec()),
             Some(l) => decode(&mut decoder, &cs, data, 0, Some(l), Of::Planes)
@@ -696,7 +701,6 @@ fn lenient(data: &[u8], how: &How) -> Result<(Checked, Option<Transcoded>), Fail
             );
             return Err(Failure::new(Kind::Report, f, detail));
         }
-        let passed = repairs.contains(Repairs::PASSED_THROUGH);
         let depth_carried = repairs.contains(Repairs::COLOUR_TRANSFORM_DEPTH);
         let background_carried = repairs.contains(Repairs::BACKGROUND_BITS);
         if passed != htj2k
@@ -716,6 +720,15 @@ fn lenient(data: &[u8], how: &How) -> Result<(Checked, Option<Transcoded>), Fail
             if out != data {
                 let detail = "an input passed through, and the output is other bytes";
                 return Err(Failure::new(Kind::Conforms, f, detail));
+            }
+            let whole = full.reach().layers(0).unwrap_or(0);
+            if cs.warnings().contains(&Warning::Truncated) && report.layers_held != whole {
+                let detail = format!(
+                    "a prefix passed through that holds {whole} layers whole, and the \
+                     report's {}",
+                    report.layers_held
+                );
+                return Err(Failure::new(Kind::Report, f, detail));
             }
             if first.is_none() {
                 first = Some((form, out, report));

@@ -542,9 +542,9 @@ export type Repair =
 
 /** What a transcode did. */
 export interface TranscodeReport {
-  /** The quality layers the input held whole. */
+  /** The quality layers the input held whole: 0 only for an HTJ2K prefix that holds none. */
   layersHeld: number;
-  /** The quality layers written. */
+  /** The quality layers written: of an input passed through, those its headers give. */
   layers: number;
   /** The code-blocks that held a coding pass. */
   codeBlocks: number;

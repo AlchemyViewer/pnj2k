@@ -1128,7 +1128,9 @@ The `layers` values:
 `struct_size` is checked before the transcode begins. It gives:
 
 - the quality layers the input held whole (`layers_held`), and those
-  written (`layers`);
+  written (`layers`). A prefix of an HTJ2K input passes through whatever
+  it holds, so its `layers_held` may be 0, and its `layers` are those its
+  headers give;
 - the code-blocks that held a coding pass;
 - the passes the bound dropped, and the code-blocks that lost one;
 - the HT sets written beyond one a code-block;
@@ -1189,8 +1191,9 @@ API's `Repairs`.
 - The codestream's limits hold, and its `max_decoded_bytes` bounds what
   the transcode writes as well.
 - `PNJ2K_INVALID_REQUEST` refuses a prefix that holds no layer whole,
-  which a later prefix may hold, and a bound outside 8 to 74. A bound
-  past 255, past the field's range, is `PNJ2K_INVALID_ARGUMENT` instead.
+  which a later prefix may hold, unless it is of an HTJ2K input, and a
+  bound outside 8 to 74. A bound past 255, past the field's range, is
+  `PNJ2K_INVALID_ARGUMENT` instead.
 - `PNJ2K_UNSUPPORTED` refuses what the Rust API lists, such as a
   code-block of more bit-planes than the decoder holds, and in a strict
   transcode a region-of-interest shift past 37.

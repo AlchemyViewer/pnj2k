@@ -199,7 +199,8 @@ fn report_out(r: &TranscodeReport) -> pnj2k_transcode_report {
 /// file gives a JPH file of the same header. A prefix of a codestream
 /// gives the quality layers it holds whole; one that holds none is
 /// `PNJ2K_INVALID_REQUEST`. An input that is HTJ2K already passes through
-/// as it is (`PNJ2K_TRANSCODE_PASSED_THROUGH`).
+/// as it is (`PNJ2K_TRANSCODE_PASSED_THROUGH`), and so does a prefix of
+/// one, whatever it holds whole.
 ///
 /// The transcode keeps the codestream's mode. One parsed in strict mode is
 /// refused, `PNJ2K_STRICT`, whatever a strict decode refuses. One parsed in
