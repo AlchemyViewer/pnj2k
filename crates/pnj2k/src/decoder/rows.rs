@@ -75,8 +75,12 @@ impl Decoder {
         sent: &mut u32,
     ) -> Result<Decoded, Error> {
         let started = start(cs, data, req)?;
-        let stride = shape.width as usize * shape.format.channels();
-        let len = BAND as usize * stride;
+        let stride = (shape.width as usize)
+            .checked_mul(shape.format.channels())
+            .ok_or(Error::OutOfMemory)?;
+        let len = stride
+            .checked_mul(BAND as usize)
+            .ok_or(Error::OutOfMemory)?;
         // The band, and the lines.
         let (lines, made) = self.estimated_line_bytes(cs, data, req, true);
         let counted = self.budget(cs, data, req, true, lines.saturating_add(len as u64))?;

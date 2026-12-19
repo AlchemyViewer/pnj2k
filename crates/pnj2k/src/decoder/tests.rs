@@ -8796,3 +8796,33 @@ fn decodes_at_every_level_fit_a_main_threads_stack() {
         .join()
         .expect("decodes fit the stack at every level");
 }
+
+/// The rows of a band lie from its first row on, however far down the
+/// image it is: the bytes of the rows above it may be more than a `usize`
+/// counts, as four thousand million are on a 32-bit machine.
+#[test]
+fn a_bands_rows_lie_from_its_first_row() {
+    use super::{Rect, Target, pixel_lines, pixel_row};
+    let mut band = [0, 1, 2, 3, 4, 5, 6, 7];
+    let mut target = Target::Pixels {
+        out: &mut band,
+        stride: usize::MAX / 4,
+        height: 2000,
+        x0: 10,
+        y0: 0,
+        flip: false,
+        skip: 1000,
+        rows: crate::rows::RowTap::NONE,
+        rgba: false,
+    };
+    let rect = Rect {
+        x0: 11,
+        y0: 0,
+        x1: 12,
+        y1: 2000,
+    };
+    let row = pixel_row(&mut target, 3, rect, 1000).unwrap();
+    assert_eq!(row, [3, 4, 5]);
+    let (_, lines) = pixel_lines(&mut target, 3, rect, 1000, 1).unwrap();
+    assert_eq!(lines.first, 3);
+}
