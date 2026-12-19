@@ -1,5 +1,5 @@
 # Golden outputs of pnj2k-corpus's small corpus: texture, case, SHA-256, note.
-# Regenerate with: PNJ2K_BLESS=1 cargo test -p pnj2k-corpus --test golden
+# Regenerate with: PNJ2K_BLESS=1 cargo test -p pnj2k-corpus --features rows --test golden
 100x60-photo-3c-irr-13	encode	01238fc13cefe48661d08deda1d930c517326f375c2613f9668be6b13fe3e32f	2250 bytes
 100x60-photo-3c-irr-13	flip	c1859b988f8ca3579478f93fec2cd3e2cd3ffc234bd0e8b2c30a1278883028f5	Rgb8 100x60 complete
 100x60-photo-3c-irr-13	float	96e4c8a961ecb7c1a7a542a45983f4683e9b402347de1908df7acee94949752a	Rgb8 100x60 complete
@@ -17,6 +17,11 @@
 100x60-photo-3c-irr-13	rgba8	fa257a09617c493a72ceef96fda4a3c9056103e3e1bf34d9a5c2bc004b6306c1	Rgba8 100x60 complete
 100x60-photo-3c-irr-13	rgba8-prefix50%	049d99610982b6e29517fe54a8cbb81410196164e07c0888ff7184a14545d4f8	Rgba8 100x60 layers 1/1/2/2/2/2 warnings LengthPastEnd { offset: 102 },Truncated
 100x60-photo-3c-irr-13	rgba8-reduce1	6a404414e9256b66a2e4c1da69dbbe714f92359fc910438088c764455f0e1d31	Rgba8 50x30 layers -/3/3/3/3/3
+100x60-photo-3c-irr-13	rows	deddd9e1c6d1ae6afb6a931ac76c2ec668c35ebaa0be03063eeb496067a34538	32 bands of 7 levels complete
+100x60-photo-3c-irr-13	rows-prefix2000	f7250976ca24a99c7694e7cf97705809e715b17f466f81249c693f72108276f9	32 bands of 7 levels layers 2/2/2/2/2/2
+100x60-photo-3c-irr-13	rows-prefix25%	a87a50c09930175ccc53a995d8d5d2188eb1efef9310a822ace999ccf3cb69af	32 bands of 7 levels layers 0/0/1/1/1/1
+100x60-photo-3c-irr-13	rows-prefix50%	1328ec84a1054b8efe3de41e92fb5b0d53bf1d52ec5032c3b993c8b316fbe7ee	32 bands of 7 levels layers 1/1/2/2/2/2
+100x60-photo-3c-irr-13	rows-prefix600	51b59c08f9ba50fbaca60810754568adbca5490ec8a40a313601c5bcefcd98d9	32 bands of 7 levels layers 1/1/1/1/1/1
 100x60-photo-3c-irr-13	source	957bdd464d38cff44b463dba40ca21aa7c57a51a420a87510b8ec719bf6653ab	100x60x3
 100x60-photo-3c-irr-13	strict50%	error	Strict(LengthPastEnd { offset: 102 })
 128x128-blend-4c-irr-15	encode	a71f6838d9bddbca0f9a45a5b93f19412d06c9ef75d692b36070b43cf4e1fce7	8192 bytes
@@ -33,6 +38,11 @@
 128x128-blend-4c-irr-15	reduce3	ee4457daf666c1c1e1dbbfb7cca34fbb3d90cbb9d3909f37c1becbde7b84c0d3	Rgba8 16x16 layers -/-/-/4/4/4
 128x128-blend-4c-irr-15	reduce5	83edfebf281d2c651182819a515790a2e6fb5219041148e8bb8bfba823fc6de1	Rgba8 4x4 layers -/-/-/-/-/4
 128x128-blend-4c-irr-15	region	54064a72d0c1b24135a0634d9b2b100e45be0823d1e1074697462133d88a1cd5	Rgba8 64x64 complete
+128x128-blend-4c-irr-15	rows	d5bc5c37bc5ac371e5ff3c6aa9c6723d59f43917be56d7fc7d2fab6f049f2800	65 bands of 8 levels complete
+128x128-blend-4c-irr-15	rows-prefix2000	09a820f835599141e0cbd5601c89ab5c4d451f649ddd5a4bd1536ae620b1768a	65 bands of 8 levels layers 2/2/2/2/2/2
+128x128-blend-4c-irr-15	rows-prefix25%	7edb4a19bd70ff854d50a4f50fab1daec1bc4a1f5a6618af52eb3b8ed01c15b5	65 bands of 8 levels layers 2/2/2/2/2/3
+128x128-blend-4c-irr-15	rows-prefix50%	004b0690b3ff7969e6337e7e76e769df2e45bc6a0775dadb5019f952ca0f714e	65 bands of 8 levels layers 2/2/3/3/3/3
+128x128-blend-4c-irr-15	rows-prefix600	a898e5f0ec20f66eea060739341fe11ffbfc546da8f72d6ba7dc078dcfe61749	65 bands of 8 levels layers 1/1/1/1/1/1
 128x128-blend-4c-irr-15	source	b4971f09d2398033f0676b0aabef3d04a059cfd54e1cb97f3f9b9facf2e551a0	128x128x4
 128x128-blend-4c-irr-15	strict50%	error	Strict(LengthPastEnd { offset: 105 })
 128x128-cutout-4c-irr-14	encode	9ab309580bba7c4444fa95c876ef171b939fbec6d07ab00cd042e99ca4cccee9	8190 bytes
@@ -49,6 +59,11 @@
 128x128-cutout-4c-irr-14	reduce3	1c728e21c78c8f64f1608d9ef9847ec5dc4e76e2d6133a727a26198eb2116e19	Rgba8 16x16 layers -/-/-/4/4/4
 128x128-cutout-4c-irr-14	reduce5	5904a2b4c2941daa1861a6f4e78fb429b5c3cf13dcc847862f4bcace0d838cea	Rgba8 4x4 layers -/-/-/-/-/4
 128x128-cutout-4c-irr-14	region	36be81e9c5bbc63b34552fcd700e72e5f1cda13b5688e36c637b15c32b25cc0c	Rgba8 64x64 complete
+128x128-cutout-4c-irr-14	rows	f337d130be80d2c9cc62697cfc9fc38441e44406881121f97a846587dce1bbaa	65 bands of 8 levels complete
+128x128-cutout-4c-irr-14	rows-prefix2000	c095b244b753150e1dfc73a3bcecc41ebf22c3d8698bc3f3197dcb41f854c431	65 bands of 8 levels layers 2/2/2/2/2/2
+128x128-cutout-4c-irr-14	rows-prefix25%	0792f398423156b8f118019319d9d49798518fcc2d25b79bd5f93ead246ecdd2	65 bands of 8 levels layers 2/2/2/2/2/3
+128x128-cutout-4c-irr-14	rows-prefix50%	7e564647d73924577e9dc6431155549d4d96fea625eb8f7cdd10c197aebbeb11	65 bands of 8 levels layers 2/2/3/3/3/3
+128x128-cutout-4c-irr-14	rows-prefix600	e933f87c99710f87ef86201c110a2cc24cfb34e3aa6db84abbe1ab7ae58db38c	65 bands of 8 levels layers 1/1/1/1/1/1
 128x128-cutout-4c-irr-14	source	337f1e9a7846a6cd573c4f90b4e36f564fee62c66988284b0bb66202f144d09c	128x128x4
 128x128-cutout-4c-irr-14	strict50%	error	Strict(LengthPastEnd { offset: 105 })
 128x128-cutout-4c-rev-ht-31	encode	11337d7d345b4bd03a8948a36de16ef381b2ca0b34b7a8e9b49f9957385132f0	33512 bytes
@@ -64,6 +79,11 @@
 128x128-cutout-4c-rev-ht-31	reduce3	dc9b838b07361957f1b61cf7573af830e1db90a741fa3ec0d80fa76025bd2b39	Rgba8 16x16 layers -/-/-/5/5/5
 128x128-cutout-4c-rev-ht-31	reduce5	58e24ebe29dfa3ed2c1f08876583fae6bdc6e6747efaacb2446bfef2da875e18	Rgba8 4x4 layers -/-/-/-/-/5
 128x128-cutout-4c-rev-ht-31	region	e7059c626c18cb2b2c1511d8f544d22235c2c974492e8a3308d1f129f5a9b822	Rgba8 64x64 complete
+128x128-cutout-4c-rev-ht-31	rows	901f949dc6cf4e6346bcd2054abd27b6bf94a875d35097f8eab61b369db96454	65 bands of 8 levels complete
+128x128-cutout-4c-rev-ht-31	rows-prefix2000	41bdf06d72d28e64ea9b6bc23340882716d0c3971b78e94b364b13bae0a0066f	65 bands of 8 levels layers 2/2/2/2/3/3
+128x128-cutout-4c-rev-ht-31	rows-prefix25%	18778a4b6e6d7e239a3b98aec8ff0aa502daaa68bb9ef9922c76d1317f9d3102	65 bands of 8 levels layers 4/4/4/5/5/5
+128x128-cutout-4c-rev-ht-31	rows-prefix50%	71089fa0edfa413fb6f23180a11eda5a6c961dba06b7fea31842f1f07bcd4cad	65 bands of 8 levels layers 4/5/5/5/5/5
+128x128-cutout-4c-rev-ht-31	rows-prefix600	3c4a9d3ef382edda245dcb07f1894282faa39c2eaa6a5bdca8acbd8e68de2a2b	65 bands of 8 levels layers 1/1/1/1/1/2
 128x128-cutout-4c-rev-ht-31	source	4e041cb9a8dcf3b17337d5a83fe5daf44ccd367299d2b6daf8922dfe92687708	128x128x4
 128x128-cutout-4c-rev-ht-31	strict50%	error	Strict(LengthPastEnd { offset: 99 })
 128x128-flat-3c-irr-18	encode	e9fdfb66ef047817e109f00280fb4ef3413d79c20a37099cf80ebfeb5fe804a3	616 bytes
@@ -82,6 +102,10 @@
 128x128-flat-3c-irr-18	rgba8	b3a1d9b552e6985e90d72ed63e644c506dc122a0abd0c340db06d843c420da63	Rgba8 128x128 complete
 128x128-flat-3c-irr-18	rgba8-prefix50%	1a165d4f3ae98380e060b7011a32fa929e40064c4d8b6b74a6f1944b29996304	Rgba8 128x128 layers 0/0/0/0/1/1 warnings LengthPastEnd { offset: 102 },Truncated
 128x128-flat-3c-irr-18	rgba8-reduce1	d2ac40c8cf82786a18ccb67622aa6774c8cf0e158df26bc15e5b9695f72e4fe7	Rgba8 64x64 layers -/3/3/3/3/3
+128x128-flat-3c-irr-18	rows	845fa7a14b982e7eaf548982a9d32cac7f79a2c09caa1e22308a9872b404d26c	65 bands of 8 levels complete
+128x128-flat-3c-irr-18	rows-prefix25%	3f7c53ddc3f41a0f546c5a2ae703c348cae9c18116af9ce5d93654960b905001	65 bands of 8 levels layers 0/0/0/0/0/0
+128x128-flat-3c-irr-18	rows-prefix50%	22781b72ab2c89b5de75c6588614752d0ed8908babbed441997a9e56fe875911	65 bands of 8 levels layers 0/0/0/0/1/1
+128x128-flat-3c-irr-18	rows-prefix600	845fa7a14b982e7eaf548982a9d32cac7f79a2c09caa1e22308a9872b404d26c	65 bands of 8 levels layers 2/2/2/2/2/3
 128x128-flat-3c-irr-18	source	168ad2db303b49a2f523ef337b86ef2ccaf1b705d43e75919bde098e17c2bc87	128x128x3
 128x128-flat-3c-irr-18	strict50%	error	Strict(LengthPastEnd { offset: 102 })
 128x128-normal-4c-irr-16	encode	55093230799c24eb3716ecd9bd45c9755ae39780fe8cfddb0eadf661a5eb48fb	8191 bytes
@@ -98,6 +122,11 @@
 128x128-normal-4c-irr-16	reduce3	3963f69e6fc258c676642672ec35c7cc69bcb43dc9efcb4a56dacb8c20764a3c	Rgba8 16x16 layers -/-/-/4/4/4
 128x128-normal-4c-irr-16	reduce5	e35e426a39156457b7546a8a87608f0659aa153f17e9c370561772423a3a6586	Rgba8 4x4 layers -/-/-/-/-/4
 128x128-normal-4c-irr-16	region	e1a2934a0ca66b077becde0f12adca842d91ba76fb76f9c3fc38215d81a8b89f	Rgba8 64x64 complete
+128x128-normal-4c-irr-16	rows	f928c541e7a3f8bdf9bb6180323844d9e3f8aba2e6eddf8b2de5ce8386c3183d	65 bands of 8 levels complete
+128x128-normal-4c-irr-16	rows-prefix2000	b07f2efce5a6d52680c73fda4970cec06269a2f24612ec02d04839f8b653a178	65 bands of 8 levels layers 2/2/2/2/2/2
+128x128-normal-4c-irr-16	rows-prefix25%	cad17be77cf2acc448b8d343729e3c268f0fd2aafc3f6ad2b475346f121c0134	65 bands of 8 levels layers 2/2/2/2/2/3
+128x128-normal-4c-irr-16	rows-prefix50%	e2242a390e91ed263ae6f93935f99b445b76304080011842b11061c5f09b54fe	65 bands of 8 levels layers 2/2/3/3/3/3
+128x128-normal-4c-irr-16	rows-prefix600	1f0734054f2eebf06b730d82d2b3f8fb02ad38399e396881ba996295f77d6ffa	65 bands of 8 levels layers 1/1/1/1/1/1
 128x128-normal-4c-irr-16	source	b2ab904110a49541b9060a73ed70e535f24ace31c09e507920e7037673c59c36	128x128x4
 128x128-normal-4c-irr-16	strict50%	error	Strict(LengthPastEnd { offset: 105 })
 128x128-photo-3c-irr-ht-30	encode	1f35cf2bf464a70ed25e35f964bb9f18a789d997db711fd1f6aa69bc79ed80ec	6096 bytes
@@ -117,6 +146,11 @@
 128x128-photo-3c-irr-ht-30	rgba8	0680cf6caab2544d84088f1ed16bf7808143398a3356b58f127e9292c1628c97	Rgba8 128x128 complete
 128x128-photo-3c-irr-ht-30	rgba8-prefix50%	823776d6f0a9efc635a78677f59e678e4e688ac1bdd4a2519925725005747173	Rgba8 128x128 layers 2/2/3/3/3/3 warnings LengthPastEnd { offset: 112 },Truncated
 128x128-photo-3c-irr-ht-30	rgba8-reduce1	beb77f239e035f449a36d2f879c537e17dec26ac46cf0e004f63cd6c8bf36eea	Rgba8 64x64 layers -/3/3/3/3/3
+128x128-photo-3c-irr-ht-30	rows	aeef2dafa463e1ea5387f86d41b632f73204506f211d71fe069e2afe1328a7c7	65 bands of 8 levels complete
+128x128-photo-3c-irr-ht-30	rows-prefix2000	684b7671e09e6e9ee929b529c93ab9ff6a121a155f4db68ca234e10dbf356ed4	65 bands of 8 levels layers 2/2/2/3/3/3
+128x128-photo-3c-irr-ht-30	rows-prefix25%	1122ed9a5887715b3f8b0d926e03441c5bcb412d0e81244a991234ac6a6c6fdf	65 bands of 8 levels layers 1/1/1/2/2/2
+128x128-photo-3c-irr-ht-30	rows-prefix50%	538cb105845ad026087b43da43899ffb7621ae5e66d9b423b132681b937717a7	65 bands of 8 levels layers 2/2/3/3/3/3
+128x128-photo-3c-irr-ht-30	rows-prefix600	650c0cc083d90848ee1aacae016818e2a4c4611f4d47548b699a0ff7223d230b	65 bands of 8 levels layers 1/1/1/1/1/1
 128x128-photo-3c-irr-ht-30	source	f7ef96543e7fe6c80f475c0422fe822618307f44e85a5f764631e2947180b7fd	128x128x3
 128x128-photo-3c-irr-ht-30	strict50%	error	Strict(LengthPastEnd { offset: 112 })
 128x128-photo-5c-irr-17	encode	0f48bf7839c463e65c801c084f9be3ff2b6599fef51e897d3a3825c6c9e32733	10240 bytes
@@ -133,6 +167,11 @@
 128x128-photo-5c-irr-17	reduce3	06a414765299c3e1630cbf33d6344aa3f3e1786009c8863e4a9a98ef142a855d	Rgba8 16x16 layers -/-/-/4/4/4
 128x128-photo-5c-irr-17	reduce5	36593553d4fa544f2c8a723dc5289f4b076d0cd56a216b1fcdba0c066b2678a0	Rgba8 4x4 layers -/-/-/-/-/4
 128x128-photo-5c-irr-17	region	f1ba5538801ace999ad4d6185b897d82b5b5184feba6495443093fbd01b19980	Rgba8 64x64 complete
+128x128-photo-5c-irr-17	rows	64988f737b93df42780049ee05c70d7c120fea956564a95d428bb5b3f725f2c7	65 bands of 8 levels complete
+128x128-photo-5c-irr-17	rows-prefix2000	c1beb20d1224f82294af6dc66d810d37f8ae94d39ad2fa84d8a3f0f1b0187020	65 bands of 8 levels layers 2/2/2/2/2/2
+128x128-photo-5c-irr-17	rows-prefix25%	483c15766a2b2593c179045b67f986fd22ca4a7afbf989acc76b178b4e9300cb	65 bands of 8 levels layers 2/2/2/3/3/3
+128x128-photo-5c-irr-17	rows-prefix50%	f0498388121facd350659d2338c7034b3fdf9653bb43c326ed6012e252508087	65 bands of 8 levels layers 2/2/3/3/3/3
+128x128-photo-5c-irr-17	rows-prefix600	b9904adc1350ebf01aa57299e76ab3d2affa610579ac4e81b1c5e70df6bf9025	65 bands of 8 levels layers 1/1/1/1/1/1
 128x128-photo-5c-irr-17	source	0f915a0b95eee048d4f2135f10ba422d8b17c19fde0a41158118dcb928287963	128x128x5
 128x128-photo-5c-irr-17	strict50%	error	Strict(LengthPastEnd { offset: 108 })
 128x96-photo-3c-irr-packed-38	encode	a2f7801189a7d1c4ccb39bada4d243ed50e5fd0de46e38016ffd1f4dd08d15c4	4527 bytes
@@ -152,6 +191,11 @@
 128x96-photo-3c-irr-packed-38	rgba8	7101d6bd08808a17c675cc6f3205e278a6c1692a7f5c62dc9100c0e5466d2605	Rgba8 128x96 complete
 128x96-photo-3c-irr-packed-38	rgba8-prefix50%	3d45882586143e9359fbcba81f06b5fcbf9bb64f30f19278f886f63a29b588d5	Rgba8 128x96 layers 0/0/0/0/0/0 warnings Truncated,LengthPastEnd { offset: 2248 }
 128x96-photo-3c-irr-packed-38	rgba8-reduce1	66394ef13d935d02e57e4a6dda115388712974134742924524683b86792c6051	Rgba8 64x48 layers -/3/3/3/3/3
+128x96-photo-3c-irr-packed-38	rows	abd77dc81a1ab580ac8a9845366080916b002180d74f75b8d93e0f24d1b88a4e	50 bands of 8 levels complete
+128x96-photo-3c-irr-packed-38	rows-prefix2000	a52575859e494290c0c85f263ea5e2ff277f8d3350471c1e4f1c01adf48105a8	50 bands of 8 levels layers 0/0/0/0/0/0
+128x96-photo-3c-irr-packed-38	rows-prefix25%	e38eb22a6b0b3b137def8437d97f725f9a5ae8f3cf174b30be7ef0c98e26c466	50 bands of 8 levels layers 0/0/0/0/0/0
+128x96-photo-3c-irr-packed-38	rows-prefix50%	9c42b585287726f775628982edba32c403ac529dba611554b386d74e0d383aea	50 bands of 8 levels layers 0/0/0/0/0/0
+128x96-photo-3c-irr-packed-38	rows-prefix600	92fde76864fc4686440a731fff7ce5b807ba750ed283b5da43160fa6a6cb7a79	50 bands of 8 levels layers 0/0/0/0/0/0
 128x96-photo-3c-irr-packed-38	source	e85bda9a50a5191b6943aad17ed82d060d2c6f8ae5d2168c5a31815401a40388	128x96x3
 128x96-photo-3c-irr-packed-38	strict50%	error	Strict(Truncated)
 160x120-blend-4c-rev-tiled-34	encode	e2dde1e59566857befabc4c46e51e269406d4fe0ce5ad975a67dd523f09cc3fc	31513 bytes
@@ -167,6 +211,11 @@
 160x120-blend-4c-rev-tiled-34	reduce3	5c6a07aacf5dbfed67af3d5061d0bdb1a5d55d70b5b514de164070c3f6ad4d03	Rgba8 20x15 layers -/-/-/5/5/5
 160x120-blend-4c-rev-tiled-34	reduce5	d251c5f2667d76d34bab13fd5df36e44f9f89dff6a107eb9d130faa7a05cc3f0	Rgba8 5x4 layers -/-/-/-/-/5
 160x120-blend-4c-rev-tiled-34	region	d15d5c2d9728266bb412a7b6c3fc52be356ec9eede49db07fac50eb1262f03ae	Rgba8 80x60 complete
+160x120-blend-4c-rev-tiled-34	rows	5d0c09ae6c18e123c63115c10cf6f60ba78a22aec16eeb0bf4236ed2abb05868	62 bands of 8 levels complete
+160x120-blend-4c-rev-tiled-34	rows-prefix2000	1b886f5f6e5075b953abc2d4b7b76afcbb0d7dcb82d5d2d0e564e052376b4c74	62 bands of 8 levels layers 0/0/0/0/0/0
+160x120-blend-4c-rev-tiled-34	rows-prefix25%	8ae8e8e4476cfd06f1e7bd3c17ed7ae24d2547d42efaebe4f6240f8761c144db	62 bands of 8 levels layers 0/0/0/0/0/0
+160x120-blend-4c-rev-tiled-34	rows-prefix50%	274cc3bbaa19c3097ec7833d08cf4af234e322e96d7f35a050ac383d28107d66	62 bands of 8 levels layers 0/0/0/0/0/0
+160x120-blend-4c-rev-tiled-34	rows-prefix600	d9a8dbe44e33474a4bab8ae1a092ae1c40d191f3bcdbcb890145d4c694a0fe42	62 bands of 8 levels layers 0/0/0/0/0/0
 160x120-blend-4c-rev-tiled-34	source	de3b9bf3342500f53a8feb6b8cf063170e46e09dd719ac6c2cfe7f17fd0c9b8c	160x120x4
 160x120-blend-4c-rev-tiled-34	strict50%	error	Strict(LengthPastEnd { offset: 12335 })
 160x120-photo-3c-irr-tiled-33	encode	e9c516886f1c79d59abe2b2d484f716e00dc9068bd7de5d7200d232924123e49	7200 bytes
@@ -186,6 +235,11 @@
 160x120-photo-3c-irr-tiled-33	rgba8	4e5e99e2dc3d13f9a792e2135c945f5bb6356eb8dbfe460106a14a2c3cba340b	Rgba8 160x120 complete
 160x120-photo-3c-irr-tiled-33	rgba8-prefix50%	5fab842e8c1e074ded74a94642a80bec6c4a8e6bfbf2a71b19fbce77d6069b2c	Rgba8 160x120 layers 0/0/0/0/0/0 warnings LengthPastEnd { offset: 2951 },Truncated
 160x120-photo-3c-irr-tiled-33	rgba8-reduce1	d1036e68527ccfa58f2b5b949aa6be3698d391630a37a01324dd57b542c7a670	Rgba8 80x60 layers -/3/3/3/3/3
+160x120-photo-3c-irr-tiled-33	rows	07d405e905223ef1d308771c3d99bf879675ddbffddbc6d2f1f6630285b598b6	62 bands of 8 levels complete
+160x120-photo-3c-irr-tiled-33	rows-prefix2000	77d7147ba3453af8610fc4e29b9ad08bf69d237c3ec280e52b476e1e535920ef	62 bands of 8 levels layers 0/0/0/0/0/0
+160x120-photo-3c-irr-tiled-33	rows-prefix25%	402eca4e69871d5f911e6447b1858c804fdd79a4981d92ebc4baa67803801fd6	62 bands of 8 levels layers 0/0/0/0/0/0
+160x120-photo-3c-irr-tiled-33	rows-prefix50%	5a0aa0cc48ceeecfdf3ea36252f541f73cf69a61ed0422088eb735f0535ab002	62 bands of 8 levels layers 0/0/0/0/0/0
+160x120-photo-3c-irr-tiled-33	rows-prefix600	5ab5f17401af7eb26849e1361557cb08bfd9ea5cc256e3d64feae3e02e792d21	62 bands of 8 levels layers 0/0/0/0/0/0
 160x120-photo-3c-irr-tiled-33	source	2c47cf2fe65815d9ace600791fe8f3c1eccb8d769fb41ad1e007f3d1d90bad98	160x120x3
 160x120-photo-3c-irr-tiled-33	strict50%	error	Strict(LengthPastEnd { offset: 2951 })
 16x16-graphic-4c-rev-02	encode	5a447136378db41337f60cb1e87d0c386be8d65709f758ea5f4aacaaf6d293c7	976 bytes
@@ -200,6 +254,10 @@
 16x16-graphic-4c-rev-02	reduce3	f7cc6e5243f7fb1d4292128a491f99c6dcfd172e419b6022a17b0e6391e1c7d0	Rgba8 2x2 layers -/-/-/2/2/2
 16x16-graphic-4c-rev-02	reduce5	6c59c8baa7c265805b47513221224d8e0f1910300bd9d58a7d2b0c52f0040600	Rgba8 1x1 layers -/-/-/-/-/2
 16x16-graphic-4c-rev-02	region	ac782b628e96f10272a60cbf9cbae115c4956a09b7ab044caee539ea7db221e1	Rgba8 8x8 complete
+16x16-graphic-4c-rev-02	rows	620a32ccbe8f94b707b1f3f373151057250b77b5add6770f3bf2b75aac1d1a42	9 bands of 5 levels complete
+16x16-graphic-4c-rev-02	rows-prefix25%	56911b255a1476118fa61c0acd7e4f4540bce70562431f8002712237edf5e35f	9 bands of 5 levels layers 0/0/1/1/1/1
+16x16-graphic-4c-rev-02	rows-prefix50%	5b88c188c1069898106c3172362d8f1e6c962257e129eaf7c4a97486d6de3d32	9 bands of 5 levels layers 0/1/1/1/1/1
+16x16-graphic-4c-rev-02	rows-prefix600	0acac8b55a03fdb3babbd9d0a1ad4cf834189bcbd0426b96c6f5167cf607d6e1	9 bands of 5 levels layers 1/1/1/1/1/1
 16x16-graphic-4c-rev-02	source	65b2e192aaa3cff59d9380ff480407d43cc7750e725ad7db126dae39ebb1a810	16x16x4
 16x16-graphic-4c-rev-02	strict50%	error	Strict(LengthPastEnd { offset: 89 })
 16x256-strip-3c-irr-23	encode	6791c558c31f09c741b462d65b69658911c12c4bc37c4cae82d95e24dfff44ad	1309 bytes
@@ -218,6 +276,10 @@
 16x256-strip-3c-irr-23	rgba8	f243a8b742399bfc1685dc1bc19d731818fdf35057105f6fe81a1d810437beeb	Rgba8 16x256 complete
 16x256-strip-3c-irr-23	rgba8-prefix50%	5c45a0c8c3218eb9b4ae272be4944cb67d6725c1c3f51f574d41cd54ad43d861	Rgba8 16x256 layers 1/1/2/2/2/2 warnings LengthPastEnd { offset: 102 },Truncated
 16x256-strip-3c-irr-23	rgba8-reduce1	b074c9acea08216e93c99111378f920bfa2c11b8bac99d20b1b8126af65ad3d3	Rgba8 8x128 layers -/2/2/2/2/2
+16x256-strip-3c-irr-23	rows	dc4a46a17c1ff7d38ae2e47ee3d2a4631131267efa9cabd6a4df6ff7b9829aca	129 bands of 9 levels complete
+16x256-strip-3c-irr-23	rows-prefix25%	074ac288b04cee26849003fa94b9ba4bef8f80028e7921cc65b714411f9ecc96	129 bands of 9 levels layers 0/0/1/1/1/1
+16x256-strip-3c-irr-23	rows-prefix50%	8f94e82edb035abefac3da2dcabe1528f14fbb1f60281f77f34144db673bb85d	129 bands of 9 levels layers 1/1/2/2/2/2
+16x256-strip-3c-irr-23	rows-prefix600	4817bb9829db6d5c5994738ac2f0ed0eda29d8fe20d3332980cbd7a2438fdebc	129 bands of 9 levels layers 1/1/1/1/1/1
 16x256-strip-3c-irr-23	source	6f1b1805bae1b8dfafcaaf9b96906eb51333d349b845ee69d47c423bf4deeee7	16x256x3
 16x256-strip-3c-irr-23	strict50%	error	Strict(LengthPastEnd { offset: 102 })
 17x33-photo-3c-irr-03	encode	4d34d5d369fbcef137660604f79702afa9e1977f27da36d023b06872a8327609	600 bytes
@@ -235,6 +297,9 @@
 17x33-photo-3c-irr-03	rgba8	cefc4bfaa31d4978ec0e9a4564def386eb23d3d068cd717491346f2c9466c7ee	Rgba8 17x33 complete
 17x33-photo-3c-irr-03	rgba8-prefix50%	13e9238f1b72d422d98fc21ac4b179606496b767bc738ca2989539afd1202b55	Rgba8 17x33 layers 0/0/1/1/1/1 warnings LengthPastEnd { offset: 102 },Truncated
 17x33-photo-3c-irr-03	rgba8-reduce1	d38af2b84e20a0110aef552c4e5e0e5c6c0f6028e991e3cdaff0b1c5992ad01b	Rgba8 9x17 layers -/1/1/1/1/1
+17x33-photo-3c-irr-03	rows	c2ed167e5cb5d5a031e8750d92e1e825d353a3bc4c1ce26b1e96f0a195657ccb	18 bands of 6 levels complete
+17x33-photo-3c-irr-03	rows-prefix25%	08d7eaf0a2c18fd0704630e8d3b94aca9095bfa115f13865c006e18e4604eb4e	18 bands of 6 levels layers 0/0/0/0/0/1
+17x33-photo-3c-irr-03	rows-prefix50%	82892caa05dcd681bdfb66d137e678ccc7bfbc447eb236de7e378ed76e16ac21	18 bands of 6 levels layers 0/0/1/1/1/1
 17x33-photo-3c-irr-03	source	21bcac4a40d2f7d9b8806405c7cbdfdc3fccf1e314bc23940d2ff49c4cf673ef	17x33x3
 17x33-photo-3c-irr-03	strict50%	error	Strict(LengthPastEnd { offset: 102 })
 200x150-graphic-3c-irr-tiled-35	encode	e71999cf99565fb09eaae33752dd8991c0190413f4e86ec99b7febf0352db786	11250 bytes
@@ -254,6 +319,11 @@
 200x150-graphic-3c-irr-tiled-35	rgba8	f855333c6b174a7d8f415a1407d9da39f403d0b4221a7392abbdfdce4455f70d	Rgba8 200x150 complete
 200x150-graphic-3c-irr-tiled-35	rgba8-prefix50%	946bd675f6157295342b4437af896ec633791f39345d3a8f91da9c639e49dcb1	Rgba8 200x150 layers 0/0/0/0/0/0 warnings LengthPastEnd { offset: 4203 },Truncated
 200x150-graphic-3c-irr-tiled-35	rgba8-reduce1	a55308fc6b70806b50d309fc72f0b014f025d49c4d7e518ed96a0f809d56914f	Rgba8 100x75 layers -/4/4/4/4/4
+200x150-graphic-3c-irr-tiled-35	rows	9ab4d2efeae759c7ef426f319fb5440b5136b12f9d1bb64ace136261906a557b	78 bands of 8 levels complete
+200x150-graphic-3c-irr-tiled-35	rows-prefix2000	f704d4feab325a7dcf42ab68b744d58335ad89eb56b59ef6aa7c99e6c611ab2f	78 bands of 8 levels layers 0/0/0/0/0/0
+200x150-graphic-3c-irr-tiled-35	rows-prefix25%	aa31ab3eed9d2351e72d86d97705b6e04ed75af3d31c980d81872eea6c618acd	78 bands of 8 levels layers 0/0/0/0/0/0
+200x150-graphic-3c-irr-tiled-35	rows-prefix50%	1003b408babd963eb72c7ebe2fba47b7ef1ec1ee5c5128b29e0d0449d4bbaaf2	78 bands of 8 levels layers 0/0/0/0/0/0
+200x150-graphic-3c-irr-tiled-35	rows-prefix600	40376b6aef176f43aca73063577f6ca046612ea20afab50e11d41e5a0230c3d3	78 bands of 8 levels layers 0/0/0/0/0/0
 200x150-graphic-3c-irr-tiled-35	source	844986ad6ce4a8d07390c33917a65efcf2c2d5133ca55e238a647605838055a8	200x150x3
 200x150-graphic-3c-irr-tiled-35	strict50%	error	Strict(LengthPastEnd { offset: 4203 })
 256x256-graphic-4c-irr-21	encode	fb0e3455ea2a717c9952c7ff1090b6b2fb4deeab65473a134f242702d5d699b4	29757 bytes
@@ -270,6 +340,11 @@
 256x256-graphic-4c-irr-21	reduce3	c5f40ad79cc04035c11d3fab6d6a5b74fffe4c03fa9430e9fde4eaffb161bb09	Rgba8 32x32 layers -/-/-/5/5/5
 256x256-graphic-4c-irr-21	reduce5	05abbe701efde902a40f4725d6df083718cc7c0afdd8e5ed8be334e3689f5b6c	Rgba8 8x8 layers -/-/-/-/-/5
 256x256-graphic-4c-irr-21	region	fca1f6bc01278e856a0406f5a24796c6c7a00f4b4379b326ccc9d0ea280ee018	Rgba8 128x128 complete
+256x256-graphic-4c-irr-21	rows	4b6cd53e21c5b11170835288ad156e52c4a235fd298adf3b76a0dad5c96b14fe	129 bands of 9 levels complete
+256x256-graphic-4c-irr-21	rows-prefix2000	5c9267ddb1138654672405efc061b5f654a5d3dbc6cf9ac031f66dfe1c1a72d1	129 bands of 9 levels layers 2/2/2/2/2/2
+256x256-graphic-4c-irr-21	rows-prefix25%	c8803054f2506c01c791e2dd7176d31e6e06dc16ef6e03e552a13decaa96fa03	129 bands of 9 levels layers 2/3/3/3/3/3
+256x256-graphic-4c-irr-21	rows-prefix50%	d925cf16e41655530c56313ff09ec46d416e0965b837627a198faa0538ba87ef	129 bands of 9 levels layers 3/3/4/4/4/4
+256x256-graphic-4c-irr-21	rows-prefix600	fc5688287d8d06f0f6e65ffcb1bd9df8e10d44abfdbd98804333bd9904725849	129 bands of 9 levels layers 1/1/1/1/1/1
 256x256-graphic-4c-irr-21	source	4622b1dc47cda60fd93db91e9f732bf530022234364cf7dc364e1185547e374c	256x256x4
 256x256-graphic-4c-irr-21	strict50%	error	Strict(LengthPastEnd { offset: 105 })
 256x256-photo-3c-irr-19	encode	2578698bf05bf9536604db023c436186393ad461532f56155794a1107ecb0f50	19470 bytes
@@ -289,6 +364,11 @@
 256x256-photo-3c-irr-19	rgba8	981310e9639030da2add8a24b2f10ae0e71514263d2bf73cd2d01e922912baef	Rgba8 256x256 complete
 256x256-photo-3c-irr-19	rgba8-prefix50%	8984a98aec5a2e1c84d91fd6c5c0a5a36bb713a45d267b96a52d8857017843d7	Rgba8 256x256 layers 3/3/3/4/4/4 warnings LengthPastEnd { offset: 102 },Truncated
 256x256-photo-3c-irr-19	rgba8-reduce1	62682d28a8b27a55304bca16e9e2c9754d28e5944dce73b898fbc77a6fa33838	Rgba8 128x128 layers -/4/4/4/4/4
+256x256-photo-3c-irr-19	rows	0a9d869ac0b485676665ba69899640e9022c5298e7eb6bbe22b059c6957e3c40	129 bands of 9 levels complete
+256x256-photo-3c-irr-19	rows-prefix2000	3d4ec2bcbc8038253dd6e40ef5c65a2ae4c98c0e2db8efa584f0480e2cb7b75a	129 bands of 9 levels layers 2/2/2/2/2/2
+256x256-photo-3c-irr-19	rows-prefix25%	f5bca5a067e854842cb58890fcd29c6a622c125348810ea7c41d7f497191c312	129 bands of 9 levels layers 2/2/2/3/3/3
+256x256-photo-3c-irr-19	rows-prefix50%	0d543ba13c7ed656ac868abef19cb2b9cd54acca42c56b2070b1a7ca0ec17bf6	129 bands of 9 levels layers 3/3/3/4/4/4
+256x256-photo-3c-irr-19	rows-prefix600	1584aab4dde40843deca60ff2da933ab1e61c9122833f0ee1798c1da105592c5	129 bands of 9 levels layers 1/1/1/1/1/1
 256x256-photo-3c-irr-19	source	70fc7ab1923db9d35fb8f2f5e8bcd875da789a8f6a01f6408e5df781a24474a0	256x256x3
 256x256-photo-3c-irr-19	strict50%	error	Strict(LengthPastEnd { offset: 102 })
 256x256-photo-3c-rev-20	encode	ec6da28fe86e2580c62e0624a8cd87df8219347c7c1ae68c5989acbf9986f10b	57965 bytes
@@ -307,6 +387,11 @@
 256x256-photo-3c-rev-20	rgba8	40d34168e94f249505d782b0aac8c5d92f2d02b0852f89492cad0d346695fa80	Rgba8 256x256 complete
 256x256-photo-3c-rev-20	rgba8-prefix50%	b2e819e2585db2d4f1f2a6aed5b5916c2c8d6849c88c25e8ee14483a8d78dfbe	Rgba8 256x256 layers 4/4/5/5/5/5 warnings LengthPastEnd { offset: 86 },Truncated
 256x256-photo-3c-rev-20	rgba8-reduce1	30bf706efe479db0a030f47794d8a21f9efe965380b5ec1c9412946ca1929c89	Rgba8 128x128 layers -/5/5/5/5/5
+256x256-photo-3c-rev-20	rows	5d65d6c77f06217bf50f264a86e5d61648e4dffb9aa4d7c6b2c8474fac43c48b	129 bands of 9 levels complete
+256x256-photo-3c-rev-20	rows-prefix2000	411975c2506cc62e2405abf61f9890771bf5eddf36573afc0a1a02b598316593	129 bands of 9 levels layers 2/2/2/2/2/2
+256x256-photo-3c-rev-20	rows-prefix25%	fb5fddde77fda4d99f8fc36243053890f315a0fee91fad346bbf1e5af5af77f1	129 bands of 9 levels layers 3/3/4/4/4/4
+256x256-photo-3c-rev-20	rows-prefix50%	38d4083484fe02a9942cab80dd0540e4484264cfbc2478098888ce4e00f3b411	129 bands of 9 levels layers 4/4/5/5/5/5
+256x256-photo-3c-rev-20	rows-prefix600	45a005f63a003b416cf4c354d3ad8ad959b604a95341be747ed6aac431dad369	129 bands of 9 levels layers 1/1/1/1/1/1
 256x256-photo-3c-rev-20	source	7e7164640cc119d8a95d6698514516229bfa6e4fc0c4110ccc6eb90a13b957f3	256x256x3
 256x256-photo-3c-rev-20	strict50%	error	Strict(LengthPastEnd { offset: 86 })
 256x64-photo-3c-irr-22	encode	f07a3c07e8ebac6eb0810cdbe5d06b88ab8df9f39579ae7a7f300bbe0a6799f7	6143 bytes
@@ -326,6 +411,11 @@
 256x64-photo-3c-irr-22	rgba8	4b3bddb1aeb066cde61661e6818b54b1cf48c805bb38f124b8bd85b19d1688fd	Rgba8 256x64 complete
 256x64-photo-3c-irr-22	rgba8-prefix50%	c8a95b10f4f5d70835dd1f56f07de0c49e2204d2864b83e231704a934308e221	Rgba8 256x64 layers 2/2/3/3/3/3 warnings LengthPastEnd { offset: 102 },Truncated
 256x64-photo-3c-irr-22	rgba8-reduce1	a7423a937697c6fd4c9ce4e38e836d6bd55cc7ca02db050575fdf5c923788abe	Rgba8 128x32 layers -/3/3/3/3/3
+256x64-photo-3c-irr-22	rows	a2ac5414973e4f2214b233b0ba1e8fca969e34a139a4cb498ab115926098024e	35 bands of 9 levels complete
+256x64-photo-3c-irr-22	rows-prefix2000	02fdd46c84f20c84553e09c2c92cc1738ef9b13749f61592e5f3ec8a1c59ebc0	35 bands of 9 levels layers 2/2/2/2/2/2
+256x64-photo-3c-irr-22	rows-prefix25%	a099980a0396bc8ed2a7acf0b3d1b3a7d1696919bbc1900305b8cc4f42565981	35 bands of 9 levels layers 1/1/2/2/2/2
+256x64-photo-3c-irr-22	rows-prefix50%	d8587dbfade407c6b0fd7a9310cafff86509c500158b1aa9c4ffa97a45d81209	35 bands of 9 levels layers 2/2/3/3/3/3
+256x64-photo-3c-irr-22	rows-prefix600	ff22e83c59b4bbedca9dbe9ac065c798826a545f6ac4a13be7c873cb8704f66f	35 bands of 9 levels layers 1/1/1/1/1/1
 256x64-photo-3c-irr-22	source	fc153a14017f0f4eed228a27cfaed9411b80475df9db69a20388d42f94afcaac	256x64x3
 256x64-photo-3c-irr-22	strict50%	error	Strict(LengthPastEnd { offset: 102 })
 256x8-strip-4c-irr-24	encode	a4c35a30772bf690fbe3738a619e5f74e91ba59f174f9027fa4cc123be060109	878 bytes
@@ -341,6 +431,10 @@
 256x8-strip-4c-irr-24	reduce3	ab65f90621fbcb85bc7ae615f10eb919505c6897d57062733f103615da4cdfbe	Rgba8 32x1 layers -/-/-/2/2/2
 256x8-strip-4c-irr-24	reduce5	fc00d242eab544aa08fe325146ca7471ed43c8039f1dedbb65fc0f91491ca480	Rgba8 8x1 layers -/-/-/-/-/2
 256x8-strip-4c-irr-24	region	45b7aa99a397ea36325b62ba55384c85897fb03a0f8f024ee58871ef62f7ae69	Rgba8 128x4 complete
+256x8-strip-4c-irr-24	rows	b39d8f2b08f402d13ec68aed2409aabd53666c4d158cb6d757ee39609d4f2855	10 bands of 9 levels complete
+256x8-strip-4c-irr-24	rows-prefix25%	c0a494545a438694b5755055e11429ed3d90d50532aa09a02d4b4ca19f696a31	10 bands of 9 levels layers 0/0/0/0/1/1
+256x8-strip-4c-irr-24	rows-prefix50%	53f2d58e4841a653a9c6965a9f5e212d2d2b0c99634912b79f2839fe1e976146	10 bands of 9 levels layers 0/1/1/1/1/1
+256x8-strip-4c-irr-24	rows-prefix600	b33122e1ea69566a29fb22b7e37e35fa552e302df9ee4517223cc321294f4f3c	10 bands of 9 levels layers 1/1/1/1/1/1
 256x8-strip-4c-irr-24	source	d230aca28c3f58c49958d6f754178d86cb91095df21daaa7a38335f07329c873	256x8x4
 256x8-strip-4c-irr-24	strict50%	error	Strict(LengthPastEnd { offset: 105 })
 32x32-cutout-4c-irr-06	encode	f5818ea8c78b538ebf968898b173f6474ac4cb66ceb42bfeec0f3c0f833741b1	599 bytes
@@ -355,6 +449,9 @@
 32x32-cutout-4c-irr-06	reduce3	ad12cde479169aa399cd42ca81485ed7f63135b67f02a2c5662e129668339eee	Rgba8 4x4 layers -/-/-/1/1/1
 32x32-cutout-4c-irr-06	reduce5	2ee34c77c65b749fb39e4fbbff3ab106ba51f8cb92ce037c9c97f40425bfbb35	Rgba8 1x1 layers -/-/-/-/-/1
 32x32-cutout-4c-irr-06	region	6ab93c7e2af7e4e21135381290c61a46cc5c3af318424c77a308f66a22fc4804	Rgba8 16x16 complete
+32x32-cutout-4c-irr-06	rows	c3a9617242ea084339b5b928c6292215f7bc471f2b7c85966b09753b83720adb	17 bands of 6 levels complete
+32x32-cutout-4c-irr-06	rows-prefix25%	ffc7142ab02cedf32e34fac0931476a1a8500d6519f4862b68d8b9359ef9823c	17 bands of 6 levels layers 0/0/0/0/0/1
+32x32-cutout-4c-irr-06	rows-prefix50%	a1c61fcdd6108ab31a730e5ea90056f2e4f661d4d83c14cc7dc859d3adaafa8b	17 bands of 6 levels layers 0/0/1/1/1/1
 32x32-cutout-4c-irr-06	source	0dfd574a145f3a98cdfef4b3f9fbaccbd923580e253d69c5ec280d03f2520e1d	32x32x4
 32x32-cutout-4c-irr-06	strict50%	error	Strict(LengthPastEnd { offset: 105 })
 32x32-normal-3c-rev-05	encode	19cdfdb8c17907478aaf5cffb78ea186e0d44845efbd19f1418f5ca90386265b	3044 bytes
@@ -373,6 +470,11 @@
 32x32-normal-3c-rev-05	rgba8	6cd24fc760ff818a23c8bb0e251dddb9c2b4ca1a86c5515a0d9d44533c82f268	Rgba8 32x32 complete
 32x32-normal-3c-rev-05	rgba8-prefix50%	b2dc8633e744ec2541ed2423c53db3fd2380b02c08e023dea94a85b4819712d8	Rgba8 32x32 layers 1/2/2/2/2/2 warnings LengthPastEnd { offset: 86 },Truncated
 32x32-normal-3c-rev-05	rgba8-reduce1	a8e6dc29c4d5f29bd1c103f753a3b3dae0abc92655751775ac01b3c0c9294b0b	Rgba8 16x16 layers -/2/2/2/2/2
+32x32-normal-3c-rev-05	rows	997869a7077b1dc3d0eff1e9408a77501fe5358e654835a957f4941e916da27c	17 bands of 6 levels complete
+32x32-normal-3c-rev-05	rows-prefix2000	33783e6a688ff9c9a36789aa99735c8acdff049e17d53a91f08cdb41a8cd4149	17 bands of 6 levels layers 1/2/2/2/2/2
+32x32-normal-3c-rev-05	rows-prefix25%	59d7639616dc3c9b3d59d03e60966377ac84c87589559ccee2be3588359bc68f	17 bands of 6 levels layers 1/1/1/2/2/2
+32x32-normal-3c-rev-05	rows-prefix50%	e86635dfa484547996923afa586f03b790f6ece3ffc51fc32f4623ee830a0801	17 bands of 6 levels layers 1/2/2/2/2/2
+32x32-normal-3c-rev-05	rows-prefix600	39d998853e1ec0f3f4e279b83bcb6cab954397f6a3260c46c8b48406739a72a1	17 bands of 6 levels layers 1/1/1/1/1/1
 32x32-normal-3c-rev-05	source	d388ffdd523609060ab1a58780fe0d91b9adfe2b5f9af97f57f531316a0a39a8	32x32x3
 32x32-normal-3c-rev-05	strict50%	error	Strict(LengthPastEnd { offset: 86 })
 32x32-photo-3c-irr-04	encode	0436739f7e17313d61bf484ca85fe1e507ef6cfd2c0f4ce96b4cdbd5eaee90f3	600 bytes
@@ -390,6 +492,9 @@
 32x32-photo-3c-irr-04	rgba8	7e2052a485d59e34577322b9c28f5db31e9328992b7e067577e74821126d0f51	Rgba8 32x32 complete
 32x32-photo-3c-irr-04	rgba8-prefix50%	c5ef7a73c2311c8bf795e5989b7ac135ca42338fdf86d0825e3c478780b58bda	Rgba8 32x32 layers 0/0/0/1/1/1 warnings LengthPastEnd { offset: 102 },Truncated
 32x32-photo-3c-irr-04	rgba8-reduce1	3dd5280b3ed46289bbb0bc89245117ff9e26fd7ab89102e11ac5135b252530f8	Rgba8 16x16 layers -/1/1/1/1/1
+32x32-photo-3c-irr-04	rows	87535f166f95364b62eb86e0b8c0b882aa54f0a9e520710e8d22ef9701ab7958	17 bands of 6 levels complete
+32x32-photo-3c-irr-04	rows-prefix25%	e88f65fa3492348ae0a57917bc024b18f3bdaa6fa54722c63305a20ea90bf5ee	17 bands of 6 levels layers 0/0/0/0/0/1
+32x32-photo-3c-irr-04	rows-prefix50%	bfa004721060d16ea0494badb01ecd9cd14a8551d63a3cace6cd839576bd0c44	17 bands of 6 levels layers 0/0/0/1/1/1
 32x32-photo-3c-irr-04	source	69f73ce1f752058d44d0271b296f47544c1ef70779b2bd49b79bd61f44b69ae3	32x32x3
 32x32-photo-3c-irr-04	strict50%	error	Strict(LengthPastEnd { offset: 102 })
 33x17-blend-4c-rev-07	encode	da173cf5fb38119489c0e34cf975037d95d5aa6081fb6553532bd128cf6ca7ab	2214 bytes
@@ -405,6 +510,11 @@
 33x17-blend-4c-rev-07	reduce3	2916db362c5ae76468b6e46e9d6e4711babcfced96aafaecda70203818d72789	Rgba8 5x3 layers -/-/-/2/2/2
 33x17-blend-4c-rev-07	reduce5	224cab0c7b7deb2a96fb012e594cc94f1ba14f24929fcd8e3a9184dc4c6d7741	Rgba8 2x1 layers -/-/-/-/-/2
 33x17-blend-4c-rev-07	region	ca64d0f2703ed9a94410b368fa3dbd877ea9286adcef9ea3d6cacd79116e4755	Rgba8 16x8 complete
+33x17-blend-4c-rev-07	rows	e45eaac9c67f8bd0722a3765db891c27b3a0c89a526612fde8696ea46ab31eca	11 bands of 6 levels complete
+33x17-blend-4c-rev-07	rows-prefix2000	988dd8513e15c8adf2fab299fa28f80e384851c2ac57472ccd6fa6c55a84ba07	11 bands of 6 levels layers 1/2/2/2/2/2
+33x17-blend-4c-rev-07	rows-prefix25%	ed31d5ac2b866779686c96e38d8b7d80c2172e4489cc2b74b02f825fedfa456f	11 bands of 6 levels layers 0/1/1/1/1/1
+33x17-blend-4c-rev-07	rows-prefix50%	a1b5571a5b0453dd73fceafa4f677c14ea27c64892c8a736a7a132e70d65706b	11 bands of 6 levels layers 1/2/2/2/2/2
+33x17-blend-4c-rev-07	rows-prefix600	c749f1936f166e0b5aa641127224590cdbaf7064bfd0bdff321a35f5112acafa	11 bands of 6 levels layers 1/1/1/1/1/1
 33x17-blend-4c-rev-07	source	d4535e5fbeae33375eb90e244ba52b5ba7cb87d3e8f5a19d27b5e768eb13c592	33x17x4
 33x17-blend-4c-rev-07	strict50%	error	Strict(LengthPastEnd { offset: 89 })
 512x512-cutout-4c-irr-26	encode	76991056254a67a761af71a506d586d9cd591cb5b7717751c0d670a06dc12035	65186 bytes
@@ -426,6 +536,11 @@
 512x512-photo-3c-irr-25	rgba8	b94ac590adc413f9e3dc50e70763dd74f0f9fe1ccc0ca21f1362a0318b1130eb	Rgba8 512x512 complete
 512x512-photo-3c-irr-25	rgba8-prefix50%	f753c5ce412c3fe406aa4edf4716cac9ccc689399cfc6e68902902ac585b1c55	Rgba8 512x512 layers 3/3/3/4/4/4 warnings LengthPastEnd { offset: 102 },Truncated
 512x512-photo-3c-irr-25	rgba8-reduce1	58cc590f788df8a4685de9fb6977c1d85ae0e1b29e84ca5f095513aab68516b9	Rgba8 256x256 layers -/5/5/5/5/5
+512x512-photo-3c-irr-25	rows	f130b17928423537cd29c0e4afb43af0bfa04c78d0d8cddc20080551f8b7e3d2	257 bands of 10 levels complete
+512x512-photo-3c-irr-25	rows-prefix2000	72f3396c7ba8e41d93412c5d758e3b423937f9c765796f8d0f87694d04255378	257 bands of 10 levels layers 2/2/2/2/2/2
+512x512-photo-3c-irr-25	rows-prefix25%	7b138c121db97cd83aac15cf26593bcfb0260433c8690ad4ac6a1b92c0d95e86	257 bands of 10 levels layers 2/2/2/3/3/3
+512x512-photo-3c-irr-25	rows-prefix50%	a0b65c8d32bb42c5a1615670b2b1be45606a88cddb399845ffc4e81576e6e0cb	257 bands of 10 levels layers 3/3/3/4/4/4
+512x512-photo-3c-irr-25	rows-prefix600	098ec0a3c22f3a948ce466bac069ff6b55ed681aac8a707a2961d15f2c40db62	257 bands of 10 levels layers 1/1/1/1/1/1
 512x512-photo-3c-irr-25	source	2a3f323338c5ecb7966ee2e14abd7e53c2377ce7aa792d100df1d244a9690549	512x512x3
 512x512-photo-3c-irr-25	strict50%	error	Strict(LengthPastEnd { offset: 102 })
 64x64-graphic-3c-rev-09	encode	781724ab34069e99fd41fd146794b2321ea91519f80a4b89c80c9c77c762329b	4495 bytes
@@ -444,6 +559,11 @@
 64x64-graphic-3c-rev-09	rgba8	fce152db98a6b036d35de55e78402bbd64469bc5bda9a3a62e8044baa8f5fab3	Rgba8 64x64 complete
 64x64-graphic-3c-rev-09	rgba8-prefix50%	ed9f9ee9e0bdcc608aa89c51681b9cc3d448e4af063ead7d049297c0ecc73538	Rgba8 64x64 layers 2/2/3/3/3/3 warnings LengthPastEnd { offset: 86 },Truncated
 64x64-graphic-3c-rev-09	rgba8-reduce1	e349e3ada8f596bd7ab29dcaac67999b0279ab817023d41b6af2d36001d49846	Rgba8 32x32 layers -/3/3/3/3/3
+64x64-graphic-3c-rev-09	rows	93bbfde5c8493845629abdd6b5020577bff24314d9d69e0bebf056f2c3369cce	33 bands of 7 levels complete
+64x64-graphic-3c-rev-09	rows-prefix2000	a4e2e6b46b15de0b6e39c77011f1c3612b27f092e17bf8323034370a4d4b34f4	33 bands of 7 levels layers 2/2/3/3/3/3
+64x64-graphic-3c-rev-09	rows-prefix25%	d7ef514ec036c61a54abe9f29b266fa89c80701837b5dc57f55564267c48fa02	33 bands of 7 levels layers 1/2/2/2/2/2
+64x64-graphic-3c-rev-09	rows-prefix50%	0b77ea04c67340427fdfbba8f9a07ae44754d81a34b55141d8c0dbfc08eefa15	33 bands of 7 levels layers 2/2/3/3/3/3
+64x64-graphic-3c-rev-09	rows-prefix600	8ab060f057cda4087e9edb8eec736cce3a9048c7f59c3071d060e6720a201910	33 bands of 7 levels layers 1/1/1/1/1/1
 64x64-graphic-3c-rev-09	source	7668488fc3c6baba4ca3f5a841b32cfe5ce4b707de49ab2d815070bd52c2b554	64x64x3
 64x64-graphic-3c-rev-09	strict50%	error	Strict(LengthPastEnd { offset: 86 })
 64x64-mask-1c-irr-10	encode	7c59f5c54fc4cc0b3c6e86232e3d89eec26cf575827f78de41d2e5a7ab3ae8be	599 bytes
@@ -461,6 +581,9 @@
 64x64-mask-1c-irr-10	rgba8	2e65b1d3fe8d3bc71a216b6e2ed554cb0970969062cb1dc310f7b4a3ec6d4196	Rgba8 64x64 complete
 64x64-mask-1c-irr-10	rgba8-prefix50%	64bc2bd9fafc730f11349cb1b207ad0e7ad00c79645f02bd5a0c135e6e7cfe3c	Rgba8 64x64 layers 0/0/0/1/1/1 warnings LengthPastEnd { offset: 96 },Truncated
 64x64-mask-1c-irr-10	rgba8-reduce1	8c80d8e82d187f3741e63deebc63ee553ff56a0bdd3250fed643e5a74ade31e9	Rgba8 32x32 layers -/1/1/1/1/1
+64x64-mask-1c-irr-10	rows	1353d6596e27db525a2352d92f03844d2c5a60c3f7ecf64a16dd1a5c78dc3d93	33 bands of 7 levels complete
+64x64-mask-1c-irr-10	rows-prefix25%	47a5d57fc3399d25750d60c01b7723dd6a327acb2e122e524b9b8e39bbdc7f72	33 bands of 7 levels layers 0/0/0/0/1/1
+64x64-mask-1c-irr-10	rows-prefix50%	733328941bf550abffef9a628e773c29c9aad36baa01f356b574ea0273c0b483	33 bands of 7 levels layers 0/0/0/1/1/1
 64x64-mask-1c-irr-10	source	7a8e9df8a23bea9e14683a1e8277e2c3ca1d0b696d20c99b11940f9a23291ff1	64x64x1
 64x64-mask-1c-irr-10	strict50%	error	Strict(LengthPastEnd { offset: 96 })
 64x64-mask-1c-irr-packed-39	encode	820b3d1d69f88b5f8091119925e813d51894c3374978151140eed090d8533534	597 bytes
@@ -478,6 +601,9 @@
 64x64-mask-1c-irr-packed-39	rgba8	2eb59ef413943f9a7b315b7dad4c43c831ee1050dfe299dee47367bdf43bb254	Rgba8 64x64 complete
 64x64-mask-1c-irr-packed-39	rgba8-prefix50%	be18e9de43c3be322e01b2d578cdd31e73cb626d1f2d943e825d1fe9a3b934d0	Rgba8 64x64 layers 0/0/0/1/1/1 warnings LengthPastEnd { offset: 96 },Truncated
 64x64-mask-1c-irr-packed-39	rgba8-reduce1	50f4c57aa60f116162e0c04499718c78415c8bac710362caf3dfc28db2f91bb0	Rgba8 32x32 layers -/1/1/1/1/1
+64x64-mask-1c-irr-packed-39	rows	d3852ac681de80ecd50fcd8c449b1b0a8e4cc159be402c4909ae407855ae02cb	33 bands of 7 levels complete
+64x64-mask-1c-irr-packed-39	rows-prefix25%	544a0b64f786fc7130cf9ead95aff1a89d990631fec7027906d6a6bdde5f4e6b	33 bands of 7 levels layers 0/0/0/0/0/0
+64x64-mask-1c-irr-packed-39	rows-prefix50%	a66e6bf9b657df6215ed8a0170cfbf9473914a4aadc160d3c9c1036ee6113dc1	33 bands of 7 levels layers 0/0/0/1/1/1
 64x64-mask-1c-irr-packed-39	source	818a9d8cce527419c3aaff34d686799ea44e69b2645770d2327f02067b46b228	64x64x1
 64x64-mask-1c-irr-packed-39	strict50%	error	Strict(LengthPastEnd { offset: 96 })
 64x64-mask-1c-irr-part1-29	encode	a766a2c89695cf4ef8f51bfc51785a5fc7fa8df568e5efab2b7733eaa47ce6bb	1866 bytes
@@ -496,6 +622,10 @@
 64x64-mask-1c-irr-part1-29	rgba8	c85da5109112da85310352ad9bc2de1786708d910dbd094d53558adc60a209df	Rgba8 64x64 complete
 64x64-mask-1c-irr-part1-29	rgba8-prefix50%	82c912f56ec92ec9d51b3f4f5b0a55d00ddf4ab06e25facb851e11ad8fd1d4eb	Rgba8 64x64 layers 0/0/1/1/1/1 warnings LengthPastEnd { offset: 96 },Truncated
 64x64-mask-1c-irr-part1-29	rgba8-reduce1	3f0ee5876891cd5b2a5a9d6ba99c7e966a9f8c4affcde2e96f5dd622ee4785c2	Rgba8 32x32 layers -/1/1/1/1/1
+64x64-mask-1c-irr-part1-29	rows	9415a0236f404f078a9fc2b650b7d456f4a397df7a0335f277f58fa141ff6924	33 bands of 7 levels complete
+64x64-mask-1c-irr-part1-29	rows-prefix25%	fd5012b472459e224d075fb26afeb209bffbbbdb6108a198fab72074d562d18f	33 bands of 7 levels layers 0/0/1/1/1/1
+64x64-mask-1c-irr-part1-29	rows-prefix50%	4806cda6c962b8b789f4c583c89f2fdbabf9c6a52767c5c3bc576a3bd957e0a9	33 bands of 7 levels layers 0/0/1/1/1/1
+64x64-mask-1c-irr-part1-29	rows-prefix600	d11e9c58881d6b3706cc15834119f96a98d81a8005c4d0147bd95653b542f49e	33 bands of 7 levels layers 0/0/1/1/1/1
 64x64-mask-1c-irr-part1-29	source	f2385ac4ff25af3900d1b9930c8c06b088c77d6118446ce96b19ef0e5babfe5e	64x64x1
 64x64-mask-1c-irr-part1-29	strict50%	error	Strict(LengthPastEnd { offset: 96 })
 64x64-mask-2c-irr-11	encode	977a2ad4adc02920a2b9a639c42f9e2781178a0b97b929aab6dec4a726dbca01	1024 bytes
@@ -514,6 +644,10 @@
 64x64-mask-2c-irr-11	rgba8	0c29ce36e96d2d625fd89c26150ecfb6227ee5a73dc575c3e132dc6dc7ed527a	Rgba8 64x64 complete
 64x64-mask-2c-irr-11	rgba8-prefix50%	cd996c13b67aeb2a89ae2764bf5897209a3a2b0963663f696d9d43a660b00560	Rgba8 64x64 layers 0/0/1/1/1/1 warnings LengthPastEnd { offset: 99 },Truncated
 64x64-mask-2c-irr-11	rgba8-reduce1	57d07f888119acc8ad87b38642afd6d979d50f30cbeb13a0a2a6688aca5df1c8	Rgba8 32x32 layers -/2/2/2/2/2
+64x64-mask-2c-irr-11	rows	a1e66940b77a94170b6891833bd682158522961ed46666c342cb1a6905aafe5f	33 bands of 7 levels complete
+64x64-mask-2c-irr-11	rows-prefix25%	bbb14a43bea45ab47b885639afa7df61048b9a234e29ef4f10dda9d7c8058b89	33 bands of 7 levels layers 0/0/0/0/1/1
+64x64-mask-2c-irr-11	rows-prefix50%	666e6ca2b2440005cef32898654eed32812be363acb7cb045b25d3a2cf84aa30	33 bands of 7 levels layers 0/0/1/1/1/1
+64x64-mask-2c-irr-11	rows-prefix600	6e1c8ccd4510f287e9868849637922d23110ced205434a67e93cf2c90a0c01d8	33 bands of 7 levels layers 1/1/1/1/1/1
 64x64-mask-2c-irr-11	source	4356d9ac167c08f8b0c5d3e5292cd4b7702d082cbd169463de7e9f79c1649f85	64x64x2
 64x64-mask-2c-irr-11	strict50%	error	Strict(LengthPastEnd { offset: 99 })
 64x64-mask-2c-rev-12	encode	b8f67cb4fc5466fcdc5e1281b5584dfe997e82d368612a515c5222b710e7d906	3946 bytes
@@ -532,6 +666,11 @@
 64x64-mask-2c-rev-12	rgba8	861c509b0bb84fb3fb68d0ab62274f34498d88b1f4c0088366ebad7a76215b54	Rgba8 64x64 complete
 64x64-mask-2c-rev-12	rgba8-prefix50%	e8dd5a5be701f389fdd7e661021ff58e08be7689ebe92c46bcef1aea9f1b2554	Rgba8 64x64 layers 2/3/3/3/3/3 warnings LengthPastEnd { offset: 83 },Truncated
 64x64-mask-2c-rev-12	rgba8-reduce1	ea39bf093632aa217e6536ec661858c531c533bedc4cabed8d6e591f16f0ae15	Rgba8 32x32 layers -/3/3/3/3/3
+64x64-mask-2c-rev-12	rows	b765431c0e475b6b7c0da07f8e19ef42db4288bd46dfb46a557822391d56a4e0	33 bands of 7 levels complete
+64x64-mask-2c-rev-12	rows-prefix2000	936f35ed4a225b88a945e2b0828fab73edd8475cd6f0cf3898402f518e3d890b	33 bands of 7 levels layers 2/3/3/3/3/3
+64x64-mask-2c-rev-12	rows-prefix25%	0019269a5b3673c3a5b6d6ca25d3cd4dd716a05d7883a4376c9085eae00968ad	33 bands of 7 levels layers 1/2/2/2/2/2
+64x64-mask-2c-rev-12	rows-prefix50%	89d425678c14c27160daa02b4de1b065ba776b23402b55c97a1dc30b67031aab	33 bands of 7 levels layers 2/3/3/3/3/3
+64x64-mask-2c-rev-12	rows-prefix600	641aa8d421ae995b9a2b8d62759bdb28104f575ab6011edc2c1cac72ff4c23e5	33 bands of 7 levels layers 1/1/1/1/1/1
 64x64-mask-2c-rev-12	source	b741ad236388ffe9bd308ea1f923837f1ad0c7be5fdadd49776ad42160986304	64x64x2
 64x64-mask-2c-rev-12	strict50%	error	Strict(LengthPastEnd { offset: 83 })
 64x64-photo-3c-irr-08	encode	9ea69e003d59c1d28a556df6c5d07a9e1375d92c130e46ed8133fff13a46615c	1536 bytes
@@ -550,6 +689,10 @@
 64x64-photo-3c-irr-08	rgba8	b71430c8558aa15c86dc334fa11d77020a8bf5b207aff7c8b18b0ac780885d29	Rgba8 64x64 complete
 64x64-photo-3c-irr-08	rgba8-prefix50%	a315c45fb6c6bbbaf99578a934af66fe0d9d37285a69077ef89d9f6c4b177917	Rgba8 64x64 layers 1/1/1/2/2/2 warnings LengthPastEnd { offset: 102 },Truncated
 64x64-photo-3c-irr-08	rgba8-reduce1	48a53b8c081df126637ca044562a77236f64ef9c50f46776d4adb201f3e0f320	Rgba8 32x32 layers -/2/2/2/2/2
+64x64-photo-3c-irr-08	rows	47101bf3fd91b7aff6ee00d09fd825ce49f5f415f312c19e6b68cb0afcd38b60	33 bands of 7 levels complete
+64x64-photo-3c-irr-08	rows-prefix25%	487415efdfe8cc12908294c2ae0e18d83a8cf891f31007f6b19215d5efd36d6b	33 bands of 7 levels layers 0/0/0/1/1/1
+64x64-photo-3c-irr-08	rows-prefix50%	09e43694c85263a3079d17b312c1c9347ef0c1a346adace873ad58a3763017d5	33 bands of 7 levels layers 1/1/1/2/2/2
+64x64-photo-3c-irr-08	rows-prefix600	b05a144e61c19a756adeeff6dc0324888e483193df88a71f8c11c54c2d7b3909	33 bands of 7 levels layers 1/1/1/1/1/1
 64x64-photo-3c-irr-08	source	de3602b2e5819f24c4303642da36f14b16aa30ffc3551b2a57ad93fb53407d83	64x64x3
 64x64-photo-3c-irr-08	strict50%	error	Strict(LengthPastEnd { offset: 102 })
 64x64-photo-3c-irr-part1-27	encode	11a20be81217c1e1de5c40c8b6c3664a32950c2d1cca3e92527226ed9982d9bc	6313 bytes
@@ -569,6 +712,11 @@
 64x64-photo-3c-irr-part1-27	rgba8	f65d7bb6c02c54423daf827755d44a9447d3609803121f7d512853963fb3672e	Rgba8 64x64 complete
 64x64-photo-3c-irr-part1-27	rgba8-prefix50%	0049de727962f87a1d5a7d3a88ae02a2fd79db32dc94b6793ba8f889ee8b6de2	Rgba8 64x64 layers 0/1/1/1/1/1 warnings LengthPastEnd { offset: 102 },Truncated
 64x64-photo-3c-irr-part1-27	rgba8-reduce1	c0402184d1c65e7296fbe99c4f5ce24d2b82b560bc631c21dda1a85019972eeb	Rgba8 32x32 layers -/1/1/1/1/1
+64x64-photo-3c-irr-part1-27	rows	5eefd84f2547b4352f578f02e3c96e6ba0d922c2deaf299849d8588aabe84f7b	33 bands of 7 levels complete
+64x64-photo-3c-irr-part1-27	rows-prefix2000	9b4de6cdd2a5707a056f543d5fd1440ff118cf1fe484191c9b17ee2a0b4cbb4f	33 bands of 7 levels layers 0/0/1/1/1/1
+64x64-photo-3c-irr-part1-27	rows-prefix25%	19270ba9914fc1aa0b6b15115258cdfd05620eb22438ab847cc23a289f19f16e	33 bands of 7 levels layers 0/0/1/1/1/1
+64x64-photo-3c-irr-part1-27	rows-prefix50%	08934303e98631cb35c7a6fbda36cac5ccc57fdca822d30be228a67c6e15c2e2	33 bands of 7 levels layers 0/1/1/1/1/1
+64x64-photo-3c-irr-part1-27	rows-prefix600	f56ac5787467f2ed9808d52fb9393b3589bb8af1a49c6ed7610527391716d969	33 bands of 7 levels layers 0/0/0/1/1/1
 64x64-photo-3c-irr-part1-27	source	5cd346f959c9c58d4aafc7a8749d43826dca448f23068ea57d1f1ad22e4c5349	64x64x3
 64x64-photo-3c-irr-part1-27	strict50%	error	Strict(LengthPastEnd { offset: 102 })
 64x64-photo-3c-rev-part1-28	encode	624b5faa7d601ad44adbe8ed624a542666834d671cfd9bd3a5b5e30cdbd206c5	5640 bytes
@@ -587,6 +735,11 @@
 64x64-photo-3c-rev-part1-28	rgba8	343e5c92e1b647e6882af422f91e0e28453d95aef1f084bf19a602d2427ca49f	Rgba8 64x64 complete
 64x64-photo-3c-rev-part1-28	rgba8-prefix50%	51d36614facbc99866da3a2da74452c8a523e2fe1746aafb789ba0bea5ca78a4	Rgba8 64x64 layers 0/1/1/1/1/1 warnings LengthPastEnd { offset: 86 },Truncated
 64x64-photo-3c-rev-part1-28	rgba8-reduce1	389f9f0454fdb703252065d3363e9fb5c2264430bb5a82ff314a1823bd11e178	Rgba8 32x32 layers -/1/1/1/1/1
+64x64-photo-3c-rev-part1-28	rows	821b9912a68a5a1b8eaf90d75f157177a0a6b5d50bdb3d99540aadd1a8ae2f77	33 bands of 7 levels complete
+64x64-photo-3c-rev-part1-28	rows-prefix2000	bb88285afade921caad3e4c2d95bd37b0c3c35e6f3b5f1c3e88402373f8d1b62	33 bands of 7 levels layers 0/1/1/1/1/1
+64x64-photo-3c-rev-part1-28	rows-prefix25%	42c2b12ec1b713385d53dba73439815a79f1d6171d955fc406bf91dbd9891352	33 bands of 7 levels layers 0/0/1/1/1/1
+64x64-photo-3c-rev-part1-28	rows-prefix50%	1c152f36c84b293edd8893e497d584d6bb0c3278f196d050ad67313ffaf1a598	33 bands of 7 levels layers 0/1/1/1/1/1
+64x64-photo-3c-rev-part1-28	rows-prefix600	29f6703896e882b5afee10139726cf324dee30f074acc650f13e2a867ecaab45	33 bands of 7 levels layers 0/0/0/1/1/1
 64x64-photo-3c-rev-part1-28	source	ce7dc8c2edd1bbdf64ce5e50f6cfc60717d6ae725c6d30fd2ff2c8e6ce7054d2	64x64x3
 64x64-photo-3c-rev-part1-28	strict50%	error	Strict(LengthPastEnd { offset: 86 })
 80x80-cutout-4c-rev-markers-37	encode	0b16b7b6672b8f8fc21a4bbad3970fe1eb13cedb5bb4a6acdcd16ee69b6a52cd	16268 bytes
@@ -602,6 +755,11 @@
 80x80-cutout-4c-rev-markers-37	reduce3	5295aeec4c32f09597f13c41d5ed980b31f47d2be047ed667018c33711e975a5	Rgba8 10x10 layers -/-/-/4/4/4
 80x80-cutout-4c-rev-markers-37	reduce5	c2f24f5fe168eace4907e499e06585eef076bead21c6e9f6961632cc49b8e339	Rgba8 3x3 layers -/-/-/-/-/4
 80x80-cutout-4c-rev-markers-37	region	49dcf33f813d924d157315c202c3978c9efc4a9d5dcb0ef23676450ebb5dee4e	Rgba8 40x40 complete
+80x80-cutout-4c-rev-markers-37	rows	43d2c34d4e4b47978ba499a366b5ee95550624e83c73c4d32f9a817dc5a88315	42 bands of 7 levels complete
+80x80-cutout-4c-rev-markers-37	rows-prefix2000	72df1d6040be594be6026262420428a401e23ec55827fbc41adba813683b6fad	42 bands of 7 levels layers 0/0/3/4/4/4
+80x80-cutout-4c-rev-markers-37	rows-prefix25%	48967ea8375d895f38b45ed17adf16ebd6b9e398bc823bb3b264eae1df2b7bd0	42 bands of 7 levels layers 0/3/4/4/4/4
+80x80-cutout-4c-rev-markers-37	rows-prefix50%	0e06546c2fe2cca43d43aff5ff4138fc2ec8bf6f29ffa9d32bbaea0f86cd1051	42 bands of 7 levels layers 3/4/4/4/4/4
+80x80-cutout-4c-rev-markers-37	rows-prefix600	430c4340d19ef02c7120e0f8fe872303258785d678042e21ef4a5a8de17c9f63	42 bands of 7 levels layers 0/0/0/0/3/4
 80x80-cutout-4c-rev-markers-37	source	d02846b6513bd0d51bce1a9f18cb0f83ceb1d17d520f90cb7d2a074845122ff4	80x80x4
 80x80-cutout-4c-rev-markers-37	strict50%	error	Strict(LengthPastEnd { offset: 5904 })
 8x8-flat-3c-irr-00	encode	412265936fed326968102104007a176d95da7dcca54ffaaf9cb7526224c3e85b	249 bytes
@@ -619,6 +777,9 @@
 8x8-flat-3c-irr-00	rgba8	54b28d3d928f8cb50740651fa22c24e1df540831acd73e4e01399f7a9d97a625	Rgba8 8x8 complete
 8x8-flat-3c-irr-00	rgba8-prefix50%	0113b3a978c45ca2b7ddd925dcc70603f8edcf8b8a231c0cc912a86de7631ccc	Rgba8 8x8 layers 0/0/0/0/0/0 warnings LengthPastEnd { offset: 102 },Truncated
 8x8-flat-3c-irr-00	rgba8-reduce1	79404561ed6aba53cc2b6408a36247477ed3c5ec1721625666b550b171533a4a	Rgba8 4x4 layers -/1/1/1/1/1
+8x8-flat-3c-irr-00	rows	c1a79cc9de694c65621ce7843c57733f92514ca86dc905cfdc255688ed45fb02	5 bands of 4 levels complete
+8x8-flat-3c-irr-00	rows-prefix25%	error	Truncated
+8x8-flat-3c-irr-00	rows-prefix50%	63277f517a55fe41f5fa23b0023f08fab62f68d3a6b0b9c189f2fc27d592c79a	5 bands of 4 levels layers 0/0/0/0/0/0
 8x8-flat-3c-irr-00	source	d8623381a1ad2e47de5d333dbb23aebd11254ac188ffaf5e8a180d45cd69dc78	8x8x3
 8x8-flat-3c-irr-00	strict50%	error	Strict(LengthPastEnd { offset: 102 })
 8x8-mask-1c-rev-01	encode	560ac1f6b942e3305eada6e8c3807662960ee05d8e144cc3b30de6b5dbffad15	208 bytes
@@ -635,6 +796,9 @@
 8x8-mask-1c-rev-01	rgba8	9d2ebc5da95faecd2757da751c7607a42ced5f5fb0026460db675a1d0fae8eb1	Rgba8 8x8 complete
 8x8-mask-1c-rev-01	rgba8-prefix50%	a447e3ac8c6bbb36309ed131be2d2be3b35cbfc2940063c7fef643cb536addb5	Rgba8 8x8 layers 0/0/0/1/1/1 warnings LengthPastEnd { offset: 80 },Truncated
 8x8-mask-1c-rev-01	rgba8-reduce1	2ee7b75f68e553dc7812deadc7600777a651df2289b4044ab9a481612b690898	Rgba8 4x4 layers -/2/2/2/2/2
+8x8-mask-1c-rev-01	rows	18bc6f1678a15b7297d56f8b558c998e60e549e9b2a53cb58558dceb5dcf6697	5 bands of 4 levels complete
+8x8-mask-1c-rev-01	rows-prefix25%	error	Truncated
+8x8-mask-1c-rev-01	rows-prefix50%	6d27fc5fe3491ee223af89c953b3b32d61ebfb8c16ffb59f43863f837269603c	5 bands of 4 levels layers 0/0/0/1/1/1
 8x8-mask-1c-rev-01	source	f7ee05e9eac27de4cb1976adf4e78bc59c4f16be54bf51e9501e07d2f346f450	8x8x1
 8x8-mask-1c-rev-01	strict50%	error	Strict(LengthPastEnd { offset: 80 })
 96x64-photo-3c-irr-markers-36	encode	f168b81431d4ac2ca80da1ed05f1c473c7a49d602830642b562148a9641babbe	2304 bytes
@@ -654,6 +818,11 @@
 96x64-photo-3c-irr-markers-36	rgba8	c321ad51c32120523c7d92023cd504a0dc9b7238d1ac3d8a3e78b12632e95fe5	Rgba8 96x64 complete
 96x64-photo-3c-irr-markers-36	rgba8-prefix50%	2db1b8bfa325b060537416264782e8bfadef721c82e8c9d7e65126aa5748538c	Rgba8 96x64 layers 0/0/1/3/3/3 warnings LengthPastEnd { offset: 745 },Truncated
 96x64-photo-3c-irr-markers-36	rgba8-reduce1	221e6adddbcd295807b71c4763a1aad93ff7a5be130451c0d3f3788c9982e699	Rgba8 48x32 layers -/3/3/3/3/3
+96x64-photo-3c-irr-markers-36	rows	e81f1f8fac86735e9d4d536132d5b5eaa18c3ba4b98725a0ca4d0be12d29ffc3	33 bands of 7 levels complete
+96x64-photo-3c-irr-markers-36	rows-prefix2000	b1f228819450b8ab1c7d3160475d0559d0c5f122d65d03a09d18850f6920f6b7	33 bands of 7 levels layers 1/3/3/3/3/3
+96x64-photo-3c-irr-markers-36	rows-prefix25%	a57fdea605b99724919e6b8f15fcf1c932e55eed7b77c824cd6e35dffdf913ac	33 bands of 7 levels layers 0/0/0/1/3/3
+96x64-photo-3c-irr-markers-36	rows-prefix50%	bebb7bf88e26c346b330533340198759deec89652d84c4f9735194e656f1d406	33 bands of 7 levels layers 0/0/1/3/3/3
+96x64-photo-3c-irr-markers-36	rows-prefix600	67d3db7483eee5ef576e1dc726fe0bc79d1d4c2e11fdf1a086d7fb8add33cdac	33 bands of 7 levels layers 0/0/0/1/3/3
 96x64-photo-3c-irr-markers-36	source	2af0ed071ccf5c7fa0847c9f5591c542060b2ba65f3d095ee0c9ccf3ef496bb0	96x64x3
 96x64-photo-3c-irr-markers-36	strict50%	error	Strict(LengthPastEnd { offset: 745 })
 96x96-mask-1c-irr-ht-32	encode	dde77e0ea0232e4c5037b9b0b18f53bb77346f9418839d524ee8bdc3a88d1507	1152 bytes
@@ -672,5 +841,9 @@
 96x96-mask-1c-irr-ht-32	rgba8	884f956f8b3a349f6dd94920c06325a328c97410551cea63a1dec3324b547dc4	Rgba8 96x96 complete
 96x96-mask-1c-irr-ht-32	rgba8-prefix50%	cff842e7814741ed8514aeb1f9eb9ea3c450577d976614c7513400b7039b7f81	Rgba8 96x96 layers 0/0/1/1/1/1 warnings LengthPastEnd { offset: 106 },Truncated
 96x96-mask-1c-irr-ht-32	rgba8-reduce1	761be4344dacbd86621692a190ff6e5945d9c8f21ca8d22698e1cff4309f3272	Rgba8 48x48 layers -/2/2/2/2/2
+96x96-mask-1c-irr-ht-32	rows	e0ef977fbecb9a969af4b00acf1d431691254b7a285c188064fd96d378ce9c65	49 bands of 7 levels complete
+96x96-mask-1c-irr-ht-32	rows-prefix25%	d80614c8c4e45470b7f6ce55b06fb0c8e0e6f9e03a535d8df40671ef42ec3258	49 bands of 7 levels layers 0/0/0/0/1/1
+96x96-mask-1c-irr-ht-32	rows-prefix50%	11e29d528007e2f4e7fb81cd9ae642bfc846721214ecd0957deea5933bcba242	49 bands of 7 levels layers 0/0/1/1/1/1
+96x96-mask-1c-irr-ht-32	rows-prefix600	bf11bef49dc31998d800f9ca6f670ed0b5133d27d5413ff54fabb2357c117b99	49 bands of 7 levels layers 1/1/1/2/2/2
 96x96-mask-1c-irr-ht-32	source	f9e60de5f55a37af382b45fa9463c5d3673ba61623a157e9c17c29fb71b73050	96x96x1
 96x96-mask-1c-irr-ht-32	strict50%	error	Strict(LengthPastEnd { offset: 106 })
