@@ -1,23 +1,34 @@
-//! A decode whose rows are handed out a band at a time as they are made
-//! ([`Decoder::decode_rows`]).
+//! A decode whose rows are handed out a band at a time as they are made,
+//! with the mip levels below them ([`Decoder::decode_rows`]).
 
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 use super::{Decoder, Joined, Path, Shape, has_parts, requested, shape, start, tile_path};
 use crate::codestream::Codestream;
 use crate::output::{Decoded, ImageMut};
-use crate::rows::{BAND, Outlet, RowSink, RowTap};
+use crate::rows::{BAND, Outlet, RowSink, RowTap, mip_size};
 use crate::{DecodeRequest, Error};
+
+/// The most mip levels a decode hands out: an image of up to 2^32 - 1
+/// pixels a side has 32.
+const MOST_LEVELS: usize = 32;
 
 impl Decoder {
     /// Decodes as [`decode_into`](Self::decode_into) does, handing the
-    /// image's rows to `sink` four at a time, top to bottom: no image of the
-    /// decode's size is made where the decode writes lines straight into
-    /// pixels.
+    /// image's rows to `sink` four at a time, top to bottom, with those of
+    /// the `levels - 1` mip levels below it: no image of the decode's size
+    /// is made where the decode writes lines straight into pixels.
     ///
-    /// Every row comes once, a band of four rows from a row that is a
-    /// multiple of four. The sink is called on one thread at a time, in that
-    /// order: with an executor, maybe one of its threads.
+    /// Mip level `m` is the image halved `m` times each way, rounded down
+    /// and at least 1, as a GPU's mip chain is
+    /// ([`Codestream::mip_size`]). Every level below the first is the
+    /// rounded mean of each two by two pixels of the level above, made from
+    /// its rows as they come: a GPU's box mips.
+    ///
+    /// Each level's rows come top to bottom, every row once, a band of four
+    /// rows from a row that is a multiple of four, and the levels' bands in
+    /// the order they are made. The sink is called on one thread at a time,
+    /// in that order: with an executor, maybe one of its threads.
     ///
     /// The rows are 8-bit pixels of the format the request asks for or its
     /// components give ([`Codestream::decoded_shape`]). Where the decode
@@ -25,8 +36,8 @@ impl Decoder {
     /// bits, unsigned and not subsampled, with no JP2 palette or channel
     /// definitions to apply), the image is one tile across, and no
     /// tile-component is too deep for line-based decoding, a band of four
-    /// rows is all the decode holds of it. Otherwise the image is decoded
-    /// first and handed out from there.
+    /// rows is all the decode holds of each level. Otherwise the image is
+    /// decoded first and handed out from there.
     ///
     /// Tiles are not decoded at once over threads, nor rows in two bands;
     /// with an executor, code-blocks are decoded ahead and components
@@ -36,56 +47,75 @@ impl Decoder {
     ///
     /// As [`decode_into`](Self::decode_into); [`Error::InvalidRequest`]
     /// where the request flips rows, asks for a format of 16-bit samples or
-    /// RGBA of fewer channels than four, or gives an image with no pixels;
-    /// and the error the sink gives, which ends the decode.
+    /// RGBA of fewer channels than four, gives an image with no pixels,
+    /// asks for no level, for more levels than the image's size has, or for
+    /// more than one where it asks for a region; and the error the sink
+    /// gives, which ends the decode.
     pub fn decode_rows(
         &mut self,
         cs: &Codestream,
         data: &[u8],
         req: &DecodeRequest<'_>,
+        levels: u8,
         sink: &mut dyn RowSink,
     ) -> Result<Decoded, Error> {
-        let shape = rows_shape(cs, req)?;
-        let mut sent = 0;
+        let shape = rows_shape(cs, req, levels)?;
+        let mut sent = [0u32; MOST_LEVELS];
+        let sent = &mut sent[..usize::from(levels)];
         if banded(cs, req, &shape)? {
             return self.cached(req, |d, req| {
-                d.rows_fused(cs, data, req, &shape, &mut *sink, &mut sent)
+                d.rows_fused(cs, data, req, &shape, levels, &mut *sink, &mut *sent)
             });
         }
-        self.rows_whole(cs, data, req, &shape, sink, &mut sent)
+        self.rows_whole(cs, data, req, &shape, levels, sink, sent)
     }
 
-    /// Decodes into a band of four rows at a time, handed out as each is
-    /// done.
+    /// Decodes into a band of four rows at a time, handed out with the mip
+    /// levels below it.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a decode's inputs, its levels and where its rows go"
+    )]
     fn rows_fused(
         &mut self,
         cs: &Codestream,
         data: &[u8],
         req: &DecodeRequest<'_>,
         shape: &Shape,
+        levels: u8,
         sink: &mut dyn RowSink,
-        sent: &mut u32,
+        sent: &mut [u32],
     ) -> Result<Decoded, Error> {
         let started = start(cs, data, req)?;
-        let stride = shape.width as usize * shape.format.channels();
+        let (width, height) = (shape.width, shape.height);
+        let channels = shape.format.channels();
+        let stride = width as usize * channels;
         let len = BAND as usize * stride;
-        // The band, and the lines.
+        // The bands of every level, and the lines.
+        let bands = (0..levels)
+            .map(|m| u64::from(BAND) * u64::from(mip_size(width, height, m).0) * channels as u64)
+            .sum::<u64>();
         let (lines, made) = self.estimated_line_bytes(cs, data, req, true);
-        let counted = self.budget(cs, data, req, true, lines.saturating_add(len as u64))?;
+        let counted = self.budget(cs, data, req, true, lines.saturating_add(bands))?;
         self.keep_estimate(data, made.as_ref());
         let mut band = Vec::new();
         band.try_reserve_exact(len)?;
         band.resize(len, 0);
-        let outlet = Mutex::new(Outlet::new(sink, sent, shape.format, shape.width));
+        let outlet = Outlet::new(sink, sent, shape.format, (width, height), levels)?;
+        let outlet = Mutex::new(outlet);
         let run = self.run_pixels(
             cs,
             data,
             req,
             started,
-            (&mut band, stride, shape.height),
+            (&mut band, stride, height),
             counted,
             RowTap::to(&outlet),
         )?;
+        outlet
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner)
+            .finish()?;
         Ok(Decoded {
             format: shape.format,
             reach: run.reach,
@@ -93,15 +123,21 @@ impl Decoder {
         })
     }
 
-    /// Decodes the image whole, then hands out its rows a band at a time.
+    /// Decodes the image whole, then hands out its rows a band at a time,
+    /// each mip level made from the one above.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a decode's inputs, its levels and where its rows go"
+    )]
     fn rows_whole(
         &mut self,
         cs: &Codestream,
         data: &[u8],
         req: &DecodeRequest<'_>,
         shape: &Shape,
+        levels: u8,
         sink: &mut dyn RowSink,
-        sent: &mut u32,
+        sent: &mut [u32],
     ) -> Result<Decoded, Error> {
         let (width, height) = (shape.width, shape.height);
         let channels = shape.format.channels();
@@ -115,19 +151,43 @@ impl Decoder {
         let req = req.clone().format(shape.format);
         let out = ImageMut::new(&mut image, width, height, stride);
         let decoded = self.decode_into(cs, data, &req, out)?;
-        let mut outlet = Outlet::new(sink, sent, shape.format, width);
+        let mut outlet = Outlet::new(sink, sent, shape.format, (width, height), levels)?;
         for top in (0..height).step_by(BAND as usize) {
             let count = BAND.min(height - top);
             outlet.base_band(top, count, &image[top as usize * stride..], stride)?;
         }
+        outlet.finish()?;
         Ok(decoded)
     }
 }
 
-/// The shape of a decode of `req` whose rows are handed out, checked.
-fn rows_shape(cs: &Codestream, req: &DecodeRequest<'_>) -> Result<Shape, Error> {
+/// Mip level `level`'s size of a decode of `req`, as
+/// [`Codestream::mip_size`] gives it.
+pub(crate) fn mip_size_of(
+    cs: &Codestream,
+    req: &DecodeRequest<'_>,
+    level: u8,
+) -> Result<(u32, u32), Error> {
+    let shape = shape(cs, req)?;
+    if usize::from(level) >= MOST_LEVELS {
+        return Err(Error::InvalidRequest("no image has so many mip levels"));
+    }
+    Ok(mip_size(shape.width, shape.height, level))
+}
+
+/// The shape of a decode of `req` whose rows are handed out with `levels`
+/// mip levels, checked.
+fn rows_shape(cs: &Codestream, req: &DecodeRequest<'_>, levels: u8) -> Result<Shape, Error> {
     if req.flip_rows {
         return Err(Error::InvalidRequest("rows handed out are not flipped"));
+    }
+    if levels == 0 {
+        return Err(Error::InvalidRequest("a mip chain has at least one level"));
+    }
+    if levels > 1 && req.region.is_some() {
+        return Err(Error::InvalidRequest(
+            "a region is handed out without mip levels",
+        ));
     }
     let shape = shape(cs, req)?;
     if shape.format.bits() != 8 {
@@ -140,6 +200,13 @@ fn rows_shape(cs: &Codestream, req: &DecodeRequest<'_>) -> Result<Shape, Error> 
     }
     if shape.width == 0 || shape.height == 0 {
         return Err(Error::InvalidRequest("the image has no pixels"));
+    }
+    // A side of n pixels halves to 1 in floor(log2(n)) steps.
+    let most = 32 - shape.width.max(shape.height).leading_zeros();
+    if u32::from(levels) > most {
+        return Err(Error::InvalidRequest(
+            "more mip levels than the image's size has",
+        ));
     }
     Ok(shape)
 }

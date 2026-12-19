@@ -7482,6 +7482,8 @@ impl ReachAcc {
 mod at_once;
 #[cfg(feature = "rows")]
 mod rows;
+#[cfg(feature = "rows")]
+pub(crate) use rows::mip_size_of;
 
 #[cfg(test)]
 mod tests;

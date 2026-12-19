@@ -74,7 +74,7 @@ Rust 1.89 or later is required.
 |---|---|
 | `parallel` | Implements `Executor` for rayon thread pools. An `Executor` is what a decode, an encode or a transcode spreads over threads on ([Threads](#threads)). |
 | `markers` | `Codestream::markers`: the markers a parse meets, for tools that describe a codestream. Without the feature, no other parse carries its code. |
-| `rows` | `Decoder::decode_rows`: hands a decode's rows to a `RowSink` four at a time as they are made. No image of the decode's size is made. |
+| `rows` | `Decoder::decode_rows`: hands a decode's rows to a `RowSink` four at a time as they are made, with the box mip levels below them. No image of the decode's size is made. |
 | `unstable-measure` | Measurement hooks used by this repository's tools. It is outside semantic versioning. |
 
 ### Where things are

@@ -289,7 +289,7 @@ fn rows_are_not_widened() {
     let cs = Codestream::parse(&grey, Mode::Lenient).unwrap();
     let req = DecodeRequest::new().format(PixelFormat::Rgba8);
     assert!(matches!(
-        Decoder::new().decode_rows(&cs, &grey, &req, &mut Nothing),
+        Decoder::new().decode_rows(&cs, &grey, &req, 1, &mut Nothing),
         Err(Error::InvalidRequest(_))
     ));
 }

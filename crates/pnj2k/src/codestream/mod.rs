@@ -1138,6 +1138,21 @@ impl Codestream {
         crate::decoder::decoded_shape(self, req)
     }
 
+    /// The size of mip level `level` of a decode of `req`: the image it
+    /// gives ([`decoded_shape`](Self::decoded_shape)) halved `level` times
+    /// each way, rounded down and at least 1, as a GPU's mip chain is
+    /// ([`Decoder::decode_rows`](crate::Decoder::decode_rows)).
+    ///
+    /// # Errors
+    ///
+    /// As [`decoded_shape`](Self::decoded_shape), and
+    /// [`Error::InvalidRequest`] where `level` is 32 or more.
+    #[cfg(feature = "rows")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "rows")))]
+    pub fn mip_size(&self, req: &crate::DecodeRequest<'_>, level: u8) -> Result<(u32, u32), Error> {
+        crate::decoder::mip_size_of(self, req, level)
+    }
+
     /// The packets [`extend`](Self::extend) read, where they were read from
     /// exactly `data`.
     pub(crate) fn packets_for(&self, data: &[u8]) -> Option<&Packets> {

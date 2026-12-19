@@ -1,5 +1,5 @@
-//! Rows handed out a band at a time as a decode makes them
-//! ([`Decoder::decode_rows`]).
+//! Rows handed out a band at a time as a decode makes them, with the mip
+//! levels below them ([`Decoder::decode_rows`]).
 #![cfg(feature = "rows")]
 
 use pnj2k::decode::{ImageMut, RowSink, Rows, ScopedThreads};
@@ -37,9 +37,13 @@ fn encode(width: u32, height: u32, channels: u8, params: EncodeParams) -> Vec<u8
     Encoder::new(params).encode(&image).unwrap()
 }
 
-/// The image's pixels, filled from the rows handed out, checked to come
+/// Every level's pixels, filled from the rows handed out, checked to come
 /// top to bottom, each once, in bands of four from a multiple of four.
 struct Collect {
+    levels: Vec<Level>,
+}
+
+struct Level {
     width: u32,
     height: u32,
     channels: usize,
@@ -48,32 +52,42 @@ struct Collect {
 }
 
 impl Collect {
-    fn new(cs: &Codestream, req: &DecodeRequest<'_>) -> Self {
-        let shape = cs.decoded_shape(req).unwrap();
-        let (width, height) = (shape.width, shape.height);
-        let channels = shape.format.channels();
-        Self {
-            width,
-            height,
-            channels,
-            pixels: vec![0; width as usize * height as usize * channels],
-            next: 0,
-        }
+    fn new(cs: &Codestream, req: &DecodeRequest<'_>, levels: u8) -> Self {
+        let channels = cs.decoded_shape(req).unwrap().format.channels();
+        let levels = (0..levels)
+            .map(|m| {
+                let (width, height) = cs.mip_size(req, m).unwrap();
+                Level {
+                    width,
+                    height,
+                    channels,
+                    pixels: vec![0; width as usize * height as usize * channels],
+                    next: 0,
+                }
+            })
+            .collect();
+        Self { levels }
     }
 }
 
 impl RowSink for Collect {
     fn rows(&mut self, rows: Rows<'_>) -> Result<(), Error> {
-        assert_eq!(rows.width(), self.width);
-        assert_eq!(rows.top(), self.next, "the rows in order");
+        let level = &mut self.levels[usize::from(rows.level())];
+        assert_eq!(rows.width(), level.width);
+        assert_eq!(
+            rows.top(),
+            level.next,
+            "level {}'s rows in order",
+            rows.level()
+        );
         assert_eq!(rows.top() % 4, 0);
-        assert!(rows.height() == 4 || rows.top() + rows.height() == self.height);
-        let row = self.width as usize * self.channels;
+        assert!(rows.height() == 4 || rows.top() + rows.height() == level.height);
+        let row = level.width as usize * level.channels;
         for k in 0..rows.height() {
             let y = (rows.top() + k) as usize;
-            self.pixels[y * row..(y + 1) * row].copy_from_slice(rows.row(k));
+            level.pixels[y * row..(y + 1) * row].copy_from_slice(rows.row(k));
         }
-        self.next += rows.height();
+        level.next += rows.height();
         Ok(())
     }
 }
@@ -94,19 +108,60 @@ fn decoded(cs: &Codestream, data: &[u8], req: &DecodeRequest<'_>) -> (u32, u32, 
     (shape.width, shape.height, px)
 }
 
-/// Decodes `data` with `req`, handing out rows, and holds them to a decode
-/// into pixels, byte for byte. Gives the pixels.
-fn check(data: &[u8], req: &DecodeRequest<'_>) -> Vec<u8> {
+/// The rounded mean of each two by two pixels of `above`, as each level
+/// below the first is made.
+fn halved(above: &Level, width: u32, height: u32) -> Vec<u8> {
+    let ch = above.channels;
+    let mut out = Vec::new();
+    for y in 0..height {
+        for x in 0..width {
+            let (y0, x0) = (2 * y, 2 * x);
+            let y1 = if y0 + 1 < above.height { y0 + 1 } else { y0 };
+            let x1 = if x0 + 1 < above.width { x0 + 1 } else { x0 };
+            for c in 0..ch {
+                let at = |x: u32, y: u32| {
+                    u32::from(above.pixels[(y * above.width + x) as usize * ch + c])
+                };
+                out.push(((at(x0, y0) + at(x1, y0) + at(x0, y1) + at(x1, y1) + 2) >> 2) as u8);
+            }
+        }
+    }
+    out
+}
+
+/// The most levels an image of `width` by `height` has.
+fn most(width: u32, height: u32) -> u8 {
+    (32 - width.max(height).leading_zeros()) as u8
+}
+
+/// Decodes `data` with `req`, handing out rows with every mip level, and
+/// holds them: the first level to a decode into pixels, byte for byte, and
+/// every other level to the mean of the one above. Gives the levels.
+fn check(data: &[u8], req: &DecodeRequest<'_>) -> Vec<Level> {
     let cs = Codestream::parse(data, Mode::Lenient).unwrap();
-    let mut sink = Collect::new(&cs, req);
+    let shape = cs.decoded_shape(req).unwrap();
+    let levels = most(shape.width, shape.height);
+    let mut sink = Collect::new(&cs, req, levels);
     Decoder::new()
-        .decode_rows(&cs, data, req, &mut sink)
+        .decode_rows(&cs, data, req, levels, &mut sink)
         .unwrap();
-    let (w, h, px) = decoded(&cs, data, req);
-    assert_eq!((sink.width, sink.height), (w, h));
-    assert_eq!(sink.next, h, "every row");
-    assert!(sink.pixels == px, "the decode's pixels");
-    sink.pixels
+    let (w, h, base) = decoded(&cs, data, req);
+    assert_eq!((sink.levels[0].width, sink.levels[0].height), (w, h));
+    assert!(
+        sink.levels[0].pixels == base,
+        "the first level is the decode's pixels"
+    );
+    for m in 1..usize::from(levels) {
+        let (above, level) = sink.levels.split_at(m);
+        let level = &level[0];
+        assert_eq!(level.next, level.height, "level {m} whole");
+        let want = halved(&above[m - 1], level.width, level.height);
+        assert!(
+            level.pixels == want,
+            "level {m} is the mean of the one above"
+        );
+    }
+    sink.levels
 }
 
 /// Second Life's textures, one tile of 9/7 with the colour transform.
@@ -166,7 +221,9 @@ fn threads_hand_out_the_same_rows() {
     let alone = check(&data, &DecodeRequest::new());
     let threads = ScopedThreads::new(4);
     let over = check(&data, &DecodeRequest::new().executor(&threads));
-    assert!(alone == over);
+    for (a, b) in alone.iter().zip(&over) {
+        assert!(a.pixels == b.pixels);
+    }
 }
 
 /// A prefix of a texture, and a decode that discards levels, hand out the
@@ -200,21 +257,36 @@ fn a_sinks_error_ends_the_decode() {
     let data = encode(64, 64, 3, EncodeParams::second_life());
     let cs = Codestream::parse(&data, Mode::Lenient).unwrap();
     let mut stop = Stop(0);
-    let r = Decoder::new().decode_rows(&cs, &data, &DecodeRequest::new(), &mut stop);
+    let r = Decoder::new().decode_rows(&cs, &data, &DecodeRequest::new(), 7, &mut stop);
     assert_eq!(r.unwrap_err(), Error::Cancelled);
     assert_eq!(stop.0, 3, "no band after the error");
 }
 
-/// What rows are not handed out of is refused before anything is decoded;
-/// a region is handed out as its decode gives it.
+/// What rows or a chain of mip levels cannot be is refused before anything
+/// is decoded; a region alone is handed out as its decode gives it.
 #[test]
-fn requests_rows_cannot_take_are_refused() {
+fn requests_a_chain_cannot_take_are_refused() {
     let data = encode(64, 64, 3, EncodeParams::second_life());
     let cs = Codestream::parse(&data, Mode::Lenient).unwrap();
-    let mut sink = Collect::new(&cs, &DecodeRequest::new());
-    let flipped = DecodeRequest::new().flip_rows(true);
-    let r = Decoder::new().decode_rows(&cs, &data, &flipped, &mut sink);
-    assert!(matches!(r, Err(Error::InvalidRequest(_))), "{r:?}");
-    assert_eq!(sink.next, 0, "nothing handed out");
-    check(&data, &DecodeRequest::new().region(5, 9, 30, 17));
+    let refused = |req: &DecodeRequest<'_>, levels: u8| {
+        let mut sink = Collect::new(&cs, &DecodeRequest::new(), 7);
+        let r = Decoder::new().decode_rows(&cs, &data, req, levels, &mut sink);
+        assert!(matches!(r, Err(Error::InvalidRequest(_))), "{r:?}");
+        assert!(
+            sink.levels.iter().all(|l| l.next == 0),
+            "nothing handed out"
+        );
+    };
+    refused(&DecodeRequest::new().flip_rows(true), 1);
+    refused(&DecodeRequest::new(), 0);
+    refused(&DecodeRequest::new(), 8);
+    refused(&DecodeRequest::new().region(8, 8, 16, 16), 2);
+    let region = DecodeRequest::new().region(5, 9, 30, 17);
+    let (w, h, px) = decoded(&cs, &data, &region);
+    let mut sink = Collect::new(&cs, &region, 1);
+    Decoder::new()
+        .decode_rows(&cs, &data, &region, 1, &mut sink)
+        .unwrap();
+    assert_eq!((sink.levels[0].width, sink.levels[0].height), (w, h));
+    assert!(sink.levels[0].pixels == px);
 }
