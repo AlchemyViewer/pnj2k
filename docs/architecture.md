@@ -133,6 +133,15 @@ the storage of its tiles.
   the tile-parts, keeping the parsed main header and its tile
   parameters.
 
+### A file as it arrives
+
+`Stream` (`stream.rs`) chooses among these calls for a file that comes a
+piece at a time: a parse, the main header alone while the data is too
+short for one, then `extend`. It holds the codestream and not the bytes.
+`Stream::reset` keeps the last file's codestream, for `parse_again` to
+parse the next file in place of. The JavaScript bindings' `Codestream`
+is a `Stream` and the bytes.
+
 ### Listing markers
 
 `Codestream::markers`, which comes with the `markers` feature, lists the

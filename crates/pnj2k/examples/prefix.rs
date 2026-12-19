@@ -7,7 +7,7 @@
 
 use std::process::ExitCode;
 
-use pnj2k::{Codestream, DecodeRequest, Decoder, Mode};
+use pnj2k::{DecodeRequest, Decoder, Limits, Mode, Stream, StreamState};
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -27,12 +27,24 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let mut stream = Stream::new(Mode::Lenient, Limits::default());
     let mut decoder = Decoder::new();
     for k in 1..=steps {
+        // All that has come of the file, from its first byte.
         let prefix = &data[..data.len() * k / steps];
-        let result = Codestream::parse(prefix, Mode::Lenient)
-            .and_then(|cs| decoder.decode_planes(&cs, prefix, &DecodeRequest::new()));
-        match result {
+        if let Err(e) = stream.update(prefix) {
+            eprintln!("{:>9} bytes: {e}", prefix.len());
+            return ExitCode::FAILURE;
+        }
+        let Some(cs) = stream.codestream() else {
+            println!("{:>9} bytes: waiting for the main header", prefix.len());
+            continue;
+        };
+        if stream.state() == StreamState::HeaderOnly {
+            println!("{:>9} bytes: the main header alone", prefix.len());
+            continue;
+        }
+        match decoder.decode_planes(cs, prefix, &DecodeRequest::new()) {
             Ok(planes) => {
                 let reach = planes.reach();
                 let layers: Vec<String> = (0..=5)

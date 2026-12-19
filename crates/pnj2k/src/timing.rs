@@ -71,8 +71,8 @@ mod on {
     pub struct Timings {
         /// The decode call, from entry to return.
         pub wall: Duration,
-        /// Packet headers read (Tier-2). `Codestream::parse` and `extend`
-        /// are the caller's to time.
+        /// Packet headers read (Tier-2). `Codestream::parse` and `extend`,
+        /// and `Stream::update`, which calls them, are the caller's to time.
         pub parse: Duration,
         /// Code-blocks decoded (Tier-1).
         pub tier1: Duration,

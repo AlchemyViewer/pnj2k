@@ -154,6 +154,29 @@ test("a stream waits, rather than throws, before its main header is whole", () =
   assert.throws(() => new Codestream(Uint8Array.of(1, 2, 3)), { code: "notJpeg2000" });
 });
 
+test("an append that throws leaves the codestream as it was", () => {
+  const sot = secondLife.findIndex((b, i) => b === 0xff && secondLife[i + 1] === 0x90);
+  const cs = new Codestream(secondLife.subarray(0, sot));
+  assert.ok(cs.headerOnly);
+  // A COC marker segment of a component the image does not have.
+  const coc = Uint8Array.of(0xff, 0x53, 0, 9, 200, 0, 5, 4, 4, 0, 1);
+  for (const chunk of [coc, secondLife.subarray(sot)]) {
+    const before = cs.byteLength;
+    assert.throws(() => cs.append(chunk), { name: "Pnj2kError", code: "invalid" });
+    assert.equal(cs.byteLength, before + chunk.length);
+    assert.ok(cs.ready && cs.headerOnly);
+    assert.equal(cs.info.width, W);
+    assert.ok(new Decoder().decode(cs).data.every((v) => v === 128));
+  }
+  assert.equal(cs.reset(secondLife), true);
+  assert.equal(cs.headerOnly, false);
+  // A strict parse fails on a tile-part cut short, and takes it once whole.
+  const strict = new Codestream(undefined, { strict: true });
+  assert.throws(() => strict.append(secondLife.subarray(0, 1000)), { code: "strict" });
+  assert.equal(strict.ready, false);
+  assert.equal(strict.append(secondLife.subarray(1000)), true);
+});
+
 test("layerEnds gives the prefixes that hold each layer", () => {
   const cs = new Codestream(secondLife);
   const ends = cs.layerEnds();

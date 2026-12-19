@@ -170,6 +170,10 @@ first packet that was not yet whole. A tile is read again from its start
 if the longer data gives otherwise its parameters, the tile-parts
 already read, or its packed packet headers.
 
+**When `append` throws.** The bytes are kept, and the codestream still
+decodes what it did before. Unless the options ask for `strict`, the file
+is almost always damaged past use: stop fetching it.
+
 **The next file.** `reset()` starts the next file in the same
 codestream. Its parse reuses the memory of the last one, and the last
 file's main header too, where the new file begins with the same bytes.
