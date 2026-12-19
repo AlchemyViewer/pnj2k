@@ -2147,7 +2147,7 @@ fn encode_reads_one_bit_pngs_and_refuses_sides_past_the_encoders() {
 }
 
 /// `bench` times every codestream of a folder, by size, with prefixes,
-/// and says what the machine was doing.
+/// and says what the machine was doing; JSON or text.
 #[test]
 fn bench_times_a_folder_of_codestreams() {
     let dir = scratch("bench");
@@ -2178,18 +2178,24 @@ fn bench_times_a_folder_of_codestreams() {
         "--encode",
         "--prefixes",
         "600,50%,layers",
+        "--json",
     ]);
     assert_exit(&out, 0);
-    let text = stdout(&out);
+    let json = stdout(&out);
     for field in [
-        "not pinned",
-        "before: ",
-        "3 read, 0 failed",
-        "50%",
-        "layer 1",
+        "\"machine\"",
+        "\"power\"",
+        "\"load_before\"",
+        "\"pinning\": \"not pinned\"",
+        "\"classes\"",
+        "\"decode_mp_s\"",
+        "\"encode_mp_s\"",
+        "\"prefix\": \"50%\"",
+        "\"prefix\": \"layer 1\"",
     ] {
-        assert!(text.contains(field), "{field} in {text}");
+        assert!(json.contains(field), "{field} in {json}");
     }
+    assert_eq!(json.matches("\"path\"").count(), 3, "{json}");
     let out = pnj2k([
         "bench",
         path_str(&dir),

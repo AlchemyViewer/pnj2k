@@ -23,6 +23,7 @@ use pnj2k::decode::{ImageMut, PixelFormat};
 use pnj2k::{Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, ImageRef, Mode};
 
 use crate::failure::{self, Failure};
+use crate::json::Value;
 
 /// The files the bench reads.
 const EXTENSIONS: [&str; 7] = ["j2c", "j2k", "jpc", "jp2", "jph", "jhc", "texture"];
@@ -62,6 +63,9 @@ pub(crate) struct BenchArgs {
     /// Timed runs of each file, after one that is not timed.
     #[arg(long, value_name = "N", default_value_t = 5)]
     runs: u32,
+    /// Write a JSON report: the machine, every file, and every table.
+    #[arg(long)]
+    json: bool,
 }
 
 /// A prefix to decode: a share of a file's bytes, a byte count, or the
@@ -91,6 +95,8 @@ struct Row {
     width: u32,
     height: u32,
     channels: u16,
+    reversible: bool,
+    bytes: usize,
     /// The least time of each measurement, and whether it stayed
     /// disturbed.
     decode: Option<(Duration, bool)>,
@@ -128,10 +134,13 @@ pub(crate) fn run(args: &BenchArgs) -> Result<(), Failure> {
     let mut decoder = Decoder::new();
     let mut pixels = Vec::new();
     for (i, path) in files.iter().enumerate() {
-        eprint!("\r[{}/{}] {}", i + 1, files.len(), path.display());
+        if !args.json {
+            eprint!("\r[{}/{}] {}", i + 1, files.len(), path.display());
+        }
         let data = failure::read_file(path)?;
         let mut row = Row {
             path: path.display().to_string(),
+            bytes: data.len(),
             ..Row::default()
         };
         let mut req = DecodeRequest::new().reduce(args.reduce);
@@ -159,12 +168,19 @@ pub(crate) fn run(args: &BenchArgs) -> Result<(), Failure> {
         }
         rows.push(row);
     }
-    eprintln!();
+    if !args.json {
+        eprintln!();
+    }
     machine.after();
     machine.disturbed = guard.disturbed;
     machine.guard = guard.least;
     machine.settled = guard.baseline();
-    failure::print(text(&machine, &rows, &prefixes, args))
+    let report = if args.json {
+        json(&machine, &rows, &prefixes).to_pretty()
+    } else {
+        text(&machine, &rows, &prefixes, args)
+    };
+    failure::print(report)
 }
 
 /// The options each file's measurement takes.
@@ -346,6 +362,7 @@ fn measure(
     let cs = Codestream::parse(data, Mode::Lenient)?;
     let info = cs.info();
     row.channels = info.components;
+    row.reversible = info.reversible;
     // Pixels of 8 bits; the first four components of an image of more.
     let req = if info.components > 4 {
         req.clone().components(0..4)
@@ -927,4 +944,110 @@ fn prefix_cell(rows: &[&Row], get: impl Fn(&Row) -> Option<Duration>) -> String 
     let secs: f64 = times.iter().map(|t| t.0).sum();
     let mp: f64 = times.iter().map(|t| t.1).sum();
     format!("{:.2} ({:.0})", secs * 1e3 / times.len() as f64, mp / secs)
+}
+
+fn json(m: &Machine, rows: &[Row], prefixes: &[Prefix]) -> Value {
+    let ms = |d: Option<(Duration, bool)>| {
+        d.map_or(Value::Null, |d| Value::Real(d.0.as_secs_f64() * 1e3))
+    };
+    let files = rows
+        .iter()
+        .map(|r| {
+            let mut fields = vec![
+                ("path", Value::String(r.path.clone())),
+                ("width", r.width.into()),
+                ("height", r.height.into()),
+                ("channels", r.channels.into()),
+                ("reversible", r.reversible.into()),
+                ("bytes", Value::Number(r.bytes as u64)),
+                ("decode_ms", ms(r.decode)),
+                ("encode_ms", ms(r.encode)),
+                (
+                    "disturbed",
+                    [r.decode, r.encode].iter().flatten().any(|d| d.1).into(),
+                ),
+                (
+                    "prefixes",
+                    Value::Array(
+                        r.prefixes
+                            .iter()
+                            .map(|(p, n, t, d)| {
+                                Value::Object(vec![
+                                    ("prefix", Value::String(p.name())),
+                                    ("bytes", Value::Number(*n as u64)),
+                                    ("decode_ms", Value::Real(t.as_secs_f64() * 1e3)),
+                                    ("disturbed", (*d).into()),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                ),
+            ];
+            if let Some(e) = &r.error {
+                fields.push(("error", Value::String(e.clone())));
+            }
+            Value::Object(fields)
+        })
+        .collect();
+    let classes = groups(rows)
+        .iter()
+        .map(|((class, ch), rs)| {
+            Value::Object(vec![
+                (
+                    "largest_side",
+                    if *class == u32::MAX {
+                        Value::Null
+                    } else {
+                        (*class).into()
+                    },
+                ),
+                ("channels", (*ch).into()),
+                ("files", Value::Number(rs.len() as u64)),
+                (
+                    "megapixels",
+                    Value::Real(rs.iter().map(|r| r.megapixels()).sum()),
+                ),
+                (
+                    "decode_mp_s",
+                    rate(rs, |r| r.decode.map(|d| d.0)).map_or(Value::Null, Value::Real),
+                ),
+                (
+                    "encode_mp_s",
+                    rate(rs, |r| r.encode.map(|d| d.0)).map_or(Value::Null, Value::Real),
+                ),
+            ])
+        })
+        .collect();
+    Value::Object(vec![
+        ("pnj2k", Value::String(env!("CARGO_PKG_VERSION").into())),
+        (
+            "machine",
+            Value::Object(vec![
+                ("cpu", Value::String(m.cpu.clone())),
+                ("logical_cpus", Value::Number(m.logical as u64)),
+                ("simd", Value::String(m.simd.into())),
+                ("os", Value::String(m.os.clone())),
+                (
+                    "pinned",
+                    Value::Array(m.pinned.iter().map(|&c| Value::Number(c as u64)).collect()),
+                ),
+                ("pinning", Value::String(m.pin.clone())),
+                ("power", Value::String(m.power.clone())),
+                ("load_before", Value::String(m.load_before.clone())),
+                ("load_after", Value::String(m.load_after.clone())),
+                ("guard_us", Value::Real(m.guard.as_secs_f64() * 1e6)),
+                (
+                    "guard_settled_us",
+                    Value::Real(m.settled.as_secs_f64() * 1e6),
+                ),
+                ("disturbed", m.disturbed.into()),
+            ]),
+        ),
+        (
+            "prefixes",
+            Value::Array(prefixes.iter().map(|p| Value::String(p.name())).collect()),
+        ),
+        ("classes", Value::Array(classes)),
+        ("files", Value::Array(files)),
+    ])
 }

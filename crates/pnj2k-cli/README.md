@@ -563,6 +563,7 @@ Options:
 - `--threads N` decodes and encodes on N threads; one by default.
 - `--runs N` times each file N times after one untimed run; 5 by default.
 - `--reduce N` discards N resolution levels in every decode.
+- `--json` writes the machine, every file's times and the tables as JSON.
 
 The power plan is the active Windows power scheme, the CPU governor,
 energy preference and platform profile on Linux, or the low-power mode
