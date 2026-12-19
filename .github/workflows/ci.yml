@@ -91,6 +91,9 @@ jobs:
       - run: cargo nextest run --workspace --locked --no-fail-fast --cargo-profile ci
       - run: cargo nextest run -p pnj2k -p pnj2k-capi --locked --no-fail-fast --cargo-profile ci --features pnj2k-capi/parallel
       - run: cargo nextest run -p pnj2k-capi --locked --no-fail-fast --cargo-profile ci --features mimalloc
+      # The tests of decode_rows, which need the `rows` feature that no
+      # step above turns on.
+      - run: cargo nextest run -p pnj2k --locked --no-fail-fast --cargo-profile ci --features pnj2k/rows
       - run: cargo test --workspace --doc --locked --profile ci
       # The tests that hold an unoptimised build's stack frames to half a
       # main thread's stack mean nothing optimised, which gives smaller

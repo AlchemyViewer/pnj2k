@@ -244,7 +244,9 @@ fn planes_widen_as_they_are_interleaved() {
     check("RGB to sRGB", &rgb, &DecodeRequest::new().srgb(true));
 }
 
-/// Formats that are not one to three channels widened stay refused.
+/// Formats that are not one to three channels widened stay refused, and
+/// so do rows handed out as they are made, which give the channels as the
+/// components do.
 #[test]
 fn other_widenings_are_refused() {
     let rgba = encode(32, 32, 4, EncodeParams::second_life());
@@ -269,6 +271,27 @@ fn other_widenings_are_refused() {
             Err(Error::InvalidRequest(_))
         ));
     }
+}
+
+/// Rows handed out as a decode makes them come in the channels the
+/// components give.
+#[cfg(feature = "rows")]
+#[test]
+fn rows_are_not_widened() {
+    use pnj2k::decode::{RowSink, Rows};
+    struct Nothing;
+    impl RowSink for Nothing {
+        fn rows(&mut self, _: Rows<'_>) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+    let grey = encode(32, 32, 1, EncodeParams::second_life());
+    let cs = Codestream::parse(&grey, Mode::Lenient).unwrap();
+    let req = DecodeRequest::new().format(PixelFormat::Rgba8);
+    assert!(matches!(
+        Decoder::new().decode_rows(&cs, &grey, &req, &mut Nothing),
+        Err(Error::InvalidRequest(_))
+    ));
 }
 
 /// A tile-component too deep for line-based decoding, decoded whole and

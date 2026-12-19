@@ -86,6 +86,14 @@ too, as CI's encoder job does:
 cargo clippy -p pnj2k-oracle --all-targets --features all -- -D warnings
 ```
 
+**The `rows` feature** of `pnj2k` adds code the commands above leave off
+too. Lint and test it:
+
+```sh
+cargo clippy -p pnj2k --all-targets --features pnj2k/rows -- -D warnings
+cargo nextest run -p pnj2k --features pnj2k/rows
+```
+
 ## Continuous integration
 
 CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs checks
@@ -178,6 +186,7 @@ feature the code needs, in a commit of its own and a minor release.
 | Feature | What it does |
 |---|---|
 | `parallel` | Implements `Executor` for rayon's thread pools. The ordinary tests and clippy run both with and without it in CI. |
+| `rows` | Adds `Decoder::decode_rows`. CI tests it. |
 | `unstable-measure` | Exposes encoding reports through `Report` and `Encoder::report`, and measurement options through `EncodeParamsBuilder::chroma_weights` and `EncodeParamsBuilder::pass_skipping`. The oracle and fuzz targets enable it. These interfaces are outside semantic versioning, and may change without a compatibility guarantee. |
 
 ## Unsafe code

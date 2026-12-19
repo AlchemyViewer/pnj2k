@@ -26,6 +26,8 @@ parallel = ["dep:rayon"]
 # moves the compiler's inlining of the one every decode runs, so it is
 # left out unless asked for.
 markers = []
+# Decoder::decode_rows: a decode's rows handed to a RowSink four at a time.
+rows = []
 
 [dependencies]
 fearless_simd.workspace = true

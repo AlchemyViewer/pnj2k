@@ -6202,6 +6202,13 @@ struct Shape {
     /// where the channels are the components as they stand, in 32-bit
     /// integers of the format's own depth.
     rows: bool,
+    /// Whether the pixels are RGBA of one to three channels, widened as
+    /// they are packed.
+    #[cfg_attr(
+        not(feature = "rows"),
+        expect(dead_code, reason = "rows handed out are not widened")
+    )]
+    rgba: bool,
 }
 
 impl Shape {
@@ -6885,6 +6892,7 @@ fn shape(cs: &Codestream, req: &DecodeRequest<'_>) -> Result<Shape, Error> {
             mapped: 0,
             conversion: None,
             rows: false,
+            rgba: format.channels() != comps.len(),
         });
     }
     let siz = &cs.siz;
@@ -6982,6 +6990,7 @@ fn shape(cs: &Codestream, req: &DecodeRequest<'_>) -> Result<Shape, Error> {
         mapped,
         conversion,
         rows,
+        rgba: format.channels() != planes.len(),
     })
 }
 
@@ -7410,6 +7419,8 @@ impl ReachAcc {
 }
 
 mod at_once;
+#[cfg(feature = "rows")]
+mod rows;
 
 #[cfg(test)]
 mod tests;
