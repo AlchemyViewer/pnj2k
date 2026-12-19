@@ -93,7 +93,7 @@ pub mod transcode {
     pub use crate::executor::{Executor, ScopedThreads};
     #[doc(inline)]
     pub use crate::transcoder::{
-        Layers, Repairs, Threaded, TranscodeParams, TranscodeReport, Transcoder,
+        Layers, Repairs, Threaded, TranscodeParams, TranscodeReport, Transcoded, Transcoder,
     };
 }
 

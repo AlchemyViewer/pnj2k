@@ -394,7 +394,7 @@ fn every_part_1_stream_transcodes_exactly() {
                 .on(&ScopedThreads::new(4))
                 .transcode(&cs, &data)
                 .unwrap();
-            if threaded != ht {
+            if threaded.bytes != ht {
                 failures.push(format!("{name}, {form:?}, on threads"));
             }
             let written = if form == Layers::One { 1 } else { layers };
@@ -575,7 +575,7 @@ fn a_colour_transform_of_one_component_transcodes_to_none() {
         let mut transcoder = Transcoder::new(TranscodeParams::new().layers(form));
         let refusal = transcoder.transcode(&strict, &data).err();
         assert_eq!(refusal, refused, "{form:?}, parsed strictly");
-        let ht = transcoder.transcode(&lenient, &data).unwrap();
+        let ht = transcoder.transcode(&lenient, &data).unwrap().bytes;
         let cs = Codestream::parse(&ht, Mode::Strict).unwrap();
         assert!(cs.warnings().is_empty(), "{form:?}: {:?}", cs.warnings());
         assert!(!cs.info().colour_transform, "{form:?}");

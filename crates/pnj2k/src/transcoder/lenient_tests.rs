@@ -1479,7 +1479,7 @@ fn htj2k_input_passes_through() {
         let decoded = Decoder::new().decode_planes(&strict, data, &DecodeRequest::new());
         let transcoded = Transcoder::new(TranscodeParams::new()).transcode(&strict, data);
         match decoded {
-            Ok(_) => assert!(transcoded.unwrap() == *data, "{what}"),
+            Ok(_) => assert!(transcoded.unwrap().bytes == *data, "{what}"),
             Err(e) => assert_eq!(transcoded.err(), Some(e), "{what}"),
         }
         if what == "damaged" {

@@ -145,7 +145,8 @@ fn transcode_allocation_failure_child() {
     let cs = Codestream::parse(&data, Mode::Strict).unwrap();
     let params = TranscodeParams::new().layers(Layers::Exact);
     let expected = Transcoder::new(params).transcode(&cs, &data).unwrap();
-    assert!(expected.len() > 2 * FROM, "{name}: {}", expected.len());
+    let written = expected.bytes.len();
+    assert!(written > 2 * FROM, "{name}: {written}");
     let executor = ScopedThreads::new(threads);
     let mut transcoder = Transcoder::new(params);
     let mut transcode = || {
@@ -192,7 +193,7 @@ fn each_refused(mut f: impl FnMut() -> Result<(), Error>) -> usize {
 }
 
 /// A copied prefix is decoded, and the layers it holds counted, before any
-/// of it is written: whichever allocation is refused, `out` stays as it was.
+/// of it is written: whichever allocation is refused, `out` is left empty.
 #[test]
 #[ignore = "run in a subprocess by a_prefix_not_copied_for_want_of_memory_writes_nothing"]
 fn copied_prefix_allocation_failure_child() {
@@ -227,12 +228,12 @@ fn copied_prefix_allocation_failure_child() {
         let mut out = before.to_vec();
         let result = Transcoder::new(TranscodeParams::new()).transcode_into(&cs, data, &mut out);
         let Ok(report) = result else {
-            assert!(out == before, "{} bytes written", out.len() - before.len());
+            assert!(out.is_empty(), "{} bytes left", out.len());
             return result.map(drop);
         };
         assert_eq!(report.repairs, Repairs::PASSED_THROUGH);
         assert_eq!(report.layers_held, 1);
-        assert!(out[..before.len()] == *before && out[before.len()..] == *data);
+        assert!(out == data);
         Ok(())
     });
     // The count's own, beside the decode's and the output's one.

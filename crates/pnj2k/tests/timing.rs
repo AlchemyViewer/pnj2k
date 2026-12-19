@@ -133,7 +133,8 @@ fn ht_code_blocks_are_tier1s() {
     let cs = Codestream::parse(&data, Mode::Lenient).unwrap();
     let data = Transcoder::new(TranscodeParams::new())
         .transcode(&cs, &data)
-        .unwrap();
+        .unwrap()
+        .bytes;
     let cs = Codestream::parse(&data, Mode::Lenient).unwrap();
     let mut decoder = Decoder::new();
     for fixed in [false, true] {

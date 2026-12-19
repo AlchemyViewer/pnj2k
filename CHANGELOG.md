@@ -85,6 +85,14 @@ Notable changes to the pnj2k crates. The format follows
   encoder and from what `Encoder::on` gives: call `encode` and
   `encode_into` with the same image. A variable that holds a reference is
   passed as it is, `encode(image)`, not `encode(&image)`.
+- **Breaking, and not always a compile error.** `Transcoder::transcode_into`
+  replaces what its buffer holds, as `Encoder::encode_into` does, where it
+  wrote after it, and leaves the buffer empty where it fails. A program
+  that wrote several transcodes into one buffer still compiles, and keeps
+  only the last.
+- **Breaking.** `Transcoder::transcode` gives a `Transcoded`, the bytes
+  with their `TranscodeReport`, where it gave the bytes and dropped the
+  report: a flaw carried into the output (`Repairs::carried`) went unseen.
 - **Breaking, C API:** ABI 7. `pnj2k_sample_type` names the sample types
   of decoded planes and of components to encode alike:
   `PNJ2K_SAMPLES_U8` 0, `PNJ2K_SAMPLES_U16` 1, `PNJ2K_SAMPLES_I32` 2,

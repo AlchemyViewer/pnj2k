@@ -127,6 +127,33 @@ impl TranscodeParams {
     }
 }
 
+/// What a transcode gives: the HTJ2K file, and what was done to make it.
+///
+/// # Examples
+///
+/// ```
+/// use pnj2k::transcode::{TranscodeParams, Transcoder};
+/// use pnj2k::{Codestream, EncodeParams, Encoder, ImageRef, Mode};
+///
+/// let grey = [128u8; 64 * 64];
+/// let part1 = Encoder::new(EncodeParams::new()).encode(&ImageRef::new(&grey, 64, 64, 64, 1))?;
+/// let cs = Codestream::parse(&part1, Mode::Lenient)?;
+/// let made = Transcoder::new(TranscodeParams::new()).transcode(&cs, &part1)?;
+/// // Nothing the input had wrong is in the output.
+/// assert!(!made.report.repairs.carried());
+/// let ht = made.bytes;
+/// # assert!(!ht.is_empty());
+/// # Ok::<(), pnj2k::Error>(())
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Transcoded {
+    /// The HTJ2K codestream, or the JPH file.
+    pub bytes: Vec<u8>,
+    /// What the transcode did: what it read, repaired and carried.
+    pub report: TranscodeReport,
+}
+
 /// What a transcode did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -920,14 +947,17 @@ impl Transcoder {
     /// # Errors
     ///
     /// As [`transcode_into`](Self::transcode_into).
-    pub fn transcode(&mut self, cs: &Codestream, data: &[u8]) -> Result<Vec<u8>, Error> {
-        let mut out = Vec::new();
-        self.transcode_into(cs, data, &mut out)?;
-        Ok(out)
+    pub fn transcode(&mut self, cs: &Codestream, data: &[u8]) -> Result<Transcoded, Error> {
+        let mut bytes = Vec::new();
+        let report = self.transcode_into(cs, data, &mut bytes)?;
+        Ok(Transcoded { bytes, report })
     }
 
-    /// Transcodes the Part 1 codestream `cs`, parsed from `data`, onto the
-    /// end of `out`, and says what it did.
+    /// Transcodes the Part 1 codestream `cs`, parsed from `data`, into
+    /// `out`, and says what it did.
+    ///
+    /// What `out` holds is replaced, and its allocation used again; it is
+    /// left empty where the transcode fails.
     ///
     /// A prefix of a codestream gives the layers it holds whole; one that
     /// holds none whole is refused, in either mode.
@@ -1027,8 +1057,6 @@ impl Transcoder {
     ///
     /// # Errors
     ///
-    /// An error leaves the bytes of `out` as they were.
-    ///
     /// - [`Error::DataMismatch`] where `data` is not what `cs` was parsed
     ///   from.
     /// - [`Error::Unsupported`] for a code-block of more bit-planes than
@@ -1074,7 +1102,24 @@ impl Transcoder {
         data: &[u8],
         out: &mut Vec<u8>,
     ) -> Result<TranscodeReport, Error> {
-        self.run(cs, data, out, None)
+        self.replace(cs, data, out, None)
+    }
+
+    /// [`transcode_into`](Self::transcode_into), its code-blocks spread over
+    /// `executor`'s threads where one is given.
+    fn replace(
+        &mut self,
+        cs: &Codestream,
+        data: &[u8],
+        out: &mut Vec<u8>,
+        executor: Option<&dyn Executor>,
+    ) -> Result<TranscodeReport, Error> {
+        out.clear();
+        let result = self.run(cs, data, out, executor);
+        if result.is_err() {
+            out.clear();
+        }
+        result
     }
 
     /// Transcodes `cs` onto the end of `out`, its code-blocks spread over
@@ -1626,14 +1671,14 @@ impl Threaded<'_> {
     /// # Errors
     ///
     /// As [`transcode_into`](Self::transcode_into).
-    pub fn transcode(&mut self, cs: &Codestream, data: &[u8]) -> Result<Vec<u8>, Error> {
-        let mut out = Vec::new();
-        self.transcode_into(cs, data, &mut out)?;
-        Ok(out)
+    pub fn transcode(&mut self, cs: &Codestream, data: &[u8]) -> Result<Transcoded, Error> {
+        let mut bytes = Vec::new();
+        let report = self.transcode_into(cs, data, &mut bytes)?;
+        Ok(Transcoded { bytes, report })
     }
 
-    /// Transcodes the Part 1 codestream `cs`, parsed from `data`, onto the
-    /// end of `out`, as [`Transcoder::transcode_into`] does.
+    /// Transcodes the Part 1 codestream `cs`, parsed from `data`, into
+    /// `out`, as [`Transcoder::transcode_into`] does.
     ///
     /// # Errors
     ///
@@ -1650,6 +1695,6 @@ impl Threaded<'_> {
         data: &[u8],
         out: &mut Vec<u8>,
     ) -> Result<TranscodeReport, Error> {
-        self.transcoder.run(cs, data, out, Some(self.executor))
+        self.transcoder.replace(cs, data, out, Some(self.executor))
     }
 }

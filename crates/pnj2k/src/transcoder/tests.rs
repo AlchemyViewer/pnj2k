@@ -1,7 +1,7 @@
 //! Transcodes of codestreams the encoder makes, each decoded against its
 //! input.
 
-use super::{Layers, Repairs, TranscodeParams, TranscodeReport, Transcoder, blocks};
+use super::{Layers, Repairs, TranscodeParams, TranscodeReport, Transcoded, Transcoder, blocks};
 use crate::codestream::jp2;
 use crate::decode::Samples;
 use crate::encode::{
@@ -954,7 +954,7 @@ fn a_profile_prf_names_in_more_words_gives_no_other_in_cpf() {
         assert_eq!(cs.info().profile_number, Some(u32::MAX), "{what}");
         for form in [Layers::Kept, Layers::Exact] {
             let mut transcoder = Transcoder::new(TranscodeParams::new().layers(form));
-            let ht = transcoder.transcode(&cs, bytes).unwrap();
+            let ht = transcoder.transcode(&cs, bytes).unwrap().bytes;
             assert_eq!(segment(&ht, 0xFF59), None, "{what}, {form:?}");
         }
     }
@@ -1305,7 +1305,7 @@ fn a_transcoder_is_kept_between_codestreams() {
         let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
         let kept = transcoder.transcode(&cs, &bytes).unwrap();
         let (fresh, _) = transcode(&bytes, TranscodeParams::new().layers(Layers::Exact)).unwrap();
-        assert_eq!(kept, fresh, "{w}x{h}");
+        assert_eq!(kept.bytes, fresh, "{w}x{h}");
     }
 }
 
@@ -1451,9 +1451,9 @@ fn a_transcoder_is_kept_on_threads_and_off() {
         let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
         let (fresh, _) = transcode(&bytes, TranscodeParams::new().layers(Layers::Kept)).unwrap();
         let on = transcoder.on(&threads).transcode(&cs, &bytes).unwrap();
-        assert_eq!(on, fresh, "{w}x{h} on threads");
+        assert_eq!(on.bytes, fresh, "{w}x{h} on threads");
         let off = transcoder.transcode(&cs, &bytes).unwrap();
-        assert_eq!(off, fresh, "{w}x{h}");
+        assert_eq!(off.bytes, fresh, "{w}x{h}");
     }
 }
 
@@ -1512,7 +1512,7 @@ fn threads_count_against_the_decoded_bytes_limit() {
     };
     let (on, off) = at(reserved);
     assert_eq!(on.unwrap(), off.unwrap());
-    let threads_over = |r: &Result<Vec<u8>, Error>| matches!(r, Err(Error::LimitExceeded { what, .. }) if *what != blocks::WRITTEN);
+    let threads_over = |r: &Result<Transcoded, Error>| matches!(r, Err(Error::LimitExceeded { what, .. }) if *what != blocks::WRITTEN);
     let (on, off) = at(reserved - 1);
     assert!(threads_over(&on), "{on:?}");
     off.unwrap();
@@ -1562,7 +1562,7 @@ fn what_a_transcode_writes_counts_against_the_decoded_bytes_limit() {
         let (want, _) = transcode(&bytes, tp).unwrap();
         // The least limit a transcode on one thread takes.
         let (mut lo, mut hi) = (0, 4 * want.len() as u64);
-        assert_eq!(at(hi, None).unwrap(), want);
+        assert_eq!(at(hi, None).unwrap().bytes, want);
         while lo + 1 < hi {
             let mid = u64::midpoint(lo, hi);
             if at(mid, None).is_ok() {
@@ -1574,7 +1574,7 @@ fn what_a_transcode_writes_counts_against_the_decoded_bytes_limit() {
         let least = hi;
         // The output, and the packets it is made of beside it.
         assert!(least > want.len() as u64 * 3 / 2, "{form:?}: {least}");
-        assert_eq!(at(least, None).unwrap(), want, "{form:?}");
+        assert_eq!(at(least, None).unwrap().bytes, want, "{form:?}");
         match at(least - 1, None) {
             Err(Error::LimitExceeded { value, limit, .. }) => {
                 assert_eq!((value, limit), (least, least - 1), "{form:?}");
@@ -1888,16 +1888,13 @@ fn a_jp2_file_transcodes_to_a_jph_file() {
                 planes(&jph, written) == planes(bytes, layers),
                 "{what}, {form:?}"
             );
-            // On threads, and onto what the output holds.
+            // On threads, and in place of what the output holds.
             let mut out = b"before".to_vec();
             Transcoder::new(params)
                 .on(&ScopedThreads::new(3))
                 .transcode_into(&cs, bytes, &mut out)
                 .unwrap();
-            assert!(
-                out[..6] == *b"before" && out[6..] == jph,
-                "{what}, {form:?}"
-            );
+            assert!(out == jph, "{what}, {form:?}");
         }
     }
     // A prefix gives the layers it holds whole, in a whole JPH file.
@@ -2175,5 +2172,42 @@ fn a_prefix_passed_through_counts_the_layers_it_holds_whole() {
             let counts = (report.layers_held, report.layers);
             assert_eq!(counts, (3, 3), "{what}, HT {ht}");
         }
+    }
+}
+
+/// A transcode gives its report with its bytes, and one into a buffer
+/// replaces what the buffer held, or leaves it empty where it fails, on
+/// one thread and on several, for an input passed through too.
+#[test]
+fn a_transcode_gives_its_report_and_replaces_its_buffer() {
+    let part1 = encode(EncodeParams::second_life(), 200, 120, 3, 5);
+    let threads = ScopedThreads::new(3);
+    let mut transcoder = Transcoder::new(TranscodeParams::new());
+    let mut input = part1.clone();
+    for what in ["Part 1", "HTJ2K"] {
+        let cs = Codestream::parse(&input, Mode::Lenient).unwrap();
+        let made = transcoder.transcode(&cs, &input).unwrap();
+        let passed = made.report.repairs.contains(Repairs::PASSED_THROUGH);
+        assert_eq!(passed, what == "HTJ2K", "{what}");
+        assert!(
+            transcoder.on(&threads).transcode(&cs, &input).unwrap() == made,
+            "{what}, on threads"
+        );
+        let mut out = b"before".to_vec();
+        let report = transcoder.transcode_into(&cs, &input, &mut out).unwrap();
+        assert!(out == made.bytes && report == made.report, "{what}");
+        let report = transcoder
+            .on(&threads)
+            .transcode_into(&cs, &input, &mut out)
+            .unwrap();
+        assert!(
+            out == made.bytes && report == made.report,
+            "{what}, on threads"
+        );
+
+        let refused = transcoder.transcode_into(&cs, &input[1..], &mut out);
+        assert_eq!(refused.unwrap_err(), Error::DataMismatch, "{what}");
+        assert!(out.is_empty(), "{what}: {} bytes left", out.len());
+        input = made.bytes;
     }
 }
