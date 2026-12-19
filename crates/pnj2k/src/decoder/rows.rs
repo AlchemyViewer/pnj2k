@@ -35,7 +35,10 @@ impl Decoder {
     /// the mip's. Such a level sits about half a pixel of its own up and
     /// to the left of a box mip ([`MipFilter::Wavelet`] says why). Below
     /// the codestream's lowest resolution a level is the rounded mean of
-    /// each two by two pixels of the level above either way.
+    /// each two by two pixels of the level above either way. With
+    /// [`Mips::coverage`], each level below the first has its alpha scaled
+    /// to keep level 0's coverage at the cutoff; those levels are held
+    /// whole and handed out once level 0 is done.
     ///
     /// Each level's rows come every row once, a band of four rows from a
     /// row that is a multiple of four, and the levels' bands in the order
@@ -78,17 +81,17 @@ impl Decoder {
         sink: &mut dyn RowSink,
     ) -> Result<Decoded, Error> {
         // The decode runs unflipped; each level is flipped as it goes out.
-        let flip = req.flip_rows;
+        let how = (req.flip_rows, mips.coverage);
         let req = &req.clone().flip_rows(false);
         let shape = rows_shape(cs, req, levels)?;
         let mut sent = [0u32; MOST_LEVELS];
         let sent = &mut sent[..usize::from(levels)];
         if let Some(plans) = passed(cs, req, &shape, levels, mips.filter)? {
             return self.cached(req, |d, req| {
-                d.rows_fused(cs, data, req, &shape, &plans, flip, &mut *sink, &mut *sent)
+                d.rows_fused(cs, data, req, &shape, &plans, how, &mut *sink, &mut *sent)
             });
         }
-        self.rows_whole(cs, data, req, &shape, levels, flip, sink, sent)
+        self.rows_whole(cs, data, req, &shape, levels, how, sink, sent)
     }
 
     /// Decodes into a band of four rows at a time, handed out with the mip
@@ -104,7 +107,7 @@ impl Decoder {
         req: &DecodeRequest<'_>,
         shape: &Shape,
         plans: &[Plan],
-        flip: bool,
+        how: (bool, Option<u8>),
         sink: &mut dyn RowSink,
         sent: &mut [u32],
     ) -> Result<Decoded, Error> {
@@ -134,7 +137,7 @@ impl Decoder {
             (comps.start, false),
             self.level,
             plans,
-            flip,
+            how,
         )?;
         let outlet = Mutex::new(outlet);
         let run = self.run_pixels(
@@ -170,7 +173,7 @@ impl Decoder {
         req: &DecodeRequest<'_>,
         shape: &Shape,
         levels: u8,
-        flip: bool,
+        how: (bool, Option<u8>),
         sink: &mut dyn RowSink,
         sent: &mut [u32],
     ) -> Result<Decoded, Error> {
@@ -195,7 +198,7 @@ impl Decoder {
             (comps.start, false),
             self.level,
             &plans,
-            flip,
+            how,
         )?;
         for top in (0..height).step_by(BAND as usize) {
             let count = BAND.min(height - top);

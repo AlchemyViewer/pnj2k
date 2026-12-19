@@ -434,7 +434,11 @@ fn flipped_levels_are_the_levels_upside_down() {
         let req = DecodeRequest::new();
         let levels = most(w, h);
         let (sizes, ch) = sizes(&cs, &req, levels);
-        for mips in [Mips::new(), Mips::new().filter(MipFilter::Wavelet)] {
+        for mips in [
+            Mips::new(),
+            Mips::new().filter(MipFilter::Wavelet),
+            Mips::new().coverage(128),
+        ] {
             let down = bands(&data, &req, levels, &mips).levels(&sizes, ch, false);
             let flipped = bands(&data, &req.clone().flip_rows(true), levels, &mips);
             let up = flipped.levels(&sizes, ch, true);
@@ -472,4 +476,106 @@ fn box_mips_are_each_the_mean_of_the_level_above() {
             assert!(level[0].pixels == want, "{w}x{h}x{n} level {m}");
         }
     }
+}
+
+/// Alpha for an alpha test: thin bars of opaque on clear, with a soft
+/// edge, which a mean thins out level by level.
+fn bars(width: u32, height: u32, channels: u8) -> Vec<u8> {
+    let mut px = pixels(width, height, channels);
+    let alpha = usize::from(channels) - 1;
+    for y in 0..height {
+        for x in 0..width {
+            let d = (x % 9).min(9 - x % 9) * 60 + (y % 13) * 3;
+            let at = (y * width + x) as usize * usize::from(channels) + alpha;
+            px[at] = 255u32.saturating_sub(d) as u8;
+        }
+    }
+    px
+}
+
+/// The share of the pixels of `pixels`, of `channels` channels the last
+/// alpha, with alpha at or above `cutoff`.
+fn coverage(pixels: &[u8], channels: usize, cutoff: u8) -> f64 {
+    let all = pixels.len() / channels;
+    let pass = pixels
+        .chunks_exact(channels)
+        .filter(|p| p[channels - 1] >= cutoff)
+        .count();
+    pass as f64 / all as f64
+}
+
+/// With a coverage cutoff, every level below the first keeps level 0's
+/// share of pixels passing the alpha test as near as any scale of its
+/// alpha can, colours as made; those levels come after level 0's rows.
+/// An image without alpha, and a cutoff of 0, are left as made.
+#[test]
+fn coverage_keeps_level_zeros_share_passing_the_cutoff() {
+    let lossless = EncodeParams::builder().reversible(true).build().unwrap();
+    let mut scaled = 0;
+    for (w, h, n) in [(64, 64, 4), (90, 50, 2), (37, 23, 4)] {
+        let px = bars(w, h, n);
+        let image = ImageRef::new(&px, w, h, w as usize * usize::from(n), n);
+        let data = Encoder::new(lossless.clone()).encode(&image).unwrap();
+        let cs = Codestream::parse(&data, Mode::Lenient).unwrap();
+        let req = DecodeRequest::new();
+        let levels = most(w, h);
+        let (sizes, ch) = sizes(&cs, &req, levels);
+        for (cutoff, filter) in [(128, MipFilter::Box), (200, MipFilter::Wavelet)] {
+            let made = bands(&data, &req, levels, &Mips::new().filter(filter));
+            let kept = bands(
+                &data,
+                &req,
+                levels,
+                &Mips::new().filter(filter).coverage(cutoff),
+            );
+            let last0 = kept.0.iter().rposition(|b| b.0 == 0).unwrap();
+            assert!(
+                kept.0[..last0].iter().all(|b| b.0 == 0),
+                "levels below after level 0"
+            );
+            let made = made.levels(&sizes, ch, false);
+            let kept = kept.levels(&sizes, ch, false);
+            assert!(made[0] == kept[0]);
+            let wanted = coverage(&made[0], ch, cutoff);
+            for m in 1..usize::from(levels) {
+                let (a, b) = (&made[m], &kept[m]);
+                scaled += usize::from(a != b);
+                let mut map = [None; 256];
+                for (p, q) in a.chunks_exact(ch).zip(b.chunks_exact(ch)) {
+                    assert_eq!(p[..ch - 1], q[..ch - 1], "colours as made");
+                    let was = map[usize::from(p[ch - 1])].replace(q[ch - 1]);
+                    assert!(
+                        was.is_none_or(|v| v == q[ch - 1]),
+                        "one alpha for one alpha"
+                    );
+                }
+                // Scaled alpha keeps order: the share passing is that of
+                // some alpha of the level as made, and the nearest of
+                // those.
+                let got = coverage(b, ch, cutoff);
+                let best = (0..=256u32)
+                    .map(|t| {
+                        let pass = a.chunks_exact(ch).filter(|p| u32::from(p[ch - 1]) >= t);
+                        (pass.count() as f64 / (a.len() / ch) as f64 - wanted).abs()
+                    })
+                    .fold(f64::INFINITY, f64::min);
+                assert!(
+                    ((got - wanted).abs() - best).abs() < 1e-12,
+                    "{w}x{h}x{n} cutoff {cutoff} level {m}: {got} against {wanted}"
+                );
+            }
+        }
+        // A cutoff of 0, which every pixel passes, leaves the levels.
+        let made = bands(&data, &req, levels, &Mips::new()).levels(&sizes, ch, false);
+        let zero = bands(&data, &req, levels, &Mips::new().coverage(0)).levels(&sizes, ch, false);
+        assert!(made == zero, "a cutoff of 0 leaves the levels");
+    }
+    assert!(scaled > 10, "levels scaled: {scaled}");
+    let data = encode(64, 64, 3, EncodeParams::second_life());
+    let cs = Codestream::parse(&data, Mode::Lenient).unwrap();
+    let (sizes, ch) = sizes(&cs, &DecodeRequest::new(), 7);
+    let req = DecodeRequest::new();
+    let made = bands(&data, &req, 7, &Mips::new()).levels(&sizes, ch, false);
+    let rgb = bands(&data, &req, 7, &Mips::new().coverage(128)).levels(&sizes, ch, false);
+    assert!(made == rgb, "no alpha, nothing scaled");
 }

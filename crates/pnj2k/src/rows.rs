@@ -304,14 +304,20 @@ mod on {
     pub struct Mips {
         /// How each level below the first is made.
         pub filter: MipFilter,
+        /// An alpha-test cutoff: where set, each level below the first has
+        /// its alpha scaled so that the share of its pixels with alpha at
+        /// or above the cutoff is level 0's. An image without alpha, and a
+        /// cutoff of 0, which every pixel passes, are left as made.
+        pub coverage: Option<u8>,
     }
 
     impl Mips {
-        /// Box mips.
+        /// Box mips, alpha as made.
         #[must_use]
         pub const fn new() -> Self {
             Self {
                 filter: MipFilter::Box,
+                coverage: None,
             }
         }
 
@@ -319,6 +325,14 @@ mod on {
         #[must_use]
         pub const fn filter(mut self, filter: MipFilter) -> Self {
             self.filter = filter;
+            self
+        }
+
+        /// These options with the levels' alpha scaled to keep level 0's
+        /// coverage at `cutoff`.
+        #[must_use]
+        pub const fn coverage(mut self, cutoff: u8) -> Self {
+            self.coverage = Some(cutoff);
             self
         }
     }
@@ -492,6 +506,9 @@ mod on {
         reversed: Vec<u8>,
         fed: u32,
         next: Option<u32>,
+        /// Where the level's alpha is scaled to keep level 0's coverage:
+        /// every row, until level 0 is done.
+        whole: Vec<u8>,
     }
 
     /// The rows of a decode on their way to its [`RowSink`]: the mip
@@ -519,6 +536,11 @@ mod on {
         before: Vec<u32>,
         /// Whether each level goes out flipped, its last row first.
         flip: bool,
+        /// The alpha-test cutoff whose coverage at level 0 the levels below
+        /// keep, where the image has alpha, and its alpha channel.
+        coverage: Option<(u8, usize)>,
+        /// Level 0's pixels passing an alpha test at the cutoff, and all.
+        passed: (u64, u64),
     }
 
     impl std::fmt::Debug for Outlet<'_> {
@@ -552,7 +574,9 @@ mod on {
         /// An outlet to `sink` for levels as `plans` say, the first the
         /// resolution decoded, of pixels in `format` whose first channel is
         /// component `first`, through the colour transform where `mct`,
-        /// with the kernels of `isa`; each level flipped where `flip`.
+        /// with the kernels of `isa`; each level flipped where `flip`, and
+        /// the levels below the first keeping its alpha coverage at
+        /// `coverage`'s cutoff where it is set.
         pub(crate) fn new(
             sink: &'s mut dyn RowSink,
             sent: &'s mut [u32],
@@ -560,12 +584,14 @@ mod on {
             (first, mct): (u16, bool),
             isa: Isa,
             plans: &[Plan],
-            flip: bool,
+            (flip, coverage): (bool, Option<u8>),
         ) -> Result<Self, Error> {
             let channels = format.channels();
+            let alpha = matches!(channels, 2 | 4).then_some(channels - 1);
+            let coverage = coverage.filter(|&c| c > 0).zip(alpha);
             let mut levels = Vec::new();
             levels.try_reserve_exact(plans.len())?;
-            for p in plans {
+            for (m, p) in plans.iter().enumerate() {
                 let row = p.width as usize * channels;
                 let band = if p.source == Source::Decoded {
                     Vec::new()
@@ -579,6 +605,11 @@ mod on {
                     )
                 } else {
                     (Vec::new(), Vec::new())
+                };
+                let whole = if coverage.is_some() && m > 0 {
+                    zeroed(row * p.height as usize)?
+                } else {
+                    Vec::new()
                 };
                 levels.push(Level {
                     width: p.width,
@@ -594,6 +625,7 @@ mod on {
                     reversed,
                     fed: 0,
                     next: Some((p.height - 1) / BAND * BAND),
+                    whole,
                 });
             }
             let mut before = Vec::new();
@@ -611,6 +643,8 @@ mod on {
                 error: None,
                 before,
                 flip,
+                coverage,
+                passed: (0, 0),
             })
         }
 
@@ -631,9 +665,9 @@ mod on {
             }
         }
 
-        /// Checks that every level was made whole, giving the first error
-        /// met.
-        pub(crate) fn finish(self) -> Result<(), Error> {
+        /// Checks that every level was made whole, hands out the levels
+        /// held for the alpha coverage, and gives the first error met.
+        pub(crate) fn finish(mut self) -> Result<(), Error> {
             if let Some(e) = self.error {
                 return Err(e);
             }
@@ -645,7 +679,32 @@ mod on {
                     ));
                 }
             }
-            Ok(())
+            if let Some((cutoff, alpha)) = self.coverage {
+                let ch = self.channels;
+                for m in 1..self.levels.len() {
+                    let mut whole = std::mem::take(&mut self.levels[m].whole);
+                    let scale = coverage_scale(&histogram(&whole, ch), cutoff, self.passed);
+                    let mut to = [0u8; 256];
+                    for (a, t) in to.iter_mut().enumerate() {
+                        *t = scaled(a as u8, scale);
+                    }
+                    if to.iter().enumerate().any(|(a, &t)| usize::from(t) != a) {
+                        for px in whole.chunks_exact_mut(ch) {
+                            px[alpha] = to[usize::from(px[alpha])];
+                        }
+                    }
+                    let (row, height) = (self.levels[m].width as usize * ch, self.levels[m].height);
+                    for top in (0..height).step_by(BAND as usize) {
+                        let count = BAND.min(height - top);
+                        self.hand_out(m, top, count, &whole[top as usize * row..], row);
+                    }
+                    self.levels[m].whole = whole;
+                }
+            }
+            match self.error {
+                Some(e) => Err(e),
+                None => Ok(()),
+            }
         }
 
         /// Hands out the band of level `m` from row `top`, `count` rows, the
@@ -654,7 +713,26 @@ mod on {
         /// made so.
         fn send(&mut self, m: usize, top: u32, count: u32, pixels: &[u8], stride: usize) {
             let (w, h) = (self.levels[m].width, self.levels[m].height);
-            self.hand_out(m, top, count, pixels, stride);
+            let row = w as usize * self.channels;
+            match self.coverage {
+                // Level 0's alpha counted, the others' held for the scale.
+                Some((cutoff, _)) if m == 0 => {
+                    for k in 0..count as usize {
+                        let line = &pixels[k * stride..k * stride + row];
+                        self.passed.0 += passing(line, self.channels, cutoff);
+                    }
+                    self.passed.1 += u64::from(w) * u64::from(count);
+                    self.hand_out(m, top, count, pixels, stride);
+                }
+                Some(_) => {
+                    let whole = &mut self.levels[m].whole;
+                    for k in 0..count as usize {
+                        let at = (top as usize + k) * row;
+                        whole[at..at + row].copy_from_slice(&pixels[k * stride..k * stride + row]);
+                    }
+                }
+                None => self.hand_out(m, top, count, pixels, stride),
+            }
             if self
                 .levels
                 .get(m + 1)
@@ -856,6 +934,100 @@ mod on {
                     self.band_done(m, made);
                 }
             }
+        }
+    }
+
+    /// The pixels of `line`, of `channels` channels the last alpha, that an
+    /// alpha test at `cutoff` passes: those with alpha at or above it.
+    fn passing(line: &[u8], channels: usize, cutoff: u8) -> u64 {
+        fn of<const N: usize>(line: &[u8], cutoff: u8) -> u64 {
+            let (px, _) = line.as_chunks::<N>();
+            px.iter().map(|p| u64::from(p[N - 1] >= cutoff)).sum()
+        }
+        if channels == 4 {
+            of::<4>(line, cutoff)
+        } else {
+            of::<2>(line, cutoff)
+        }
+    }
+
+    /// The pixels of `pixels`, of `channels` channels the last alpha, by
+    /// alpha: counted in four tallies, so that a run of one alpha does not
+    /// wait on its own count.
+    fn histogram(pixels: &[u8], channels: usize) -> [u64; 256] {
+        let mut tallies = [[0u32; 256]; 4];
+        let mut out = [0u64; 256];
+        // Tallies of u32 emptied before they could overflow.
+        for part in pixels.chunks(channels << 28) {
+            let (quads, rest) = part.as_chunks::<16>();
+            if channels == 4 {
+                for q in quads {
+                    for (t, k) in tallies.iter_mut().zip([3, 7, 11, 15]) {
+                        t[usize::from(q[k])] += 1;
+                    }
+                }
+            }
+            let rest = if channels == 4 { rest } else { part };
+            for (k, px) in rest.chunks_exact(channels).enumerate() {
+                tallies[k & 3][usize::from(px[channels - 1])] += 1;
+            }
+            for t in &mut tallies {
+                for (o, n) in out.iter_mut().zip(t.iter_mut()) {
+                    *o += u64::from(std::mem::take(n));
+                }
+            }
+        }
+        out
+    }
+
+    /// `alpha` scaled by `scale`, rounded half up, at most 255.
+    fn scaled(alpha: u8, scale: f64) -> u8 {
+        (f64::from(alpha) * scale + 0.5).floor().min(255.0) as u8
+    }
+
+    /// The scale that brings the share of the pixels of `alphas` passing an
+    /// alpha test at `cutoff` nearest `wanted`'s (pixels passing of all).
+    ///
+    /// A scale passes the pixels at or above some alpha `t`: those whose
+    /// scaled alpha rounds to `cutoff` or more, so that `t * scale` is at
+    /// least `cutoff - 0.5` and `(t - 1) * scale` under it. Each `t` from 1
+    /// to 256 (none passing) is a range of scales; the `t` whose share is
+    /// nearest `wanted` is taken, the one nearest the cutoff of those, and
+    /// 1 where its range holds it, else a scale well inside the range.
+    fn coverage_scale(alphas: &[u64; 256], cutoff: u8, (want, of): (u64, u64)) -> f64 {
+        let all: u64 = alphas.iter().sum();
+        if all == 0 || of == 0 {
+            return 1.0;
+        }
+        let edge = f64::from(cutoff) - 0.5;
+        // Shares compared over a common denominator, exactly.
+        let mut best: Option<(u128, u32, u32)> = None;
+        let mut pass = 0u64;
+        for t in (1..=256u32).rev() {
+            if t < 256 {
+                pass += alphas[t as usize];
+            }
+            let off =
+                (u128::from(pass) * u128::from(of)).abs_diff(u128::from(want) * u128::from(all));
+            let near = t.abs_diff(u32::from(cutoff));
+            if best.is_none_or(|(o, n, _)| off < o || (off == o && near < n)) {
+                best = Some((off, near, t));
+            }
+        }
+        let Some((_, _, t)) = best else {
+            return 1.0;
+        };
+        // Scales from `edge / t` up to, not at, `edge / (t - 1)`: 1 where
+        // it lies there, else the middle, clear of the ends' rounding.
+        let lo = if t == 256 { 0.0 } else { edge / f64::from(t) };
+        if t <= 1 {
+            return if lo <= 1.0 { 1.0 } else { 2.0 * lo };
+        }
+        let hi = edge / f64::from(t - 1);
+        if lo < 1.0 && 1.0 < hi {
+            1.0
+        } else {
+            f64::midpoint(lo, hi)
         }
     }
 
