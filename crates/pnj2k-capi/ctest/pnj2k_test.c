@@ -588,6 +588,22 @@ static void test_decode(const unsigned char *data, size_t len) {
                  PNJ2K_INVALID_REQUEST);
     CHECK(strlen(pnj2k_decoder_last_error(dec)) > 0);
 
+    /* RGBA8 of the grey component: grey in red, green and blue, alpha
+       255. */
+    params.format = PNJ2K_FORMAT_RGBA8;
+    params.reduce = 0;
+    image.stride = 0;
+    CHECK_STATUS(dec, pnj2k_decode(dec, data, len, &params, &image), PNJ2K_OK);
+    CHECK(image.format == PNJ2K_FORMAT_RGBA8 && image.stride == 32);
+    {
+        size_t i;
+        for (i = 0; i < sizeof rgba; i += 4) {
+            CHECK(rgba[i] == 128 && rgba[i + 1] == 128 && rgba[i + 2] == 128 &&
+                  rgba[i + 3] == 255);
+        }
+    }
+    params.reduce = 1;
+
     /* A buffer too small. */
     params.format = PNJ2K_FORMAT_AUTO;
     params.reduce = 0;

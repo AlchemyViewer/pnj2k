@@ -607,7 +607,9 @@ pub struct pnj2k_decode_params {
     /// not output.
     pub component_count: u32,
     /// A `pnj2k_pixel_format`; `PNJ2K_FORMAT_AUTO` for the one the
-    /// components suggest.
+    /// components suggest. `PNJ2K_FORMAT_RGBA8` takes one to three
+    /// channels as well as four: grey is put into red, green and blue, and
+    /// alpha is 255 where there is none, as the decode packs the pixels.
     pub format: u32,
     /// `PNJ2K_FLIP_ROWS`, `PNJ2K_FLOATING_POINT`, `PNJ2K_FLOAT_PLANES`,
     /// `PNJ2K_SRGB`, `PNJ2K_UPSAMPLE` and `PNJ2K_INTERPOLATE`, or'd.

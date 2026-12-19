@@ -417,6 +417,9 @@ The formats are grey, grey and alpha, RGB and RGBA, each in 8 or 16 bits
 a channel.
 
 - A format takes as many components as it has channels.
+  `PNJ2K_FORMAT_RGBA8` takes one to three as well, as a texture uploaded
+  as RGBA wants them: grey is put into red, green and blue, and alpha is
+  255 where there is none, as the decode packs the pixels.
 - With no format named, one to four components give those formats, 16
   bits deep where any component is deeper than 8.
 - Samples are scaled to the format's depth and clamped. A sample that is
