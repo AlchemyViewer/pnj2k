@@ -78,6 +78,12 @@ fn window(cs: &Codestream, req: &DecodeRequest<'_>, area: Rect, t: u32, c: usize
     tile_window(&cs.siz, cs.siz.tile_rect(t), c, req.reduce, area)
 }
 
+/// The bytes of a pixel of `comps` as a tile's decode stages it: one for
+/// each channel, or RGBA's four where they are widened.
+fn staged_pixel(req: &DecodeRequest<'_>, comps: &Range<u16>) -> usize {
+    if widens(req, comps) { 4 } else { comps.len() }
+}
+
 /// The samples of component `c` that the decode gives in row `q` of the
 /// tiles, across the whole image: the rows are those of each tile of the
 /// row, whichever of them the decode gives samples of.
@@ -396,7 +402,7 @@ impl Decoder {
             .map(|&t| match target {
                 Target::Pixels { .. } | Target::Wide(_) => window(cs, req, area, t, first)
                     .area()
-                    .saturating_mul((last - first) as u64),
+                    .saturating_mul(staged_pixel(req, comps) as u64),
                 Target::Planes(_) => kinds
                     .iter()
                     .enumerate()
@@ -661,8 +667,7 @@ impl Decoder {
             let window = window(cs, req, area, t, first);
             // The pixels as the band's: RGBA where they are widened.
             let rgba = widens(req, comps);
-            let size = if rgba { 4 } else { channels };
-            let row = window.width() as usize * size;
+            let row = window.width() as usize * staged_pixel(req, comps);
             let len = row * window.height() as usize;
             let mut staged = std::mem::take(&mut self.staged);
             let decoded = grow_exact(&mut staged, len, 0).and_then(|()| {

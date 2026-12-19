@@ -7362,6 +7362,55 @@ fn the_rows_of_tiles_decoded_at_once_count_against_the_limit() {
     assert!(in_turn >= 4, "{in_turn} limits of 256 KiB apart");
 }
 
+/// The pixels each job decodes a tile into count against the limit on
+/// decoded bytes at the size they are made in: where grey, grey and alpha,
+/// or RGB is widened to RGBA, four bytes each. The least limit that lets
+/// the tiles be decoded at once is then past that of the image's own format
+/// by the larger output and the larger tile of every job; a byte under it
+/// the tiles are decoded in turn, into the same pixels.
+#[test]
+fn the_tiles_widened_at_once_count_against_the_limit() {
+    use crate::Limits;
+
+    let (side, tile, jobs) = (512u32, 128u32, 4usize);
+    let threads = crate::decode::ScopedThreads::new(jobs);
+    for channels in 1..4u8 {
+        let bytes = tiled(side, side, channels, tile, true);
+        let own = DecodeRequest::new().executor(&threads);
+        let rgba = own.clone().format(PixelFormat::Rgba8);
+        // A fresh decoder's image under `limit`, and whether its tiles were
+        // decoded at once.
+        let decode = |req: &DecodeRequest<'_>, limit: u64| {
+            let limits = Limits::default().max_decoded_bytes(limit);
+            let cs = Codestream::parse_with_limits(&bytes, Mode::Strict, limits).unwrap();
+            let before = at_once();
+            let image = Decoder::new().decode(&cs, &bytes, req);
+            (image, at_once() > before)
+        };
+        let least = |req: &DecodeRequest<'_>| {
+            let (mut lo, mut hi) = (0u64, 1 << 30);
+            assert!(decode(req, hi).1, "{channels} channels");
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if decode(req, mid).1 {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            lo
+        };
+        let limit = least(&rgba);
+        let wider = u64::from(4 - channels);
+        let output = wider * u64::from(side * side);
+        let staged = wider * u64::from(tile * tile) * jobs as u64;
+        assert_eq!(limit - least(&own), output + staged, "{channels} channels");
+        let (at_once, (in_turn, taken)) = (decode(&rgba, limit).0, decode(&rgba, limit - 1));
+        assert!(!taken, "{channels} channels");
+        assert_eq!(in_turn.unwrap(), at_once.unwrap(), "{channels} channels");
+    }
+}
+
 /// A tiled codestream whose code-blocks hold markers warns of each as a
 /// decode on one thread does, in the tiles' order, and in strict mode
 /// fails at the same one; a cancelled decode is cancelled.
