@@ -1,13 +1,90 @@
-//! Rows a decode hands out a band of four at a time
+//! Rows a decode hands out as it makes them
 //! ([`Decoder::decode_rows`](crate::Decoder::decode_rows)).
+//!
+//! The rows of the resolution decoded are written a band of four at a
+//! time into a buffer of four rows, and handed out as each band is done.
+//!
+//! Without the `rows` feature a [`RowTap`] holds nothing and its calls do
+//! nothing, so the decoder's code is what it was.
+
+#[cfg(not(feature = "rows"))]
+use std::marker::PhantomData;
 
 #[cfg(feature = "rows")]
-pub(crate) use on::{BAND, Outlet};
+pub(crate) use on::{BAND, Outlet, Taps};
 #[cfg(feature = "rows")]
 pub use on::{RowSink, Rows};
 
+/// Where a decode's rows go as it writes them: none in a decode that hands
+/// out no rows, and always without the `rows` feature.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RowTap<'a> {
+    #[cfg(feature = "rows")]
+    to: Option<&'a (dyn Taps + 'a)>,
+    #[cfg(not(feature = "rows"))]
+    none: PhantomData<&'a ()>,
+}
+
+impl std::fmt::Debug for RowTap<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RowTap").field("on", &self.on()).finish()
+    }
+}
+
+#[cfg_attr(
+    not(feature = "rows"),
+    expect(
+        clippy::elidable_lifetime_names,
+        clippy::unused_self,
+        reason = "the forms the `rows` feature's take"
+    )
+)]
+impl<'a> RowTap<'a> {
+    /// No tap.
+    pub(crate) const NONE: RowTap<'static> = RowTap {
+        #[cfg(feature = "rows")]
+        to: None,
+        #[cfg(not(feature = "rows"))]
+        none: PhantomData,
+    };
+
+    /// A tap to `to`.
+    #[cfg(feature = "rows")]
+    pub(crate) fn to(to: &'a (dyn Taps + 'a)) -> Self {
+        Self { to: Some(to) }
+    }
+
+    /// Whether the decode hands out rows.
+    #[inline(always)]
+    pub(crate) fn on(&self) -> bool {
+        #[cfg(feature = "rows")]
+        return self.to.is_some();
+        #[cfg(not(feature = "rows"))]
+        false
+    }
+
+    /// Hands out the band of rows of the resolution decoded from `top`,
+    /// `count` of them, the first at the start of `band` and each `stride`
+    /// bytes on from the one before.
+    #[cfg(feature = "rows")]
+    pub(crate) fn base(
+        &self,
+        top: u32,
+        count: u32,
+        band: &[u8],
+        stride: usize,
+    ) -> Result<(), crate::Error> {
+        match self.to {
+            Some(to) => to.base(top, count, band, stride),
+            None => Ok(()),
+        }
+    }
+}
+
 #[cfg(feature = "rows")]
 mod on {
+    use std::sync::Mutex;
+
     use crate::Error;
     use crate::output::PixelFormat;
 
@@ -82,11 +159,13 @@ mod on {
         }
     }
 
-    /// What takes the rows of a decode
+    /// What takes the rows of a decode as it makes them
     /// ([`Decoder::decode_rows`](crate::Decoder::decode_rows)).
     ///
     /// A decode hands its sink one band at a time, and every band once.
-    pub trait RowSink {
+    /// Where the decode runs on an executor the calls may come from one of
+    /// its threads, though never two at once, and so a sink is `Send`.
+    pub trait RowSink: Send {
         /// Takes a band of rows. An error ends the decode, which gives it.
         ///
         /// # Errors
@@ -95,9 +174,19 @@ mod on {
         fn rows(&mut self, rows: Rows<'_>) -> Result<(), Error>;
     }
 
+    /// What a decode's taps lead to ([`super::RowTap`]).
+    pub(crate) trait Taps: Sync {
+        /// The band of the resolution decoded from row `top`, `count` rows,
+        /// the first at the start of `band` and each `stride` bytes on.
+        fn base(&self, top: u32, count: u32, band: &[u8], stride: usize) -> Result<(), Error>;
+    }
+
     /// The rows of a decode on their way to its [`RowSink`].
     pub(crate) struct Outlet<'s> {
         sink: &'s mut dyn RowSink,
+        /// The rows handed out already, by an earlier attempt at the same
+        /// decode too: such rows are the same, and are not handed out again.
+        sent: &'s mut u32,
         format: PixelFormat,
         width: u32,
     }
@@ -112,10 +201,17 @@ mod on {
     }
 
     impl<'s> Outlet<'s> {
-        /// An outlet to `sink` for an image `width` pixels wide in `format`.
-        pub(crate) fn new(sink: &'s mut dyn RowSink, format: PixelFormat, width: u32) -> Self {
+        /// An outlet to `sink` for an image `width` pixels wide in `format`,
+        /// of which `sent` rows are handed out already.
+        pub(crate) fn new(
+            sink: &'s mut dyn RowSink,
+            sent: &'s mut u32,
+            format: PixelFormat,
+            width: u32,
+        ) -> Self {
             Self {
                 sink,
+                sent,
                 format,
                 width,
             }
@@ -130,6 +226,9 @@ mod on {
             band: &[u8],
             stride: usize,
         ) -> Result<(), Error> {
+            if top < *self.sent {
+                return Ok(());
+            }
             let len = (count as usize - 1) * stride + self.width as usize * self.format.channels();
             self.sink.rows(Rows {
                 top,
@@ -138,7 +237,18 @@ mod on {
                 format: self.format,
                 stride,
                 pixels: &band[..len],
-            })
+            })?;
+            *self.sent = top + count;
+            Ok(())
+        }
+    }
+
+    impl Taps for Mutex<Outlet<'_>> {
+        fn base(&self, top: u32, count: u32, band: &[u8], stride: usize) -> Result<(), Error> {
+            let mut outlet = self
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            outlet.base_band(top, count, band, stride)
         }
     }
 }

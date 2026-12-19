@@ -1,4 +1,5 @@
-//! Rows handed out a band at a time ([`Decoder::decode_rows`]).
+//! Rows handed out a band at a time as a decode makes them
+//! ([`Decoder::decode_rows`]).
 #![cfg(feature = "rows")]
 
 use pnj2k::decode::{ImageMut, RowSink, Rows, ScopedThreads};
@@ -144,8 +145,8 @@ fn reversible_and_plain_components_give_their_rows() {
     check(&encode(96, 80, 4, lossy), &DecodeRequest::new());
 }
 
-/// Tiles stacked one above another, and side by side, hand out their rows
-/// as one image's.
+/// Tiles stacked one above another hand out their rows as one image's;
+/// tiles side by side are decoded first and handed out from there.
 #[test]
 fn tiles_give_the_rows_of_the_whole_image() {
     for tiles in [

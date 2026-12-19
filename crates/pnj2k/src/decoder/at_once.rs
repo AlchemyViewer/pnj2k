@@ -31,6 +31,7 @@ use crate::error::Warnings;
 use crate::executor::Executor;
 use crate::limits::{self, grow_exact, held};
 use crate::output::{Plane, Samples};
+use crate::rows::RowTap;
 use crate::tile::{Tile, items};
 use crate::{Error, Warning};
 
@@ -514,6 +515,7 @@ impl Decoder {
                         y0: if rect.is_empty() { 0 } else { rect.y0 },
                         flip: *flip,
                         skip: 0,
+                        rows: RowTap::NONE,
                         rgba: *rgba,
                     })));
                 }
@@ -679,6 +681,7 @@ impl Decoder {
                     y0: window.y0,
                     flip: false,
                     skip: 0,
+                    rows: RowTap::NONE,
                     rgba,
                 };
                 self.tile(
