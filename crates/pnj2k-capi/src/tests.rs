@@ -310,6 +310,7 @@ fn statuses_are_uint32_t() {
     assert!(!header.contains("enum pnj2k_status"));
     assert!(header.contains("#define PNJ2K_OK 0\n"));
     assert!(header.contains("#define PNJ2K_INTERNAL 13\n"));
+    assert!(header.contains("#define PNJ2K_INVALID_IMAGE 14\n"));
     assert!(header.contains("pnj2k_status pnj2k_decode("));
 }
 
@@ -339,7 +340,7 @@ fn version_string_is_the_name_and_version() {
 
 #[test]
 fn every_status_has_a_message() {
-    for s in 0..=PNJ2K_INTERNAL {
+    for s in 0..=PNJ2K_INVALID_IMAGE {
         // SAFETY: a static string.
         let m = unsafe { CStr::from_ptr(pnj2k_status_message(s)) };
         assert_ne!(m.to_str().unwrap(), "unknown status", "{s}");
@@ -651,14 +652,15 @@ fn struct_layouts_are_the_abi() {
         struct_size: 0, rects: 8, rect_count: 16, mask: 24, mask_width: 32, mask_height: 36,
         components: 40, component_count: 48,
     });
-    layout!(pnj2k_codestream_params, size 200, min 192, {
+    layout!(pnj2k_codestream_params, size 216, min 192, {
         struct_size: 0, fields: 8, tile_width: 16, tile_height: 20, tile_x0: 24, tile_y0: 28,
         tile_parts: 32, tile_allocation: 36, levels: 40, colour_transform: 44, block_width: 48,
         block_height: 52, block_style: 56, progression: 60, quantisation_style: 64,
         guard_bits: 68, markers: 72, profile: 76, step: 80, precincts: 88, precinct_count: 96,
         progression_changes: 104, progression_change_count: 112, layers: 120, layer_count: 128,
         components: 136, component_count: 144, roi: 152, comments: 160, comment_count: 168,
-        registration: 176, registration_count: 184, ht_sets: 192, reserved: 196,
+        registration: 176, registration_count: 184, ht_sets: 192, drop_opaque_alpha: 196,
+        weighting_strength: 200, alpha_weight: 208,
     });
     layout!(pnj2k_channel_mapping, size 16, min 16, {
         struct_size: 0, component: 8, palette_column: 12,
@@ -1097,6 +1099,15 @@ fn null_pointers_are_refused() {
         );
         assert_eq!(
             pnj2k_codestream_reach(dec.0, null(), data.as_ptr(), data.len(), &raw mut r),
+            PNJ2K_INVALID_ARGUMENT
+        );
+        let (p, n) = (data.as_ptr(), data.len());
+        assert_eq!(
+            pnj2k_codestream_layer_ends(dec.0, null(), p, n, null_mut(), 0, &mut 0),
+            PNJ2K_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            pnj2k_codestream_layer_ends(null_mut(), null(), p, n, null_mut(), 0, &mut 0),
             PNJ2K_INVALID_ARGUMENT
         );
         assert_eq!(
@@ -2307,12 +2318,8 @@ fn every_error_has_a_status_of_its_own() {
             PNJ2K_LIMIT_EXCEEDED,
         ),
         (E::InvalidRequest("a request"), PNJ2K_INVALID_REQUEST),
-        // The header gives all three as an invalid request (c-api.md,
-        // Statuses).
-        (
-            E::InvalidImage("an image".to_owned()),
-            PNJ2K_INVALID_REQUEST,
-        ),
+        (E::InvalidImage("an image".to_owned()), PNJ2K_INVALID_IMAGE),
+        // The header gives both as an invalid request (c-api.md, Statuses).
         (
             E::InvalidParameter("a parameter".to_owned()),
             PNJ2K_INVALID_REQUEST,
@@ -3082,6 +3089,10 @@ fn panics_are_caught_at_the_boundary() {
     panics!("component", pnj2k_codestream_component(c, 0, &raw mut comp));
     panics!("comment", pnj2k_codestream_comment(c, 0, &raw mut com));
     panics!("reach", pnj2k_codestream_reach(d, c, p, n, &mut reach()));
+    panics!(
+        "layer_ends",
+        pnj2k_codestream_layer_ends(d, c, p, n, null_mut(), 0, &mut 0)
+    );
     panics!(
         "image_info",
         pnj2k_codestream_image_info(d, c, null(), &mut owned_image())
@@ -4028,14 +4039,14 @@ fn bad_encode_arguments_are_refused() {
     assert!(enc.error().contains("alignment"), "{}", enc.error());
     // A buffer too short for the image, no pixels, a stride too short.
     let short = pnj2k_source { size: 10, ..src };
-    assert_eq!(call(&short, null(), &mut buf), PNJ2K_INVALID_REQUEST);
+    assert_eq!(call(&short, null(), &mut buf), PNJ2K_INVALID_IMAGE);
     let null_pixels = pnj2k_source {
         pixels: null(),
         ..src
     };
     assert_eq!(call(&null_pixels, null(), &mut buf), PNJ2K_INVALID_ARGUMENT);
     let narrow = pnj2k_source { stride: 5, ..src };
-    assert_eq!(call(&narrow, null(), &mut buf), PNJ2K_INVALID_REQUEST);
+    assert_eq!(call(&narrow, null(), &mut buf), PNJ2K_INVALID_IMAGE);
     assert!(buf.data.is_null());
 }
 
@@ -4053,8 +4064,7 @@ fn encode_and_decode_flags_are_apart() {
     let encode = PNJ2K_ENCODE_REVERSIBLE
         | PNJ2K_ENCODE_FLIP_ROWS
         | PNJ2K_ENCODE_PACKET_LENGTHS
-        | PNJ2K_ENCODE_FILL_TRANSPARENT
-        | PNJ2K_ENCODE_NO_QUALITY_CAP;
+        | PNJ2K_ENCODE_FILL_TRANSPARENT;
     assert_eq!(decode & encode, 0);
     let px = gradient(8, 8, false);
     let enc = Enc::new();
@@ -4083,7 +4093,6 @@ fn encode_and_decode_flags_are_apart() {
         PNJ2K_ENCODE_FLIP_ROWS,
         PNJ2K_ENCODE_PACKET_LENGTHS,
         PNJ2K_ENCODE_FILL_TRANSPARENT,
-        PNJ2K_ENCODE_NO_QUALITY_CAP,
     ] {
         let mut p = params();
         p.flags = flag;
@@ -4283,7 +4292,7 @@ fn a_source_stride_that_overflows_is_refused() {
     let mut buf = buffer();
     // SAFETY: valid encoder, source and buffer.
     let s = unsafe { pnj2k_encode(enc.0, &raw const src, null(), &raw mut buf) };
-    assert_eq!(s, PNJ2K_INVALID_REQUEST, "{}", enc.error());
+    assert_eq!(s, PNJ2K_INVALID_IMAGE, "{}", enc.error());
 }
 
 /// A decode's output stride whose rows overflow is refused as an argument
@@ -4311,7 +4320,7 @@ fn a_decode_stride_that_overflows_is_refused() {
 /// An encode and a resize take 1 to 16 channels, and refuse any other
 /// count alike.
 #[test]
-fn channel_counts_outside_1_to_16_are_invalid_requests() {
+fn channel_counts_outside_1_to_16_are_invalid_images() {
     let px = vec![0u8; 8 * 8 * 300];
     let enc = Enc::new();
     let mut out = vec![0u8; 4 * 4 * 300];
@@ -4320,12 +4329,12 @@ fn channel_counts_outside_1_to_16_are_invalid_requests() {
         let mut buf = buffer();
         // SAFETY: valid encoder, source and buffer.
         let s = unsafe { pnj2k_encode(enc.0, &raw const src, null(), &raw mut buf) };
-        assert_eq!(s, PNJ2K_INVALID_REQUEST, "encode, {channels} channels");
+        assert_eq!(s, PNJ2K_INVALID_IMAGE, "encode, {channels} channels");
         assert!(enc.error().contains("1 to 16"), "{}", enc.error());
         let mut img = image(&mut out);
         // SAFETY: valid encoder, source and image.
         let s = unsafe { pnj2k_resize(enc.0, &raw const src, 4, 4, 0, &raw mut img) };
-        assert_eq!(s, PNJ2K_INVALID_REQUEST, "resize, {channels} channels");
+        assert_eq!(s, PNJ2K_INVALID_IMAGE, "resize, {channels} channels");
         assert!(enc.error().contains("1 to 16"), "{}", enc.error());
     }
     let src = source(&px, 8, 8, 16);
@@ -4360,7 +4369,7 @@ fn a_failures_message_does_not_repeat_its_status() {
     // SAFETY: valid encoder, source and buffer; the codec refuses the
     // encode before it writes.
     let s = unsafe { pnj2k_encode(enc.0, &raw const none, null(), &raw mut buf) };
-    assert_eq!(s, PNJ2K_INVALID_REQUEST);
+    assert_eq!(s, PNJ2K_INVALID_IMAGE);
     assert_eq!(enc.error(), "an image of no samples");
 
     let data = sample(3);
@@ -4435,7 +4444,7 @@ fn a_failures_message_does_not_repeat_its_status() {
     // SAFETY: valid encoder, source and buffer; the encode is refused
     // before it writes.
     let s = unsafe { pnj2k_encode(enc.0, &raw const short, null(), &raw mut buf) };
-    assert_eq!(s, PNJ2K_INVALID_REQUEST);
+    assert_eq!(s, PNJ2K_INVALID_IMAGE);
     assert_eq!(
         enc.error(),
         "a source buffer of 10 bytes for an image of 192"
@@ -4900,9 +4909,6 @@ fn ht_sets_reach_the_encoder() {
         assert!(m.contains(want), "{want}: {m}");
     };
     refused(&params(PNJ2K_CS_HT_SETS, 2), "pnj2k_ht_sets");
-    let mut set = params(0, 0);
-    set.reserved = 1;
-    refused(&set, "reserved");
 }
 
 /// Fields, enumerations and values past their ranges are refused, each
@@ -5168,7 +5174,7 @@ fn deep_rows_encode_as_components_of_their_bits() {
     let over: Vec<u8> = over.iter().flat_map(|v| v.to_ne_bytes()).collect();
     let mut src = source(&over, w, h, 2);
     src.bits = 12;
-    assert_eq!(encoded(&src, &p).unwrap_err().0, PNJ2K_INVALID_REQUEST);
+    assert_eq!(encoded(&src, &p).unwrap_err().0, PNJ2K_INVALID_IMAGE);
     src.bits = 17;
     assert_eq!(encoded(&src, &p).unwrap_err().0, PNJ2K_INVALID_ARGUMENT);
     src.bits = 12;
@@ -5983,7 +5989,7 @@ fn null_pointers_the_header_gives_a_meaning_are_taken() {
     // SAFETY: valid encoder, image and buffer; the component's samples are
     // too few to be read.
     let s = unsafe { pnj2k_encode_components(enc.0, &raw const image, null(), &raw mut buf) };
-    assert_eq!(s, PNJ2K_INVALID_REQUEST, "{}", enc.error());
+    assert_eq!(s, PNJ2K_INVALID_IMAGE, "{}", enc.error());
     assert!(buf.data.is_null());
 }
 
@@ -6577,6 +6583,18 @@ fn transcoder_null_pointers_are_refused() {
     // live transcoder, codestream and structs.
     unsafe {
         assert_eq!(
+            pnj2k_transcode_data(null_mut(), p, n, null(), null(), &raw mut out, null_mut()),
+            PNJ2K_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            pnj2k_transcode_data(tr.0, null(), n, null(), null(), &raw mut out, null_mut()),
+            PNJ2K_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            pnj2k_transcode_data(tr.0, p, n, null(), null(), null_mut(), null_mut()),
+            PNJ2K_INVALID_ARGUMENT
+        );
+        assert_eq!(
             pnj2k_transcode(null_mut(), whole.0, p, n, null(), &raw mut out, null_mut()),
             PNJ2K_INVALID_ARGUMENT
         );
@@ -6647,6 +6665,10 @@ fn transcoder_panics_are_caught_at_the_boundary() {
     panics!(
         "transcode",
         pnj2k_transcode(tr.0, cs.0, p, n, null(), &raw mut out, null_mut())
+    );
+    panics!(
+        "transcode_data",
+        pnj2k_transcode_data(tr.0, p, n, null(), null(), &raw mut out, null_mut())
     );
     let message = tr.error();
     assert!(message.starts_with("internal error"), "{message}");
@@ -6940,4 +6962,218 @@ fn every_repair_has_a_flag_of_its_own() {
         assert_eq!(c & PNJ2K_TRANSCODE_CARRIED != 0, rust.carried(), "{name}");
     }
     assert_eq!(PNJ2K_TRANSCODE_CARRIED & !union, 0);
+}
+
+/// Where the layers end is what the Rust API gives, as many of them as the
+/// caller has room for, with how many there are whether or not it has.
+#[test]
+fn layer_ends_are_the_librarys_as_far_as_there_is_room() {
+    let px = gradient(64, 64, false);
+    let params = pnj2k::EncodeParams::second_life();
+    let data = pnj2k::Encoder::new(params)
+        .encode(&pnj2k::ImageRef::new(&px, 64, 64, 64 * 3, 3))
+        .unwrap();
+    let want = pnj2k::Codestream::parse(&data, pnj2k::Mode::Lenient)
+        .unwrap()
+        .layer_ends(&data)
+        .unwrap();
+    assert!(want.len() > 1);
+    let dec = Dec::new();
+    let cs = Cs::parse(&dec, &data);
+    let ask = |data: *const u8, len, ends: *mut u64, capacity, count: *mut usize| {
+        // SAFETY: a live decoder and codestream, and what each case says.
+        unsafe { pnj2k_codestream_layer_ends(dec.0, cs.0, data, len, ends, capacity, count) }
+    };
+    let (p, n) = (data.as_ptr(), data.len());
+    for capacity in 0..=want.len() + 2 {
+        let mut ends = vec![u64::MAX; want.len() + 2];
+        let mut count = usize::MAX;
+        let s = ask(p, n, ends.as_mut_ptr(), capacity, &raw mut count);
+        assert_eq!((s, count), (PNJ2K_OK, want.len()), "{}", dec.error());
+        let held = capacity.min(want.len());
+        assert_eq!(ends[..held], want[..held]);
+        assert!(ends[held..].iter().all(|&e| e == u64::MAX), "{ends:?}");
+    }
+    let mut count = usize::MAX;
+    assert_eq!(ask(p, n, null_mut(), 0, &raw mut count), PNJ2K_OK);
+    assert_eq!(count, want.len());
+
+    // Refused, and nothing written.
+    let mut count = usize::MAX;
+    for (s, want) in [
+        (
+            ask(p, n, null_mut(), 1, &raw mut count),
+            PNJ2K_INVALID_ARGUMENT,
+        ),
+        (ask(p, n, null_mut(), 0, null_mut()), PNJ2K_INVALID_ARGUMENT),
+        (
+            ask(null(), n, null_mut(), 0, &raw mut count),
+            PNJ2K_INVALID_ARGUMENT,
+        ),
+        (
+            ask(p, 4, null_mut(), 0, &raw mut count),
+            PNJ2K_DATA_MISMATCH,
+        ),
+    ] {
+        assert_eq!((s, count), (want, usize::MAX), "{}", dec.error());
+    }
+}
+
+/// A transcode from a file's bytes gives what parsing them and transcoding
+/// the codestream gives, under a parse's mode and limits, with the failure
+/// of either on the transcoder.
+#[test]
+fn a_transcode_of_data_is_a_parse_and_a_transcode() {
+    let data = sample(3);
+    let cut = &data[..data.len() - 6];
+    let dec = Dec::new();
+    let tr = Tr::new();
+    let run = |data: &[u8], parse: *const pnj2k_parse_params| {
+        let mut buf = buffer();
+        let mut report = transcode_report();
+        // SAFETY: a live transcoder, the data, parse parameters NULL or
+        // valid, and a buffer and a report.
+        let s = unsafe {
+            pnj2k_transcode_data(
+                tr.0,
+                data.as_ptr(),
+                data.len(),
+                parse,
+                null(),
+                &raw mut buf,
+                &raw mut report,
+            )
+        };
+        if s != PNJ2K_OK {
+            assert!(buf.data.is_null(), "a failed transcode filled its buffer");
+            return Err((s, tr.error()));
+        }
+        let bytes = contents(&buf);
+        // SAFETY: the buffer the transcode filled, freed once.
+        unsafe { pnj2k_buffer_free(&raw mut buf) };
+        Ok((bytes, report.repairs, report.layers))
+    };
+    let whole = Cs::parse(&dec, &data);
+    let (want, report) = transcoded(&tr, &whole, &data, null()).unwrap();
+    assert_eq!(
+        run(&data, null()).unwrap(),
+        (want, report.repairs, report.layers)
+    );
+
+    // What is no file at all, then limits and strict mode, refuse it.
+    let (s, message) = run(b"not a file", null()).unwrap_err();
+    assert_eq!(s, PNJ2K_NOT_JPEG2000, "{message}");
+    assert_ne!(message, "");
+    // SAFETY: integers, for which zeros are values.
+    let mut parse: pnj2k_parse_params = unsafe { std::mem::zeroed() };
+    parse.struct_size = size_of::<pnj2k_parse_params>();
+    parse.max_width = 1;
+    assert_eq!(
+        run(&data, &raw const parse).unwrap_err().0,
+        PNJ2K_LIMIT_EXCEEDED
+    );
+    parse.max_width = 0;
+    parse.mode = pnj2k_mode::PNJ2K_MODE_STRICT as u32;
+    assert_eq!(run(cut, &raw const parse).unwrap_err().0, PNJ2K_STRICT);
+
+    // A buffer still holding bytes is refused before anything is parsed.
+    let mut buf = buffer();
+    let mut again = || {
+        // SAFETY: a live transcoder, data that is no file but readable, and
+        // a buffer.
+        unsafe {
+            pnj2k_transcode_data(
+                tr.0,
+                data.as_ptr(),
+                data.len(),
+                null(),
+                null(),
+                &raw mut buf,
+                null_mut(),
+            )
+        }
+    };
+    assert_eq!(again(), PNJ2K_OK);
+    assert_eq!(again(), PNJ2K_INVALID_ARGUMENT);
+    // SAFETY: the buffer the first filled, freed once.
+    unsafe { pnj2k_buffer_free(&raw mut buf) };
+}
+
+/// The weighting's strength, alpha's weight and the dropping of an opaque
+/// alpha reach the encoder where their bits name them, and only there.
+#[test]
+#[cfg_attr(miri, ignore = "minutes under Miri")]
+fn the_weights_and_an_opaque_alpha_reach_the_encoder() {
+    use pnj2k::encode::EncodeParamsBuilder as B;
+    /// What is set, the pixels, its bit, and how C and Rust set it.
+    type Case<'a> = (
+        &'static str,
+        &'a [u8],
+        u64,
+        fn(&mut pnj2k_codestream_params),
+        fn(B) -> B,
+    );
+    let (w, h) = (64u32, 64u32);
+    // Opaque, then not.
+    let opaque: Vec<u8> = gradient(w, h, true)
+        .chunks(4)
+        .flat_map(|p| [p[0], p[1], p[2], 255])
+        .collect();
+    let varied = gradient(w, h, true);
+    let cases: [Case<'_>; 4] = [
+        (
+            "nothing",
+            &varied,
+            0,
+            |c| (c.weighting_strength, c.alpha_weight) = (9.0, 9.0),
+            |b| b,
+        ),
+        (
+            "the strength",
+            &varied,
+            PNJ2K_CS_WEIGHTING_STRENGTH,
+            |c| c.weighting_strength = 1.0,
+            |b| b.weighting_strength(1.0),
+        ),
+        (
+            "alpha's weight",
+            &varied,
+            PNJ2K_CS_ALPHA_WEIGHT,
+            |c| c.alpha_weight = 8.0,
+            |b| b.alpha_weight(8.0),
+        ),
+        (
+            "an opaque alpha kept",
+            &opaque,
+            PNJ2K_CS_DROP_OPAQUE_ALPHA,
+            |c| c.drop_opaque_alpha = 0,
+            |b| b.drop_opaque_alpha(false),
+        ),
+    ];
+    for (what, px, fields, set, rust) in cases {
+        let mut c = codestream_params();
+        c.fields = fields;
+        set(&mut c);
+        let mut p = encode_params();
+        p.preset = pnj2k_preset::PNJ2K_PRESET_SECOND_LIFE as u32;
+        let preset = encoded(&source(px, w, h, 4), &p).unwrap();
+        p.codestream = &raw const c;
+        let got = encoded(&source(px, w, h, 4), &p).unwrap();
+        let params = rust(pnj2k::EncodeParams::second_life().into_builder())
+            .build()
+            .unwrap();
+        let want = pnj2k::Encoder::new(params)
+            .encode(&pnj2k::ImageRef::new(px, w, h, w as usize * 4, 4))
+            .unwrap();
+        assert!(got == want, "{what}");
+        assert_eq!(got == preset, fields == 0, "{what}");
+    }
+    // Out of their ranges, they are refused by name.
+    let mut c = codestream_params();
+    c.fields = PNJ2K_CS_ALPHA_WEIGHT;
+    let mut p = encode_params();
+    p.codestream = &raw const c;
+    let (s, message) = encoded(&source(&varied, w, h, 4), &p).unwrap_err();
+    assert_eq!(s, PNJ2K_INVALID_REQUEST, "{message}");
+    assert!(message.contains("alpha weight"), "{message}");
 }

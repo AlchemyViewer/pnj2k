@@ -379,8 +379,10 @@ static void test_layout(void) {
     LAYOUT_FIELD(pnj2k_codestream_params, registration, 176);
     LAYOUT_FIELD(pnj2k_codestream_params, registration_count, 184);
     LAYOUT_FIELD(pnj2k_codestream_params, ht_sets, 192);
-    LAYOUT_FIELD(pnj2k_codestream_params, reserved, 196);
-    LAYOUT_END(pnj2k_codestream_params, 200);
+    LAYOUT_FIELD(pnj2k_codestream_params, drop_opaque_alpha, 196);
+    LAYOUT_FIELD(pnj2k_codestream_params, weighting_strength, 200);
+    LAYOUT_FIELD(pnj2k_codestream_params, alpha_weight, 208);
+    LAYOUT_END(pnj2k_codestream_params, 216);
 
     LAYOUT_FIELD(pnj2k_channel_mapping, struct_size, 0);
     LAYOUT_FIELD(pnj2k_channel_mapping, component, 8);
@@ -662,6 +664,20 @@ static void test_codestream(const unsigned char *data, size_t len) {
     CHECK_STATUS(dec, pnj2k_codestream_extend(dec, cs, data, len), PNJ2K_OK);
     CHECK_STATUS(dec, pnj2k_codestream_reach(dec, cs, data, len, &reach), PNJ2K_OK);
     CHECK(reach.complete);
+
+    /* Where its layers end: how many, then each. */
+    {
+        uint64_t ends[8];
+        size_t count = 0;
+        CHECK_STATUS(dec, pnj2k_codestream_layer_ends(dec, cs, data, len, NULL, 0, &count),
+                     PNJ2K_OK);
+        CHECK(count >= 1 && count <= 8);
+        CHECK_STATUS(dec, pnj2k_codestream_layer_ends(dec, cs, data, len, ends, 8, &count),
+                     PNJ2K_OK);
+        CHECK(ends[0] > 0 && ends[count - 1] <= len);
+        CHECK_STATUS(dec, pnj2k_codestream_layer_ends(dec, cs, data, len, ends, 8, NULL),
+                     PNJ2K_INVALID_ARGUMENT);
+    }
 
     memset(&info, 0, sizeof info);
     info.struct_size = sizeof info;
@@ -1273,6 +1289,20 @@ static void test_transcode(const unsigned char *tiny, size_t tiny_len) {
         CHECK(pnj2k_transcoder_last_error(tr)[0] == '\0');
         CHECK(pnj2k_transcoder_warning_count(tr) == 0);
         CHECK(counts.allocs == 1 && counts.live == out.capacity);
+
+        /* The same from the file's bytes, in one call. */
+        {
+            pnj2k_buffer once = PNJ2K_INIT(pnj2k_buffer);
+            pnj2k_transcode_report said = PNJ2K_INIT(pnj2k_transcode_report);
+            CHECK(once.data == NULL && once.release == NULL && said.layers == 0);
+            CHECK_TRANSCODE(tr, pnj2k_transcode_data(tr, part1.data, part1.len, NULL, NULL,
+                                                     &once, &said), PNJ2K_OK);
+            CHECK(once.len == out.len && memcmp(once.data, out.data, out.len) == 0);
+            CHECK(said.layers == report.layers && said.code_blocks == report.code_blocks);
+            pnj2k_buffer_free(&once);
+            CHECK_TRANSCODE(tr, pnj2k_transcode_data(tr, part1.data, 1, NULL, NULL, &once, NULL),
+                            PNJ2K_TRUNCATED);
+        }
 
         /* Spread over threads, the transcoder's own and then a pool's, a
          * transcode gives the bytes it gives on its caller's thread. */

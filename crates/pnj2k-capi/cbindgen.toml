@@ -15,7 +15,7 @@ header = '''
  *   Every struct opens with struct_size, which the caller sets to sizeof
  *   the struct before passing it, whether the library reads it or fills
  *   it: zero the struct, then set struct_size, and every field has its
- *   default. A struct_size from another header is taken where it is a
+ *   default, as PNJ2K_INIT does where the struct is declared. A struct_size from another header is taken where it is a
  *   multiple of 8, as every sizeof is, from the struct's size in the
  *   first ABI that had it up to 4096. Fields named reserved must be
  *   zero, and the library writes them zero. Fields that hold an
@@ -80,6 +80,14 @@ usize_is_size_t = true
 # The headers its declarations use, and no others.
 no_includes = true
 sys_includes = ["stdbool.h", "stddef.h", "stdint.h"]
+after_includes = '''
+
+/*
+ * Starts a struct where it is declared, every field its default:
+ *
+ *   pnj2k_decode_params params = PNJ2K_INIT(pnj2k_decode_params);
+ */
+#define PNJ2K_INIT(type) { sizeof(type) }'''
 
 [export]
 # Enumerations whose values the structs' uint32_t fields hold.

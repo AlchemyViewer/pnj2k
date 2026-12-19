@@ -22,6 +22,11 @@ Notable changes to the pnj2k crates. The format follows
   passing an alpha test as near level 0's as one scale can.
 - `Codestream::reduce_for(width, height)`: the most resolution levels a
   decode can discard and still give an image of at least that size.
+- C API: `pnj2k_transcode_data`, from a file's bytes to the transcoded
+  bytes in one call; `pnj2k_codestream_layer_ends`, where each quality
+  layer ends; `PNJ2K_INIT`, which starts a struct where it is declared;
+  and in `pnj2k_codestream_params`, `weighting_strength`, `alpha_weight`
+  and `drop_opaque_alpha`.
 - JavaScript bindings, `crates/pnj2k-wasm`, which `cargo xtask wasm`
   builds into an npm package of the codec compiled to WebAssembly with
   SIMD, for browsers, workers, bundlers, Deno and Node. They do what the
@@ -126,10 +131,13 @@ Notable changes to the pnj2k crates. The format follows
   | an executor that did not run every job | `InvalidRequest` | `ExecutorStopped` |
   | a check inside the crate | `InvalidRequest` | `Internal` |
 
-  `InvalidRequest` is now a decode's or a transcode's alone. In C, where
-  the first is still `PNJ2K_INVALID_REQUEST`, the second is
-  `PNJ2K_LIMIT_EXCEEDED`; JavaScript's `code` gains `"invalidImage"` and
-  `"internal"`.
+  `InvalidRequest` is now a decode's or a transcode's alone. In C the
+  first is the new `PNJ2K_INVALID_IMAGE` and the second
+  `PNJ2K_LIMIT_EXCEEDED`, where both were `PNJ2K_INVALID_REQUEST`;
+  JavaScript's `code` gains `"invalidImage"` and `"internal"`.
+- **Breaking.** C API: `PNJ2K_ENCODE_NO_QUALITY_CAP` is gone. It asked for
+  the default since ABI 6. Every constant of the header is now a plain
+  number, which generators of other languages' bindings read.
 - **Breaking, C API:** ABI 7. `pnj2k_sample_type` names the sample types
   of decoded planes and of components to encode alike:
   `PNJ2K_SAMPLES_U8` 0, `PNJ2K_SAMPLES_U16` 1, `PNJ2K_SAMPLES_I32` 2,

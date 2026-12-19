@@ -465,6 +465,50 @@ pub unsafe extern "C" fn pnj2k_codestream_reach(
     }
 }
 
+/// Gives where each quality layer of the codestream ends in `data`.
+///
+/// `ends[k]` is the length of the shortest prefix of `data` that holds
+/// layers 0 to `k` whole at full resolution: what a program fetching the
+/// file in pieces asks for next. Nothing is decoded.
+///
+/// Writes the first `capacity` of them to `ends`, and how many there are,
+/// the complete layers `data` holds, to `count`, whether or not `ends`
+/// holds them all. `ends` may be NULL where `capacity` is 0, to ask how
+/// many. `dec` keeps the failure's message; on failure neither is written.
+///
+/// # Safety
+///
+/// As `pnj2k_codestream_reach`, with `ends` pointing to `capacity` writable
+/// values, or NULL where that is 0, and `count` NULL or pointing to one.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pnj2k_codestream_layer_ends(
+    dec: *mut pnj2k_decoder,
+    cs: *const pnj2k_codestream,
+    data: *const u8,
+    len: usize,
+    ends: *mut u64,
+    capacity: usize,
+    count: *mut usize,
+) -> pnj2k_status {
+    // SAFETY: as this function's contract.
+    unsafe {
+        with(dec, |_| {
+            if count.is_null() {
+                return Err(arg("count is NULL"));
+            }
+            if ends.is_null() && capacity != 0 {
+                return Err(arg(format!("ends is NULL but capacity is {capacity}")));
+            }
+            let found = codestream(cs)?.layer_ends(bytes(data, len)?)?;
+            for (k, &end) in found.iter().take(capacity).enumerate() {
+                ends.add(k).write(end);
+            }
+            count.write(found.len());
+            Ok(())
+        })
+    }
+}
+
 /// Fills `out` with the shape a decode of `params` would give.
 ///
 /// Nothing is decoded. The call sets `out`'s width, height, format, stride
