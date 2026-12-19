@@ -145,9 +145,10 @@ fn corpus(args: &[&str]) -> Result<(), String> {
         ])
         .args(args);
     if !args.contains(&"--out") {
+        // The last `--scale` is the one the generator takes.
         let scale = args
             .iter()
-            .position(|a| *a == "--scale")
+            .rposition(|a| *a == "--scale")
             .and_then(|i| args.get(i + 1))
             .copied()
             .unwrap_or("full");
