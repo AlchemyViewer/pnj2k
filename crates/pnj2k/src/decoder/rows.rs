@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use super::{Decoder, Joined, Path, Shape, has_parts, requested, shape, start, tile_path};
 use crate::codestream::Codestream;
 use crate::output::{Decoded, Pixels};
-use crate::rows::{BAND, Outlet, RowSink, RowTap};
+use crate::rows::{BAND, Outlet, RowSink, RowTap, Rows};
 use crate::{DecodeRequest, Error};
 
 impl Decoder {
@@ -46,13 +46,16 @@ impl Decoder {
         sink: &mut dyn RowSink,
     ) -> Result<Decoded, Error> {
         let shape = rows_shape(cs, req)?;
+        let mut sink = Guarded { sink, error: None };
         let mut sent = 0;
-        if banded(cs, req, &shape)? {
-            return self.cached(req, |d, req| {
-                d.rows_fused(cs, data, req, &shape, &mut *sink, &mut sent)
-            });
-        }
-        self.rows_whole(cs, data, req, &shape, sink, &mut sent)
+        let decoded = if banded(cs, req, &shape)? {
+            self.cached(req, |d, req| {
+                d.rows_fused(cs, data, req, &shape, &mut sink, &mut sent)
+            })
+        } else {
+            self.rows_whole(cs, data, req, &shape, &mut sink, &mut sent)
+        };
+        sink.error.map_or(decoded, Err)
     }
 
     /// Decodes into a band of four rows at a time, handed out as each is
@@ -120,6 +123,29 @@ impl Decoder {
             reach: image.reach,
             warnings: image.warnings.into(),
         })
+    }
+}
+
+/// A caller's sink, called no more once it gives an error.
+///
+/// The sink's error is kept here, and the decode ends as a cancelled one
+/// does. Given to the decode as it is, one that reads as the decoder's own
+/// refusal on [`max_decoded_bytes`](crate::Limits::max_decoded_bytes) would
+/// have it decode again ([`Decoder::cached`]).
+struct Guarded<'s> {
+    sink: &'s mut dyn RowSink,
+    error: Option<Error>,
+}
+
+impl RowSink for Guarded<'_> {
+    fn rows(&mut self, rows: Rows<'_>) -> Result<(), Error> {
+        if self.error.is_none() {
+            self.error = self.sink.rows(rows).err();
+        }
+        match self.error {
+            Some(_) => Err(Error::Cancelled),
+            None => Ok(()),
+        }
     }
 }
 

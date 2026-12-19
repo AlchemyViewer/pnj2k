@@ -208,6 +208,33 @@ fn a_sinks_error_ends_the_decode() {
     assert_eq!(stop.0, 3, "no band after the error");
 }
 
+/// A sink's error is the decode's whatever it says: one that reads as the
+/// decoder's own refusal on `max_decoded_bytes`, after which a decode over
+/// threads is made again on fewer, ends the decode as any other.
+#[test]
+fn a_sinks_refusal_is_not_tried_again() {
+    const REFUSAL: Error = Error::LimitExceeded {
+        what: "decoded bytes",
+        value: 2,
+        limit: 1,
+    };
+    struct RefuseOnce(u32);
+    impl RowSink for RefuseOnce {
+        fn rows(&mut self, _: Rows<'_>) -> Result<(), Error> {
+            self.0 += 1;
+            if self.0 == 1 { Err(REFUSAL) } else { Ok(()) }
+        }
+    }
+    let data = encode(128, 128, 3, EncodeParams::second_life());
+    let cs = Codestream::parse(&data, Mode::Lenient).unwrap();
+    let threads = ScopedThreads::new(2);
+    let req = DecodeRequest::new().executor(&threads);
+    let mut sink = RefuseOnce(0);
+    let r = Decoder::new().decode_rows(&cs, &data, &req, &mut sink);
+    assert_eq!(r.unwrap_err(), REFUSAL);
+    assert_eq!(sink.0, 1, "no band after the error");
+}
+
 /// What rows are not handed out of is refused before anything is decoded;
 /// a region is handed out as its decode gives it.
 #[test]
