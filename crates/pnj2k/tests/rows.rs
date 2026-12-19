@@ -2,7 +2,7 @@
 //! ([`Decoder::decode_rows`]).
 #![cfg(feature = "rows")]
 
-use pnj2k::decode::{ImageMut, RowSink, Rows, ScopedThreads};
+use pnj2k::decode::{ImageMut, PixelFormat, RowSink, Rows, ScopedThreads};
 use pnj2k::encode::Tiles;
 use pnj2k::{Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, Error, ImageRef, Mode};
 
@@ -42,6 +42,7 @@ fn encode(width: u32, height: u32, channels: u8, params: EncodeParams) -> Vec<u8
 struct Collect {
     width: u32,
     height: u32,
+    format: PixelFormat,
     channels: usize,
     pixels: Vec<u8>,
     next: u32,
@@ -55,6 +56,7 @@ impl Collect {
         Self {
             width,
             height,
+            format: shape.format,
             channels,
             pixels: vec![0; width as usize * height as usize * channels],
             next: 0,
@@ -65,9 +67,10 @@ impl Collect {
 impl RowSink for Collect {
     fn rows(&mut self, rows: Rows<'_>) -> Result<(), Error> {
         assert_eq!(rows.width(), self.width);
+        assert_eq!(rows.format(), self.format);
         assert_eq!(rows.top(), self.next, "the rows in order");
         assert_eq!(rows.top() % 4, 0);
-        assert!(rows.height() == 4 || rows.top() + rows.height() == self.height);
+        assert_eq!(rows.height(), (self.height - self.next).min(4));
         let row = self.width as usize * self.channels;
         for k in 0..rows.height() {
             let y = (rows.top() + k) as usize;
