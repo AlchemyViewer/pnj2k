@@ -25,6 +25,7 @@ use pnj2k::{EncodeParams, Encoder, Error, ImageRef, Progression};
 
 mod generate;
 mod mix;
+pub mod sha256;
 
 pub use generate::pixels;
 pub use mix::{Scale, entries};
