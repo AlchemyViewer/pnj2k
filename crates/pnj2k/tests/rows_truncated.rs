@@ -273,7 +273,7 @@ fn check_mips(name: &str, cs: &Codestream, data: &[u8], levels: &[Level]) {
     for m in 1..levels.len() {
         let level = &levels[m];
         let discard = m as u8;
-        if one_across && discard <= cs.min_levels() {
+        if one_across && discard <= cs.max_reduce() {
             let req = DecodeRequest::new().reduce(discard);
             let (reduced, _) = into_pixels(cs, data, &req);
             let rw = cs.decoded_shape(&req).unwrap().width as usize;

@@ -291,7 +291,7 @@ mod tests {
         assert_eq!(got.info(), want.info(), "{n} bytes");
         assert_eq!(got.warnings(), want.warnings(), "{n} bytes");
         assert_eq!(got.components(), want.components(), "{n} bytes");
-        assert_eq!(got.min_levels(), want.min_levels(), "{n} bytes");
+        assert_eq!(got.max_reduce(), want.max_reduce(), "{n} bytes");
         assert_eq!(got.reach(data), want.reach(data), "{n} bytes");
         assert_eq!(got.layer_ends(data), want.layer_ends(data), "{n} bytes");
         for reduce in [0, 2] {

@@ -17,7 +17,7 @@ use crate::{Error, Limits};
 /// header's COD or COC a tile or a tile-component one, and a progression
 /// order change (POC) marker segment the packets another order (A.6's
 /// precedence); none of them changes these fields.
-/// [`Codestream::min_levels`](crate::Codestream::min_levels) gives the
+/// [`Codestream::max_reduce`](crate::Codestream::max_reduce) gives the
 /// fewest levels any tile-component has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]

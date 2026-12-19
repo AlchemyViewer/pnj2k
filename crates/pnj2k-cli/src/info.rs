@@ -108,7 +108,7 @@ fn facts(data: &[u8], mode: Mode, want_ends: bool) -> Result<Facts, String> {
         bytes: data.len(),
         mode: cs.mode(),
         info: cs.info(),
-        min_levels: cs.min_levels(),
+        min_levels: cs.max_reduce(),
         scan: scan::scan(data, components.len()),
         markers,
         components,

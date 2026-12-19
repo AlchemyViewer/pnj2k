@@ -2098,7 +2098,7 @@ fn a_channel_decoded_alone_is_the_channel_of_the_whole() {
                 .unwrap();
             let bytes = Encoder::new(params).encode(&image).unwrap();
             let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
-            for reduce in 0..=cs.min_levels().min(2) {
+            for reduce in 0..=cs.max_reduce().min(2) {
                 let whole = DecodeRequest::new().reduce(reduce).fixed_point(fixed);
                 let full = decoder.decode(&cs, &bytes, &whole).unwrap();
                 let full = full.as_u8().unwrap();
@@ -2149,7 +2149,7 @@ fn regions_decode_as_the_whole_image_cropped() {
                 .unwrap();
             let bytes = Encoder::new(params).encode(&image).unwrap();
             let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
-            for reduce in 0..=cs.min_levels() {
+            for reduce in 0..=cs.max_reduce() {
                 let whole = DecodeRequest::new().reduce(reduce).fixed_point(fixed);
                 let full = decoder.decode(&cs, &bytes, &whole).unwrap();
                 let full_planes = decoder.decode_planes(&cs, &bytes, &whole).unwrap();
@@ -2571,7 +2571,7 @@ fn threaded_decodes_match_one_thread() {
                 .unwrap();
             let bytes = Encoder::new(params).encode(&image).unwrap();
             let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
-            for reduce in 0..=cs.min_levels() {
+            for reduce in 0..=cs.max_reduce() {
                 let whole = DecodeRequest::new().reduce(reduce).fixed_point(fixed);
                 let shape = cs.decoded_shape(&whole).unwrap();
                 let (w, h) = (shape.width, shape.height);
@@ -3132,7 +3132,7 @@ fn threaded_decodes_in_two_bands_match_one_thread() {
                     .unwrap();
                 let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
                 // Whole, and by turns at half the size and at the least.
-                let top = cs.min_levels();
+                let top = cs.max_reduce();
                 for reduce in [0, [1, top][k % 2]] {
                     let whole = DecodeRequest::new().reduce(reduce).fixed_point(fixed);
                     let shape = cs.decoded_shape(&whole).unwrap();
@@ -7080,7 +7080,7 @@ fn tiles_decoded_at_once_match_one_thread() {
         for (reversible, fixed) in [(false, false), (false, true), (true, false)] {
             let bytes = tiled(width, height, channels, tile, reversible);
             let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
-            for reduce in [0, 1, cs.min_levels()] {
+            for reduce in [0, 1, cs.max_reduce()] {
                 let whole = DecodeRequest::new().reduce(reduce).fixed_point(fixed);
                 let shape = cs.decoded_shape(&whole).unwrap();
                 let (w, h) = (shape.width, shape.height);

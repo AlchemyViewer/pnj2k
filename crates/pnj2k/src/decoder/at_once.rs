@@ -576,7 +576,7 @@ impl Decoder {
         let next = AtomicUsize::new(0);
         let failed = AtomicBool::new(false);
         let given = Mutex::new(Given {
-            reach: ReachAcc::new(cs.min_levels(), req.reduce),
+            reach: ReachAcc::new(cs.max_reduce(), req.reduce),
             warnings: Vec::new(),
         });
         // Job `i` runs in group `i % groups` of the executor's, and so do
@@ -593,7 +593,7 @@ impl Decoder {
                 ..tiles
             };
             let mut decoder = lock(&beside[i]);
-            let mut reach = ReachAcc::new(cs.min_levels(), req.reduce);
+            let mut reach = ReachAcc::new(cs.max_reduce(), req.reduce);
             // Tiles with no tile-part are not decoded here, and each tile's
             // parameters were checked above.
             let mut walked = Walked {

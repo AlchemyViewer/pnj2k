@@ -243,7 +243,7 @@ fn decode_pnj2k(
     let n = cs.components().len().min(4) as u16;
     let req = DecodeRequest::new()
         .fixed_point(false)
-        .reduce(reduce.min(cs.min_levels()))
+        .reduce(reduce.min(cs.max_reduce()))
         .components(0..n)
         .format(PixelFormat::from_channels(usize::from(n), 8).unwrap());
     let img = dec.decode(&cs, bytes, &req).map_err(|e| e.to_string())?;

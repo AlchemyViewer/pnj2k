@@ -195,7 +195,7 @@ fn second_round_on(
     if info.precision != 8 || info.signed || info.subsampled {
         return None;
     }
-    let levels = cs.min_levels().min(5);
+    let levels = cs.max_reduce().min(5);
     let mut warned = !cs.warnings().is_empty();
     let mut count = 0;
     for round in 0..2 {
@@ -272,7 +272,7 @@ fn a_warm_decoder_widening_to_rgba_allocates_nothing() {
     ] {
         let data = texture(width, height, channels, reversible, 11);
         let cs = Codestream::parse(&data, Mode::Lenient).unwrap();
-        let levels = cs.min_levels().min(5);
+        let levels = cs.max_reduce().min(5);
         let mut count = 0;
         for round in 0..2 {
             let before = allocations();

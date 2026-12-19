@@ -107,7 +107,7 @@ use crate::error::{Kind, Kinds, Warnings};
 use crate::few::Few;
 use crate::output::Reach;
 use crate::tier2::Packets;
-use crate::tile::TileParams;
+use crate::tile::{TileParams, component_rect, rect_at_level};
 use crate::{Error, Limits, Mode, Warning, limits};
 use markers::{
     CAP, COC, COD, COM, CPF, CRG, EOC, PLM, PLT, POC, PRF, QCC, QCD, RGN, SIZ, SOC, SOD, SOT, TLM,
@@ -768,14 +768,15 @@ impl Codestream {
         &self.limits
     }
 
-    /// The fewest decomposition levels any tile-component has: the most a
-    /// decode can discard.
+    /// The most resolution levels a decode of the whole image can discard
+    /// ([`DecodeRequest::reduce`](crate::DecodeRequest::reduce)): the fewest
+    /// decomposition levels any tile-component has.
     ///
     /// The levels are counted under the precedence of T.800 A.6.1. A tile
     /// whose tile-part headers set none of its own, or that the data does not
     /// reach, counts with the main header's.
     #[must_use]
-    pub fn min_levels(&self) -> u8 {
+    pub fn max_reduce(&self) -> u8 {
         let mut levels = u8::MAX;
         let mut main = false;
         for t in &self.tiles {
@@ -788,6 +789,58 @@ impl Codestream {
             levels = levels.min(self.main_params.comps.min_levels());
         }
         levels
+    }
+
+    /// The most resolution levels a decode of the whole image can discard
+    /// and still give at least `width` by `height` pixels.
+    ///
+    /// It is for a decode that will be shown at that size, or scaled down to
+    /// it. 0 where the image itself is smaller either way, and never past
+    /// [`max_reduce`](Self::max_reduce), so a decode takes it as it is.
+    ///
+    /// The pixels are those of components subsampled alike, or, where they
+    /// differ, of a decode that
+    /// [upsamples](crate::DecodeRequest::upsample) them to one size.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let grey = vec![128u8; 640 * 480];
+    /// let bytes = pnj2k::Encoder::new(pnj2k::EncodeParams::new())
+    ///     .encode(&pnj2k::ImageRef::new(&grey, 640, 480, 640, 1))?;
+    /// let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Lenient)?;
+    ///
+    /// // A thumbnail of at least 100 by 100.
+    /// let req = pnj2k::DecodeRequest::new().reduce(cs.reduce_for(100, 100));
+    /// let image = pnj2k::Decoder::new().decode(&cs, &bytes, &req)?;
+    /// assert_eq!((image.width(), image.height()), (160, 120));
+    /// # Ok::<(), pnj2k::Error>(())
+    /// ```
+    #[must_use]
+    pub fn reduce_for(&self, width: u32, height: u32) -> u8 {
+        let siz = &self.siz;
+        let grid = Rect {
+            x0: siz.x0,
+            y0: siz.y0,
+            x1: siz.x1,
+            y1: siz.y1,
+        };
+        let separation = |c: &Component| (c.dx, c.dy);
+        let mut separations = siz.components.iter().map(separation);
+        let image = match separations.next() {
+            Some((dx, dy)) if separations.all(|s| s == (dx, dy)) => {
+                component_rect(grid, dx.into(), dy.into())
+            }
+            _ => grid,
+        };
+        let holds = |reduce: u8| {
+            let at = rect_at_level(image, reduce.into());
+            at.width() >= width.max(1) && at.height() >= height.max(1)
+        };
+        (1..=self.max_reduce())
+            .rev()
+            .find(|&reduce| holds(reduce))
+            .unwrap_or(0)
     }
 
     /// The code-block style flags of a tile-component, by bit as
@@ -1136,7 +1189,7 @@ impl Codestream {
     /// different sizes, more than four with no format, more levels
     /// discarded than a codestream can have. A decode can still fail where
     /// a tile-component has fewer levels than `req` discards; a `reduce` no
-    /// larger than [`min_levels`](Self::min_levels) never fails this way.
+    /// larger than [`max_reduce`](Self::max_reduce) never fails this way.
     /// For a request that asks for [sRGB](crate::DecodeRequest::srgb), also
     /// the errors it lists, [`Error::Unsupported`] among them; and
     /// [`Error::OutOfMemory`] where the system refuses memory for a JP2

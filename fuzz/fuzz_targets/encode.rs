@@ -275,7 +275,7 @@ fn part1(input: &[u8]) {
     assert_eq!(cs.jp2_header().is_some(), jp2);
     assert_eq!(usize::from(cs.info().layers), layers.len());
     let mut decoder = Decoder::new();
-    for reduce in 0..=cs.min_levels() {
+    for reduce in 0..=cs.max_reduce() {
         // A reduction that leaves a component no sample is not asked for.
         let holds = |lo: u32, n: u32| (lo + n).div_ceil(1 << reduce) > lo.div_ceil(1 << reduce);
         if !holds(x0, w) || !holds(y0, h) {

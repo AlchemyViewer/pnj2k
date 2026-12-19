@@ -121,7 +121,7 @@ impl<'a> DecodeRequest<'a> {
     ///
     /// A decode fails with [`Error::InvalidRequest`] where `levels` passes 32
     /// or the levels of a tile-component it decodes
-    /// ([`Codestream::min_levels`] gives the fewest any has).
+    /// ([`Codestream::max_reduce`] gives the fewest any has).
     #[must_use]
     pub fn reduce(mut self, levels: u8) -> Self {
         self.reduce = levels;
@@ -2560,7 +2560,7 @@ impl Decoder {
             rows,
             rgba: widens(req, &comps),
         };
-        let mut reach = ReachAcc::new(cs.min_levels(), req.reduce);
+        let mut reach = ReachAcc::new(cs.max_reduce(), req.reduce);
         let mut walked = Walked::new(cs, req, &comps, area, &mut target);
         self.tiles(
             cs,
@@ -2614,7 +2614,7 @@ impl Decoder {
                 })
             })
             .collect::<Result<_, Error>>()?;
-        let mut reach = ReachAcc::new(cs.min_levels(), req.reduce);
+        let mut reach = ReachAcc::new(cs.max_reduce(), req.reduce);
         let mut target = Target::Planes(&mut planes);
         let mut walked = Walked::new(cs, req, &comps, area, &mut target);
         self.tiles(
@@ -2700,7 +2700,7 @@ impl Decoder {
             line,
             words,
         });
-        let mut reach = ReachAcc::new(cs.min_levels(), req.reduce);
+        let mut reach = ReachAcc::new(cs.max_reduce(), req.reduce);
         let mut walked = Walked::new(cs, req, &comps, area, &mut target);
         self.tiles(
             cs,
@@ -4073,7 +4073,7 @@ fn packed_headers(cs: &Codestream, t: usize) -> impl Iterator<Item = &[Range<usi
 
 /// What `data` holds of every tile's packets, without decoding.
 pub(crate) fn reach(cs: &Codestream, data: &[u8]) -> Result<Reach, Error> {
-    let mut acc = ReachAcc::new(cs.min_levels(), 0);
+    let mut acc = ReachAcc::new(cs.max_reduce(), 0);
     each_tile(cs, data, |tile, layers| match tile {
         Some(tile) => acc.add(tile, layers),
         None => acc.missing(),
@@ -4090,7 +4090,7 @@ pub(crate) fn reach(cs: &Codestream, data: &[u8]) -> Result<Reach, Error> {
 /// such a tile bounds nothing. The two are one where each tile has as many
 /// layers, but for a prefix that holds every one.
 pub(crate) fn layers_held(cs: &Codestream, data: &[u8]) -> Result<u16, Error> {
-    let levels = cs.min_levels();
+    let levels = cs.max_reduce();
     let mut held = u16::MAX;
     each_tile(cs, data, |tile, layers| {
         let mut acc = ReachAcc::new(levels, 0);
@@ -4168,7 +4168,7 @@ fn read_headers(
 /// of the layers before it, ends.
 pub(crate) fn layer_ends(cs: &Codestream, data: &[u8]) -> Result<Vec<u64>, Error> {
     cs.check_data(data)?;
-    let mut acc = ReachAcc::new(cs.min_levels(), 0);
+    let mut acc = ReachAcc::new(cs.max_reduce(), 0);
     let mut tile = Tile::default();
     let mut scratch = tier2::Scratch::default();
     scratch.ends = Some(Vec::new());

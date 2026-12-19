@@ -56,7 +56,7 @@ pub(super) fn decode(
 /// Gives the warnings.
 pub(super) fn assert_repaired(data: &[u8], what: &str, repairs: Repairs) -> Vec<Warning> {
     let cs = Codestream::parse(data, Mode::Lenient).unwrap();
-    let levels = cs.min_levels();
+    let levels = cs.max_reduce();
     let threads = ScopedThreads::new(3);
     let mut warnings = None;
     for form in FORMS {

@@ -1381,7 +1381,7 @@ fn decoded_shape_is_the_shape_decodes_give() {
                     .format(PixelFormat::Gray16),
             );
         }
-        for reduce in 0..=cs.min_levels() + 1 {
+        for reduce in 0..=cs.max_reduce() + 1 {
             let (w, h) = reduced_size(&cs, reduce);
             let regions = requests
                 .iter()
@@ -1488,7 +1488,7 @@ fn regions_decode_as_whole_images_cropped() {
         let Ok(cs) = Codestream::parse(&data, Mode::Lenient) else {
             continue;
         };
-        for reduce in 0..=cs.min_levels() {
+        for reduce in 0..=cs.max_reduce() {
             let whole = DecodeRequest::new().fixed_point(false).reduce(reduce);
             let Ok(full) = decoder.decode_planes(&cs, &data, &whole) else {
                 continue;
@@ -1593,7 +1593,7 @@ fn threaded_decodes_match_one_thread() {
             let Ok(cs) = Codestream::parse(&data, mode) else {
                 continue;
             };
-            for reduce in 0..=cs.min_levels() {
+            for reduce in 0..=cs.max_reduce() {
                 let whole = DecodeRequest::new().fixed_point(false).reduce(reduce);
                 let (w, h) = reduced_size(&cs, reduce);
                 let requests = [
@@ -1710,7 +1710,7 @@ fn prefixes_decode_alike_in_fixed_and_floating_point() {
             };
             // A cut codestream costs its whole size to transform, so the
             // larger images are decoded from where a megapixel is left.
-            let most_levels = cs.min_levels();
+            let most_levels = cs.max_reduce();
             let small = |reduce: &u8| {
                 let (w, h) = reduced_size(&cs, *reduce);
                 u64::from(w) * u64::from(h) <= 1 << 20

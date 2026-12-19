@@ -20,6 +20,8 @@ Notable changes to the pnj2k crates. The format follows
   mip chain is. Flipped rows are taken, each level flipped, and
   `Mips::coverage` scales each lower level's alpha to bring the share
   passing an alpha test as near level 0's as one scale can.
+- `Codestream::reduce_for(width, height)`: the most resolution levels a
+  decode can discard and still give an image of at least that size.
 - JavaScript bindings, `crates/pnj2k-wasm`, which `cargo xtask wasm`
   builds into an npm package of the codec compiled to WebAssembly with
   SIMD, for browsers, workers, bundlers, Deno and Node. They do what the
@@ -100,6 +102,9 @@ Notable changes to the pnj2k crates. The format follows
   it was; `parse_with_limits(&data, mode, limits)` is
   `parse(&data, ParseOptions::new().mode(mode).limits(limits))`, or
   `parse(&data, limits)` in lenient mode.
+- **Breaking.** `Codestream::min_levels` is `Codestream::max_reduce`: the
+  most a decode can discard, as the C API's `pnj2k_info.max_reduce` is
+  called.
 - **Breaking, C API:** ABI 7. `pnj2k_sample_type` names the sample types
   of decoded planes and of components to encode alike:
   `PNJ2K_SAMPLES_U8` 0, `PNJ2K_SAMPLES_U16` 1, `PNJ2K_SAMPLES_I32` 2,

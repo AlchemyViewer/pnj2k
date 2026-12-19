@@ -82,7 +82,7 @@ fn corpus_threaded_decodes_match_one_thread() {
             let Ok(cs) = Codestream::parse(prefix, Mode::Lenient) else {
                 continue;
             };
-            for reduce in 0..=cs.min_levels().min(2) {
+            for reduce in 0..=cs.max_reduce().min(2) {
                 let req = DecodeRequest::new().reduce(reduce);
                 let want = decoder.decode(&cs, prefix, &req);
                 for ex in &threads {

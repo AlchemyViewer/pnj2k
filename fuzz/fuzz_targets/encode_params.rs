@@ -315,7 +315,7 @@ fuzz_target!(|input: &[u8]| {
     };
     assert_eq!(cs.info().layers, layer_count);
     let mut decoder = Decoder::new();
-    for reduce in 0..=cs.min_levels() {
+    for reduce in 0..=cs.max_reduce() {
         let holds = |lo: u32, len: u32, d: u8| {
             let step = u32::from(d) << reduce;
             (lo + len).div_ceil(step) > lo.div_ceil(step)

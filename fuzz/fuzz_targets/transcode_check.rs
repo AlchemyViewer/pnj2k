@@ -610,7 +610,7 @@ fn lenient(data: &[u8], how: &How) -> Result<(Checked, Option<Transcoded>), Fail
     // where cut they leave coefficients no HT set codes.
     let background = |w: &Warning| matches!(w, Warning::BackgroundPastMb { .. });
     let background_warned = full.warnings().iter().any(background);
-    let levels = cs.min_levels();
+    let levels = cs.max_reduce();
     // The input's lenient decodes, by discard, layers and what they give.
     let mut inputs: HashMap<(u8, Option<u16>, Of), Result<Planes, Error>> = HashMap::new();
     inputs.insert((0, None, Of::Planes), Ok(full.clone()));

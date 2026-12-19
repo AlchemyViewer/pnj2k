@@ -206,7 +206,7 @@ impl Codestream {
     #[wasm_bindgen(getter, js_name = minLevels)]
     #[must_use]
     pub fn min_levels(&self) -> Option<u8> {
-        self.parsed().ok().map(|(cs, _)| cs.min_levels())
+        self.parsed().ok().map(|(cs, _)| cs.max_reduce())
     }
 
     /// How much of the codestream the data holds, found without decoding.

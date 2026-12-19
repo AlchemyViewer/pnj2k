@@ -342,7 +342,7 @@ pub unsafe extern "C" fn pnj2k_codestream_info(
         // SAFETY: as this function's contract.
         let cs = unsafe { codestream(cs) }?;
         // SAFETY: as this function's contract.
-        unsafe { write_out(out, &info_out(&cs.info(), cs.min_levels())) }
+        unsafe { write_out(out, &info_out(&cs.info(), cs.max_reduce())) }
     })
 }
 

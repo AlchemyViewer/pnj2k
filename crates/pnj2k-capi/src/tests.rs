@@ -4686,7 +4686,7 @@ fn a_zeroed_struct_takes_part_1s_defaults() {
         let info = cs.info();
         // One layer, five levels, the 9/7, and the alpha channel kept,
         // though it is opaque in half the image only.
-        assert_eq!((info.layers, cs.min_levels()), (1, 5));
+        assert_eq!((info.layers, cs.max_reduce()), (1, 5));
         assert_eq!(cs.components().len(), 4);
     }
     p.preset = pnj2k_preset::PNJ2K_PRESET_SECOND_LIFE as u32;
@@ -4797,7 +4797,7 @@ fn codestream_params_reach_the_encoder() {
     assert_eq!(info.progression, pnj2k::Progression::Rpcl);
     assert_eq!((info.code_block_width, info.code_block_height), (32, 32));
     assert!(!info.colour_transform);
-    assert_eq!(cs.min_levels(), 2);
+    assert_eq!(cs.max_reduce(), 2);
     assert_eq!(cs.comments()[0].data, text);
     // SOP before each packet, and TLM, RGN, CRG and PLT among the
     // headers.
