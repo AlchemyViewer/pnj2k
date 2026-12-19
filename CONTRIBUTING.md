@@ -265,6 +265,27 @@ passes it to every kernel, which runs at that level through
   - Collections of real-world images stay on the machine of whoever
     holds them.
 
+### The golden digests
+
+`pnj2k-corpus`'s golden test holds the codec's output to the SHA-256
+digests in `crates/pnj2k-corpus/tests/golden/digests.tsv`:
+
+- the encoder's, and the pixels it is given, on 40 textures of 8 to 512
+  pixels, generated each time the test runs;
+- the decoder's, on 39 codestreams frozen in `tests/golden/frozen`: those
+  textures as encoded once, less the 512 by 512 cut-out.
+
+It covers every codestream, and its decodes whole, cut short, at
+discards and as RGBA. A change to either's output fails it. It lists the
+decoder's changes on unchanged codestreams apart from the encoder's.
+
+Where the change is intended, run it again with `PNJ2K_BLESS=1`, commit
+the file with the change, and say in the changelog which output changed:
+
+```sh
+PNJ2K_BLESS=1 cargo test -p pnj2k-corpus --test golden
+```
+
 ## Test data and reference tools
 
 The tests that need outside data read it from these variables:
@@ -858,7 +879,7 @@ A corpus sample contains codestreams (`.j2c`), and a tab-separated
 - The same pnj2k makes the same bytes on any machine.
 - The manifest gives each file's SHA-256, kind, size, layers and the
   bytes at each layer's end.
-- `--scale small` writes 40 textures of 8 to 512 pixels, of every kind.
+- `--scale small` writes the [golden test](#the-golden-digests)'s 40.
 
 ### Timing decoders
 
