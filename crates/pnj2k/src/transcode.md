@@ -53,10 +53,11 @@ dropping as few of each block's last passes as that takes. The
 [`TranscodeReport`] counts what was dropped.
 
 A prefix of a codestream, as a viewer holds of a texture still arriving,
-gives the layers it holds whole; one that holds none whole, as one that
-has not yet reached every tile, is refused, in either mode
-([`Error::InvalidRequest`](crate::Error::InvalidRequest)), and a cache
-waits for more of it.
+gives the layers it holds whole. Where tiles have layers of their own,
+that is each layer that every tile with it holds whole. A prefix that
+holds none whole, as one that has not yet reached every tile, is refused,
+in either mode ([`Error::InvalidRequest`](crate::Error::InvalidRequest)),
+and a cache waits for more of it.
 
 A transcode keeps the mode the codestream was parsed in. A codestream
 parsed in strict mode is transcoded strictly: what a strict decode of it
@@ -100,7 +101,8 @@ it did before, to the same bytes: the repairs belong to the damaged.
 
 An input that is HTJ2K already, an HTJ2K codestream or a JPH file,
 passes through as it is, once a decode of it succeeds in its mode, and
-the report says so.
+the report says so. So does a prefix of one, even one that holds no layer
+whole: [`TranscodeReport::layers_held`] counts the layers it does.
 
 A JP2 file gives a JPH file (T.814 Annex D): its codestream transcoded,
 in a file of the JPH brand whose header box says what the input's does,

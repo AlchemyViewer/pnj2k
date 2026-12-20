@@ -502,8 +502,10 @@ check: the output decodes to the input's samples
 
 #### Inputs it passes through or refuses
 
-- An HTJ2K input or JPH file passes through as it is.
-- A prefix that holds no layer whole is refused.
+- An HTJ2K input or JPH file passes through as it is, a prefix of one
+  included, and the tool says how many of its layers a prefix holds
+  whole.
+- Any other prefix that holds no layer whole is refused.
 - These are refused with `--strict`, and handled without it:
 
   | Input | With `--strict` | Without |

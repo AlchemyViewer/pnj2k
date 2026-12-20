@@ -312,6 +312,32 @@ fn clean_inputs() -> Vec<Input> {
             &["Truncated"],
         ));
     }
+    // A tile of one layer among tiles of three, whole, without its EOC
+    // marker and cut in its last tile, of either block coder.
+    for (coder, style) in [("Part 1", BlockStyle::NONE), ("HT", BlockStyle::HT)] {
+        let params = || {
+            EncodeParams::builder()
+                .block_style(style)
+                .tiles(Tiles::new(32, 24))
+                .layers(&[Layer::Bytes(900), Layer::Bytes(2500), Layer::All])
+        };
+        let mut mixed = apart(&encode(params(), 64, 48, 3, 9));
+        let one = apart(&encode(params().layers(&[Layer::All]), 64, 48, 3, 9));
+        let mut alone = one.parts.iter().find(|p| p.tile == 1).unwrap().clone();
+        let cod = one.main[find(&one.main, 0xFF52).unwrap()].clone();
+        alone.header.insert(0, cod);
+        *mixed.parts.iter_mut().find(|p| p.tile == 1).unwrap() = alone;
+        let whole = together(&mixed);
+        let n = whole.len();
+        for (what, end, expect) in [
+            ("", n, &[][..]),
+            (" without its EOC", n - 2, &["Truncated"]),
+            (" cut in its last tile", n - 40, &["Truncated"]),
+        ] {
+            let name = format!("{coder} tiles of three layers and one{what}");
+            out.push(Input::new(name, whole[..end].to_vec(), expect));
+        }
+    }
     out
 }
 
@@ -907,6 +933,17 @@ fn ht_and_region_inputs() -> Vec<Input> {
     let mut damaged = ht.clone();
     let at = damaged.len() * 2 / 3;
     damaged[at] ^= 0x5A;
+    // Prefixes of both, which pass through too, whatever they hold whole:
+    // no layer, or the first of the two.
+    for eighths in [1, 3, 5, 7] {
+        for (what, whole) in [("", &ht), (" damaged", &damaged)] {
+            out.push(Input::new(
+                format!("a prefix of {eighths} eighths of an HTJ2K codestream{what}"),
+                whole[..whole.len() * eighths / 8].to_vec(),
+                &["Truncated"],
+            ));
+        }
+    }
     out.push(Input::new("an HTJ2K codestream", ht.clone(), &[]));
     out.push(Input::new("an HTJ2K codestream damaged", damaged, &[]));
     out.push(Input::new(

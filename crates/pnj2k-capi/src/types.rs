@@ -1824,9 +1824,15 @@ pub struct pnj2k_transcode_report {
     pub code_blocks_inexact: u64,
     /// The quality layers the input held whole: as many as it has, unless
     /// it is a prefix; of a codestream whose tiles have layers of their
-    /// own, the most a tile has.
+    /// own, the most a tile has. A prefix holds a layer whole where every
+    /// tile that has it does: a tile of fewer layers, all whole, takes none
+    /// from the others. 0 only for a prefix of an HTJ2K input that holds
+    /// none whole, which passes through all the same
+    /// (`PNJ2K_TRANSCODE_PASSED_THROUGH`).
     pub layers_held: u32,
-    /// The quality layers written: of the most any tile has.
+    /// The quality layers written: of the most any tile has. Of an input
+    /// passed through, those its headers give, more than `layers_held`
+    /// where it is a prefix that holds some of them in part or not at all.
     pub layers: u32,
     /// The MAGB parameter B that the output's CAP marker segment gives
     /// (T.814 8.7.3): the least that holds every HT cleanup pass written.

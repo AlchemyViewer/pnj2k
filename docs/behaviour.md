@@ -1492,7 +1492,9 @@ parsed in.
   succeeds, whatever the decode works around above. The output decodes,
   at every resolution and every layer the transcode keeps, to the
   samples the decode gives. Its only failures are those a lenient decode
-  fails with, the limits, and a prefix that holds no layer whole.
+  fails with, the limits, and a prefix of a Part 1 codestream that holds
+  no layer whole. An HTJ2K one passes through, and the report counts no
+  layer held.
 - **Strict.** A strict transcode refuses what a strict decode refuses.
 
 What has a pixel-free repair is repaired, and the output conforms. What

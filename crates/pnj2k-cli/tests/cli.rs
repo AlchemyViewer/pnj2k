@@ -665,6 +665,43 @@ fn a_truncated_file_transcodes_with_a_warning() {
     assert_eq!(stderr(&out), "");
 }
 
+/// A prefix of an HTJ2K codestream passes through as it is, whatever it
+/// holds whole, and the tool says how much that is: one of two layers, and
+/// none, of which `--check` finds the same samples.
+#[test]
+fn a_truncated_htj2k_file_passes_through() {
+    let dir = scratch("transcode-truncated-ht");
+    let (input, whole, cut) = (dir.join("in.ppm"), dir.join("a.jhc"), dir.join("cut.jhc"));
+    let pixels: Vec<u8> = (0..128 * 128 * 3usize)
+        .map(|i| (i * 31 % 251 + i / 384 % 5) as u8)
+        .collect();
+    write_pnm(&input, 128, 128, 3, &pixels);
+    let mut args = vec!["encode", path_str(&input), "-o", path_str(&whole)];
+    args.extend(["--block-style", "ht", "--layers", "9000,all"]);
+    assert_exit(&pnj2k(args), 0);
+    let bytes = std::fs::read(&whole).unwrap();
+    assert!(bytes.len() > 16_000, "{}", bytes.len());
+    let output = dir.join("out.jhc");
+    for (len, held) in [
+        (bytes.len(), None),
+        (bytes.len() * 3 / 4, Some(1)),
+        (1000, Some(0)),
+    ] {
+        std::fs::write(&cut, &bytes[..len]).unwrap();
+        let args = ["transcode", path_str(&cut), "-o", path_str(&output)];
+        let out = pnj2k(args.into_iter().chain(["--check"]));
+        assert_exit(&out, 0);
+        assert!(std::fs::read(&output).unwrap() == bytes[..len], "{len}");
+        let said = stdout(&out);
+        let layers = match held {
+            None => "2 layers, magnitude bound".to_owned(),
+            Some(n) => format!("2 layers, of which the input holds {n} whole, magnitude"),
+        };
+        assert!(said.contains(&layers), "{len}: {said}");
+        assert!(said.contains("check: the output decodes"), "{len}: {said}");
+    }
+}
+
 /// A colour transform named for one component, which a decode skips, is
 /// written as none: the output conforms, and `--check`, which decodes it
 /// strictly, finds the input's samples in it.

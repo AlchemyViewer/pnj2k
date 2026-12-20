@@ -6468,6 +6468,12 @@ fn transcode_arguments_are_checked() {
     let parsed = Cs::parse(&dec, &ht);
     let (bytes, _) = transcoded(&tr, &parsed, &ht, null()).unwrap();
     assert!(bytes == ht);
+    // So does a prefix of it that holds no layer whole, counted as none.
+    let cut = &ht[..ht.len() - 6];
+    let short = Cs::parse(&dec, cut);
+    let (bytes, report) = transcoded(&tr, &short, cut, null()).unwrap();
+    assert!(bytes == cut);
+    assert_eq!((report.layers_held, report.layers), (0, 1));
 }
 
 /// A transcode's bytes come from the transcoder's allocator, and
