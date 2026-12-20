@@ -8,8 +8,7 @@ use std::ptr;
 use pnj2k::{
     EncodeParams, Encoder, ImageRef,
     encode::{
-        ComponentRef, ComponentSamples, Components, Content, Executor, ImageRef16, Markers,
-        Weighting,
+        ComponentSamples, Content, Executor, ImageRef16, Markers, PlanarImage, PlaneRef, Weighting,
     },
 };
 
@@ -21,9 +20,9 @@ use crate::ffi::{
 use crate::params;
 use crate::types::{
     PNJ2K_ALIGNMENT, PNJ2K_ENCODE_FILL_TRANSPARENT, PNJ2K_ENCODE_FLIP_ROWS,
-    PNJ2K_ENCODE_NO_QUALITY_CAP, PNJ2K_ENCODE_PACKET_LENGTHS, PNJ2K_ENCODE_REVERSIBLE,
-    pnj2k_allocator, pnj2k_buffer, pnj2k_component_source, pnj2k_components, pnj2k_encode_params,
-    pnj2k_image, pnj2k_pixel_format, pnj2k_sample_type, pnj2k_source, pnj2k_status,
+    PNJ2K_ENCODE_PACKET_LENGTHS, PNJ2K_ENCODE_REVERSIBLE, pnj2k_allocator, pnj2k_buffer,
+    pnj2k_component_source, pnj2k_components, pnj2k_encode_params, pnj2k_image, pnj2k_pixel_format,
+    pnj2k_sample_type, pnj2k_source, pnj2k_status,
 };
 
 /// An encoder: the working memory encodes reuse, and the last call's failure.
@@ -169,8 +168,7 @@ unsafe fn encode_params<'a>(
     let known = PNJ2K_ENCODE_REVERSIBLE
         | PNJ2K_ENCODE_FLIP_ROWS
         | PNJ2K_ENCODE_PACKET_LENGTHS
-        | PNJ2K_ENCODE_FILL_TRANSPARENT
-        | PNJ2K_ENCODE_NO_QUALITY_CAP;
+        | PNJ2K_ENCODE_FILL_TRANSPARENT;
     if p.flags & !known != 0 {
         return Err(arg(format!(
             "pnj2k_encode_params.flags has unknown bits {:#x}",
@@ -211,9 +209,7 @@ unsafe fn encode_params<'a>(
         }
         e = e.rate(f64::from(p.rate));
     }
-    if has(PNJ2K_ENCODE_NO_QUALITY_CAP) {
-        e = e.quality_cap(None);
-    } else if p.quality_cap != 0.0 {
+    if p.quality_cap != 0.0 {
         if !(p.quality_cap.is_finite() && p.quality_cap > 0.0) {
             return Err(arg("quality_cap is not a positive mean squared error"));
         }
@@ -330,7 +326,7 @@ fn deep_rows<'a>(
         )));
     }
     let Ok(channels @ 1..=16) = u8::try_from(src.channels) else {
-        return Err(Fail::Request(format!(
+        return Err(Fail::Image(format!(
             "an image of {} channels; 1 to 16 are taken",
             src.channels
         )));
@@ -343,7 +339,7 @@ fn deep_rows<'a>(
         Side::Source,
     )?;
     if pixels.len() < rows.needed {
-        return Err(Fail::Request(format!(
+        return Err(Fail::Image(format!(
             "a source buffer of {} bytes for an image of {}",
             pixels.len(),
             rows.needed
@@ -421,7 +417,7 @@ pub unsafe extern "C" fn pnj2k_encode_components(
                 .iter()
                 .map(|c| component_ref(c))
                 .collect::<Result<Vec<_>, Fail>>()?;
-            let image = Components::new(img.width, img.height, &refs).offset(img.x0, img.y0);
+            let image = PlanarImage::new(img.width, img.height, &refs).offset(img.x0, img.y0);
             encode_with(e, params, over, out, |enc, on, bytes| match on {
                 Some(on) => enc.on(on).encode_into(&image, bytes),
                 None => enc.encode_into(&image, bytes),
@@ -435,7 +431,7 @@ pub unsafe extern "C" fn pnj2k_encode_components(
 /// # Safety
 ///
 /// `c.samples` points to `c.size` readable bytes aligned for its samples.
-unsafe fn component_ref<'a>(c: &pnj2k_component_source) -> Result<ComponentRef<'a>, Fail> {
+unsafe fn component_ref<'a>(c: &pnj2k_component_source) -> Result<PlaneRef<'a>, Fail> {
     const U8: u32 = pnj2k_sample_type::PNJ2K_SAMPLES_U8 as u32;
     const U16: u32 = pnj2k_sample_type::PNJ2K_SAMPLES_U16 as u32;
     const I32: u32 = pnj2k_sample_type::PNJ2K_SAMPLES_I32 as u32;
@@ -472,7 +468,7 @@ unsafe fn component_ref<'a>(c: &pnj2k_component_source) -> Result<ComponentRef<'
             _ => ComponentSamples::I64(elements(c.samples.cast::<i64>(), n, "samples")?),
         }
     };
-    // C sizes and strides are in bytes. ComponentRef strides count samples.
+    // C sizes and strides are in bytes. PlaneRef strides count samples.
     let stride = if c.stride == 0 {
         c.width as usize
     } else {
@@ -485,7 +481,7 @@ unsafe fn component_ref<'a>(c: &pnj2k_component_source) -> Result<ComponentRef<'
     };
     let precision = u8::try_from(c.precision)
         .map_err(|_| arg(format!("precision is {}: 1 to 38", c.precision)))?;
-    Ok(ComponentRef::new(samples, c.width, c.height, stride)
+    Ok(PlaneRef::new(samples, c.width, c.height, stride)
         .precision(precision, c.is_signed != 0)
         .subsampling(separation(c.dx, "dx")?, separation(c.dy, "dy")?))
 }
@@ -494,7 +490,7 @@ unsafe fn component_ref<'a>(c: &pnj2k_component_source) -> Result<ComponentRef<'
 /// channels, in rows the buffer holds.
 fn image_ref<'a>(src: &pnj2k_source, pixels: &'a [u8]) -> Result<ImageRef<'a>, Fail> {
     let Ok(channels @ 1..=16) = u8::try_from(src.channels) else {
-        return Err(Fail::Request(format!(
+        return Err(Fail::Image(format!(
             "an image of {} channels; 1 to 16 are taken",
             src.channels
         )));
@@ -507,7 +503,7 @@ fn image_ref<'a>(src: &pnj2k_source, pixels: &'a [u8]) -> Result<ImageRef<'a>, F
         Side::Source,
     )?;
     if pixels.len() < rows.needed {
-        return Err(Fail::Request(format!(
+        return Err(Fail::Image(format!(
             "a source buffer of {} bytes for an image of {}",
             pixels.len(),
             rows.needed
@@ -599,8 +595,9 @@ pub(crate) unsafe fn hand_out(
 /// (`PNJ2K_INVALID_ARGUMENT`), and `out->size` must hold them
 /// (`PNJ2K_BUFFER_TOO_SMALL`). An image holding pixels a decode allocated,
 /// or none, and a buffer overlapping the source are
-/// `PNJ2K_INVALID_ARGUMENT`. A source or size the encoder cannot take is
-/// `PNJ2K_INVALID_REQUEST`. On failure `out` is unchanged.
+/// `PNJ2K_INVALID_ARGUMENT`. A source the encoder cannot take is
+/// `PNJ2K_INVALID_IMAGE`, and a size it cannot is `PNJ2K_INVALID_REQUEST`.
+/// On failure `out` is unchanged.
 ///
 /// # Safety
 ///

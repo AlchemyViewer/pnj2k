@@ -392,6 +392,7 @@ fn requests_a_chain_cannot_take_are_refused() {
     };
     refused(&DecodeRequest::new(), 0);
     refused(&DecodeRequest::new(), 8);
+    refused(&DecodeRequest::new().float_planes(true), 1);
     refused(&DecodeRequest::new().region(8, 8, 16, 16), 2);
     let region = DecodeRequest::new().region(5, 9, 30, 17);
     let (w, h, px) = decoded(&cs, &data, &region);

@@ -111,8 +111,9 @@ impl Decoder {
     /// # Errors
     ///
     /// Throws a `Pnj2kError` with code `"truncated"` where the codestream is
-    /// not `ready`, and as the decode fails; a `TypeError` or `RangeError`
-    /// for an option of the wrong type or out of range.
+    /// not `ready`, with code `"invalidRequest"` for `floatPlanes`, which
+    /// only `decodePlanes` takes, and as the decode fails; a `TypeError` or
+    /// `RangeError` for an option of the wrong type or out of range.
     pub fn decode(
         &mut self,
         codestream: &Codestream,
@@ -134,13 +135,13 @@ impl Decoder {
     /// pixel format: integers, or with `options.floatPlanes` unrounded
     /// floating-point samples.
     ///
-    /// `format`, `flipRows` and `srgb` do not apply; the rest of the
-    /// options do as they do for `decode`.
+    /// The options do as they do for `decode`, but for `format`, `flipRows`
+    /// and `srgb`, which only pixels have.
     ///
     /// # Errors
     ///
     /// As `decode`, and a `Pnj2kError` with code `"invalidRequest"` for
-    /// `srgb`.
+    /// `format`, `flipRows` or `srgb`.
     #[wasm_bindgen(js_name = decodePlanes)]
     pub fn decode_planes(
         &mut self,

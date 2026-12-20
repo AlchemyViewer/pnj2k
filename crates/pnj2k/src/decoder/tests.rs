@@ -549,6 +549,49 @@ fn a_request_is_checked_before_decoding() {
     assert_eq!(r.err(), Some(Error::Cancelled));
 }
 
+/// An option that asks for something other than what a decode gives is
+/// refused before anything is decoded, and one that says only how to
+/// decode is taken where nothing is decoded that way.
+#[test]
+fn options_a_decode_cannot_honour_are_refused() {
+    let data = header_only(0, 0, 8, 8, 8, 8, 0);
+    let cs = Codestream::parse(&data, Mode::Lenient).unwrap();
+    let flag = AtomicBool::new(true);
+    let mut decoder = Decoder::new();
+    let req = || DecodeRequest::new().cancel(&flag);
+    for (what, req) in [
+        ("a format", req().format(PixelFormat::Gray8)),
+        ("flipped rows", req().flip_rows(true)),
+        ("sRGB", req().srgb(true)),
+    ] {
+        let r = decoder.decode_planes(&cs, &data, &req);
+        assert!(matches!(r, Err(Error::InvalidRequest(_))), "{what}: {r:?}");
+    }
+    let float = req().float_planes(true);
+    let mut buf = vec![0u8; 64];
+    let refused = [
+        decoder.decode(&cs, &data, &float).err(),
+        decoder
+            .decode_into(&cs, &data, &float, ImageMut::new(&mut buf, 8, 8, 8))
+            .err(),
+        cs.decoded_shape(&float).err(),
+    ];
+    for r in refused {
+        assert!(matches!(r, Some(Error::InvalidRequest(_))), "{r:?}");
+    }
+    // Nothing to upsample, and no irreversible wavelet.
+    for fixed in [false, true] {
+        let hints = DecodeRequest::new().interpolate(true).fixed_point(fixed);
+        decoder.decode(&cs, &data, &hints).unwrap();
+        decoder.decode_planes(&cs, &data, &hints).unwrap();
+        cs.decoded_shape(&hints).unwrap();
+    }
+    // Options set to what they are by default ask for nothing.
+    let plain = DecodeRequest::new().flip_rows(false).float_planes(false);
+    decoder.decode_planes(&cs, &data, &plain).unwrap();
+    decoder.decode(&cs, &data, &plain).unwrap();
+}
+
 fn decode_one(data: &[u8]) -> (Samples, u8) {
     let cs = Codestream::parse(data, Mode::Strict).unwrap();
     let planes = Decoder::new()
@@ -927,7 +970,7 @@ fn an_irreversible_colour_transform_over_mixed_depths_is_the_same_in_fixed_point
 fn a_colour_transform_joins_reversible_components_on_any_path() {
     use crate::{
         EncodeParams, Encoder,
-        encode::{ComponentRef, Components, Roi},
+        encode::{PlanarImage, PlaneRef, Roi},
     };
 
     let (w, h) = (24u32, 20u32);
@@ -938,9 +981,9 @@ fn a_colour_transform_joins_reversible_components_on_any_path() {
                 .collect()
         })
         .collect();
-    let comps: Vec<ComponentRef<'_>> = samples
+    let comps: Vec<PlaneRef<'_>> = samples
         .iter()
-        .map(|s| ComponentRef::new(&**s, w, h, w as usize).precision(20, false))
+        .map(|s| PlaneRef::new(&**s, w, h, w as usize).precision(20, false))
         .collect();
     let params = EncodeParams::builder()
         .reversible(true)
@@ -949,7 +992,7 @@ fn a_colour_transform_joins_reversible_components_on_any_path() {
         .build()
         .unwrap();
     let bytes = Encoder::new(params)
-        .encode(&Components::new(w, h, &comps))
+        .encode(&PlanarImage::new(w, h, &comps))
         .unwrap();
     let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
     let planes = Decoder::new()
@@ -994,7 +1037,7 @@ fn noise(width: u32, height: u32, precision: u8, seed: u32) -> Vec<i32> {
 fn a_component_decodes_alike_beside_one_decoded_whole() {
     use crate::{
         EncodeParams, Encoder,
-        encode::{ComponentRef, Components},
+        encode::{PlanarImage, PlaneRef},
     };
 
     let executors = executors();
@@ -1012,10 +1055,10 @@ fn a_component_decodes_alike_beside_one_decoded_whole() {
                 .zip(depths)
                 .map(|(c, &p)| noise(w, h, p, c + 1))
                 .collect();
-            let comps: Vec<ComponentRef<'_>> = samples
+            let comps: Vec<PlaneRef<'_>> = samples
                 .iter()
                 .zip(depths)
-                .map(|(s, &p)| ComponentRef::new(&**s, w, h, w as usize).precision(p, false))
+                .map(|(s, &p)| PlaneRef::new(&**s, w, h, w as usize).precision(p, false))
                 .collect();
             let params = EncodeParams::builder()
                 .reversible(reversible)
@@ -1025,7 +1068,7 @@ fn a_component_decodes_alike_beside_one_decoded_whole() {
                 .build()
                 .unwrap();
             let bytes = Encoder::new(params)
-                .encode(&Components::new(w, h, &comps))
+                .encode(&PlanarImage::new(w, h, &comps))
                 .unwrap();
             let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
             let req = DecodeRequest::new().fixed_point(fixed);
@@ -1288,7 +1331,7 @@ fn components_mixed_in_fixed_and_floating_point_pack_as_copied() {
 fn planes_written_a_line_at_a_time_are_those_written_a_sample_at_a_time() {
     use super::A_SAMPLE_AT_A_TIME;
     use super::Path::{Rev16, Rev32};
-    use crate::encode::{ComponentRef, Components};
+    use crate::encode::{PlanarImage, PlaneRef};
     use crate::{EncodeParams, Encoder};
 
     let (w, h) = (80u32, 48u32);
@@ -1310,9 +1353,9 @@ fn planes_written_a_line_at_a_time_are_those_written_a_sample_at_a_time() {
                 at.map(|&v| (i32::from(v) << (bits - 8)) - offset).collect()
             })
             .collect();
-        let comps: Vec<ComponentRef<'_>> = samples
+        let comps: Vec<PlaneRef<'_>> = samples
             .iter()
-            .map(|s| ComponentRef::new(&**s, w, h, w as usize).precision(bits, signed))
+            .map(|s| PlaneRef::new(&**s, w, h, w as usize).precision(bits, signed))
             .collect();
         let params = EncodeParams::builder()
             .reversible(true)
@@ -1320,7 +1363,7 @@ fn planes_written_a_line_at_a_time_are_those_written_a_sample_at_a_time() {
             .build()
             .unwrap();
         let bytes = Encoder::new(params)
-            .encode(&Components::new(w, h, &comps))
+            .encode(&PlanarImage::new(w, h, &comps))
             .unwrap();
         for share in [1, 2, 3, 6] {
             let cut = &bytes[..bytes.len() * share / 6];
@@ -1361,7 +1404,7 @@ fn planes_written_a_line_at_a_time_are_those_written_a_sample_at_a_time() {
 #[test]
 fn sixteen_bit_pixels_from_lines_are_those_of_planes() {
     use super::PLANES_FIRST;
-    use crate::encode::{BlockStyle, ComponentRef, Components, Tiles};
+    use crate::encode::{BlockStyle, PlanarImage, PlaneRef, Tiles};
     use crate::{EncodeParams, Encoder};
 
     let (w, h) = (72u32, 40u32);
@@ -1386,9 +1429,9 @@ fn sixteen_bit_pixels_from_lines_are_those_of_planes() {
                 at.map(|&v| (i32::from(v) << (bits - 8)) - offset).collect()
             })
             .collect();
-        let comps: Vec<ComponentRef<'_>> = samples
+        let comps: Vec<PlaneRef<'_>> = samples
             .iter()
-            .map(|s| ComponentRef::new(&**s, w, h, w as usize).precision(bits, signed))
+            .map(|s| PlaneRef::new(&**s, w, h, w as usize).precision(bits, signed))
             .collect();
         let mut params = EncodeParams::builder()
             .reversible(lossless)
@@ -1404,7 +1447,7 @@ fn sixteen_bit_pixels_from_lines_are_those_of_planes() {
             params = params.rate(2.0);
         }
         let bytes = Encoder::new(params.build().unwrap())
-            .encode(&Components::new(w, h, &comps))
+            .encode(&PlanarImage::new(w, h, &comps))
             .unwrap();
         let format = (bits == 8).then(|| crate::decode::PixelFormat::from_channels(n, 16).unwrap());
         for share in [2, 5, 6] {
@@ -2633,19 +2676,19 @@ impl crate::decode::Executor for Counting {
 fn tiles_start_the_threads_their_blocks_repay() {
     use crate::{
         EncodeParams, Encoder,
-        encode::{ComponentRef, Components, Tiles},
+        encode::{PlanarImage, PlaneRef, Tiles},
     };
 
     for (width, side, tiles, threaded) in [(24u32, 8u32, 8, false), (512, 512, 512, true)] {
         let px = busy_image(width, side, 1, 7);
-        let comps = [ComponentRef::new(&*px, width, side, width as usize)];
+        let comps = [PlaneRef::new(&*px, width, side, width as usize)];
         let params = EncodeParams::builder()
             .reversible(true)
             .tiles(Tiles::new(tiles, tiles))
             .build()
             .unwrap();
         let bytes = Encoder::new(params)
-            .encode(&Components::new(width, side, &comps))
+            .encode(&PlanarImage::new(width, side, &comps))
             .unwrap();
         let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
         let counting = Counting {
@@ -3219,9 +3262,10 @@ fn tiles_are_split_into_bands_where_their_rows_allow() {
         let banded = decoder.decode(&cs, &bytes, &req.clone().executor(&groups));
         assert!(banded == want, "two groups");
         let pixels = super::TILES_IN_BANDS.get();
+        let req = req.flip_rows(false);
         let planes = decoder.decode_planes(&cs, &bytes, &req);
         let grouped = decoder.decode_planes(&cs, &bytes, &req.executor(&groups));
-        assert!(grouped == planes, "planes on two groups");
+        assert!(planes.is_ok() && grouped == planes, "planes on two groups");
         assert_eq!(super::TILES_IN_BANDS.get(), pixels, "planes are not split");
         pixels
     };
@@ -3591,7 +3635,7 @@ fn threaded_decodes_in_two_bands_unwind_when_a_band_panics() {
 fn a_decode_is_in_fixed_point_unless_asked_for_floating_point() {
     use crate::{
         EncodeParams, Encoder, ImageRef,
-        encode::{ComponentRef, Components},
+        encode::{PlanarImage, PlaneRef},
     };
 
     let (width, height) = (96u32, 64u32);
@@ -3634,10 +3678,10 @@ fn a_decode_is_in_fixed_point_unless_asked_for_floating_point() {
 
     // Sixteen bits, which fixed point does not hold.
     let samples: Vec<u16> = px.iter().map(|&v| u16::from(v) * 257).collect();
-    let component = ComponentRef::new(&samples[..(width * height) as usize], width, height, 96);
+    let component = PlaneRef::new(&samples[..(width * height) as usize], width, height, 96);
     let lossy = EncodeParams::builder().reversible(false).build().unwrap();
     let deep = Encoder::new(lossy)
-        .encode(&Components::new(width, height, &[component]))
+        .encode(&PlanarImage::new(width, height, &[component]))
         .unwrap();
     let cs = Codestream::parse(&deep, Mode::Strict).unwrap();
     assert_eq!(
@@ -5206,7 +5250,7 @@ fn interpolated_components_blend_the_samples_about_each_pixel() {
     use crate::{
         EncodeParams, Encoder,
         decode::Plane,
-        encode::{ComponentRef, Components},
+        encode::{PlanarImage, PlaneRef},
     };
 
     let (x0, y0, width, height) = (3u32, 2u32, 13u32, 11u32);
@@ -5223,7 +5267,7 @@ fn interpolated_components_blend_the_samples_about_each_pixel() {
             .zip(subs)
             .map(|(s, (dx, dy))| {
                 let w = size(dx, x0, width);
-                ComponentRef::new(&**s, w, size(dy, y0, height), w as usize)
+                PlaneRef::new(&**s, w, size(dy, y0, height), w as usize)
                     .subsampling(dx as u8, dy as u8)
             })
             .collect();
@@ -5234,7 +5278,7 @@ fn interpolated_components_blend_the_samples_about_each_pixel() {
             .build()
             .unwrap();
         Encoder::new(params)
-            .encode(&Components::new(width, height, &comps).offset(x0, y0))
+            .encode(&PlanarImage::new(width, height, &comps).offset(x0, y0))
             .unwrap()
     };
     // The blend at grid point (x, y) of a component's samples, `dx` and
@@ -5389,14 +5433,14 @@ fn interpolated_components_blend_the_samples_about_each_pixel() {
 fn offset_components_at_every_point_are_interpolated_into_pixels() {
     use crate::{
         EncodeParams, Encoder,
-        encode::{ComponentRef, Components},
+        encode::{PlanarImage, PlaneRef},
     };
 
     let (width, height) = (24u32, 20u32);
     let samples: Vec<Vec<u8>> = (1..=3).map(|s| busy_image(width, height, 1, s)).collect();
     let comps: Vec<_> = samples
         .iter()
-        .map(|s| ComponentRef::new(&**s, width, height, width as usize))
+        .map(|s| PlaneRef::new(&**s, width, height, width as usize))
         .collect();
     let offsets = [(0, 0), (1 << 15, 0), (1 << 14, 3 << 14)];
     let params = EncodeParams::builder()
@@ -5406,7 +5450,7 @@ fn offset_components_at_every_point_are_interpolated_into_pixels() {
         .build()
         .unwrap();
     let bytes = Encoder::new(params)
-        .encode(&Components::new(width, height, &comps))
+        .encode(&PlanarImage::new(width, height, &comps))
         .unwrap();
     let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
     assert_eq!(cs.registration(), offsets);
@@ -5458,7 +5502,7 @@ fn interleaved(planes: &[crate::decode::Plane]) -> Vec<u8> {
 fn upsampled_pixels_scale_the_planes_at_any_depth() {
     use crate::{
         EncodeParams, Encoder,
-        encode::{ComponentRef, Components},
+        encode::{PlanarImage, PlaneRef},
     };
 
     let (width, height) = (9u32, 7u32);
@@ -5495,14 +5539,14 @@ fn upsampled_pixels_scale_the_planes_at_any_depth() {
             .zip(depths)
             .zip(sizes)
             .map(|((s, (bits, signed)), (w, h, d))| {
-                ComponentRef::new(&**s, w, h, w as usize)
+                PlaneRef::new(&**s, w, h, w as usize)
                     .precision(bits, signed)
                     .subsampling(d, d)
             })
             .collect();
         let params = EncodeParams::builder().reversible(true).build().unwrap();
         let bytes = Encoder::new(params)
-            .encode(&Components::new(width, height, &comps))
+            .encode(&PlanarImage::new(width, height, &comps))
             .unwrap();
         let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
         let bits = if depths.iter().any(|d| d.0 > 8) {
@@ -5594,7 +5638,7 @@ fn narrowed(p: &crate::decode::Plane, i: usize, bits: u32) -> u32 {
 /// were.
 #[test]
 fn pixels_shallower_than_a_lossy_component_round_once() {
-    use crate::encode::{ComponentRef, Components, Tiles};
+    use crate::encode::{PlanarImage, PlaneRef, Tiles};
     use crate::{EncodeParams, Encoder};
 
     let (width, height) = (61u32, 47u32);
@@ -5634,7 +5678,7 @@ fn pixels_shallower_than_a_lossy_component_round_once() {
         let comps: Vec<_> = samples
             .iter()
             .map(|s| {
-                ComponentRef::new(&**s, width, height, width as usize).precision(precision, signed)
+                PlaneRef::new(&**s, width, height, width as usize).precision(precision, signed)
             })
             .collect();
         let params = EncodeParams::builder()
@@ -5643,7 +5687,7 @@ fn pixels_shallower_than_a_lossy_component_round_once() {
             .build()
             .unwrap();
         let bytes = Encoder::new(params)
-            .encode(&Components::new(width, height, &comps))
+            .encode(&PlanarImage::new(width, height, &comps))
             .unwrap();
         let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
         let at = format!("{precision} bits, signed {signed}, {format:?}");
@@ -5698,7 +5742,7 @@ fn pixels_shallower_than_a_lossy_component_round_once() {
 /// its samples are whole and scale as they did.
 #[test]
 fn blended_pixels_shallower_than_their_component_round_once() {
-    use crate::encode::{ComponentRef, Components};
+    use crate::encode::{PlanarImage, PlaneRef};
     use crate::{EncodeParams, Encoder};
 
     let (width, height) = (33u32, 29u32);
@@ -5720,14 +5764,14 @@ fn blended_pixels_shallower_than_their_component_round_once() {
         .iter()
         .zip(sizes)
         .map(|(s, (w, h, d))| {
-            ComponentRef::new(&**s, w, h, w as usize)
+            PlaneRef::new(&**s, w, h, w as usize)
                 .precision(12, false)
                 .subsampling(d, d)
         })
         .collect();
     let params = EncodeParams::builder().reversible(true).build().unwrap();
     let bytes = Encoder::new(params)
-        .encode(&Components::new(width, height, &comps))
+        .encode(&PlanarImage::new(width, height, &comps))
         .unwrap();
     let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
     let mut decoder = Decoder::new();
@@ -6723,7 +6767,7 @@ fn region_over_a_flat_background(
 ) -> (Vec<u8>, usize, u8, u8) {
     use crate::{
         EncodeParams, Encoder,
-        encode::{BlockStyle, ComponentRef, Components, Quantisation, Roi},
+        encode::{BlockStyle, PlanarImage, PlaneRef, Quantisation, Roi},
     };
 
     let (w, h) = (8u32, 8u32);
@@ -6738,7 +6782,7 @@ fn region_over_a_flat_background(
             }
         })
         .collect();
-    let comps = [ComponentRef::new(&*samples, w, h, w as usize).precision(precision, false)];
+    let comps = [PlaneRef::new(&*samples, w, h, w as usize).precision(precision, false)];
     let style = if ht { BlockStyle::HT } else { BlockStyle::NONE };
     let params = EncodeParams::builder()
         .reversible(reversible)
@@ -6750,7 +6794,7 @@ fn region_over_a_flat_background(
         .build()
         .unwrap();
     let bytes = Encoder::new(params)
-        .encode(&Components::new(w, h, &comps))
+        .encode(&PlanarImage::new(w, h, &comps))
         .unwrap();
     let find = |marker: u8| {
         (0..bytes.len() - 1)
@@ -7096,23 +7140,27 @@ fn tiles_decoded_at_once_match_one_thread() {
                     whole.clone().float_planes(true),
                 ];
                 for (i, req) in requests.into_iter().enumerate() {
-                    let pixels = decoder.decode(&cs, &bytes, &req);
-                    let planes = decoder.decode_planes(&cs, &bytes, &req);
+                    // What pixels and what planes can be asked for of it.
+                    let to_pixels = req.clone().float_planes(false);
+                    let to_planes = req.clone().flip_rows(false);
+                    let pixels = decoder.decode(&cs, &bytes, &to_pixels);
+                    let planes = decoder.decode_planes(&cs, &bytes, &to_planes);
                     assert!(pixels.is_ok() && planes.is_ok());
                     let before_all = at_once();
                     for ex in &executors {
-                        let threaded = req.clone().executor(ex.as_ref());
+                        let to_pixels = to_pixels.clone().executor(ex.as_ref());
+                        let to_planes = to_planes.clone().executor(ex.as_ref());
                         let at = format!(
                             "{width}x{height}x{channels} in {tile}s, rev {reversible} fixed \
                              {fixed} reduce {reduce} {req:?}"
                         );
                         let before = at_once();
                         assert!(
-                            decoder.decode(&cs, &bytes, &threaded) == pixels,
+                            decoder.decode(&cs, &bytes, &to_pixels) == pixels,
                             "{at}: pixels"
                         );
                         assert!(
-                            decoder.decode_planes(&cs, &bytes, &threaded) == planes,
+                            decoder.decode_planes(&cs, &bytes, &to_planes) == planes,
                             "{at}: planes"
                         );
                         compared += 2;
@@ -7332,13 +7380,13 @@ fn a_run_in_a_group_is_a_run_where_an_executor_has_none() {
 /// the split does not fit.
 #[test]
 fn the_rows_of_tiles_decoded_at_once_count_against_the_limit() {
-    use crate::encode::{ComponentRef, Components, Tiles};
+    use crate::encode::{PlanarImage, PlaneRef, Tiles};
     use crate::{EncodeParams, Encoder, Limits};
 
     let (width, height, count) = (8u32, 1000u32, 32usize);
     let samples = busy_image(width, height, 1, 9);
     let comps: Vec<_> = (0..count)
-        .map(|_| ComponentRef::new(&*samples, width, height, width as usize))
+        .map(|_| PlaneRef::new(&*samples, width, height, width as usize))
         .collect();
     let params = EncodeParams::builder()
         .reversible(true)
@@ -7348,7 +7396,7 @@ fn the_rows_of_tiles_decoded_at_once_count_against_the_limit() {
         .build()
         .unwrap();
     let bytes = Encoder::new(params)
-        .encode(&Components::new(width, height, &comps))
+        .encode(&PlanarImage::new(width, height, &comps))
         .unwrap();
     let threads = crate::decode::ScopedThreads::new(4);
     let req = DecodeRequest::new().executor(&threads);
@@ -7556,12 +7604,15 @@ fn tiles_decoded_at_once_leave_those_with_no_tile_part() {
     let cs = Codestream::parse(cut, Mode::Lenient).unwrap();
     let mut decoder = Decoder::new();
     for req in [DecodeRequest::new(), DecodeRequest::new().flip_rows(true)] {
+        let to_planes = req.clone().flip_rows(false);
         let pixels = decoder.decode(&cs, cut, &req);
-        let planes = decoder.decode_planes(&cs, cut, &req);
+        let planes = decoder.decode_planes(&cs, cut, &to_planes);
         assert!(!pixels.as_ref().unwrap().reach().is_complete());
+        assert!(planes.is_ok());
         for ex in &executors() {
             let threaded = req.clone().executor(ex.as_ref());
             assert!(decoder.decode(&cs, cut, &threaded) == pixels, "pixels");
+            let threaded = to_planes.clone().executor(ex.as_ref());
             assert!(
                 decoder.decode_planes(&cs, cut, &threaded) == planes,
                 "planes"
@@ -7575,16 +7626,15 @@ fn tiles_decoded_at_once_leave_those_with_no_tile_part() {
 /// its own rows of, decode at once into planes as on one thread.
 #[test]
 fn subsampled_tiles_decoded_at_once_match_one_thread() {
-    use crate::encode::{ComponentRef, Components, Tiles};
+    use crate::encode::{PlanarImage, PlaneRef, Tiles};
     use crate::{EncodeParams, Encoder};
 
     let (width, height) = (512u32, 384u32);
     let luma = busy_image(width, height, 1, 3);
     let chroma = busy_image(width / 2, height / 2, 1, 5);
-    let half =
-        ComponentRef::new(&*chroma, width / 2, height / 2, width as usize / 2).subsampling(2, 2);
+    let half = PlaneRef::new(&*chroma, width / 2, height / 2, width as usize / 2).subsampling(2, 2);
     let comps = [
-        ComponentRef::new(&*luma, width, height, width as usize),
+        PlaneRef::new(&*luma, width, height, width as usize),
         half,
         half,
     ];
@@ -7596,7 +7646,7 @@ fn subsampled_tiles_decoded_at_once_match_one_thread() {
             .build()
             .unwrap();
         let bytes = Encoder::new(params)
-            .encode(&Components::new(width, height, &comps))
+            .encode(&PlanarImage::new(width, height, &comps))
             .unwrap();
         let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
         for req in [
@@ -8091,7 +8141,7 @@ mod counted_chains {
         Path, Transform, alpha_at, band_line, block_grid, chain_bytes, has_parts, joined_path,
         may_band, needs, path_of, requested, small_image, transform_in,
     };
-    use crate::encode::{ComponentParams, ComponentRef, Components, Roi, Tiles};
+    use crate::encode::{ComponentParams, PlanarImage, PlaneRef, Roi, Tiles};
     use crate::pipeline::{self, ahead, relay};
     use crate::tile::{TileParams, band_rect, component_rect, rect_at_level, subbands};
     use crate::{Codestream, DecodeRequest, EncodeParams, Encoder, Mode};
@@ -8639,14 +8689,14 @@ mod counted_chains {
                 .iter()
                 .map(|s| s.iter().map(|&v| u16::from(v) << 4).collect())
                 .collect();
-            let comps: Vec<ComponentRef<'_>> = (0..n)
+            let comps: Vec<PlaneRef<'_>> = (0..n)
                 .map(|c| {
                     let (w, h) = size(c);
                     let (dx, dy) = apart(c);
                     let comp = if wide >> c & 1 != 0 {
-                        ComponentRef::new(&*deep[c], w, h, w as usize).precision(12, false)
+                        PlaneRef::new(&*deep[c], w, h, w as usize).precision(12, false)
                     } else {
-                        ComponentRef::new(&*narrow[c], w, h, w as usize)
+                        PlaneRef::new(&*narrow[c], w, h, w as usize)
                     };
                     comp.subsampling(dx, dy)
                 })
@@ -8677,7 +8727,7 @@ mod counted_chains {
             // A component the image's area holds no sample of is invalid.
             let empty = (0..n).any(|c| size(c).0 == 0 || size(c).1 == 0);
             prop_assume!(!empty, "a component with no samples");
-            let image = Components::new(width, height, &comps).offset(x0, y0);
+            let image = PlanarImage::new(width, height, &comps).offset(x0, y0);
             let mut bytes = Encoder::new(params.build().unwrap())
                 .encode(&image)
                 .unwrap();
@@ -8708,7 +8758,7 @@ mod counted_chains {
                     req = req.executor(executors[i].as_ref());
                 }
                 if let Some((x, y, w, h)) = ask.region
-                    && let Ok(shape) = cs.decoded_shape(&req)
+                    && let Ok(shape) = cs.decoded_shape(&req.clone().float_planes(false))
                 {
                     let (x, y) = (shape.width * x / 100, shape.height * y / 100);
                     let w = (shape.width.saturating_sub(x) * w).div_ceil(100).max(1);

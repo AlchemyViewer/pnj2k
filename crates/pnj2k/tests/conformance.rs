@@ -30,7 +30,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use pnj2k::{
-    Codestream, DecodeRequest, Decoder, Mode,
+    Codestream, DecodeRequest, Decoder, Error, Mode,
     decode::{Plane, Samples},
 };
 
@@ -1399,8 +1399,9 @@ fn decoded_shape_is_the_shape_decodes_give() {
                         }
                     }
                     (Err(e), Ok(_)) => failures.push(format!("{name} {req:?}: refused: {e}")),
-                    // A decode may also fail where a tile-component has
-                    // fewer levels than the request discards.
+                    (Ok(_), Err(e @ Error::InvalidRequest(_))) => {
+                        failures.push(format!("{name} {req:?}: a shape, but the decode: {e}"));
+                    }
                     (Ok(_) | Err(_), Err(_)) => {}
                 }
             }

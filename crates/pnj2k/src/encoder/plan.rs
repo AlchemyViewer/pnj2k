@@ -10,6 +10,7 @@ use super::params::{
     Quantisation, TileAllocation,
 };
 use super::samples::Kind;
+use super::source::no_image;
 use crate::codestream::{CodingStyle, CompList, Poc, Quant, RSIZ_HT, Rect, Siz, block_style};
 use crate::tile::{CompParams, TileParams};
 use crate::{Component, Error, Progression};
@@ -68,10 +69,10 @@ impl Plan {
     ) -> Result<Self, Error> {
         let n = shape.comps.len();
         if n == 0 || n > 16_384 {
-            return Err(invalid(format!("{n} components: 1 to 16384")));
+            return Err(no_image(format!("{n} components: 1 to 16384")));
         }
         if shape.x1 <= shape.x0 || shape.y1 <= shape.y0 {
-            return Err(Error::InvalidRequest("an image of no samples"));
+            return Err(no_image("an image of no samples"));
         }
         if let Some(&(c, _)) = params.components.last()
             && usize::from(c) >= n
@@ -104,7 +105,7 @@ impl Plan {
         }
         for (c, comp) in shape.comps.iter().enumerate() {
             if !(1..=38).contains(&comp.precision) || comp.dx == 0 || comp.dy == 0 {
-                return Err(invalid(format!(
+                return Err(no_image(format!(
                     "component {c} of {} bits sampled every {}x{}: 1 to 38 bits, 1 to 255 apart",
                     comp.precision, comp.dx, comp.dy
                 )));

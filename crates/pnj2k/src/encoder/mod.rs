@@ -35,7 +35,7 @@ pub use params::{
     Layer, Markers, Profile, ProgressionChange, Quantisation, QuantisationStyle, Roi,
     TileAllocation, TileParts, Tiles, Weighting,
 };
-pub use source::{ComponentRef, ComponentSamples, Components, ImageRef16, ImageSource};
+pub use source::{ComponentSamples, ImageRef16, ImageSource, PlanarImage, PlaneRef};
 
 use std::ops::ControlFlow;
 use std::sync::Mutex;
@@ -54,7 +54,7 @@ use blocks::{Crew, Lane, Mode, Sink, Sweep};
 use forward::{Forward, band_scale};
 use plan::{Plan, Shape};
 use samples::{Planes, Source};
-use source::Given;
+use source::{Given, no_image};
 use weights::{Gains, ICT_ENERGY, RCT_ENERGY};
 
 /// The most samples per side the encoder takes from an interleaved image.
@@ -518,7 +518,7 @@ impl Encoder {
     /// Encodes `image` as a codestream.
     ///
     /// The image is an [`ImageRef`] of 8-bit pixels, an [`ImageRef16`] of
-    /// deeper ones, or [`Components`], a plane for each component, at a
+    /// deeper ones, or [`PlanarImage`], a plane for each component, at a
     /// size, a depth and a sign of its own. The channels of an
     /// [`ImageRef16`] are coded as the components of a planar image are.
     ///
@@ -531,39 +531,40 @@ impl Encoder {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidRequest`] for:
+    /// [`Error::InvalidImage`] for:
     ///
     /// - an image of no samples, interleaved pixels of no or more than 16
     ///   channels, or 8-bit ones of more than 32,768 per side;
     /// - a buffer too short for the image's rows, a stride shorter than a
     ///   row, or one whose rows no buffer can hold;
+    /// - a planar image of no or more than 16,384 components, or of one
+    ///   whose precision, subsampling or size does not fit it, and an
+    ///   [`ImageRef16`] of a precision that is not 1 to 16 bits;
     /// - a sample outside its image's or its component's precision;
-    /// - a size to resize to of no samples, of more than 32,768 per side,
-    ///   or of more pixels than 64 times the image's and 2048 by 2048
-    ///   together, or whose working buffer the address space cannot hold;
-    /// - coded data longer than one tile-part can hold, 4 GiB.
+    /// - an image placed by its offset whose far corner, after any resize,
+    ///   is past 2^32 - 1 (T.800 Table A.9).
     ///
-    /// [`Error::InvalidParameter`] for a planar image of no or more than
-    /// 16,384 components, or of a component whose precision, subsampling or
-    /// size does not fit it, and for an [`ImageRef16`] of a precision that is
-    /// not 1 to 16 bits;
-    /// for parameters that pass Part 1's limits
+    /// [`Error::InvalidParameter`] for parameters that pass Part 1's limits
     /// with this image or do not fit it, the message naming which (each
-    /// parameter's own range is [`EncodeParamsBuilder::build`]'s to check);
-    /// for parameters that ask more memory or work than the image allows:
-    /// packets or resolutions and subbands past four for each of its
-    /// samples and 2^20 more, steps of ordering the tiles' packets, one
-    /// for each progression change and each resolution of each tile, past
-    /// 16 for each sample and 2^24 more, tile layouts of code-blocks,
-    /// precincts and
-    /// tag trees, with what the threads of an encode spread over an
-    /// executor reserve ([`on`](Self::on)), past 16 bytes for each sample
-    /// and 64 MiB more, sizings
-    /// of a code-block or a packet by the layers' allocation past 16 for
-    /// each sample and 2^24 more, or a region of interest's rectangles,
-    /// over the tile-components it applies to, past as many;
-    /// or for an image placed by its offset whose far corner,
-    /// after any resize, is past 2^32 - 1 (T.800 Table A.9).
+    /// parameter's own range is [`EncodeParamsBuilder::build`]'s to check),
+    /// a resize to more pixels than 64 times the image's and 2048 by 2048
+    /// together, or past the address space, among them.
+    ///
+    /// [`Error::LimitExceeded`] for parameters that ask more memory or work
+    /// than the image allows, each so much for each of its samples and a
+    /// little more for any image:
+    ///
+    /// - packets, or resolutions and subbands, past 4 a sample and 2^20;
+    /// - steps of ordering the tiles' packets, one for each progression
+    ///   change and each resolution of each tile, past 16 a sample and 2^24;
+    /// - the bytes of the tiles' layouts, of code-blocks, precincts and tag
+    ///   trees, with what the threads of an encode spread over an executor
+    ///   reserve ([`on`](Self::on)), past 16 a sample and 64 MiB;
+    /// - the code-blocks and packets the layers' allocation sizes, or a
+    ///   region of interest's rectangles over the tile-components it applies
+    ///   to, past 16 a sample and 2^24;
+    ///
+    /// and for coded data longer than one tile-part can hold, 4 GiB.
     ///
     /// [`Error::OutOfMemory`] where the system refuses the memory of the
     /// encoder's working planes, which for the largest images are more
@@ -653,7 +654,7 @@ impl Encoder {
     /// Encodes a planar image.
     fn planar(
         &mut self,
-        image: &Components<'_>,
+        image: &PlanarImage<'_>,
         executor: Option<&dyn Executor>,
         out: &mut Vec<u8>,
     ) -> Result<(), Error> {
@@ -710,7 +711,7 @@ impl Encoder {
     ) -> Result<(), Error> {
         let (width, height, x0, y0) = image.area();
         let (channels, n) = image.components().inspect_err(|_| out.clear())?;
-        let planar = Components::new(width, height, &channels[..n]).offset(x0, y0);
+        let planar = PlanarImage::new(width, height, &channels[..n]).offset(x0, y0);
         self.planar(&planar, executor, out)
     }
 
@@ -745,7 +746,7 @@ impl Encoder {
     /// and the wavelet's working memory for each that transforms. So an
     /// encode whose layouts come near that allowance may be refused on
     /// many threads where it is taken on few, with
-    /// [`Error::InvalidParameter`]; an encode on one thread counts what it
+    /// [`Error::LimitExceeded`]; an encode on one thread counts what it
     /// counted before there were threads. Under Second Life's preset
     /// sixteen threads add 8 MiB to a megapixel texture's 0.1 MiB of
     /// layouts, of 112 MiB allowed.
@@ -807,11 +808,11 @@ impl Threaded<'_> {
     ///
     /// # Errors
     ///
-    /// As [`Encoder::encode`]; and [`Error::InvalidParameter`] where
+    /// As [`Encoder::encode`]; and [`Error::LimitExceeded`] where
     /// what the threads reserve, counted with the tile layouts, passes
     /// what the image allows those ([`Encoder::on`]),
     /// [`Error::OutOfMemory`] where the system refuses a thread the
-    /// memory it reserves, or [`Error::InvalidRequest`] where the executor
+    /// memory it reserves, or [`Error::ExecutorStopped`] where the executor
     /// returns with a job not run to its end.
     pub fn encode<'i>(&mut self, image: impl Into<ImageSource<'i>>) -> Result<Vec<u8>, Error> {
         let mut out = Vec::new();
@@ -928,8 +929,14 @@ impl Working {
             // Coefficients the transform leaves too many bit-planes for the
             // guard bits a codestream carries, which those of the
             // components themselves may not need: the image codes as it
-            // is, as with the transform turned off.
-            Err(Error::InvalidParameter(_)) => {
+            // is, as with the transform turned off. So does one whose layers
+            // take more work to allocate than the image allows with the
+            // transform, and may not without it. One too long for a
+            // tile-part is not coded over again.
+            Err(Error::LimitExceeded { what, .. }) if what == write::TILE_PART => {
+                return coded_on;
+            }
+            Err(Error::InvalidParameter(_) | Error::LimitExceeded { .. }) => {
                 return self.code(src, raw, params, &off, false, executor, out);
             }
             Err(e) => return Err(e),
@@ -1263,7 +1270,7 @@ impl Working {
     /// ([`Laid`]), by taking that layout as it is, its bands as they were
     /// made and its blocks as new. Gives the layouts' bytes.
     fn layout(&mut self, params: &EncodeParams, plan: &Plan, layers: u16) -> Result<u64, Error> {
-        let (_, most) = self.laid_allowed(plan);
+        let most = self.laid_allowed(plan);
         let weights = Laid::weights(params);
         if self.laid.holds(plan, layers, most, weights) {
             let coded = &mut self.coded;
@@ -1325,14 +1332,19 @@ impl Working {
             .map(|c| 4 * u64::from(c.style.levels) + 2)
             .sum();
         let entries = per_tile.saturating_mul(plan.siz.tiles().into());
-        bound("resolutions and subbands laid out", entries, HELD, plan)?;
+        bound(
+            "the number of resolutions and subbands laid out",
+            entries,
+            HELD,
+            plan,
+        )?;
         // Every packet is held too. Their number is each layer's of every
         // precinct, which the geometry gives before any tile is laid out.
         let precincts = (0..plan.siz.tiles()).fold(0u64, |n, t| {
             n.saturating_add(precinct_count(plan, plan.tile_rect(t), &tp))
         });
         let packets = precincts.saturating_mul(layers.into());
-        bound("packets", packets, HELD, plan)?;
+        bound("the number of packets", packets, HELD, plan)?;
         // Ordering a tile's packets takes a step, for each progression
         // change, for a resolution of the tile it covers.
         let resolutions: u64 = plan
@@ -1344,7 +1356,7 @@ impl Working {
             .saturating_mul(resolutions)
             .saturating_mul(plan.siz.tiles().into());
         bound(
-            "steps of the progression changes through the tiles' resolutions",
+            "the number of steps of the progression changes through the tiles' resolutions",
             steps,
             ORDERED,
             plan,
@@ -1352,13 +1364,13 @@ impl Working {
         // What the layouts take is the image's to give: each tile is laid
         // out within what the tiles before it left of the allowance, and
         // refused before any of its code-blocks or precincts is made.
-        let (samples, most) = self.laid_allowed(plan);
+        let most = self.laid_allowed(plan);
         let coded = &mut self.coded;
-        let over = |bytes: u64| {
-            Error::InvalidParameter(format!(
-                "{bytes} bytes of tile layouts for an image of {samples} samples: at most {most} \
-                 (code-blocks or precincts too small for it)"
-            ))
+        let over = |bytes: u64| Error::LimitExceeded {
+            what: "the size in bytes of the tiles' layouts (code-blocks or precincts too small for \
+                   the image)",
+            value: bytes,
+            limit: most,
         };
         let mut laid = 0u64;
         let (mut blocks, mut precinct_bands, mut slots) = (0usize, 0usize, 0usize);
@@ -1494,9 +1506,8 @@ impl Working {
         Ok(laid)
     }
 
-    /// The image's samples and the most bytes its tiles' layouts, with
-    /// what the threads of an encode spread over them reserve, may come
-    /// to ([`LAID`]).
+    /// The most bytes the image's tiles' layouts, with what the threads of
+    /// an encode spread over them reserve, may come to ([`LAID`]).
     #[cfg_attr(
         not(test),
         expect(
@@ -1504,11 +1515,11 @@ impl Working {
             reason = "the tests set, on it, a switch that changes the answer"
         )
     )]
-    fn laid_allowed(&self, plan: &Plan) -> (u64, u64) {
-        let (samples, most) = allowed(LAID, plan);
+    fn laid_allowed(&self, plan: &Plan) -> u64 {
+        let most = allowed(LAID, plan);
         #[cfg(test)]
         let most = self.most_laid.unwrap_or(most);
-        (samples, most)
+        most
     }
 
     /// Keeps what an encode counted, for the tests.
@@ -1558,7 +1569,7 @@ impl Working {
                 .saturating_mul(blocks::magnitudes(largest, wide))
                 .saturating_add((transformers as u64 - 1).saturating_mul(each));
         }
-        let (samples, most) = self.laid_allowed(plan);
+        let most = self.laid_allowed(plan);
         // The layout kept for the next encode ([`Laid`]) counts with the
         // layouts while it is held. Where it would take them and the
         // threads past what the image allows, it goes, and the encode
@@ -1573,12 +1584,12 @@ impl Working {
         #[cfg(test)]
         self.note_counted(laid, reserved);
         if reserved > 0 && laid.saturating_add(reserved) > most {
-            return Err(Error::InvalidParameter(format!(
-                "{laid} bytes of tile layouts and {reserved} of working memory for {} threads, \
-                 for an image of {samples} samples: at most {most} together (fewer threads, or \
-                 code-blocks or precincts less small)",
-                coders.max(transformers)
-            )));
+            return Err(Error::LimitExceeded {
+                what: "the size in bytes of the tiles' layouts and the threads' working memory (fewer \
+                       threads, or larger code-blocks or precincts, take less)",
+                value: laid.saturating_add(reserved),
+                limit: most,
+            });
         }
         Ok(())
     }
@@ -1620,12 +1631,12 @@ impl Working {
             .sum();
         let sized = (self.coded.blocks.len() as u64).saturating_add(per_layer);
         bound(
-            "sizings of code-blocks and packets by the layers",
+            "the number of code-blocks and packets sized for the layers",
             sizings.saturating_mul(sized),
             SEARCHED,
             plan,
         )?;
-        self.alloc.budget = allowed(SEARCHED, plan).1;
+        self.alloc.budget = allowed(SEARCHED, plan);
         if params.markers.contains(Markers::TLM) {
             let tile_parts = self.coded.tiles.iter().map(|t| t.parts.len()).sum();
             write::tlm_fits(tile_parts, self.coded.tiles.len())?;
@@ -1641,7 +1652,7 @@ impl Working {
                 .saturating_mul(comps)
                 .saturating_mul(plan.siz.tiles().into());
             bound(
-                "region of interest rectangles over tile-components",
+                "the number of region of interest rectangles over tile-components",
                 marked,
                 MARKED,
                 plan,
@@ -2342,9 +2353,9 @@ const MARKED: Allowance = Allowance {
     base: 1 << 24,
 };
 
-/// The image's samples, counted on each component's grid, and the most
-/// units `allowance` gives it.
-fn allowed(allowance: Allowance, plan: &Plan) -> (u64, u64) {
+/// The most units `allowance` gives the image, its samples counted on each
+/// component's grid.
+fn allowed(allowance: Allowance, plan: &Plan) -> u64 {
     let siz = &plan.siz;
     let image = Rect {
         x0: siz.x0,
@@ -2357,22 +2368,15 @@ fn allowed(allowance: Allowance, plan: &Plan) -> (u64, u64) {
         .iter()
         .map(|c| component_rect(image, c.dx.into(), c.dy.into()).area())
         .sum();
-    let most = samples
+    samples
         .saturating_mul(allowance.per_sample)
-        .saturating_add(allowance.base);
-    (samples, most)
+        .saturating_add(allowance.base)
 }
 
 /// Refuses parameters that ask `units` of `what` for an image that allows
-/// fewer under `allowance`, its samples counted on each component's grid.
-fn bound(what: &str, units: u64, allowance: Allowance, plan: &Plan) -> Result<(), Error> {
-    let (samples, most) = allowed(allowance, plan);
-    if units > most {
-        return Err(Error::InvalidParameter(format!(
-            "{units} {what} for an image of {samples} samples: at most {most}"
-        )));
-    }
-    Ok(())
+/// fewer under `allowance`.
+fn bound(what: &'static str, units: u64, allowance: Allowance, plan: &Plan) -> Result<(), Error> {
+    crate::limits::check(what, units, allowed(allowance, plan))
 }
 
 /// Limits under which the encoder lays one of its own tiles out: `bytes`
@@ -2487,29 +2491,25 @@ fn tile_parts(
 
 fn check(image: &ImageRef<'_>) -> Result<(), Error> {
     if image.width == 0 || image.height == 0 {
-        return Err(Error::InvalidRequest("an image of no samples"));
+        return Err(no_image("an image of no samples"));
     }
     if image.width > MAX_SIDE || image.height > MAX_SIDE {
-        return Err(Error::InvalidRequest(
-            "an image more than 32768 samples per side",
-        ));
+        return Err(no_image("an image more than 32768 samples per side"));
     }
     if image.channels == 0 || image.channels > 16 {
-        return Err(Error::InvalidRequest(
-            "an image of no or more than 16 channels",
-        ));
+        return Err(no_image("an image of no or more than 16 channels"));
     }
     let row = image.width as usize * usize::from(image.channels);
     if image.stride < row {
-        return Err(Error::InvalidRequest("a stride shorter than a row"));
+        return Err(no_image("a stride shorter than a row"));
     }
     let need = image
         .stride
         .checked_mul(image.height as usize - 1)
         .and_then(|n| n.checked_add(row))
-        .ok_or(Error::InvalidRequest("a stride past any buffer"))?;
+        .ok_or_else(|| no_image("a stride past any buffer"))?;
     if image.samples.len() < need {
-        return Err(Error::InvalidRequest("a buffer too short for the image"));
+        return Err(no_image("a buffer too short for the image"));
     }
     Ok(())
 }
@@ -2541,8 +2541,8 @@ fn check(image: &ImageRef<'_>) -> Result<(), Error> {
 ///
 /// # Errors
 ///
-/// [`Error::InvalidRequest`] for an image `Encoder::encode` refuses, or a
-/// size of no samples, of more than 32,768 per side, or of more pixels
+/// [`Error::InvalidImage`] for an image `Encoder::encode` refuses, and
+/// [`Error::InvalidParameter`] for a size of no samples, of more than 32,768 per side, or of more pixels
 /// than 64 times the image's and 2048 by 2048 together, or a working
 /// buffer larger than the address space can hold.
 /// [`Error::OutOfMemory`] where the system refuses the memory of the
@@ -2589,24 +2589,27 @@ const RESIZE_BASE: u64 = 1 << 22;
 pub(crate) fn check_resize(from: (u32, u32), to: (u32, u32), channels: u8) -> Result<(), Error> {
     let (tw, th) = to;
     if tw == 0 || th == 0 || tw > MAX_SIDE || th > MAX_SIDE {
-        return Err(Error::InvalidRequest("a size to resize to out of range"));
+        return Err(Error::InvalidParameter(format!(
+            "a resize to {tw}x{th}: 1 to {MAX_SIDE} a side"
+        )));
     }
     let pixels = u64::from(from.0) * u64::from(from.1);
     let most = pixels
         .saturating_mul(RESIZE_PER_PIXEL)
         .saturating_add(RESIZE_BASE);
     if u64::from(tw) * u64::from(th) > most {
-        return Err(Error::InvalidRequest(
-            "a size to resize to of more pixels than the image allows",
-        ));
+        return Err(Error::InvalidParameter(format!(
+            "a resize to {tw}x{th}: an image of {}x{} allows at most {most} pixels",
+            from.0, from.1
+        )));
     }
     let source_bytes = pixels * u64::from(channels) * size_of::<f32>() as u64;
     let output_bytes =
         u64::from(tw) * u64::from(th) * u64::from(channels) * size_of::<f32>() as u64;
     if source_bytes.max(output_bytes) > isize::MAX as u64 {
-        return Err(Error::InvalidRequest(
-            "a resize working buffer past the address space",
-        ));
+        return Err(Error::InvalidParameter(format!(
+            "a resize to {tw}x{th}: its working buffer is past the address space"
+        )));
     }
     Ok(())
 }

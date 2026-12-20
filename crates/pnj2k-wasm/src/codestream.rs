@@ -201,12 +201,26 @@ impl Codestream {
         Ok(js::shape(&shape))
     }
 
-    /// The fewest decomposition levels any tile-component has: the most
-    /// levels a decode can discard.
-    #[wasm_bindgen(getter, js_name = minLevels)]
+    /// The most resolution levels a decode can discard (`reduce`): the
+    /// fewest decomposition levels any tile-component has.
+    #[wasm_bindgen(getter, js_name = maxReduce)]
     #[must_use]
-    pub fn min_levels(&self) -> Option<u8> {
+    pub fn max_reduce(&self) -> Option<u8> {
         self.parsed().ok().map(|(cs, _)| cs.max_reduce())
+    }
+
+    /// The most resolution levels a decode can discard and still give an
+    /// image of at least `width` by `height` pixels: what to give `reduce`
+    /// for a thumbnail of that size. 0 where the image itself is smaller.
+    ///
+    /// # Errors
+    ///
+    /// Throws a `Pnj2kError` with code `"truncated"` where the codestream is
+    /// not `ready`.
+    #[wasm_bindgen(js_name = reduceFor)]
+    pub fn reduce_for(&self, width: u32, height: u32) -> Result<u8, JsValue> {
+        let (cs, _) = self.parsed().map_err(js::thrown)?;
+        Ok(cs.reduce_for(width, height))
     }
 
     /// How much of the codestream the data holds, found without decoding.

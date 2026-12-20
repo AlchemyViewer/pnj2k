@@ -254,8 +254,8 @@ fn a_tile_by_tile_encode_takes_what_a_tile_overspends_from_the_rest() {
 /// A planar image's components, and their samples as decoded back.
 fn planar_round_trip(
     params: EncodeParams,
-    comps: &[ComponentRef<'_>],
-    image: Components<'_>,
+    comps: &[PlaneRef<'_>],
+    image: PlanarImage<'_>,
 ) -> Vec<Vec<i64>> {
     let bytes = Encoder::new(params).encode(&image).unwrap();
     let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
@@ -292,16 +292,13 @@ fn rpcl_and_pcrl_take_sample_separations_that_are_powers_of_two() {
             height.div_ceil(u32::from(sep.1)),
         );
         let s: Vec<u8> = (0..w1 * h1).map(|i| (i * 37 % 256) as u8).collect();
-        let second = ComponentRef::new(&*s, w1, h1, w1 as usize).subsampling(sep.0, sep.1);
+        let second = PlaneRef::new(&*s, w1, h1, w1 as usize).subsampling(sep.0, sep.1);
         let comps = if only {
             vec![second]
         } else {
-            vec![
-                ComponentRef::new(&*a, width, height, width as usize),
-                second,
-            ]
+            vec![PlaneRef::new(&*a, width, height, width as usize), second]
         };
-        let image = Components::new(width, height, &comps);
+        let image = PlanarImage::new(width, height, &comps);
         let params = b.reversible(true).levels(2).build().unwrap();
         let got = Encoder::new(params.clone())
             .encode(&image)
@@ -356,12 +353,12 @@ fn a_planar_image_off_the_origin_round_trips_losslessly() {
         .collect();
     let b: Vec<i32> = (0..w1 * h1).map(|i| (i as i32 * 37) % 1024 - 512).collect();
     let comps = [
-        ComponentRef::new(&*a, width, height, width as usize).precision(12, false),
-        ComponentRef::new(&*b, w1, h1, w1 as usize)
+        PlaneRef::new(&*a, width, height, width as usize).precision(12, false),
+        PlaneRef::new(&*b, w1, h1, w1 as usize)
             .precision(10, true)
             .subsampling(2, 3),
     ];
-    let image = Components::new(width, height, &comps).offset(x0, y0);
+    let image = PlanarImage::new(width, height, &comps).offset(x0, y0);
     for params in [
         EncodeParams::builder().reversible(true).build().unwrap(),
         EncodeParams::builder()
@@ -423,7 +420,7 @@ fn an_interleaved_image_off_the_origin_round_trips_and_resizes() {
     let err = Encoder::new(EncodeParams::new())
         .encode(&image.offset(u32::MAX - 10, 0))
         .unwrap_err();
-    assert!(matches!(err, Error::InvalidParameter(_)), "{err}");
+    assert!(matches!(err, Error::InvalidImage(_)), "{err}");
 }
 
 /// An image whose far corner is 2^32 - 1 on both axes, the most SIZ holds
@@ -449,8 +446,8 @@ fn an_image_whose_far_corner_is_2_32_less_1_round_trips_losslessly() {
     );
     let sub: Vec<u8> = (0..w2 * h2).map(|i| (i * 37 % 251) as u8).collect();
     let comps = [
-        ComponentRef::new(&*px, w, h, w as usize),
-        ComponentRef::new(&*sub, w2, h2, w2 as usize).subsampling(3, 2),
+        PlaneRef::new(&*px, w, h, w as usize),
+        PlaneRef::new(&*sub, w2, h2, w2 as usize).subsampling(3, 2),
     ];
     let stride = (w * 3) as usize;
     let threads = crate::encode::ScopedThreads::new(4);
@@ -497,7 +494,7 @@ fn an_image_whose_far_corner_is_2_32_less_1_round_trips_losslessly() {
                     .precision(12)
                     .offset(x0, y0),
             ),
-            Encoder::new(params.clone()).encode(&Components::new(w, h, &comps).offset(x0, y0)),
+            Encoder::new(params.clone()).encode(&PlanarImage::new(w, h, &comps).offset(x0, y0)),
         ];
         for (k, (got, want)) in encodes.into_iter().zip(&want).enumerate() {
             let bytes = got.unwrap_or_else(|e| panic!("{at}, image {k}: {e}"));
@@ -564,7 +561,7 @@ fn an_image_whose_far_corner_is_2_32_less_1_round_trips_losslessly() {
         }
     }
     // A point past the end, on either axis, or more.
-    let comps = [ComponentRef::new(&*px, w, h, w as usize)];
+    let comps = [PlaneRef::new(&*px, w, h, w as usize)];
     for (x0, y0) in [(end - w + 1, 0), (0, end - h + 1), (end - 3, end)] {
         let reach = |o: u32, side: u32| u64::from(o) + u64::from(side);
         let want = format!(
@@ -577,10 +574,10 @@ fn an_image_whose_far_corner_is_2_32_less_1_round_trips_losslessly() {
         for got in [
             Encoder::new(params()).encode(&ImageRef::new(&px, w, h, stride, 3).offset(x0, y0)),
             Encoder::new(params()).encode(&ImageRef16::new(&wide, w, h, stride, 3).offset(x0, y0)),
-            Encoder::new(params()).encode(&Components::new(w, h, &comps).offset(x0, y0)),
+            Encoder::new(params()).encode(&PlanarImage::new(w, h, &comps).offset(x0, y0)),
         ] {
             match got.unwrap_err() {
-                Error::InvalidParameter(m) => assert_eq!(m, want),
+                Error::InvalidImage(m) => assert_eq!(m, want),
                 e => panic!("({x0}, {y0}): {e}"),
             }
         }
@@ -591,27 +588,27 @@ fn an_image_whose_far_corner_is_2_32_less_1_round_trips_losslessly() {
 fn planar_images_that_do_not_fit_are_refused() {
     let px = [0u8; 64];
     let wide = [0u16; 64];
-    let refused = |comps: &[ComponentRef<'_>], params: EncodeParams| {
+    let refused = |comps: &[PlaneRef<'_>], params: EncodeParams| {
         Encoder::new(params)
-            .encode(&Components::new(8, 8, comps))
+            .encode(&PlanarImage::new(8, 8, comps))
             .unwrap_err()
     };
     let p = EncodeParams::new;
     // A component the size of another grid.
-    let bad = [ComponentRef::new(&px[..], 8, 8, 8).subsampling(2, 1)];
-    assert!(matches!(refused(&bad, p()), Error::InvalidParameter(_)));
+    let bad = [PlaneRef::new(&px[..], 8, 8, 8).subsampling(2, 1)];
+    assert!(matches!(refused(&bad, p()), Error::InvalidImage(_)));
     // More bits than the samples hold, signed bytes.
-    let deep = [ComponentRef::new(&px[..], 8, 8, 8).precision(9, false)];
-    assert!(matches!(refused(&deep, p()), Error::InvalidParameter(_)));
-    let signed = [ComponentRef::new(&wide[..], 8, 8, 8).precision(12, true)];
-    assert!(matches!(refused(&signed, p()), Error::InvalidParameter(_)));
+    let deep = [PlaneRef::new(&px[..], 8, 8, 8).precision(9, false)];
+    assert!(matches!(refused(&deep, p()), Error::InvalidImage(_)));
+    let signed = [PlaneRef::new(&wide[..], 8, 8, 8).precision(12, true)];
+    assert!(matches!(refused(&signed, p()), Error::InvalidImage(_)));
     // A sample past its precision.
     let mut over = wide;
     over[9] = 4096;
-    let past = [ComponentRef::new(&over[..], 8, 8, 8).precision(12, false)];
-    assert!(matches!(refused(&past, p()), Error::InvalidRequest(_)));
+    let past = [PlaneRef::new(&over[..], 8, 8, 8).precision(12, false)];
+    assert!(matches!(refused(&past, p()), Error::InvalidImage(_)));
     // A resize or a fill, which take interleaved 8-bit images.
-    let fine = [ComponentRef::new(&px[..], 8, 8, 8)];
+    let fine = [PlaneRef::new(&px[..], 8, 8, 8)];
     assert!(matches!(
         refused(&fine, EncodeParams::builder().resize(4, 4).build().unwrap()),
         Error::InvalidParameter(_)
@@ -627,15 +624,15 @@ fn planar_images_that_do_not_fit_are_refused() {
         Error::InvalidParameter(_)
     ));
     // A short buffer.
-    let short = [ComponentRef::new(&px[..60], 8, 8, 8)];
-    assert!(matches!(refused(&short, p()), Error::InvalidRequest(_)));
+    let short = [PlaneRef::new(&px[..60], 8, 8, 8)];
+    assert!(matches!(refused(&short, p()), Error::InvalidImage(_)));
 }
 
 #[test]
 fn tile_grids_that_miss_the_image_are_refused() {
     let px = texture(32, 32, 1, 4);
-    let comps = [ComponentRef::new(&*px, 32, 32, 32)];
-    let image = Components::new(32, 32, &comps).offset(10, 10);
+    let comps = [PlaneRef::new(&*px, 32, 32, 32)];
+    let image = PlanarImage::new(32, 32, &comps).offset(10, 10);
     for tiles in [
         // Past the image's origin, or not reaching it.
         Tiles::new(16, 16).offset(11, 0),
@@ -651,14 +648,14 @@ fn tile_grids_that_miss_the_image_are_refused() {
     }
     // 65,536 tiles of one sample.
     let big = vec![0u8; 256 * 256];
-    let comps = [ComponentRef::new(&*big, 256, 256, 256)];
+    let comps = [PlaneRef::new(&*big, 256, 256, 256)];
     let err = Encoder::new(
         EncodeParams::builder()
             .tiles(Tiles::new(1, 1))
             .build()
             .unwrap(),
     )
-    .encode(&Components::new(256, 256, &comps))
+    .encode(&PlanarImage::new(256, 256, &comps))
     .unwrap_err();
     assert!(matches!(err, Error::InvalidParameter(_)), "{err}");
 }
@@ -672,11 +669,11 @@ fn siz_gives_each_component_its_sign_depth_and_separation() {
     let b = [-2048i32; 8 * 8];
     let c = [0u16; 16 * 4];
     let comps = [
-        ComponentRef::new(&a[..], 16, 8, 16),
-        ComponentRef::new(&b[..], 8, 8, 8)
+        PlaneRef::new(&a[..], 16, 8, 16),
+        PlaneRef::new(&b[..], 8, 8, 8)
             .precision(12, true)
             .subsampling(2, 1),
-        ComponentRef::new(&c[..], 16, 4, 16)
+        PlaneRef::new(&c[..], 16, 4, 16)
             .precision(16, false)
             .subsampling(1, 2),
     ];
@@ -686,7 +683,7 @@ fn siz_gives_each_component_its_sign_depth_and_separation() {
         .build()
         .unwrap();
     let bytes = Encoder::new(params)
-        .encode(&Components::new(16, 8, &comps))
+        .encode(&PlanarImage::new(16, 8, &comps))
         .unwrap();
     assert_eq!(bytes[..4], [0xFF, 0x4F, 0xFF, 0x51]);
     let lsiz = usize::from(u16::from_be_bytes([bytes[4], bytes[5]]));

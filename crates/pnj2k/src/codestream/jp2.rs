@@ -2937,15 +2937,15 @@ mod tests {
         let deep: Vec<u16> = (0..64).map(|i| i * 61 % 4096).collect();
         let signed: Vec<i32> = (0..64).map(|i| i * 3 - 96).collect();
         let comps = [
-            crate::encode::ComponentRef::new(&*deep, 8, 8, 8).precision(12, false),
-            crate::encode::ComponentRef::new(&*signed, 8, 8, 8).precision(8, true),
+            crate::encode::PlaneRef::new(&*deep, 8, 8, 8).precision(12, false),
+            crate::encode::PlaneRef::new(&*signed, 8, 8, 8).precision(8, true),
         ];
         let params = crate::EncodeParams::builder()
             .reversible(true)
             .build()
             .unwrap();
         let cs = crate::Encoder::new(params)
-            .encode(&crate::encode::Components::new(8, 8, &comps))
+            .encode(&crate::encode::PlanarImage::new(8, 8, &comps))
             .unwrap();
         let f = jp2(
             &[
@@ -3027,15 +3027,15 @@ mod tests {
         let deep: Vec<u16> = (0..64).map(|i| i * 61 % 4096).collect();
         let signed: Vec<i32> = (0..64).map(|i| i * 3 - 96).collect();
         let comps = [
-            crate::encode::ComponentRef::new(&*deep, 8, 8, 8).precision(12, false),
-            crate::encode::ComponentRef::new(&*signed, 8, 8, 8).precision(8, true),
+            crate::encode::PlaneRef::new(&*deep, 8, 8, 8).precision(12, false),
+            crate::encode::PlaneRef::new(&*signed, 8, 8, 8).precision(8, true),
         ];
         let params = crate::EncodeParams::builder()
             .reversible(true)
             .build()
             .unwrap();
         let mixed = crate::Encoder::new(params)
-            .encode(&crate::encode::Components::new(8, 8, &comps))
+            .encode(&crate::encode::PlanarImage::new(8, 8, &comps))
             .unwrap();
         let ihdr_of =
             |nc: u8, bpc: u8| boxed(b"ihdr", &[0, 0, 0, 8, 0, 0, 0, 8, 0, nc, bpc, 7, 0, 0]);
@@ -3104,14 +3104,13 @@ mod tests {
     /// A lossless codestream of one 8 by 8 component of `precision` bits,
     /// signed where `signed`, of `samples`.
     fn component(samples: &[i32], precision: u8, signed: bool) -> Vec<u8> {
-        let comps =
-            [crate::encode::ComponentRef::new(samples, 8, 8, 8).precision(precision, signed)];
+        let comps = [crate::encode::PlaneRef::new(samples, 8, 8, 8).precision(precision, signed)];
         let params = crate::EncodeParams::builder()
             .reversible(true)
             .build()
             .unwrap();
         crate::Encoder::new(params)
-            .encode(&crate::encode::Components::new(8, 8, &comps))
+            .encode(&crate::encode::PlanarImage::new(8, 8, &comps))
             .unwrap()
     }
 
@@ -3193,15 +3192,15 @@ mod tests {
             let offset = if signed { 96 } else { 0 };
             let alpha: Vec<i32> = (0..64).map(|i| i * 3 - offset).collect();
             let comps = [
-                crate::encode::ComponentRef::new(&*grey, 8, 8, 8).precision(8, false),
-                crate::encode::ComponentRef::new(&*alpha, 8, 8, 8).precision(8, signed),
+                crate::encode::PlaneRef::new(&*grey, 8, 8, 8).precision(8, false),
+                crate::encode::PlaneRef::new(&*alpha, 8, 8, 8).precision(8, signed),
             ];
             let params = crate::EncodeParams::builder()
                 .reversible(true)
                 .build()
                 .unwrap();
             crate::Encoder::new(params)
-                .encode(&crate::encode::Components::new(8, 8, &comps))
+                .encode(&crate::encode::PlanarImage::new(8, 8, &comps))
                 .unwrap()
         };
         let file = |signed: bool, kind: u16, association: u16| {
@@ -3898,18 +3897,18 @@ mod tests {
     #[test]
     fn an_srgb_decode_renders_at_the_default_image_size() {
         use crate::decode::PixelFormat;
-        use crate::encode::{ComponentRef, Components};
-        fn half(s: &[u8]) -> ComponentRef<'_> {
-            ComponentRef::new(s, 4, 4, 4).subsampling(2, 2)
+        use crate::encode::{PlanarImage, PlaneRef};
+        fn half(s: &[u8]) -> PlaneRef<'_> {
+            PlaneRef::new(s, 4, 4, 4).subsampling(2, 2)
         }
-        let encode = |comps: &[ComponentRef<'_>], x0: u32, y0: u32| {
+        let encode = |comps: &[PlaneRef<'_>], x0: u32, y0: u32| {
             let params = crate::EncodeParams::builder()
                 .reversible(true)
                 .colour_transform(Some(false))
                 .jp2(crate::jp2::Jp2::new().colour(Colour::SRGB))
                 .build()
                 .unwrap();
-            let image = Components::new(8, 8, comps).offset(x0, y0);
+            let image = PlanarImage::new(8, 8, comps).offset(x0, y0);
             crate::Encoder::new(params).encode(&image).unwrap()
         };
         let decode = |f: &[u8], req: &crate::DecodeRequest<'_>| {
@@ -3946,7 +3945,7 @@ mod tests {
         // Blue at every fourth point: M is still 2, and each blue sample
         // stands for two pixels each way, repeated or blended.
         let c: Vec<u8> = (0..4).map(|i| i * 80).collect();
-        let quarter = ComponentRef::new(&*c, 2, 2, 2).subsampling(4, 4);
+        let quarter = PlaneRef::new(&*c, 2, 2, 2).subsampling(4, 4);
         let f = encode(&[half(&a), half(&b), quarter], 0, 0);
         let (w, h, px) = decode(&f, &srgb);
         assert_eq!((w, h), (4, 4));
@@ -4037,15 +4036,15 @@ mod tests {
         let index: Vec<u8> = vec![0, 6, 0, 6];
         let alpha: Vec<u8> = vec![0, 200, 0, 200];
         let comps = [
-            crate::encode::ComponentRef::new(&*index, 2, 2, 2).subsampling(2, 1),
-            crate::encode::ComponentRef::new(&*alpha, 2, 2, 2).subsampling(2, 1),
+            crate::encode::PlaneRef::new(&*index, 2, 2, 2).subsampling(2, 1),
+            crate::encode::PlaneRef::new(&*alpha, 2, 2, 2).subsampling(2, 1),
         ];
         let params = crate::EncodeParams::builder()
             .reversible(true)
             .build()
             .unwrap();
         let cs = crate::Encoder::new(params)
-            .encode(&crate::encode::Components::new(4, 2, &comps))
+            .encode(&crate::encode::PlanarImage::new(4, 2, &comps))
             .unwrap();
         let mut pclr = vec![0, 7, 3, 7, 7, 7];
         for entry in [

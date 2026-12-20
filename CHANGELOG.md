@@ -21,7 +21,13 @@ Notable changes to the pnj2k crates. The format follows
   `Mips::coverage` scales each lower level's alpha to bring the share
   passing an alpha test as near level 0's as one scale can.
 - `Codestream::reduce_for(width, height)`: the most resolution levels a
-  decode can discard and still give an image of at least that size.
+  decode can discard and still give an image of at least that size;
+  `reduceFor` in JavaScript.
+- C API: `pnj2k_transcode_data`, from a file's bytes to the transcoded
+  bytes in one call; `pnj2k_codestream_layer_ends`, where each quality
+  layer ends; `PNJ2K_INIT`, which starts a struct where it is declared;
+  and in `pnj2k_codestream_params`, `weighting_strength`, `alpha_weight`
+  and `drop_opaque_alpha`.
 - JavaScript bindings, `crates/pnj2k-wasm`, which `cargo xtask wasm`
   builds into an npm package of the codec compiled to WebAssembly with
   SIMD, for browsers, workers, bundlers, Deno and Node. They do what the
@@ -82,12 +88,15 @@ Notable changes to the pnj2k crates. The format follows
 ### Changed
 
 - **Breaking.** `Encoder::encode` and `encode_into` take every kind of
-  image: a reference to an `ImageRef`, an `ImageRef16` or `Components`
+  image: a reference to an `ImageRef`, an `ImageRef16` or a `PlanarImage`
   (`encode::ImageSource`). `encode16`, `encode16_into`,
   `encode_components` and `encode_components_into` are gone, from the
   encoder and from what `Encoder::on` gives: call `encode` and
   `encode_into` with the same image. A variable that holds a reference is
   passed as it is, `encode(image)`, not `encode(&image)`.
+- **Breaking.** `encode::Components` is `encode::PlanarImage`, and
+  `encode::ComponentRef` is `encode::PlaneRef`: an image, and a plane of
+  it, as `decode::Plane` is of a decode's.
 - **Breaking, and not always a compile error.** `Transcoder::transcode_into`
   replaces what its buffer holds, as `Encoder::encode_into` does, where it
   wrote after it, and leaves the buffer empty where it fails. A program
@@ -104,7 +113,7 @@ Notable changes to the pnj2k crates. The format follows
   `parse(&data, limits)` in lenient mode.
 - **Breaking.** `Codestream::min_levels` is `Codestream::max_reduce`: the
   most a decode can discard, as the C API's `pnj2k_info.max_reduce` is
-  called.
+  called. JavaScript's `minLevels` is `maxReduce`.
 - **Breaking.** `EncodeParamsBuilder::packet_lengths` is gone: it was
   `Markers::PLT`, and a call of `markers` after it took it away. Write
   `.markers(Markers::PLT)`, with any others, `Markers::SOP | Markers::PLT`.
@@ -114,6 +123,36 @@ Notable changes to the pnj2k crates. The format follows
   packed packet headers and progression changes the declared profile does
   not allow, and a JP2 palette, mapping or parameterised colour no file can
   hold.
+- **Breaking, and not a compile error.** Failures have kinds a caller can
+  tell apart. `Error` gains `InvalidImage`, `ExecutorStopped` and
+  `Internal`, and some failures move:
+
+  | What failed | Was | Is |
+  |---|---|---|
+  | an image to encode or resize that is none: no samples, a short buffer or stride, components that do not fit it, a sample outside its precision | `InvalidRequest` or `InvalidParameter` | `InvalidImage` |
+  | parameters that ask more memory or work than the image allows, and coded data past a tile-part's 4 GiB | `InvalidParameter`, `InvalidRequest` | `LimitExceeded` |
+  | a size to resize to | `InvalidRequest` | `InvalidParameter` |
+  | an executor that did not run every job | `InvalidRequest` | `ExecutorStopped` |
+  | a check inside the crate | `InvalidRequest` | `Internal` |
+
+  `InvalidRequest` is now a decode's or a transcode's alone. In C the
+  first is the new `PNJ2K_INVALID_IMAGE` and the second
+  `PNJ2K_LIMIT_EXCEEDED`, where both were `PNJ2K_INVALID_REQUEST`;
+  JavaScript's `code` gains `"invalidImage"` and `"internal"`.
+- **Breaking, and not a compile error.** A decode refuses an option that
+  asks for something other than what it gives, with `InvalidRequest`,
+  where it ignored it: `decode_planes` a format and flipped rows, and
+  `decode`, `decode_into` and `decoded_shape` floating-point planes. The
+  same holds in C and JavaScript. `fixed_point` and `interpolate`, which
+  say only how to decode, still do nothing where nothing is decoded that
+  way.
+- `Codestream::decoded_shape` refuses a `reduce` past the levels of a tile
+  the decode would come to, as the decode does, where it gave a shape.
+- **Breaking.** C API: `PNJ2K_ENCODE_NO_QUALITY_CAP` is gone. It asked for
+  the default since ABI 6. Every constant of the header is now a plain
+  number, which generators of other languages' bindings read.
+- **Breaking.** `pnj2k encode --no-quality-cap` is gone: it asked for the
+  default.
 - **Breaking, C API:** ABI 7. `pnj2k_sample_type` names the sample types
   of decoded planes and of components to encode alike:
   `PNJ2K_SAMPLES_U8` 0, `PNJ2K_SAMPLES_U16` 1, `PNJ2K_SAMPLES_I32` 2,

@@ -13,7 +13,7 @@
  *   Every struct opens with struct_size, which the caller sets to sizeof
  *   the struct before passing it, whether the library reads it or fills
  *   it: zero the struct, then set struct_size, and every field has its
- *   default. A struct_size from another header is taken where it is a
+ *   default, as PNJ2K_INIT does where the struct is declared. A struct_size from another header is taken where it is a
  *   multiple of 8, as every sizeof is, from the struct's size in the
  *   first ABI that had it up to 4096. Fields named reserved must be
  *   zero, and the library writes them zero. Fields that hold an
@@ -24,14 +24,14 @@
  *   Every function that can fail returns a pnj2k_status, PNJ2K_OK being 0.
  *   A call on a decoder keeps the message of its failure, which
  *   pnj2k_decoder_last_error returns, and the warnings of its success; they
- *   last until the next parse, extend, reach, image info or decode on that
- *   decoder, or its free. A call on an encoder keeps the message of its
- *   failure, which pnj2k_encoder_last_error returns, until the next encode
- *   or resize on that encoder, or its free. A transcode keeps the message
- *   of its failure, which pnj2k_transcoder_last_error returns, and the
- *   warnings of its success, until the next transcode on that transcoder,
- *   or its free. Calls that take none of them keep no message:
- *   pnj2k_status_message describes their status.
+ *   last until the next parse, extend, reach, layer ends, image info or
+ *   decode on that decoder, or its free. A call on an encoder keeps the
+ *   message of its failure, which pnj2k_encoder_last_error returns, until
+ *   the next encode or resize on that encoder, or its free. A transcode
+ *   keeps the message of its failure, which pnj2k_transcoder_last_error
+ *   returns, and the warnings of its success, until the next transcode on
+ *   that transcoder, or its free. Calls that take none of them keep no
+ *   message: pnj2k_status_message describes their status.
  *
  * Ownership
  *   The library keeps no pointer it is handed past the call, but the
@@ -81,6 +81,20 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/*
+ * Starts a struct where it is declared, every field its default:
+ *
+ *   pnj2k_decode_params params = PNJ2K_INIT(pnj2k_decode_params);
+ *
+ * It takes C99 or C++11, and warns in neither of fields left out.
+ */
+#ifdef __cplusplus
+#define PNJ2K_INIT(type) \
+  ([] { type pnj2k_init = type(); pnj2k_init.struct_size = sizeof(type); return pnj2k_init; }())
+#else
+#define PNJ2K_INIT(type) { .struct_size = sizeof(type) }
+#endif
+
 /**
  * The version of the ABI this library implements.
  *
@@ -96,7 +110,7 @@
 
 /**
  * `pnj2k_decode_params.flags`: writes the last row first, as images
- * bottom-up in memory want.
+ * bottom-up in memory want. A decode into planes refuses it.
  *
  * Not `PNJ2K_ENCODE_FLIP_ROWS`, the encode flag, which a decode refuses.
  */
@@ -136,7 +150,8 @@
 
 /**
  * `pnj2k_decode_params.flags`: gives planes floating-point samples,
- * unrounded and unclamped, rather than integers.
+ * unrounded and unclamped, rather than integers. A decode into pixels
+ * refuses it.
  */
 #define PNJ2K_FLOAT_PLANES 4
 
@@ -214,7 +229,7 @@
  * they share no bit; each call refuses the other's flags with
  * `PNJ2K_INVALID_ARGUMENT`.
  */
-#define PNJ2K_ENCODE_REVERSIBLE (1 << 16)
+#define PNJ2K_ENCODE_REVERSIBLE 65536
 
 /**
  * `pnj2k_encode_params.flags`: the image's rows run bottom to top, as
@@ -222,137 +237,143 @@
  *
  * Not `PNJ2K_FLIP_ROWS`, the decode flag, which an encode refuses.
  */
-#define PNJ2K_ENCODE_FLIP_ROWS (1 << 17)
+#define PNJ2K_ENCODE_FLIP_ROWS 131072
 
 /**
  * `pnj2k_encode_params.flags`: every packet's length in the tile-part
  * header (PLT).
  */
-#define PNJ2K_ENCODE_PACKET_LENGTHS (1 << 18)
+#define PNJ2K_ENCODE_PACKET_LENGTHS 262144
 
 /**
  * `pnj2k_encode_params.flags`: the colour of fully transparent pixels
  * filled smoothly from their neighbours before coding.
  */
-#define PNJ2K_ENCODE_FILL_TRANSPARENT (1 << 19)
-
-/**
- * `pnj2k_encode_params.flags`: no quality cap; every layer filled to its
- * size.
- *
- * That is the default of either preset since ABI 6, so the flag changes
- * only an encode whose `quality_cap` is set, which it has ignored.
- */
-#define PNJ2K_ENCODE_NO_QUALITY_CAP (1 << 20)
+#define PNJ2K_ENCODE_FILL_TRANSPARENT 524288
 
 /**
  * `pnj2k_codestream_params.fields`: `tile_width`, `tile_height`,
  * `tile_x0` and `tile_y0` set.
  */
-#define PNJ2K_CS_TILES (1 << 0)
+#define PNJ2K_CS_TILES 1
 
 /**
  * `pnj2k_codestream_params.fields`: `tile_parts` set.
  */
-#define PNJ2K_CS_TILE_PARTS (1 << 1)
+#define PNJ2K_CS_TILE_PARTS 2
 
 /**
  * `pnj2k_codestream_params.fields`: `tile_allocation` set.
  */
-#define PNJ2K_CS_TILE_ALLOCATION (1 << 2)
+#define PNJ2K_CS_TILE_ALLOCATION 4
 
 /**
  * `pnj2k_codestream_params.fields`: `levels` set.
  */
-#define PNJ2K_CS_LEVELS (1 << 3)
+#define PNJ2K_CS_LEVELS 8
 
 /**
  * `pnj2k_codestream_params.fields`: `colour_transform` set.
  */
-#define PNJ2K_CS_COLOUR_TRANSFORM (1 << 4)
+#define PNJ2K_CS_COLOUR_TRANSFORM 16
 
 /**
  * `pnj2k_codestream_params.fields`: `block_width` and `block_height` set.
  */
-#define PNJ2K_CS_CODE_BLOCKS (1 << 5)
+#define PNJ2K_CS_CODE_BLOCKS 32
 
 /**
  * `pnj2k_codestream_params.fields`: `block_style` set.
  */
-#define PNJ2K_CS_BLOCK_STYLE (1 << 6)
+#define PNJ2K_CS_BLOCK_STYLE 64
 
 /**
  * `pnj2k_codestream_params.fields`: `precincts` and `precinct_count` set.
  */
-#define PNJ2K_CS_PRECINCTS (1 << 7)
+#define PNJ2K_CS_PRECINCTS 128
 
 /**
  * `pnj2k_codestream_params.fields`: `progression` set.
  */
-#define PNJ2K_CS_PROGRESSION (1 << 8)
+#define PNJ2K_CS_PROGRESSION 256
 
 /**
  * `pnj2k_codestream_params.fields`: `progression_changes` and
  * `progression_change_count` set.
  */
-#define PNJ2K_CS_PROGRESSION_CHANGES (1 << 9)
+#define PNJ2K_CS_PROGRESSION_CHANGES 512
 
 /**
  * `pnj2k_codestream_params.fields`: `layers` and `layer_count` set.
  */
-#define PNJ2K_CS_LAYERS (1 << 10)
+#define PNJ2K_CS_LAYERS 1024
 
 /**
  * `pnj2k_codestream_params.fields`: `quantisation_style` set.
  */
-#define PNJ2K_CS_QUANTISATION_STYLE (1 << 11)
+#define PNJ2K_CS_QUANTISATION_STYLE 2048
 
 /**
  * `pnj2k_codestream_params.fields`: `step` set.
  */
-#define PNJ2K_CS_STEP (1 << 12)
+#define PNJ2K_CS_STEP 4096
 
 /**
  * `pnj2k_codestream_params.fields`: `guard_bits` set.
  */
-#define PNJ2K_CS_GUARD_BITS (1 << 13)
+#define PNJ2K_CS_GUARD_BITS 8192
 
 /**
  * `pnj2k_codestream_params.fields`: `markers` set.
  */
-#define PNJ2K_CS_MARKERS (1 << 14)
+#define PNJ2K_CS_MARKERS 16384
 
 /**
  * `pnj2k_codestream_params.fields`: `profile` set.
  */
-#define PNJ2K_CS_PROFILE (1 << 15)
+#define PNJ2K_CS_PROFILE 32768
 
 /**
  * `pnj2k_codestream_params.fields`: `components` and `component_count`
  * set.
  */
-#define PNJ2K_CS_COMPONENTS (1 << 16)
+#define PNJ2K_CS_COMPONENTS 65536
 
 /**
  * `pnj2k_codestream_params.fields`: `roi` set.
  */
-#define PNJ2K_CS_ROI (1 << 17)
+#define PNJ2K_CS_ROI 131072
 
 /**
  * `pnj2k_codestream_params.fields`: `comments` and `comment_count` set.
  */
-#define PNJ2K_CS_COMMENTS (1 << 18)
+#define PNJ2K_CS_COMMENTS 262144
 
 /**
  * `pnj2k_codestream_params.fields`: `registration` and
  * `registration_count` set.
  */
-#define PNJ2K_CS_REGISTRATION (1 << 19)
+#define PNJ2K_CS_REGISTRATION 524288
 
 /**
  * `pnj2k_codestream_params.fields`: `ht_sets` set.
  */
-#define PNJ2K_CS_HT_SETS (1 << 20)
+#define PNJ2K_CS_HT_SETS 1048576
+
+/**
+ * `pnj2k_codestream_params.fields`: `weighting_strength` set.
+ */
+#define PNJ2K_CS_WEIGHTING_STRENGTH 2097152
+
+/**
+ * `pnj2k_codestream_params.fields`: `alpha_weight` set.
+ */
+#define PNJ2K_CS_ALPHA_WEIGHT 4194304
+
+/**
+ * `pnj2k_codestream_params.fields`: `drop_opaque_alpha` set.
+ */
+#define PNJ2K_CS_DROP_OPAQUE_ALPHA 8388608
 
 /**
  * `pnj2k_codestream_params.block_style`: the arithmetic coder bypassed
@@ -445,33 +466,33 @@
 /**
  * `pnj2k_component_params.fields`: `levels` set.
  */
-#define PNJ2K_COMP_LEVELS (1 << 0)
+#define PNJ2K_COMP_LEVELS 1
 
 /**
  * `pnj2k_component_params.fields`: `reversible` set.
  */
-#define PNJ2K_COMP_REVERSIBLE (1 << 1)
+#define PNJ2K_COMP_REVERSIBLE 2
 
 /**
  * `pnj2k_component_params.fields`: `block_width` and `block_height` set.
  */
-#define PNJ2K_COMP_CODE_BLOCKS (1 << 2)
+#define PNJ2K_COMP_CODE_BLOCKS 4
 
 /**
  * `pnj2k_component_params.fields`: `block_style` set.
  */
-#define PNJ2K_COMP_BLOCK_STYLE (1 << 3)
+#define PNJ2K_COMP_BLOCK_STYLE 8
 
 /**
  * `pnj2k_component_params.fields`: `precincts` and `precinct_count` set.
  */
-#define PNJ2K_COMP_PRECINCTS (1 << 4)
+#define PNJ2K_COMP_PRECINCTS 16
 
 /**
  * `pnj2k_component_params.fields`: `quantisation_style`, `step` and
  * `guard_bits` set, together.
  */
-#define PNJ2K_COMP_QUANTISATION (1 << 5)
+#define PNJ2K_COMP_QUANTISATION 32
 
 /**
  * `pnj2k_jp2_params.flags`: the image header box says the colour space is
@@ -506,7 +527,7 @@
  * `PNJ2K_WARNING_NO_TILE_PARTS` of them, and the tile-part written decodes
  * as the missing tile does, to the middle of each component's range.
  */
-#define PNJ2K_TRANSCODE_MISSING_TILES (1 << 1)
+#define PNJ2K_TRANSCODE_MISSING_TILES 2
 
 /**
  * `pnj2k_transcode_report.repairs`: packets written again from what a
@@ -521,7 +542,7 @@
  * headers' marker segments are ended with whole headers
  * (`PNJ2K_WARNING_PACKED_HEADER_SPLIT`).
  */
-#define PNJ2K_TRANSCODE_PACKETS (1 << 2)
+#define PNJ2K_TRANSCODE_PACKETS 4
 
 /**
  * `pnj2k_transcode_report.repairs`: code-blocks coded again from what a
@@ -537,7 +558,7 @@
  * (`PNJ2K_WARNING_BACKGROUND_PAST_MB`) have those bits cut, as the decode
  * cuts them (T.800 H.1).
  */
-#define PNJ2K_TRANSCODE_CODE_BLOCKS (1 << 3)
+#define PNJ2K_TRANSCODE_CODE_BLOCKS 8
 
 /**
  * `pnj2k_transcode_report.repairs`: a colour transform that a decode of a
@@ -546,7 +567,7 @@
  * It is written so in the main header's COD where every tile that takes it
  * skips it, and otherwise in a COD of the tile's own.
  */
-#define PNJ2K_TRANSCODE_COLOUR_TRANSFORM (1 << 4)
+#define PNJ2K_TRANSCODE_COLOUR_TRANSFORM 16
 
 /**
  * `pnj2k_transcode_report.repairs`, carried: a colour transform of
@@ -557,7 +578,7 @@
  * input has, which the output keeps: a lenient decode of the output
  * applies it as one of the input does, and a strict decode refuses it.
  */
-#define PNJ2K_TRANSCODE_COLOUR_TRANSFORM_DEPTH (1 << 5)
+#define PNJ2K_TRANSCODE_COLOUR_TRANSFORM_DEPTH 32
 
 /**
  * `pnj2k_transcode_report.repairs`: a tile's packets in RPCL or PCRL order
@@ -572,7 +593,7 @@
  * tile-part, each the read took as it was and the rest empty, as a decode
  * gives them nothing.
  */
-#define PNJ2K_TRANSCODE_PROGRESSION_SAMPLING (1 << 6)
+#define PNJ2K_TRANSCODE_PROGRESSION_SAMPLING 64
 
 /**
  * `pnj2k_transcode_report.repairs`: a tile whose progression changes give
@@ -582,7 +603,7 @@
  * `PNJ2K_WARNING_TOO_MANY_VOLUMES`: the output's headers are made again
  * with those alone, and the packets the decode read.
  */
-#define PNJ2K_TRANSCODE_PROGRESSION_VOLUMES (1 << 7)
+#define PNJ2K_TRANSCODE_PROGRESSION_VOLUMES 128
 
 /**
  * `pnj2k_transcode_report.repairs`: JP2 boxes a lenient parse read past,
@@ -596,7 +617,7 @@
  * does: a palette the decode does not apply goes, and the channel
  * definitions say the channels in the order the decode gives them.
  */
-#define PNJ2K_TRANSCODE_BOXES (1 << 8)
+#define PNJ2K_TRANSCODE_BOXES 256
 
 /**
  * `pnj2k_transcode_report.repairs`, carried: the input is HTJ2K already,
@@ -606,7 +627,7 @@
  * the transcoder keeps. It carries what the input has: a strict decode of
  * it refuses what one of the input refuses.
  */
-#define PNJ2K_TRANSCODE_PASSED_THROUGH (1 << 9)
+#define PNJ2K_TRANSCODE_PASSED_THROUGH 512
 
 /**
  * `pnj2k_transcode_report.repairs`, carried: what a JP2 file's header box
@@ -620,7 +641,7 @@
  * definition and the palette. The codestream's samples are as they were; a
  * decode into pixels may give them otherwise than one of the input.
  */
-#define PNJ2K_TRANSCODE_BOXES_LEFT_OUT (1 << 10)
+#define PNJ2K_TRANSCODE_BOXES_LEFT_OUT 1024
 
 /**
  * `pnj2k_transcode_report.repairs`: a region-of-interest shift past T.814
@@ -632,7 +653,7 @@
  * it codes them, which a decode under the lower shift gives back as one
  * under the input's does, and its RGN marker segments say the lower shift.
  */
-#define PNJ2K_TRANSCODE_REGION_SHIFT (1 << 11)
+#define PNJ2K_TRANSCODE_REGION_SHIFT 2048
 
 /**
  * `pnj2k_transcode_report.repairs`, carried: background bits past Mb in
@@ -647,7 +668,7 @@
  * block is coded as it was, so that a lenient decode of the output cuts
  * those bits as one of the input does; a strict decode refuses it.
  */
-#define PNJ2K_TRANSCODE_BACKGROUND_BITS (1 << 13)
+#define PNJ2K_TRANSCODE_BACKGROUND_BITS 8192
 
 /**
  * `pnj2k_transcode_report.repairs`: the flags of what is carried rather
@@ -657,7 +678,7 @@
  * `repairs & PNJ2K_TRANSCODE_CARRIED` is not zero where something was
  * carried.
  */
-#define PNJ2K_TRANSCODE_CARRIED (((PNJ2K_TRANSCODE_COLOUR_TRANSFORM_DEPTH | PNJ2K_TRANSCODE_PASSED_THROUGH) | PNJ2K_TRANSCODE_BOXES_LEFT_OUT) | PNJ2K_TRANSCODE_BACKGROUND_BITS)
+#define PNJ2K_TRANSCODE_CARRIED 9760
 
 /**
  * An interleaved pixel format, for `pnj2k_decode_params.format` and
@@ -1711,6 +1732,7 @@ typedef struct pnj2k_decode_params {
    * components suggest. `PNJ2K_FORMAT_RGBA8` takes one to three
    * channels as well as four: grey is put into red, green and blue, and
    * alpha is 255 where there is none, as the decode packs the pixels.
+   * A decode into planes takes `PNJ2K_FORMAT_AUTO` alone.
    */
   uint32_t format;
   /**
@@ -1919,8 +1941,8 @@ typedef struct pnj2k_warning {
   /**
    * A description of the warning.
    *
-   * It is valid until the next parse, extend, reach, image info or decode
-   * on the decoder, or its free.
+   * It is valid until the next parse, extend, reach, layer ends, image
+   * info or decode on the decoder, or its free.
    */
   const char *message;
   /**
@@ -2369,9 +2391,27 @@ typedef struct pnj2k_codestream_params {
    */
   uint32_t ht_sets;
   /**
-   * Zero.
+   * Non-zero to leave out an alpha channel that is opaque everywhere, as
+   * Second Life's preset does; zero to keep it.
+   *
+   * The alpha is the second of two channels or the fourth of four, of a
+   * source of 8-bit rows.
    */
-  uint32_t reserved;
+  uint32_t drop_opaque_alpha;
+  /**
+   * How strongly `pnj2k_encode_params.weighting` is applied, from 0 to
+   * 1: the power each of its weights is raised to.
+   *
+   * Part 1's preset has 1 and Second Life's 0.5.
+   */
+  double weighting_strength;
+  /**
+   * How many times alpha's squared error counts against colour's as each
+   * layer's passes are chosen, from 1/64 to 64.
+   *
+   * Part 1's preset has 1 and Second Life's 1.5. Lossy colour only.
+   */
+  double alpha_weight;
 } pnj2k_codestream_params;
 
 /**
@@ -2577,8 +2617,8 @@ typedef struct pnj2k_encode_params {
   const char *comment;
   /**
    * `PNJ2K_ENCODE_REVERSIBLE`, `PNJ2K_ENCODE_FLIP_ROWS`,
-   * `PNJ2K_ENCODE_PACKET_LENGTHS`, `PNJ2K_ENCODE_FILL_TRANSPARENT` and
-   * `PNJ2K_ENCODE_NO_QUALITY_CAP`, or'd.
+   * `PNJ2K_ENCODE_PACKET_LENGTHS` and `PNJ2K_ENCODE_FILL_TRANSPARENT`,
+   * or'd.
    *
    * Any other bit, a decode flag's included, is `PNJ2K_INVALID_ARGUMENT`.
    */
@@ -2620,8 +2660,7 @@ typedef struct pnj2k_encode_params {
    *
    * It is in 8-bit code values, above 0; 0 for no cap, the default of
    * either preset, so that a zeroed struct fills every layer to its size.
-   * Any other value is `PNJ2K_INVALID_ARGUMENT`. Ignored under
-   * `PNJ2K_ENCODE_NO_QUALITY_CAP` and when lossless.
+   * Any other value is `PNJ2K_INVALID_ARGUMENT`. Ignored when lossless.
    */
   float quality_cap;
   /**
@@ -2977,6 +3016,18 @@ typedef struct pnj2k_transcode_report {
  * more bytes than `max_decoded_bytes`: pixels in rows the stride asked
  * for apart, or planes copied into the caller's allocator's memory while
  * the planes decoded are still held. Nothing is asked of the allocator.
+ *
+ * Or an encode's parameters ask more of it than its image allows: packets,
+ * or its tiles' resolutions and subbands, past four for each of its
+ * samples and 2^20 more; steps of ordering the tiles' packets, one for
+ * each progression change and each resolution of each tile, past 16 a
+ * sample and 2^24 more; tile layouts of code-blocks, precincts and tag
+ * trees, with what its threads reserve, past 16 bytes a sample and 64 MiB
+ * more; the code-blocks and packets its layers' allocation sizes past 16 a
+ * sample and 2^24 more, which may be found only once the image is coded;
+ * or a region of interest's rectangles, over the tile-components it
+ * applies to, past as many. Or its coded data is past the 4 GiB a
+ * tile-part holds.
  */
 #define PNJ2K_LIMIT_EXCEEDED 5
 
@@ -2984,22 +3035,13 @@ typedef struct pnj2k_transcode_report {
  * The request cannot be met for this codestream or image.
  *
  * For a codestream: components it does not have, more levels discarded
- * than it has, a pixel format that does not fit them. Or an image the
- * encoder or a resize cannot take: no samples, a
- * side over 32768, other than 1 to 16 channels, a source buffer or stride
- * too short, a comment over 65531 bytes, a size to resize to out of range
- * or of more pixels than 64 times the image's and 2048 by 2048 together.
- * Or encode parameters that ask more of the encoder than the image allows:
- * packets, or its tiles' resolutions and subbands, past four for each of
- * its samples and 2^20 more; steps of ordering the tiles' packets, one for
- * each progression change and each resolution of each tile, past 16 a
- * sample and 2^24 more; tile layouts of code-blocks, precincts and
- * tag trees past 16 bytes a sample and 64 MiB more; sizings of a
- * code-block or a packet by its layers' allocation past 16 a sample and
- * 2^24 more, which may be found only once the image is coded; or a region
- * of interest's rectangles, over the tile-components it applies to, past
- * as many. Or a transcode the transcoder cannot make: of a prefix that
- * holds no quality layer whole, or to a magnitude bound outside 8 to 74.
+ * than it has, a pixel format that does not fit them. For an encode:
+ * parameters outside Part 1's limits or that do not fit the image, the
+ * message naming which, a comment over 65531 bytes and a size to resize
+ * to out of range, or of more pixels than 64 times the image's and 2048
+ * by 2048 together, among them. Or a transcode the transcoder cannot make:
+ * of a prefix that holds no quality layer whole, or to a magnitude bound
+ * outside 8 to 74.
  */
 #define PNJ2K_INVALID_REQUEST 6
 
@@ -3038,7 +3080,7 @@ typedef struct pnj2k_transcode_report {
  * An output buffer is smaller than the image, or its stride shorter than a
  * row.
  *
- * A source buffer that is too short is `PNJ2K_INVALID_REQUEST`.
+ * A source buffer that is too short is `PNJ2K_INVALID_IMAGE`.
  */
 #define PNJ2K_BUFFER_TOO_SMALL 11
 
@@ -3060,6 +3102,15 @@ typedef struct pnj2k_transcode_report {
  * before, and its decodes read its packets again.
  */
 #define PNJ2K_INTERNAL 13
+
+/**
+ * What was handed in to encode or resize does not make an image.
+ *
+ * It has no samples, a side over 32768 or other than 1 to 16 channels; its
+ * buffer or stride is too short for its rows; its components do not fit
+ * it; or a sample lies outside its precision. The message says which.
+ */
+#define PNJ2K_INVALID_IMAGE 14
 
 #ifdef __cplusplus
 extern "C" {
@@ -3314,6 +3365,35 @@ pnj2k_status pnj2k_codestream_reach(struct pnj2k_decoder *dec,
                                     struct pnj2k_reach *out);
 
 /**
+ * Gives where each quality layer of the codestream ends in `data`.
+ *
+ * `ends[k]` is the length of a prefix of `data` that holds layers 0 to `k`
+ * whole at full resolution: what a program fetching the file in pieces
+ * asks for next. Nothing is decoded. Of a whole, undamaged codestream it is
+ * the shortest such prefix, but where the packet headers are packed (PPM,
+ * PPT), of which a shorter one may hold the layers too.
+ *
+ * Writes the first `capacity` of them to `ends`, and how many there are,
+ * the complete layers `data` holds, to `count`, whether or not `ends`
+ * holds them all. `ends` may be NULL where `capacity` is 0, to ask how
+ * many. `dec` keeps the failure's message; on failure neither is written.
+ * The message and the warnings `dec` kept before are no longer valid,
+ * whether or not the call succeeds.
+ *
+ * # Safety
+ *
+ * As `pnj2k_codestream_reach`, with `ends` pointing to `capacity` writable
+ * values, or NULL where that is 0, and `count` NULL or pointing to one.
+ */
+pnj2k_status pnj2k_codestream_layer_ends(struct pnj2k_decoder *dec,
+                                         const struct pnj2k_codestream *cs,
+                                         const uint8_t *data,
+                                         size_t len,
+                                         uint64_t *ends,
+                                         size_t capacity,
+                                         size_t *count);
+
+/**
  * Fills `out` with the shape a decode of `params` would give.
  *
  * Nothing is decoded. The call sets `out`'s width, height, format, stride
@@ -3408,9 +3488,9 @@ void pnj2k_decoder_free(struct pnj2k_decoder *dec);
  * The message of the last call on `dec` that failed.
  *
  * It is an empty string after a call that succeeded. It is valid until
- * the next parse, extend, reach, image info or decode on `dec`, or its
- * free. For NULL, the static string "the decoder is NULL": the failure of
- * a call given a NULL decoder.
+ * the next parse, extend, reach, layer ends, image info or decode on
+ * `dec`, or its free. For NULL, the static string "the decoder is NULL":
+ * the failure of a call given a NULL decoder.
  *
  * # Safety
  *
@@ -3443,8 +3523,9 @@ size_t pnj2k_decoder_warning_count(const struct pnj2k_decoder *dec);
 /**
  * Fills `out` with warning `index` of the last successful call on `dec`.
  *
- * Its message is valid until the next parse, extend, reach, image info or
- * decode on `dec`, or its free. Keeps no message of its own failure.
+ * Its message is valid until the next parse, extend, reach, layer ends,
+ * image info or decode on `dec`, or its free. Keeps no message of its own
+ * failure.
  *
  * # Safety
  *
@@ -3600,6 +3681,8 @@ void pnj2k_image_free(struct pnj2k_image *image);
  * fine data, an image's alpha, a component with no level synthesised and
  * an image of 32 by 32 pixels or fewer among them, which run in floating
  * point either way.
+ * A `format`, `PNJ2K_FLIP_ROWS` and `PNJ2K_SRGB`, which only pixels have,
+ * are `PNJ2K_INVALID_REQUEST`.
  * `*out` is set to the planes, or to NULL on every failure; free them with
  * `pnj2k_planes_free`.
  *
@@ -3764,8 +3847,9 @@ pnj2k_status pnj2k_encode_components(struct pnj2k_encoder *enc,
  * (`PNJ2K_INVALID_ARGUMENT`), and `out->size` must hold them
  * (`PNJ2K_BUFFER_TOO_SMALL`). An image holding pixels a decode allocated,
  * or none, and a buffer overlapping the source are
- * `PNJ2K_INVALID_ARGUMENT`. A source or size the encoder cannot take is
- * `PNJ2K_INVALID_REQUEST`. On failure `out` is unchanged.
+ * `PNJ2K_INVALID_ARGUMENT`. A source the encoder cannot take is
+ * `PNJ2K_INVALID_IMAGE`, and a size it cannot is `PNJ2K_INVALID_REQUEST`.
+ * On failure `out` is unchanged.
  *
  * # Safety
  *
@@ -3950,6 +4034,31 @@ pnj2k_status pnj2k_transcode(struct pnj2k_transcoder *tr,
                              const struct pnj2k_transcode_params *params,
                              struct pnj2k_buffer *out,
                              struct pnj2k_transcode_report *report);
+
+/**
+ * Transcodes the file `data`, a Part 1 codestream or a JP2 file, to an
+ * HTJ2K one or a JPH file, and writes it to `out`: a parse and
+ * `pnj2k_transcode` in one call.
+ *
+ * `parse` gives the mode and limits of the parse, which the transcode
+ * keeps, NULL for lenient mode and the default limits. The rest is as
+ * `pnj2k_transcode` has it. `tr` keeps the failure's message, the parse's
+ * too, or the warnings of a success. A program that decodes the file as
+ * well, or transcodes it more than one way, parses it once and hands the
+ * codestream to `pnj2k_transcode`.
+ *
+ * # Safety
+ *
+ * As `pnj2k_transcode`, with `parse` NULL or pointing to a
+ * `pnj2k_parse_params` whose `struct_size` is set.
+ */
+pnj2k_status pnj2k_transcode_data(struct pnj2k_transcoder *tr,
+                                  const uint8_t *data,
+                                  size_t len,
+                                  const struct pnj2k_parse_params *parse,
+                                  const struct pnj2k_transcode_params *params,
+                                  struct pnj2k_buffer *out,
+                                  struct pnj2k_transcode_report *report);
 
 /**
  * How many warnings the last successful transcode on `tr` reported.

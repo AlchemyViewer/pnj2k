@@ -62,6 +62,13 @@ use fearless_simd::Level;
 
 /// What to decode, and into what.
 ///
+/// A decode refuses an option that asks for something other than what it
+/// gives: [`Decoder::decode_planes`] a pixel format or flipped rows, and a
+/// decode into pixels floating-point planes. An option that says only how
+/// to decode, [`fixed_point`](Self::fixed_point) or
+/// [`interpolate`](Self::interpolate), does nothing where nothing is
+/// decoded that way.
+///
 /// # Examples
 ///
 /// ```
@@ -142,7 +149,7 @@ impl<'a> DecodeRequest<'a> {
     }
 
     /// Sets the pixel format for [`Decoder::decode`] and
-    /// [`Decoder::decode_into`].
+    /// [`Decoder::decode_into`]. [`Decoder::decode_planes`] refuses one.
     ///
     /// Its channel count must match the selected components or JP2 channels,
     /// but for [`PixelFormat::Rgba8`], which takes one to three as well: one
@@ -165,7 +172,7 @@ impl<'a> DecodeRequest<'a> {
     }
 
     /// Writes the last row first, as images bottom-up in memory want.
-    /// Ignored by [`Decoder::decode_planes`].
+    /// [`Decoder::decode_planes`] refuses it.
     #[must_use]
     pub fn flip_rows(mut self, flip: bool) -> Self {
         self.flip_rows = flip;
@@ -184,7 +191,7 @@ impl<'a> DecodeRequest<'a> {
     }
 
     /// Gives [`Decoder::decode_planes`] floating-point samples, unrounded and
-    /// unclamped, rather than integers.
+    /// unclamped, rather than integers. A decode into pixels refuses it.
     ///
     /// The irreversible wavelet then runs in 32-bit floating point whatever
     /// [`fixed_point`](Self::fixed_point) says; components of more than 16
@@ -487,12 +494,12 @@ impl<'a> DecodeRequest<'a> {
     /// // Grey at every pixel, and a second component at every other one.
     /// let (grey, sparse) = ([0u8; 16], [0u8, 100, 0, 100]);
     /// let planes = [
-    ///     pnj2k::encode::ComponentRef::new(&grey[..], 4, 4, 4),
-    ///     pnj2k::encode::ComponentRef::new(&sparse[..], 2, 2, 2).subsampling(2, 2),
+    ///     pnj2k::encode::PlaneRef::new(&grey[..], 4, 4, 4),
+    ///     pnj2k::encode::PlaneRef::new(&sparse[..], 2, 2, 2).subsampling(2, 2),
     /// ];
     /// let params = pnj2k::EncodeParams::builder().reversible(true).build()?;
     /// let bytes = pnj2k::Encoder::new(params)
-    ///     .encode(&pnj2k::encode::Components::new(4, 4, &planes))?;
+    ///     .encode(&pnj2k::encode::PlanarImage::new(4, 4, &planes))?;
     /// let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Strict)?;
     /// let second = |req: &pnj2k::DecodeRequest<'_>| {
     ///     let image = pnj2k::Decoder::new().decode(&cs, &bytes, req)?;
@@ -2239,9 +2246,11 @@ impl Decoder {
     /// not as many as the image's (but for RGBA8 of one to three), more
     /// than four channels with no format,
     /// channels of different sizes, or a region, or a decode that
-    /// upsamples, where a component asked for holds no sample; and where
-    /// the request's [executor](DecodeRequest::executor) returns without
-    /// having run every job to its end.
+    /// upsamples, where a component asked for holds no sample; and where it
+    /// asks for [floating-point planes](DecodeRequest::float_planes).
+    /// [`Error::ExecutorStopped`] where the request's
+    /// [executor](DecodeRequest::executor) returns without having run every
+    /// job to its end.
     /// [`Error::OutOfMemory`] where the system refuses memory for the
     /// samples or the working planes.
     /// [`Error::DataMismatch`] where `data` is not the data parsed or a
@@ -2349,7 +2358,7 @@ impl Decoder {
             c.convert(&mut out.planes, format.bits())?;
         }
         if (format, w, h) != (shape.format, shape.width, shape.height) {
-            return Err(Error::InvalidRequest(
+            return Err(Error::Internal(
                 "the planes differ from the shape the headers give",
             ));
         }
@@ -2485,7 +2494,7 @@ impl Decoder {
             c.convert(&mut run.planes, format.bits())?;
         }
         if (format, w, h) != (shape.format, shape.width, shape.height) {
-            return Err(Error::InvalidRequest(
+            return Err(Error::Internal(
                 "the planes differ from the shape the headers give",
             ));
         }
@@ -2516,10 +2525,12 @@ impl Decoder {
     ///
     /// # Errors
     ///
-    /// As [`decode`](Self::decode), less the errors about pixel formats,
-    /// and [`Error::InvalidRequest`] where the request asks for
-    /// [sRGB](DecodeRequest::srgb), which converts channels, not
-    /// components.
+    /// As [`decode`](Self::decode), less the errors about pixel formats and
+    /// floating-point planes, and [`Error::InvalidRequest`] where the
+    /// request asks for what only pixels have: a
+    /// [format](DecodeRequest::format), [flipped
+    /// rows](DecodeRequest::flip_rows), or [sRGB](DecodeRequest::srgb),
+    /// which converts channels, not components.
     pub fn decode_planes(
         &mut self,
         cs: &Codestream,
@@ -2531,6 +2542,14 @@ impl Decoder {
                 return Err(Error::InvalidRequest(
                     "decode_planes gives components, which no colour conversion applies to",
                 ));
+            }
+            if req.format.is_some() {
+                return Err(Error::InvalidRequest(
+                    "decode_planes gives components' samples, which no pixel format applies to",
+                ));
+            }
+            if req.flip_rows {
+                return Err(Error::InvalidRequest("planes are not flipped"));
             }
             d.cached(req, |d, req| d.run_planes(cs, data, req, 0, false, None))
         })
@@ -2682,7 +2701,7 @@ impl Decoder {
         let mut kinds = [(0, false, Scale16::Exact(0)); MAX_CHANNELS];
         let mut widest = 0;
         for (kind, &(rect, comp, _, _)) in kinds.iter_mut().zip(&planes) {
-            let scale = Scale16::of(comp.precision, comp.signed).ok_or(Error::InvalidRequest(
+            let scale = Scale16::of(comp.precision, comp.signed).ok_or(Error::Internal(
                 "a component past 16 bits in 16-bit pixels from lines",
             ))?;
             *kind = (comp.precision, comp.signed, scale);
@@ -2855,7 +2874,7 @@ impl Decoder {
         let n = p.comps.len();
         // Each component's samples of the tile that the decode gives.
         let window = |c: usize| tile_window(&cs.siz, rect, c, req.reduce, area);
-        if req.region.is_some() && comps.clone().all(|c| window(usize::from(c)).is_empty()) {
+        if misses(&cs.siz, rect, comps, req, area) {
             return Ok(());
         }
         // Tiles with no coding parameters of their own share the main
@@ -3088,9 +3107,10 @@ impl Decoder {
         if deep {
             // A tile-component decoded whole counts its samples against the
             // limit as it comes, which tiles decoded at once cannot each do:
-            // such a decode ends here, and its tiles are decoded in turn.
+            // such a decode ends here, and its tiles are decoded in turn. No
+            // caller of the crate sees the error.
             if self.share.is_some() {
-                return Err(Error::InvalidRequest(
+                return Err(Error::Internal(
                     "a tile decoded whole is not decoded beside others",
                 ));
             }
@@ -3342,9 +3362,7 @@ impl Decoder {
         }
         // An executor that returns with the transform's job not run, or
         // caught unwinding, leaves the tile undecoded.
-        result.into_inner().unwrap_or(Err(Error::InvalidRequest(
-            "the executor did not run the transform's job to its end",
-        )))
+        result.into_inner().unwrap_or(Err(Error::ExecutorStopped))
     }
 
     /// Checks against the limit the room each of the `threads` a tile
@@ -3688,11 +3706,7 @@ impl Decoder {
         });
         // An executor that returns with a band's output job not run, or
         // caught unwinding, leaves the tile undecoded.
-        let unrun = || {
-            Err(Error::InvalidRequest(
-                "the executor did not run the transform's job to its end",
-            ))
-        };
+        let unrun = || Err(Error::ExecutorStopped);
         let first = result0.into_inner().unwrap_or_else(unrun);
         let second = result1.into_inner().unwrap_or_else(unrun);
         #[cfg(test)]
@@ -6579,6 +6593,34 @@ fn check_levels(p: &TileParams, comps: &Range<u16>, req: &DecodeRequest<'_>) -> 
     Ok(())
 }
 
+/// Whether the region `req` asks for, over `area`, holds no sample of any
+/// component of `comps` in the tile at `rect`, which a decode passes over.
+fn misses(siz: &Siz, rect: Rect, comps: &Range<u16>, req: &DecodeRequest<'_>, area: Rect) -> bool {
+    req.region.is_some()
+        && comps
+            .clone()
+            .all(|c| tile_window(siz, rect, usize::from(c), req.reduce, area).is_empty())
+}
+
+/// Fails as a decode of `req` does on the first tile it comes to of fewer
+/// levels than it discards ([`check_levels`]).
+fn check_tiles_levels(cs: &Codestream, req: &DecodeRequest<'_>) -> Result<(), Error> {
+    if req.reduce == 0 {
+        return Ok(());
+    }
+    let (comps, area) = requested(cs, req)?;
+    let mut checked = std::ptr::null();
+    for t in 0..cs.siz.tiles() {
+        let p = cs.tile_params(t);
+        if std::ptr::eq(p, checked) || misses(&cs.siz, cs.siz.tile_rect(t), &comps, req, area) {
+            continue;
+        }
+        check_levels(p, &comps, req)?;
+        checked = p;
+    }
+    Ok(())
+}
+
 /// Whether tile `t` has a tile-part: one with none is filled, never
 /// decoded, so it takes none of the working memory decoding does.
 fn has_parts(cs: &Codestream, t: u32) -> bool {
@@ -7108,12 +7150,16 @@ fn plane_bytes(w: u32, h: u32) -> u64 {
 
 /// The pixel format, width and height of a decode of `req` into pixels,
 /// worked out from the headers: what [`Decoder::decode`] gives and what
-/// [`Decoder::decode_into`] needs, where the decode succeeds.
+/// [`Decoder::decode_into`] needs, where the decode succeeds. It fails
+/// where a tile has fewer levels than `req` discards, which a decode finds
+/// as it comes to the tile.
 pub(crate) fn decoded_shape(
     cs: &Codestream,
     req: &DecodeRequest<'_>,
 ) -> Result<DecodedShape, Error> {
-    shape(cs, req).map(|s| DecodedShape {
+    let s = shape(cs, req)?;
+    check_tiles_levels(cs, req)?;
+    Ok(DecodedShape {
         format: s.format,
         width: s.width,
         height: s.height,
@@ -7123,6 +7169,11 @@ pub(crate) fn decoded_shape(
 /// What a decode of `req` into pixels gives, failing where the request
 /// cannot give pixels.
 fn shape(cs: &Codestream, req: &DecodeRequest<'_>) -> Result<Shape, Error> {
+    if req.float_planes {
+        return Err(Error::InvalidRequest(
+            "pixels are integers: floating-point samples need decode_planes",
+        ));
+    }
     let (comps, area) = requested(cs, req)?;
     let conversion = if req.srgb {
         if req.components.is_some() {
@@ -7220,7 +7271,6 @@ fn shape(cs: &Codestream, req: &DecodeRequest<'_>) -> Result<Shape, Error> {
     let rows = pixels.is_some()
         && conversion.is_none()
         && !remade
-        && !req.float_planes
         && planes.iter().all(|p| u32::from(p.2) == format.bits());
     // The channels are the components as they stand, each of up to 16
     // bits at the image's own samples; tiles decoded at once over threads
@@ -7234,7 +7284,6 @@ fn shape(cs: &Codestream, req: &DecodeRequest<'_>) -> Result<Shape, Error> {
         && conversion.is_none()
         && !remade
         && mapped == 0
-        && !req.float_planes
         && !(req.threads() >= 2 && siz.tiles() >= 2)
         && !planes_first()
         && requested(cs, req)?.0.all(plain);

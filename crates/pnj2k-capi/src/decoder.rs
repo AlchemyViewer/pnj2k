@@ -297,9 +297,9 @@ pub unsafe extern "C" fn pnj2k_decoder_free(dec: *mut pnj2k_decoder) {
 /// The message of the last call on `dec` that failed.
 ///
 /// It is an empty string after a call that succeeded. It is valid until
-/// the next parse, extend, reach, image info or decode on `dec`, or its
-/// free. For NULL, the static string "the decoder is NULL": the failure of
-/// a call given a NULL decoder.
+/// the next parse, extend, reach, layer ends, image info or decode on
+/// `dec`, or its free. For NULL, the static string "the decoder is NULL":
+/// the failure of a call given a NULL decoder.
 ///
 /// # Safety
 ///
@@ -340,8 +340,9 @@ pub unsafe extern "C" fn pnj2k_decoder_warning_count(dec: *const pnj2k_decoder) 
 
 /// Fills `out` with warning `index` of the last successful call on `dec`.
 ///
-/// Its message is valid until the next parse, extend, reach, image info or
-/// decode on `dec`, or its free. Keeps no message of its own failure.
+/// Its message is valid until the next parse, extend, reach, layer ends,
+/// image info or decode on `dec`, or its free. Keeps no message of its own
+/// failure.
 ///
 /// # Safety
 ///
@@ -1332,6 +1333,8 @@ pub(crate) unsafe fn decode_planes(
 /// fine data, an image's alpha, a component with no level synthesised and
 /// an image of 32 by 32 pixels or fewer among them, which run in floating
 /// point either way.
+/// A `format`, `PNJ2K_FLIP_ROWS` and `PNJ2K_SRGB`, which only pixels have,
+/// are `PNJ2K_INVALID_REQUEST`.
 /// `*out` is set to the planes, or to NULL on every failure; free them with
 /// `pnj2k_planes_free`.
 ///

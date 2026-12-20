@@ -276,7 +276,7 @@ impl Crew {
     /// thread finds which again from the start, so that the error is one
     /// thread's on any number. [`Error::LimitExceeded`] where what the
     /// threads reserve passes `limit`. [`Error::OutOfMemory`] where the
-    /// system refuses a worker. [`Error::InvalidRequest`] for an executor
+    /// system refuses a worker. [`Error::ExecutorStopped`] for an executor
     /// that returns with a job not run to its end.
     pub(super) fn run(
         &mut self,
@@ -348,9 +348,7 @@ impl Crew {
             return Err(e);
         }
         if shared.next.into_inner() < sweep.blocks {
-            return Err(Error::InvalidRequest(
-                "the executor did not run the transcode's jobs to their end",
-            ));
+            return Err(Error::ExecutorStopped);
         }
         for (k, w) in workers.iter_mut().enumerate() {
             for (bi, o) in &w.done {

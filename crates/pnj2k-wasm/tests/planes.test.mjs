@@ -85,6 +85,22 @@ test("deep components decode to BigInts", () => {
   assert.deepEqual(plane.data, deep);
 });
 
+test("options a decode cannot honour throw", () => {
+  const refused = { code: "invalidRequest" };
+  const decoder = new Decoder();
+  const cs = new Codestream(lossless);
+  for (const options of [{ format: "rgba8" }, { flipRows: true }, { srgb: true }]) {
+    assert.throws(() => decodePlanes(lossless, options), refused);
+    assert.throws(() => decoder.decodePlanes(cs, options), refused);
+  }
+  assert.throws(() => decode(lossless, { floatPlanes: true }), refused);
+  assert.throws(() => decoder.decode(cs, { floatPlanes: true }), refused);
+  assert.throws(() => cs.decodedShape({ floatPlanes: true }), refused);
+  assert.throws(() => cs.decodedShape({ reduce: cs.maxReduce + 1 }), refused);
+  decodePlanes(lossless, { flipRows: false });
+  decode(lossless, { floatPlanes: false, interpolate: true, fixedPoint: true });
+});
+
 test("decodedShape gives a decode's size and format from the headers", () => {
   const cs = new Codestream(lossless);
   assert.deepEqual(cs.decodedShape(), {

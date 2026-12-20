@@ -84,7 +84,7 @@ mod tests {
     use super::run;
     use pnj2k::{
         EncodeParams, Encoder, ImageRef,
-        encode::{ComponentRef, Components},
+        encode::{PlanarImage, PlaneRef},
         jp2::{Colour, Jp2},
     };
 
@@ -145,9 +145,9 @@ mod tests {
         let cb = [85u8];
         let cr = [255u8];
         let components = [
-            ComponentRef::new(&y[..], 2, 1, 2),
-            ComponentRef::new(&cb[..], 1, 1, 1).subsampling(2, 1),
-            ComponentRef::new(&cr[..], 1, 1, 1).subsampling(2, 1),
+            PlaneRef::new(&y[..], 2, 1, 2),
+            PlaneRef::new(&cb[..], 1, 1, 1).subsampling(2, 1),
+            PlaneRef::new(&cr[..], 1, 1, 1).subsampling(2, 1),
         ];
         let params = EncodeParams::builder()
             .reversible(true)
@@ -156,7 +156,7 @@ mod tests {
             .build()
             .unwrap();
         let bytes = Encoder::new(params)
-            .encode(&Components::new(2, 1, &components))
+            .encode(&PlanarImage::new(2, 1, &components))
             .unwrap();
         assert_eq!(
             written("sycc", &bytes),

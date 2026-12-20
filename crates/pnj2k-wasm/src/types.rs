@@ -70,8 +70,8 @@ export interface Region {
 export interface DecodeOptions {
   /**
    * Resolution levels to discard: the image's sides are divided by
-   * 2^reduce, rounding up. Default 0. At most the fewest levels any tile
-   * has (`Codestream.minLevels`).
+   * 2^reduce, rounding up. Default 0. At most `Codestream.maxReduce`;
+   * `Codestream.reduceFor` gives it for a size.
    */
   reduce?: number;
   /** Decode at most this many quality layers. Default: every layer. */
@@ -87,13 +87,17 @@ export interface DecodeOptions {
   /**
    * The pixel format. Default: one to four channels give gray, grayAlpha,
    * rgb or rgba, 16 bits a channel where any is deeper than 8.
+   * `decodePlanes` throws for one.
    */
   format?: PixelFormat;
-  /** Write the last row first, for bottom-up storage. */
+  /**
+   * Write the last row first, for bottom-up storage. `decodePlanes` throws
+   * for it.
+   */
   flipRows?: boolean;
   /**
    * Convert colours to sRGB as a JP2 file's colour specification says, and
-   * grey to sRGB's greyscale.
+   * grey to sRGB's greyscale. `decodePlanes` throws for it.
    */
   srgb?: boolean;
   /** Upsample subsampled components to the image's size. */
@@ -111,7 +115,7 @@ export interface DecodeOptions {
   fixedPoint?: boolean;
   /**
    * For `decodePlanes`: floating-point samples, unrounded and unclamped,
-   * rather than integers.
+   * rather than integers. A decode into pixels throws for it.
    */
   floatPlanes?: boolean;
 }
@@ -290,7 +294,8 @@ export interface DecodedImage {
 export type ErrorCode =
   | "notJpeg2000" | "truncated" | "invalid" | "unsupported"
   | "limitExceeded" | "invalidRequest" | "invalidParameter"
-  | "outOfMemory" | "dataMismatch" | "strict" | "cancelled" | "other";
+  | "invalidImage" | "outOfMemory" | "dataMismatch" | "strict"
+  | "cancelled" | "internal" | "other";
 
 /**
  * The `Error` a parse, decode, encode or transcode throws. An option of the

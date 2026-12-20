@@ -30,8 +30,8 @@ JP2 file's metadata is [`jp2::Jp2`](crate::jp2::Jp2).
 [`Encoder::encode`](crate::Encoder::encode) takes any kind of image
 ([`ImageSource`]). Interleaved 8-bit pixels are the crate root's
 [`ImageRef`](crate::ImageRef). The others are here: [`ImageRef16`],
-interleaved samples of up to 16 bits; and [`Components`], planar
-[`ComponentRef`]s each of its own size, depth and signedness.
+interleaved samples of up to 16 bits; and [`PlanarImage`], a
+[`PlaneRef`] for each component, of its own size, depth and signedness.
 [`ComponentSamples`] is the slice a component's samples come in.
 
 [`resize`] resamples pixels as an encode told to resize them

@@ -2,7 +2,7 @@
 
 use pnj2k::{
     Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, Mode,
-    encode::{ComponentRef, Components, Markers, Tiles},
+    encode::{Markers, PlanarImage, PlaneRef, Tiles},
 };
 
 /// A tile-part of no packets has no packet lengths (PLT) and no packed
@@ -14,8 +14,8 @@ fn a_tile_of_no_packets_writes_no_plt_or_ppt() {
     // One component of one sample, separated by two across an area two
     // points wide: the second tile, from x = 1, holds none of it.
     let sample = [200u8];
-    let components = [ComponentRef::new(&sample[..], 1, 1, 1).subsampling(2, 1)];
-    let image = Components::new(2, 1, &components);
+    let components = [PlaneRef::new(&sample[..], 1, 1, 1).subsampling(2, 1)];
+    let image = PlanarImage::new(2, 1, &components);
     for markers in [Markers::PLT, Markers::PPT, Markers::PLT | Markers::PPT] {
         let params = EncodeParams::builder()
             .tiles(Tiles::new(1, 1))

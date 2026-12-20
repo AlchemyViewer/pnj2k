@@ -322,8 +322,7 @@ wrote texture.j2c: 24573 bytes, 256x256, 3 components, 9/7 wavelet, colour trans
 - `--quality-cap MSE` stops adding passes at an estimated mean squared
   error of MSE per sample, in 8-bit code values.
   - Without it, layers are filled up to their byte targets, with
-    `--second-life` as without. `--no-quality-cap` asks for that by
-    name, and is taken for the scripts that pass it.
+    `--second-life` as without.
   - Lossless encodes include every pass regardless of the cap.
   - So does an image's alpha, the second channel of two or the fourth of
     four, as far as each layer's byte target allows: the cap is colour's.

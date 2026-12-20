@@ -49,10 +49,10 @@ fn psnr_targets_weigh_every_precision_against_its_peak() {
     let a: Vec<u8> = base.clone();
     let b: Vec<u16> = base.iter().map(|&v| u16::from(v) * 16 + 7).collect();
     let comps = [
-        ComponentRef::new(&*a, w, h, w as usize),
-        ComponentRef::new(&*b, w, h, w as usize).precision(12, false),
+        PlaneRef::new(&*a, w, h, w as usize),
+        PlaneRef::new(&*b, w, h, w as usize).precision(12, false),
     ];
-    let image = Components::new(w, h, &comps);
+    let image = PlanarImage::new(w, h, &comps);
     let params = EncodeParams::builder()
         .colour_transform(Some(false))
         .layers(&[Layer::Psnr(40.0)])

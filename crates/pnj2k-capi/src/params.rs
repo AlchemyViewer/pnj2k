@@ -13,15 +13,15 @@ use pnj2k::{
 use crate::ffi::{Fail, arg, bytes, elements, read_array, read_in};
 use crate::types::{
     PNJ2K_COMP_BLOCK_STYLE, PNJ2K_COMP_CODE_BLOCKS, PNJ2K_COMP_LEVELS, PNJ2K_COMP_PRECINCTS,
-    PNJ2K_COMP_QUANTISATION, PNJ2K_COMP_REVERSIBLE, PNJ2K_CS_BLOCK_STYLE, PNJ2K_CS_CODE_BLOCKS,
-    PNJ2K_CS_COLOUR_TRANSFORM, PNJ2K_CS_COMMENTS, PNJ2K_CS_COMPONENTS, PNJ2K_CS_GUARD_BITS,
-    PNJ2K_CS_HT_SETS, PNJ2K_CS_LAYERS, PNJ2K_CS_LEVELS, PNJ2K_CS_MARKERS, PNJ2K_CS_PRECINCTS,
-    PNJ2K_CS_PROFILE, PNJ2K_CS_PROGRESSION, PNJ2K_CS_PROGRESSION_CHANGES,
-    PNJ2K_CS_QUANTISATION_STYLE, PNJ2K_CS_REGISTRATION, PNJ2K_CS_ROI, PNJ2K_CS_STEP,
-    PNJ2K_CS_TILE_ALLOCATION, PNJ2K_CS_TILE_PARTS, PNJ2K_CS_TILES, PNJ2K_JP2_COLOURSPACE_UNKNOWN,
-    PNJ2K_MARKER_EPH, PNJ2K_MARKER_PLM, PNJ2K_MARKER_PLT, PNJ2K_MARKER_PPM, PNJ2K_MARKER_PPT,
-    PNJ2K_MARKER_SOP, PNJ2K_MARKER_TLM, pnj2k_codestream_params, pnj2k_component_params,
-    pnj2k_jp2_params, pnj2k_resolution, pnj2k_roi,
+    PNJ2K_COMP_QUANTISATION, PNJ2K_COMP_REVERSIBLE, PNJ2K_CS_ALPHA_WEIGHT, PNJ2K_CS_BLOCK_STYLE,
+    PNJ2K_CS_CODE_BLOCKS, PNJ2K_CS_COLOUR_TRANSFORM, PNJ2K_CS_COMMENTS, PNJ2K_CS_COMPONENTS,
+    PNJ2K_CS_DROP_OPAQUE_ALPHA, PNJ2K_CS_GUARD_BITS, PNJ2K_CS_HT_SETS, PNJ2K_CS_LAYERS,
+    PNJ2K_CS_LEVELS, PNJ2K_CS_MARKERS, PNJ2K_CS_PRECINCTS, PNJ2K_CS_PROFILE, PNJ2K_CS_PROGRESSION,
+    PNJ2K_CS_PROGRESSION_CHANGES, PNJ2K_CS_QUANTISATION_STYLE, PNJ2K_CS_REGISTRATION, PNJ2K_CS_ROI,
+    PNJ2K_CS_STEP, PNJ2K_CS_TILE_ALLOCATION, PNJ2K_CS_TILE_PARTS, PNJ2K_CS_TILES,
+    PNJ2K_CS_WEIGHTING_STRENGTH, PNJ2K_JP2_COLOURSPACE_UNKNOWN, PNJ2K_MARKER_EPH, PNJ2K_MARKER_PLM,
+    PNJ2K_MARKER_PLT, PNJ2K_MARKER_PPM, PNJ2K_MARKER_PPT, PNJ2K_MARKER_SOP, PNJ2K_MARKER_TLM,
+    pnj2k_codestream_params, pnj2k_component_params, pnj2k_jp2_params, pnj2k_resolution, pnj2k_roi,
 };
 
 /// The `pnj2k_progression` `v` names.
@@ -109,7 +109,7 @@ pub(crate) unsafe fn codestream(
     c: &pnj2k_codestream_params,
     extra: Markers,
 ) -> Result<EncodeParamsBuilder, Fail> {
-    let known = (PNJ2K_CS_HT_SETS << 1) - 1;
+    let known = (PNJ2K_CS_DROP_OPAQUE_ALPHA << 1) - 1;
     if c.fields & !known != 0 {
         return Err(arg(format!(
             "pnj2k_codestream_params.fields has unknown bits {:#x}",
@@ -290,6 +290,15 @@ pub(crate) unsafe fn codestream(
         let v = unsafe { elements(c.registration, n, "registration") }?;
         let offsets: Vec<(u16, u16)> = v.chunks(2).map(|p| (p[0], p[1])).collect();
         e = e.registration(&offsets);
+    }
+    if has(PNJ2K_CS_WEIGHTING_STRENGTH) {
+        e = e.weighting_strength(c.weighting_strength);
+    }
+    if has(PNJ2K_CS_ALPHA_WEIGHT) {
+        e = e.alpha_weight(c.alpha_weight);
+    }
+    if has(PNJ2K_CS_DROP_OPAQUE_ALPHA) {
+        e = e.drop_opaque_alpha(c.drop_opaque_alpha != 0);
     }
     Ok(e)
 }

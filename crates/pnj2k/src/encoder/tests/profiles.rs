@@ -143,19 +143,19 @@ fn what_breaks_a_profile_is_refused() {
     let a = vec![0u8; 64 * 64];
     let b = [0u8; 8 * 8];
     let comps = [
-        ComponentRef::new(&*a, 64, 64, 64),
-        ComponentRef::new(&b[..], 8, 8, 8).subsampling(8, 8),
+        PlaneRef::new(&*a, 64, 64, 64),
+        PlaneRef::new(&b[..], 8, 8, 8).subsampling(8, 8),
     ];
     let err = Encoder::new(zero().build().unwrap())
-        .encode(&Components::new(64, 64, &comps))
+        .encode(&PlanarImage::new(64, 64, &comps))
         .unwrap_err();
     assert!(
         matches!(err, Error::InvalidParameter(ref m) if m.contains("sampled")),
         "{err}"
     );
-    let comps = [ComponentRef::new(&*a, 64, 64, 64)];
+    let comps = [PlaneRef::new(&*a, 64, 64, 64)];
     let err = Encoder::new(zero().build().unwrap())
-        .encode(&Components::new(64, 64, &comps).offset(1, 0))
+        .encode(&PlanarImage::new(64, 64, &comps).offset(1, 0))
         .unwrap_err();
     assert!(
         matches!(err, Error::InvalidParameter(ref m) if m.contains("origin")),
@@ -182,10 +182,10 @@ fn profile_1_bounds_its_tiles_by_the_finest_sample_separation() {
     let every = |dx: u8, dy: u8| {
         let (w, h) = (2049u32.div_ceil(dx.into()), 4u32.div_ceil(dy.into()));
         let samples = if dx == 1 { &full } else { &half };
-        ComponentRef::new(&samples[..(w * h) as usize], w, h, w as usize).subsampling(dx, dy)
+        PlaneRef::new(&samples[..(w * h) as usize], w, h, w as usize).subsampling(dx, dy)
     };
-    let encode = |comps: &[ComponentRef<'_>]| {
-        Encoder::new(params.clone()).encode(&Components::new(2049, 4, comps))
+    let encode = |comps: &[PlaneRef<'_>]| {
+        Encoder::new(params.clone()).encode(&PlanarImage::new(2049, 4, comps))
     };
     let bytes = encode(&[every(2, 2), every(2, 4)]).unwrap();
     assert_eq!(rsiz(&bytes), 2);
@@ -212,7 +212,7 @@ fn profile_1_bounds_its_tiles_by_the_finest_sample_separation() {
         .build()
         .unwrap();
     let bytes = Encoder::new(one)
-        .encode(&Components::new(2049, 4, &[every(1, 1)]))
+        .encode(&PlanarImage::new(2049, 4, &[every(1, 1)]))
         .unwrap();
     assert_eq!(rsiz(&bytes), 2);
     Codestream::parse(&bytes, Mode::Strict).unwrap();

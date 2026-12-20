@@ -40,17 +40,17 @@ The planes of a subsampled image, decoded on four threads:
 
 ```rust
 use pnj2k::decode::{Samples, ScopedThreads};
-use pnj2k::encode::{ComponentRef, Components};
+use pnj2k::encode::{PlanarImage, PlaneRef};
 use pnj2k::{Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, Mode};
 
 // One component at full size and one at half size.
 let (luma, chroma) = (vec![128u8; 16 * 16], vec![64u8; 8 * 8]);
 let components = [
-    ComponentRef::new(&luma[..], 16, 16, 16),
-    ComponentRef::new(&chroma[..], 8, 8, 8).subsampling(2, 2),
+    PlaneRef::new(&luma[..], 16, 16, 16),
+    PlaneRef::new(&chroma[..], 8, 8, 8).subsampling(2, 2),
 ];
 let bytes = Encoder::new(EncodeParams::builder().reversible(true).build()?)
-    .encode(&Components::new(16, 16, &components))?;
+    .encode(&PlanarImage::new(16, 16, &components))?;
 
 let cs = Codestream::parse(&bytes, Mode::Strict)?;
 let threads = ScopedThreads::new(4);

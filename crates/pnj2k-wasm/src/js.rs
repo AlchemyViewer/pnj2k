@@ -366,10 +366,12 @@ fn error_code(e: &Error) -> &'static str {
         Error::LimitExceeded { .. } => "limitExceeded",
         Error::InvalidRequest(_) => "invalidRequest",
         Error::InvalidParameter(_) => "invalidParameter",
+        Error::InvalidImage(_) => "invalidImage",
         Error::OutOfMemory => "outOfMemory",
         Error::DataMismatch => "dataMismatch",
         Error::Strict(_) => "strict",
         Error::Cancelled => "cancelled",
+        Error::Internal(_) => "internal",
         _ => "other",
     }
 }

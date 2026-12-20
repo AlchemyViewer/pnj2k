@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use pnj2k::{
     Codestream, EncodeParams, Encoder, ImageRef, Mode, Progression,
     encode::{
-        BlockStyle, ComponentRef, ComponentSamples, Components, Content, HtSets, ImageRef16, Layer,
-        Markers, Profile, ProgressionChange, Quantisation, QuantisationStyle, Roi, ScopedThreads,
+        BlockStyle, ComponentSamples, Content, HtSets, ImageRef16, Layer, Markers, PlanarImage,
+        PlaneRef, Profile, ProgressionChange, Quantisation, QuantisationStyle, Roi, ScopedThreads,
         TileAllocation, TileParts, Tiles, Weighting,
     },
     jp2::{ChannelDefinition, Colour, Jp2},
@@ -73,10 +73,6 @@ pub(crate) struct EncodeArgs {
     /// 1 by default, 1.5 with --second-life.
     #[arg(long, value_name = "WEIGHT", value_parser = parse_alpha_weight)]
     alpha_weight: Option<f64>,
-    /// Fill every layer to its size, which is the default with
-    /// --second-life as without: taken for the scripts that pass it.
-    #[arg(long, conflicts_with = "quality_cap")]
-    no_quality_cap: bool,
     /// Stop adding passes once the mean squared error per sample, in 8-bit
     /// code values, falls to MSE. An image's alpha is left out.
     #[arg(long, value_name = "MSE", value_parser = parse_quality_cap)]
@@ -697,9 +693,7 @@ fn params(
     if let Some(weight) = args.alpha_weight {
         p = p.alpha_weight(weight);
     }
-    if args.no_quality_cap {
-        p = p.quality_cap(None);
-    } else if let Some(cap) = args.quality_cap {
+    if let Some(cap) = args.quality_cap {
         p = p.quality_cap(Some(cap));
     }
     if let Some((w, h)) = args.resize {
@@ -836,8 +830,17 @@ fn params(
         ));
     }
     // A parameter out of its range fails as an encode's refusal does.
-    p.build()
-        .map_err(|e| Failure::codec(path, "cannot encode", &e))
+    p.build().map_err(|e| cannot_encode(path, &e))
+}
+
+/// A failure to encode the file at `path`. Parameters that ask more of the
+/// encoder than the image allows are a usage failure, as ones out of their
+/// range are.
+fn cannot_encode(path: &Path, error: &pnj2k::Error) -> Failure {
+    if matches!(error, pnj2k::Error::LimitExceeded { .. }) {
+        return Failure::usage(format!("{}: cannot encode: {error}", path.display()));
+    }
+    Failure::codec(path, "cannot encode", error)
 }
 
 /// What the encode read: an image of interleaved samples, or PGX
@@ -943,10 +946,7 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<(), Failure> {
                     format!(", {bits} bits")
                 }
             );
-            (
-                encoded.map_err(|e| Failure::codec(path, "cannot encode", &e))?,
-                read,
-            )
+            (encoded.map_err(|e| cannot_encode(path, &e))?, read)
         }
         Source::Pgx(comps) => {
             let w = comps.iter().map(|c| c.width).max().unwrap_or(0);
@@ -978,7 +978,7 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<(), Failure> {
                     )));
                 };
                 refs.push(
-                    ComponentRef::new(
+                    PlaneRef::new(
                         ComponentSamples::I64(&c.samples),
                         c.width,
                         c.height,
@@ -991,8 +991,8 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<(), Failure> {
             let first = &args.component[0];
             let encoded = encoder
                 .on(&executor)
-                .encode(&Components::new(w, h, &refs).offset(x0, y0))
-                .map_err(|e| Failure::codec(first, "cannot encode", &e))?;
+                .encode(&PlanarImage::new(w, h, &refs).offset(x0, y0))
+                .map_err(|e| cannot_encode(first, &e))?;
             let read = format!(
                 "read {} PGX components: {w}x{h}, {}\n",
                 comps.len(),
@@ -1114,7 +1114,7 @@ mod tests {
         encoder.encode(&across(MAX_SIDE)).unwrap();
         assert!(matches!(
             encoder.encode(&across(MAX_SIDE + 1)),
-            Err(pnj2k::Error::InvalidRequest(_))
+            Err(pnj2k::Error::InvalidImage(_))
         ));
     }
 

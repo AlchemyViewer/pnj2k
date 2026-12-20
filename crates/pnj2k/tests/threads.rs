@@ -282,7 +282,7 @@ fn threaded_decodes_on_jobs_in_turn_match_one_thread_and_return() {
 
 /// A decode on an executor that returns with a job not run gives what one
 /// on one thread gives, where the jobs it ran did all the decode's work,
-/// and fails with `InvalidRequest` where the job not run was one that
+/// and fails with `ExecutorStopped` where the job not run was one that
 /// writes output, which no other does: never another image, and never a
 /// decode that does not return. A job that decodes code-blocks ahead, or
 /// synthesises a component ahead of the output, is one no other needs.
@@ -323,7 +323,7 @@ fn threaded_decodes_with_a_job_not_run_fail_or_match_one_thread() {
                             assert!(same, "{at}: {what}");
                             whole += 1;
                         }
-                        Some(Error::InvalidRequest(_)) => failed += 1,
+                        Some(Error::ExecutorStopped) => failed += 1,
                         Some(e) => panic!("{at}: {what}: {e}"),
                     }
                 }

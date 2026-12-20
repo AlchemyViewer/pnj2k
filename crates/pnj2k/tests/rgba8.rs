@@ -4,7 +4,7 @@
 //! 255 where there is none, on every path a decode takes into pixels.
 
 use pnj2k::decode::{ImageMut, PixelFormat, ScopedThreads};
-use pnj2k::encode::{BlockStyle, ComponentRef, Components, ImageRef16, Tiles};
+use pnj2k::encode::{BlockStyle, ImageRef16, PlanarImage, PlaneRef, Tiles};
 use pnj2k::{Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, Error, ImageRef, Mode};
 
 /// An image of `channels` channels with edges, gradients and noise.
@@ -223,12 +223,12 @@ fn planes_widen_as_they_are_interleaved() {
         .map(|&[b, r]| (b, r))
         .unzip();
     let comps = [
-        ComponentRef::new(&*luma, 64, 64, 64),
-        ComponentRef::new(&*cb, 32, 32, 32).subsampling(2, 2),
-        ComponentRef::new(&*cr, 32, 32, 32).subsampling(2, 2),
+        PlaneRef::new(&*luma, 64, 64, 64),
+        PlaneRef::new(&*cb, 32, 32, 32).subsampling(2, 2),
+        PlaneRef::new(&*cr, 32, 32, 32).subsampling(2, 2),
     ];
     let data = Encoder::new(EncodeParams::new())
-        .encode(&Components::new(64, 64, &comps))
+        .encode(&PlanarImage::new(64, 64, &comps))
         .unwrap();
     for interpolate in [false, true] {
         let req = DecodeRequest::new().upsample(true).interpolate(interpolate);

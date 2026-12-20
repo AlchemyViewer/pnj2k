@@ -8,14 +8,14 @@ use pnj2k::Warning;
 use pnj2k::transcode::{Layers, TranscodeParams, TranscodeReport, Transcoder};
 
 use crate::codestream::{codestream, pnj2k_codestream};
-use crate::decoder::{Spread, Threads, described, write_warning};
+use crate::decoder::{Spread, Threads, described, parse_options, write_warning};
 use crate::encoder::hand_out;
 use crate::ffi::{
     Allocator, Fail, Handle, arg, bytes, catch, guard, read_in, read_known, with, write_out,
 };
 use crate::types::{
-    pnj2k_allocator, pnj2k_buffer, pnj2k_status, pnj2k_transcode_params, pnj2k_transcode_report,
-    pnj2k_warning,
+    pnj2k_allocator, pnj2k_buffer, pnj2k_parse_params, pnj2k_status, pnj2k_transcode_params,
+    pnj2k_transcode_report, pnj2k_warning,
 };
 
 /// A transcoder: the working memory transcodes reuse, and what its last
@@ -254,47 +254,117 @@ pub unsafe extern "C" fn pnj2k_transcode(
     // SAFETY: as this function's contract.
     unsafe {
         with(tr, |t| {
-            // `out` and `report` first, so that a transcode whose bytes or
-            // report have nowhere to go does no work, and one that succeeds
-            // writes both.
-            let held = read_in(out)?;
-            if held.release.is_some() && !held.data.is_null() {
-                return Err(arg(
-                    "out holds bytes the library allocated: free them with pnj2k_buffer_free \
-                     first",
-                ));
-            }
-            if !report.is_null() {
-                read_known(report)?;
-            }
+            writable(out, report)?;
             let cs = codestream(cs)?;
-            let data = bytes(data, len)?;
-            let (params, over) = transcode_params(params)?;
-            if params != t.params {
-                t.transcoder = Transcoder::new(params);
-                t.params = params;
-            }
-            let mut share = None;
-            let executor = t.threads.executor(over, &mut share);
-            let transcoded = match executor {
-                Some(on) => t.transcoder.on(on).transcode_into(cs, data, &mut t.bytes),
-                None => t.transcoder.transcode_into(cs, data, &mut t.bytes),
-            };
-            let handed = transcoded
-                .map_err(Fail::from)
-                .and_then(|r| hand_out(&t.alloc, &t.bytes, out).map(|()| r));
-            t.bytes.clear();
-            let r = handed?;
-            if !report.is_null() {
-                // Its size was taken above, so the write does not fail.
-                write_out(report, &report_out(&r))?;
-            }
-            // What a lenient decode of the input warns of, in its order;
-            // none for a strict transcode.
-            t.warnings = described(&r.warnings);
-            Ok(())
+            transcode(t, cs, bytes(data, len)?, params, out, report)
         })
     }
+}
+
+/// Transcodes the file `data`, a Part 1 codestream or a JP2 file, to an
+/// HTJ2K one or a JPH file, and writes it to `out`: a parse and
+/// `pnj2k_transcode` in one call.
+///
+/// `parse` gives the mode and limits of the parse, which the transcode
+/// keeps, NULL for lenient mode and the default limits. The rest is as
+/// `pnj2k_transcode` has it. `tr` keeps the failure's message, the parse's
+/// too, or the warnings of a success. A program that decodes the file as
+/// well, or transcodes it more than one way, parses it once and hands the
+/// codestream to `pnj2k_transcode`.
+///
+/// # Safety
+///
+/// As `pnj2k_transcode`, with `parse` NULL or pointing to a
+/// `pnj2k_parse_params` whose `struct_size` is set.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pnj2k_transcode_data(
+    tr: *mut pnj2k_transcoder,
+    data: *const u8,
+    len: usize,
+    parse: *const pnj2k_parse_params,
+    params: *const pnj2k_transcode_params,
+    out: *mut pnj2k_buffer,
+    report: *mut pnj2k_transcode_report,
+) -> pnj2k_status {
+    // SAFETY: as this function's contract.
+    unsafe {
+        with(tr, |t| {
+            writable(out, report)?;
+            let data = bytes(data, len)?;
+            let (mode, limits) = parse_options(parse)?;
+            let options = pnj2k::ParseOptions::new().mode(mode).limits(limits);
+            let cs = pnj2k::Codestream::parse(data, options)?;
+            transcode(t, &cs, data, params, out, report)
+        })
+    }
+}
+
+/// Refuses an `out` or a `report` a transcode could not write, so that one
+/// whose bytes or report have nowhere to go does no work, and one that
+/// succeeds writes both.
+///
+/// # Safety
+///
+/// As `pnj2k_transcode`.
+unsafe fn writable(
+    out: *const pnj2k_buffer,
+    report: *const pnj2k_transcode_report,
+) -> Result<(), Fail> {
+    // SAFETY: as this function's contract.
+    let held = unsafe { read_in(out) }?;
+    if held.release.is_some() && !held.data.is_null() {
+        return Err(arg(
+            "out holds bytes the library allocated: free them with pnj2k_buffer_free first",
+        ));
+    }
+    if !report.is_null() {
+        // SAFETY: as this function's contract.
+        unsafe { read_known(report) }?;
+    }
+    Ok(())
+}
+
+/// Transcodes `cs`, parsed from `data`, as `params` says, into `out` and
+/// `report`, which [`writable`] has passed.
+///
+/// # Safety
+///
+/// As `pnj2k_transcode`.
+unsafe fn transcode(
+    t: &mut pnj2k_transcoder,
+    cs: &pnj2k::Codestream,
+    data: &[u8],
+    params: *const pnj2k_transcode_params,
+    out: *mut pnj2k_buffer,
+    report: *mut pnj2k_transcode_report,
+) -> Result<(), Fail> {
+    // SAFETY: as this function's contract.
+    let (params, over) = unsafe { transcode_params(params) }?;
+    if params != t.params {
+        t.transcoder = Transcoder::new(params);
+        t.params = params;
+    }
+    let mut share = None;
+    let executor = t.threads.executor(over, &mut share);
+    let transcoded = match executor {
+        Some(on) => t.transcoder.on(on).transcode_into(cs, data, &mut t.bytes),
+        None => t.transcoder.transcode_into(cs, data, &mut t.bytes),
+    };
+    let handed = transcoded.map_err(Fail::from).and_then(|r| {
+        // SAFETY: as this function's contract.
+        unsafe { hand_out(&t.alloc, &t.bytes, out) }.map(|()| r)
+    });
+    t.bytes.clear();
+    let r = handed?;
+    if !report.is_null() {
+        // Its size was taken by `writable`, so the write does not fail.
+        // SAFETY: as this function's contract.
+        unsafe { write_out(report, &report_out(&r)) }?;
+    }
+    // What a lenient decode of the input warns of, in its order; none for a
+    // strict transcode.
+    t.warnings = described(&r.warnings);
+    Ok(())
 }
 
 /// How many warnings the last successful transcode on `tr` reported.

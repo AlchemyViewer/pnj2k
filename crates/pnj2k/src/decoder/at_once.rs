@@ -660,7 +660,7 @@ impl Decoder {
             if !d.needed.contains(&true) || window.is_empty() || d.windows[c] == window {
                 Ok(())
             } else {
-                Err(Error::InvalidRequest(
+                Err(Error::Internal(
                     "a tile's decode gave other samples than its window",
                 ))
             }

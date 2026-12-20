@@ -23,7 +23,7 @@ use pnj2k::{
     Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, Error, ImageRef, Mode, Progression,
     decode::PixelFormat,
     encode::{
-        BlockStyle, ComponentRef, ComponentSamples, Components, Content, HtSets, Layer, Markers,
+        BlockStyle, ComponentSamples, Content, HtSets, Layer, Markers, PlanarImage, PlaneRef,
         Profile, Quantisation, QuantisationStyle, Roi, TileParts, Tiles, Weighting,
     },
     jp2::Jp2,
@@ -158,14 +158,13 @@ fn part1(input: &[u8]) {
                 .collect()
         })
         .collect();
-    let refs: Vec<ComponentRef<'_>> = planes
+    let refs: Vec<PlaneRef<'_>> = planes
         .iter()
         .map(|p| {
-            ComponentRef::new(ComponentSamples::I64(p), w, h, w as usize)
-                .precision(precision, signed)
+            PlaneRef::new(ComponentSamples::I64(p), w, h, w as usize).precision(precision, signed)
         })
         .collect();
-    let image = Components::new(w, h, &refs).offset(x0, y0);
+    let image = PlanarImage::new(w, h, &refs).offset(x0, y0);
 
     // The parameters.
     let (bw, bh) = (2 + u32::from(cb & 7) % 5, 2 + u32::from(cb >> 3 & 7) % 5);
@@ -267,8 +266,9 @@ fn part1(input: &[u8]) {
     let mut encoder = Encoder::new(params);
     let bytes = match encoder.encode(&image) {
         Ok(bytes) => bytes,
-        // Skip parameter combinations rejected by the encoder.
-        Err(Error::InvalidParameter(_)) => return,
+        // Skip parameter combinations rejected by the encoder, and more
+        // than the image allows.
+        Err(Error::InvalidParameter(_) | Error::LimitExceeded { .. }) => return,
         Err(e) => panic!("{e}"),
     };
     let report = encoder.report().clone();

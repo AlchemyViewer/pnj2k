@@ -109,11 +109,11 @@ fn threads_count_what_they_reserve_of_a_texture_and_a_photograph() {
     assert_eq!(counted(64, 64, 3, &lossy, 16).1, 0);
 }
 
-/// The message of the parameter `result` was refused for.
+/// The message of the allowance `result` was refused for.
 fn refusal<T: std::fmt::Debug>(result: Result<T, Error>) -> String {
     match result {
-        Err(Error::InvalidParameter(m)) => m,
-        other => panic!("not refused as a parameter: {other:?}"),
+        Err(e @ Error::LimitExceeded { .. }) => e.to_string(),
+        other => panic!("not refused for what the image allows: {other:?}"),
     }
 }
 
@@ -140,7 +140,8 @@ fn tile_layouts_take_no_more_than_the_image_allows() {
     for params in [precincts(0, &[(0, 0)]), precincts(5, &[(1, 1)])] {
         let message = refusal(Encoder::new(params).encode(&image));
         assert!(
-            message.contains("bytes of tile layouts for an image of 1048576 samples"),
+            message.contains("bytes of the tiles' layouts")
+                && message.ends_with("over the limit of 83886080"),
             "{message}"
         );
     }
@@ -172,7 +173,7 @@ fn packets_are_counted_before_any_tile_is_laid_out() {
         .unwrap();
     let message = refusal(admitted(1024, 1024, &params));
     assert!(
-        message.starts_with("6291456 packets for an image of 1048576 samples"),
+        message.starts_with("the number of packets is 6291456, over the limit of "),
         "{message}"
     );
 }
@@ -199,7 +200,9 @@ fn layers_no_search_could_meet_are_refused_before_coding() {
     let image = ImageRef::new(&px, w, h, w as usize, 1);
     let message = refusal(Encoder::new(layers(450)).encode(&image));
     assert!(
-        message.starts_with("22126500 sizings of code-blocks and packets by the layers"),
+        message.starts_with(
+            "the number of code-blocks and packets sized for the layers is 22126500, over "
+        ),
         "{message}"
     );
     admitted(w, h, &layers(300)).unwrap();
@@ -211,7 +214,7 @@ fn layers_no_search_could_meet_are_refused_before_coding() {
         .build()
         .unwrap();
     let message = refusal(admitted(w, h, &slopes));
-    assert!(message.contains("sizings"), "{message}");
+    assert!(message.contains("sized for the layers"), "{message}");
 }
 
 /// A search for a layer's size sizes the layer some tens of times, and
@@ -240,7 +243,7 @@ fn the_layers_searches_stop_at_the_images_allowance() {
     };
     let message = refusal(Encoder::new(layers(1500, 24)).encode(&image));
     assert!(
-        message.contains("sizings of a code-block or a packet to allocate"),
+        message.contains("code-blocks and packets sized to allocate the layers"),
         "{message}"
     );
     // A few layers over the same code-blocks are within it.
@@ -261,10 +264,10 @@ fn a_normal_map_is_refused_before_its_estimates() {
     let (w, h) = (128u32, 128u32);
     let mut samples = vec![100u16; (w * h) as usize];
     samples[0] = 300;
-    let comps: Vec<ComponentRef<'_>> = (0..3)
-        .map(|_| ComponentRef::new(&*samples, w, h, w as usize).precision(8, false))
+    let comps: Vec<PlaneRef<'_>> = (0..3)
+        .map(|_| PlaneRef::new(&*samples, w, h, w as usize).precision(8, false))
         .collect();
-    let image = Components::new(w, h, &comps);
+    let image = PlanarImage::new(w, h, &comps);
     let normal = EncodeParams::builder()
         .reversible(true)
         .content(Content::Normal);
@@ -285,8 +288,8 @@ fn a_normal_map_is_refused_before_its_estimates() {
     let read = Encoder::new(normal.build().unwrap()).encode(&image);
     assert_eq!(
         read,
-        Err(Error::InvalidRequest(
-            "a sample outside its component's precision"
+        Err(Error::InvalidImage(
+            "a sample outside its component's precision".to_owned()
         ))
     );
 }
@@ -313,8 +316,7 @@ fn a_regions_rectangles_are_held_to_the_image() {
     let message = refusal(Encoder::new(region(100_000)).encode(&image));
     assert!(
         message.starts_with(
-            "19200000 region of interest rectangles over tile-components for an image of 192 \
-             samples"
+            "the number of region of interest rectangles over tile-components is 19200000, over "
         ),
         "{message}"
     );
@@ -342,8 +344,8 @@ fn progression_changes_are_held_to_the_image() {
     let message = refusal(admitted(w, h, &changes(9361)));
     assert!(
         message.starts_with(
-            "21567744 steps of the progression changes through the tiles' resolutions for an \
-             image of 4096 samples"
+            "the number of steps of the progression changes through the tiles' resolutions is \
+             21567744, over "
         ),
         "{message}"
     );

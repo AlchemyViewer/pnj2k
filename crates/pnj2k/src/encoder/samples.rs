@@ -11,7 +11,7 @@ use fearless_simd::{Level, Simd};
 use super::forward::{self, Feed, Forward};
 use super::plan::Plan;
 use super::prepare::Pixels;
-use super::source::Components;
+use super::source::{PlanarImage, no_image};
 use super::{kernels, vector};
 use crate::Error;
 use crate::codestream::Rect;
@@ -29,7 +29,7 @@ pub(crate) enum Source<'a> {
     /// Interleaved 8-bit pixels, made ready to code.
     Interleaved(Pixels<'a>),
     /// Planar components; rows bottom to top where `flip`.
-    Planar(&'a Components<'a>, bool),
+    Planar(&'a PlanarImage<'a>, bool),
 }
 
 /// The type a component's samples are transformed in.
@@ -193,7 +193,7 @@ const SAMPLES_PER_STREAM: u64 = 1 << 19;
 /// Runs `unit(u, job)` once for each `u` under `units`, on `jobs` jobs of
 /// `executor`, each taking the next unit none has taken: the jobs may run
 /// at once, in turn or in any order, and any one of them alone runs every
-/// unit. [`Error::InvalidRequest`] where the executor returns with a unit
+/// unit. [`Error::ExecutorStopped`] where the executor returns with a unit
 /// not run to its end.
 fn spread(
     executor: &dyn Executor,
@@ -215,9 +215,7 @@ fn spread(
     if done.into_inner() == units {
         Ok(())
     } else {
-        Err(Error::InvalidRequest(
-            "the executor did not run the encode's jobs to their end",
-        ))
+        Err(Error::ExecutorStopped)
     }
 }
 
@@ -399,7 +397,7 @@ impl Planes {
     /// component's precision.
     fn fill_planar(
         &mut self,
-        image: &Components<'_>,
+        image: &PlanarImage<'_>,
         flip: bool,
         plan: &Plan,
         rects: &[Rect],
@@ -432,9 +430,7 @@ impl Planes {
                 for i in (at..).step_by(comp.step).take(r.width() as usize) {
                     let v = comp.samples.get(i);
                     if v < lo || v > hi {
-                        return Err(Error::InvalidRequest(
-                            "a sample outside its component's precision",
-                        ));
+                        return Err(no_image("a sample outside its component's precision"));
                     }
                     shifted.push(v - shift);
                 }

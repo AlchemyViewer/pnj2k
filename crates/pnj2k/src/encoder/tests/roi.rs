@@ -109,10 +109,10 @@ fn a_region_by_mask_on_some_components_off_the_origin() {
     let a: Vec<u8> = texture(w, h, 1, 22);
     let b: Vec<u8> = texture(w, h, 1, 23);
     let comps = [
-        ComponentRef::new(&*a, w, h, w as usize),
-        ComponentRef::new(&*b, w, h, w as usize),
+        PlaneRef::new(&*a, w, h, w as usize),
+        PlaneRef::new(&*b, w, h, w as usize),
     ];
-    let image = Components::new(w, h, &comps).offset(x0, y0);
+    let image = PlanarImage::new(w, h, &comps).offset(x0, y0);
     let disc: Vec<bool> = (0..w * h)
         .map(|i| {
             let (x, y) = ((i % w) as i32 - 45, (i / w) as i32 - 35);
@@ -201,7 +201,7 @@ fn an_htj2k_codestream_holds_the_shift_to_37() {
     let grey: Vec<u8> = texture(w, h, 1, 26);
     let encode = |top: u32, style: BlockStyle, other: Option<BlockStyle>| {
         let deep = samples(top);
-        let mut comps = vec![ComponentRef::new(&*deep, w, h, w as usize).precision(38, true)];
+        let mut comps = vec![PlaneRef::new(&*deep, w, h, w as usize).precision(38, true)];
         let mut b = EncodeParams::builder()
             .reversible(true)
             .levels(0)
@@ -209,10 +209,10 @@ fn an_htj2k_codestream_holds_the_shift_to_37() {
             .block_style(style)
             .roi(Roi::new().rect(0, 0, 4, 4).components(&[0]));
         if let Some(other) = other {
-            comps.push(ComponentRef::new(&*grey, w, h, w as usize));
+            comps.push(PlaneRef::new(&*grey, w, h, w as usize));
             b = b.component(1, ComponentParams::new().block_style(other));
         }
-        let bytes = Encoder::new(b.build().unwrap()).encode(&Components::new(w, h, &comps));
+        let bytes = Encoder::new(b.build().unwrap()).encode(&PlanarImage::new(w, h, &comps));
         bytes.map(|bytes| (bytes, deep))
     };
     let at_37 = |r: Result<(Vec<u8>, Vec<i64>), Error>| match r {
@@ -254,8 +254,8 @@ fn a_deep_ht_block_in_one_layer_holds_every_bit_plane() {
         .enumerate()
         .map(|(i, v)| i32::from(v) << 22 | (i as i32 * 40_503) & 0x3F_FFFF)
         .collect();
-    let comps = [ComponentRef::new(&*samples, w, h, w as usize).precision(30, false)];
-    let image = Components::new(w, h, &comps);
+    let comps = [PlaneRef::new(&*samples, w, h, w as usize).precision(30, false)];
+    let image = PlanarImage::new(w, h, &comps);
     let params = EncodeParams::builder()
         .reversible(true)
         .levels(1)
@@ -292,8 +292,8 @@ fn a_packet_adds_at_most_164_passes_to_a_block() {
         .enumerate()
         .map(|(i, v)| i32::from(v) << 22 | (i as i32 * 40_503) & 0x3F_FFFF)
         .collect();
-    let comps = [ComponentRef::new(&*samples, w, h, w as usize).precision(30, false)];
-    let image = Components::new(w, h, &comps);
+    let comps = [PlaneRef::new(&*samples, w, h, w as usize).precision(30, false)];
+    let image = PlanarImage::new(w, h, &comps);
     let params = |layers: &[Layer]| {
         EncodeParams::builder()
             .reversible(true)

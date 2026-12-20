@@ -192,6 +192,12 @@ memset(&params, 0, sizeof params);
 params.struct_size = sizeof params;
 ```
 
+`PNJ2K_INIT` does both where the struct is declared:
+
+```c
+pnj2k_decode_params params = PNJ2K_INIT(pnj2k_decode_params);
+```
+
 `struct_size` lets programs and libraries of different ages work
 together:
 
@@ -236,7 +242,7 @@ describing its failure:
 
 | A call that takes | Keeps a message, returned by | Until |
 |---|---|---|
-| a decoder | `pnj2k_decoder_last_error` | the next parse, extend, reach, image info or decode on that decoder, or its free |
+| a decoder | `pnj2k_decoder_last_error` | the next parse, extend, reach, layer ends, image info or decode on that decoder, or its free |
 | an encoder | `pnj2k_encoder_last_error` | the next encode or resize on it, or its free |
 | a transcoder | `pnj2k_transcoder_last_error` | the next transcode on it, or its free |
 
@@ -390,7 +396,7 @@ The rules:
 | `cancel` | a [cancellation](#cancellation) token | none |
 | `reduce` | resolution levels to discard: each side is halved that many times, rounding up | full resolution |
 | `first_component`, `component_count` | the components to decode, in order | every one |
-| `format` | a `pnj2k_pixel_format` ([Pixel formats](#pixel-formats)) | the format the components suggest |
+| `format` | a `pnj2k_pixel_format` ([Pixel formats](#pixel-formats)), for a decode into pixels | the format the components suggest |
 | `flags` | the decode flags below | none |
 | `layers` | the most quality layers | all of them |
 | `region_x`, `region_y`, `region_width`, `region_height` | a rectangle of the image as decoded, in the first component's samples (the image's pixels where the decode upsamples), clipped to the image. Tiles it misses are not read. | the whole image (width and height both 0) |
@@ -401,9 +407,9 @@ The decode flags:
 
 | Flag | Effect |
 |---|---|
-| `PNJ2K_FLIP_ROWS` | Last row first. |
+| `PNJ2K_FLIP_ROWS` | Last row first, in a decode into pixels. |
 | `PNJ2K_FLOATING_POINT` | Runs the 9/7 wavelet of components of up to 8 bits in 32-bit floating point, not the default 16-bit fixed point. A component whose packets read hold fine data, an image's alpha, a component with no level synthesised, and an image of 32 by 32 pixels or fewer run in floating point either way, as [Planes](#planes) lists. |
-| `PNJ2K_FLOAT_PLANES` | Planes of floating-point samples ([Planes](#planes)). |
+| `PNJ2K_FLOAT_PLANES` | Planes of floating-point samples, in a decode into planes ([Planes](#planes)). |
 | `PNJ2K_SRGB` | Converts a JP2 file's colours to sRGB ([Colour and upsampling](#colour-and-upsampling)). |
 | `PNJ2K_UPSAMPLE` | Brings subsampled components to the image's size. |
 | `PNJ2K_INTERPOLATE` | Interpolates between a subsampled component's samples, where one of those two upsamples it, rather than repeat them. |
@@ -633,6 +639,12 @@ if (2 < reach.levels && reach.layers[2] > 0) {
   last of the resolutions it keeps. So its reach counts from `first`,
   the levels it discarded, and `complete` says whether it read every
   packet.
+- `pnj2k_codestream_layer_ends` gives the length of the prefix that holds
+  each quality layer whole at full resolution, to size the next fetch by.
+  It writes as many as `capacity` says, and how many there are to
+  `count`. The length is the shortest there is, but where the packet
+  headers are packed (PPM, PPT), of which a shorter prefix may hold the
+  layer too.
 
 ## Planes
 
@@ -663,6 +675,9 @@ The sample types, which `pnj2k_plane.sample_type` names by a
 | Deeper than 31 bits | `int64_t` | `double` |
 
 - Floating-point samples are unrounded and unclamped.
+- A `format`, `PNJ2K_FLIP_ROWS` and `PNJ2K_SRGB` are for pixels: with one
+  of them a decode into planes is `PNJ2K_INVALID_REQUEST`, as a decode
+  into pixels is with `PNJ2K_FLOAT_PLANES`.
 - Samples stay valid until the planes are freed, which does not need the
   decoder.
 - `*out` is NULL after every failure.
@@ -714,8 +729,8 @@ for (size_t i = 0; i < pnj2k_decoder_warning_count(dec); i++) {
   than the header may give a kind past the last the header names. A
   program reads it as `PNJ2K_WARNING_OTHER`, and the message describes
   it.
-- Messages last until the next parse, extend, reach, image info or
-  decode on the decoder, or its free.
+- Messages last until the next parse, extend, reach, layer ends, image
+  info or decode on the decoder, or its free.
 - A transcoder keeps what a lenient decode of its last successful
   transcode's input warns of, in the same way
   ([Transcoding](#transcoding)).
@@ -926,9 +941,8 @@ The encode flags:
 | `PNJ2K_ENCODE_FLIP_ROWS` | Rows bottom to top. |
 | `PNJ2K_ENCODE_PACKET_LENGTHS` | PLT marker segments, added to the codestream's markers. |
 | `PNJ2K_ENCODE_FILL_TRANSPARENT` | Fills the colour under alpha 0 from its neighbours, palette indices copied whole from one. |
-| `PNJ2K_ENCODE_NO_QUALITY_CAP` | The default. It makes a `quality_cap` that is set ignored. |
 
-The encode flags are bits 16 to 20, apart from the decode flags. An
+The encode flags are bits 16 to 19, apart from the decode flags. An
 encode refuses `PNJ2K_FLIP_ROWS`, and a decode `PNJ2K_ENCODE_FLIP_ROWS`,
 with `PNJ2K_INVALID_ARGUMENT`.
 
@@ -959,6 +973,9 @@ origin of 0.
 | `PNJ2K_CS_COMMENTS` | `comments`, `comment_count` | `pnj2k_comment`s, binary or text |
 | `PNJ2K_CS_REGISTRATION` | `registration`, `registration_count` | CRG offsets |
 | `PNJ2K_CS_HT_SETS` | `ht_sets` | a `pnj2k_ht_sets`: how HT code-blocks are written over several quality layers |
+| `PNJ2K_CS_WEIGHTING_STRENGTH` | `weighting_strength` | how strongly `weighting` is applied, from 0 to 1: 1 in Part 1's preset, 0.5 in Second Life's |
+| `PNJ2K_CS_ALPHA_WEIGHT` | `alpha_weight` | how many times alpha's error counts against colour's, from 1/64 to 64: 1 in Part 1's preset, 1.5 in Second Life's |
+| `PNJ2K_CS_DROP_OPAQUE_ALPHA` | `drop_opaque_alpha` | whether an alpha opaque everywhere is left out, as Second Life's preset leaves it out |
 
 **HT code-blocks.** `PNJ2K_BLOCK_HT` in `block_style` codes the
 code-blocks with the block coder of High-Throughput JPEG 2000 (ITU-T
@@ -1029,7 +1046,7 @@ T.814) in place of Part 1's.
 - On failure, `out` is unchanged.
 - A source is checked as an output buffer is. Its `stride`, 0 for packed
   rows, must hold a row, and `size` its rows, or the encode gives
-  `PNJ2K_INVALID_REQUEST`. A stride whose rows would run past any buffer
+  `PNJ2K_INVALID_IMAGE`. A stride whose rows would run past any buffer
   gives `PNJ2K_INVALID_ARGUMENT`.
 
 ### Resizing
@@ -1050,7 +1067,8 @@ The output is checked before the resize:
 |---|---|
 | `PNJ2K_BUFFER_TOO_SMALL` | the stride is shorter than a row, or `size` smaller than the rows |
 | `PNJ2K_INVALID_ARGUMENT` | NULL pixels, pixels a decode allocated, a stride whose rows would run past any buffer, a buffer overlapping the source, an unknown `content` |
-| `PNJ2K_INVALID_REQUEST` | a source the encoder cannot take, rows deeper than 8 bits, or a size of no samples or more than 32768 per side |
+| `PNJ2K_INVALID_IMAGE` | a source the encoder cannot take |
+| `PNJ2K_INVALID_REQUEST` | rows deeper than 8 bits, or a size of no samples or more than 32768 per side |
 
 ## Transcoding
 
@@ -1099,6 +1117,20 @@ if (pnj2k_transcode(tr, cs, data, len, &params, &out, &report) == PNJ2K_OK) {
     fprintf(stderr, "%s\n", pnj2k_transcoder_last_error(tr));
 }
 pnj2k_codestream_free(cs);
+pnj2k_transcoder_free(tr);
+```
+
+A program that only transcodes needs no decoder and no codestream:
+`pnj2k_transcode_data` takes the file's bytes, with parse parameters or
+NULL, and keeps the message of a parse that fails on the transcoder.
+
+```c
+pnj2k_transcoder *tr = pnj2k_transcoder_new(NULL);
+pnj2k_buffer out = PNJ2K_INIT(pnj2k_buffer);
+if (pnj2k_transcode_data(tr, data, len, NULL, NULL, &out, NULL) == PNJ2K_OK) {
+    /* out.data, out.len */
+    pnj2k_buffer_free(&out);
+}
 pnj2k_transcoder_free(tr);
 ```
 
@@ -1315,7 +1347,7 @@ again, for each thread that transforms.
 - For example, sixteen threads add 8 MiB to the 0.1 MiB a megapixel
   texture lays out, of the 112 MiB it is allowed.
 - An encode whose layouts come near the allowance, which takes
-  code-blocks or precincts of a few samples, is `PNJ2K_INVALID_REQUEST`
+  code-blocks or precincts of a few samples, is `PNJ2K_LIMIT_EXCEEDED`
   on many threads where it is taken on few.
 - On one thread, an encode counts what it counted before `threads` was
   a field.
@@ -1348,8 +1380,8 @@ only where that limit is below a few hundred kilobytes a thread.
 | `PNJ2K_TRUNCATED` | the data ends before the main header does |
 | `PNJ2K_INVALID_DATA` | a header holds a value the standard does not allow |
 | `PNJ2K_UNSUPPORTED` | outside Part 1, or outside what pnj2k decodes or transcodes |
-| `PNJ2K_LIMIT_EXCEEDED` | the image is larger than the limits allow, or the pixels or planes the decoder would allocate for the caller are |
-| `PNJ2K_INVALID_REQUEST` | components, levels or a format the codestream cannot give; an image the encoder or a resize cannot take: no samples, a side over 32768, other than 1 to 16 channels, a source buffer or stride too short, a comment with a character Latin-9 does not have or of over 65531 characters, a size to resize to out of range; encode parameters outside Part 1's limits or that do not fit the image, the message naming which; a transcode of a prefix that holds no layer whole, or to a magnitude bound outside 8 to 74 |
+| `PNJ2K_LIMIT_EXCEEDED` | the image is larger than the limits allow, or the pixels or planes the decoder would allocate for the caller are; or an encode's parameters ask more memory or work than its image allows |
+| `PNJ2K_INVALID_REQUEST` | components, levels or a format the codestream cannot give; encode parameters outside Part 1's limits or that do not fit the image, the message naming which; a comment with a character Latin-9 does not have or of over 65531 characters; a size to resize to out of range; a transcode of a prefix that holds no layer whole, or to a magnitude bound outside 8 to 74 |
 | `PNJ2K_DATA_MISMATCH` | not the data the codestream was parsed from, or a longer prefix of it |
 | `PNJ2K_STRICT` | strict mode met something lenient mode works around |
 | `PNJ2K_CANCELLED` | the token was raised |
@@ -1357,6 +1389,7 @@ only where that limit is below a few hundred kilobytes a thread.
 | `PNJ2K_BUFFER_TOO_SMALL` | an output buffer or its stride is too small |
 | `PNJ2K_OUT_OF_MEMORY` | an allocator returned NULL: the program's, or the system's for memory handed to the program, for a decode's samples, working planes and tile layouts, or for an encode's or a resize's working memory |
 | `PNJ2K_INTERNAL` | a bug in pnj2k, caught; the decoder, encoder or transcoder is reset |
+| `PNJ2K_INVALID_IMAGE` | what was handed in to encode or resize is no image: no samples, a side over 32768, other than 1 to 16 channels, a source buffer or stride too short, components that do not fit it, a sample outside its precision |
 
 ## Upgrading from an earlier ABI
 
@@ -1386,6 +1419,28 @@ success, as another picture.
 unchanged. One that encodes components writes `PNJ2K_SAMPLES_` where it
 wrote `PNJ2K_SOURCE_`. Those values are the same, and a zeroed
 `sample_type` still means `uint8_t`.
+
+**Statuses.** Some failures of an encode or a resize moved from
+`PNJ2K_INVALID_REQUEST`, so that a program can tell them apart:
+
+| What failed | ABI 7 |
+|---|---|
+| the image handed in: a short buffer or stride, its channels or components, a sample outside its precision | `PNJ2K_INVALID_IMAGE`, 14, which is new |
+| parameters that ask more memory or work than the image allows | `PNJ2K_LIMIT_EXCEEDED` |
+
+**Decode parameters that did nothing are refused**, as
+`PNJ2K_INVALID_REQUEST`: a `format` or `PNJ2K_FLIP_ROWS` in a decode into
+planes, and `PNJ2K_FLOAT_PLANES` in one into pixels or in an image info.
+Leave them out. An image info also fails where `reduce` passes the levels
+of a tile the decode would come to, which only the decode found.
+
+**`PNJ2K_ENCODE_NO_QUALITY_CAP` is gone.** It asked for what has been the
+default since ABI 6: leave `quality_cap` 0.
+
+**New in ABI 7**, and nothing to change for: `PNJ2K_INIT`,
+`pnj2k_transcode_data`, `pnj2k_codestream_layer_ends`, and
+`pnj2k_codestream_params`' `drop_opaque_alpha`, `weighting_strength` and
+`alpha_weight`.
 
 ### ABI 6
 
@@ -1458,14 +1513,11 @@ of the Rust API:
 - **The component registration offsets read**
   (`Codestream::registration`). An encode writes them
   (`PNJ2K_CS_REGISTRATION`).
-- **Where each quality layer ends** (`Codestream::layer_ends`).
 - **An interleaved source's origin on the reference grid**
   (`ImageRef::offset`, `ImageRef16::offset`). `pnj2k_source` has none,
   though planar components have `x0` and `y0`.
-- **Some encoder options:** `drop_opaque_alpha` (the preset's choice
-  holds), `comment_bytes` (a comment registered as text whose bytes are
-  not UTF-8: C's text comments are UTF-8), `weighting_strength` and
-  `alpha_weight`.
+- **One encoder option:** `comment_bytes`, a comment registered as text
+  whose bytes are not UTF-8. C's text comments are UTF-8.
 - **A name for `Weighting::NEAR`**, the preset's weighting. A C program
   sets it as `PNJ2K_WEIGHTING_DISTANCE` with `pixels_per_degree`
   17.453293.

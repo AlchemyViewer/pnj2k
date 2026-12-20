@@ -81,7 +81,13 @@ test("component parameters and progression changes", () => {
   });
   const cs = new Codestream(bytes);
   assert.equal(cs.info.colourTransform, false);
-  assert.equal(cs.minLevels, 2);
+  assert.equal(cs.maxReduce, 2);
+  // Every size a decode gives is what its own reduce is for.
+  for (let reduce = 0; reduce <= cs.maxReduce; reduce++) {
+    const { width, height } = cs.decodedShape({ reduce });
+    assert.equal(cs.reduceFor(width, height), reduce);
+  }
+  assert.equal(cs.reduceFor(1 << 20, 1), 0);
   assert.equal(decode(bytes).width, W);
 });
 
@@ -134,7 +140,15 @@ test("resize averages as an encode asked to resize does", () => {
   const data = resize(rgba, W, H, 16, 16, { content: "data" });
   assert.equal(data.length, 16 * 16 * 4);
   assert.throws(() => resize(new Uint16Array(W * H), W, H, 8, 8), TypeError);
-  assert.throws(() => resize(rgba, W, H, 0, 8), { code: "invalidRequest" });
+  assert.throws(() => resize(rgba, W, H, 0, 8), { code: "invalidParameter" });
+  // What is no image, and what asks more of the encoder than it allows.
+  const wide = new Uint8Array(32769);
+  assert.throws(() => encode(wide, 32769, 1), { code: "invalidImage" });
+  const layers = Array(16000).fill("all");
+  assert.throws(
+    () => encode(new Uint8Array(64 * 64), 64, 64, { levels: 0, precincts: [[0, 0]], layers }),
+    { code: "limitExceeded" },
+  );
 });
 
 test("an option's getter may encode again", () => {

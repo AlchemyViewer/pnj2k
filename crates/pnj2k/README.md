@@ -292,7 +292,7 @@ of input:
 |---|---|
 | Interleaved 8-bit pixels | `ImageRef` |
 | Interleaved 16-bit pixels | `ImageRef16` |
-| Planar components of 1 to 38 bits | `Components` |
+| Planar components of 1 to 38 bits | `PlanarImage` |
 
 ### Parameters
 

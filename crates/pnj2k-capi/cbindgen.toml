@@ -15,7 +15,7 @@ header = '''
  *   Every struct opens with struct_size, which the caller sets to sizeof
  *   the struct before passing it, whether the library reads it or fills
  *   it: zero the struct, then set struct_size, and every field has its
- *   default. A struct_size from another header is taken where it is a
+ *   default, as PNJ2K_INIT does where the struct is declared. A struct_size from another header is taken where it is a
  *   multiple of 8, as every sizeof is, from the struct's size in the
  *   first ABI that had it up to 4096. Fields named reserved must be
  *   zero, and the library writes them zero. Fields that hold an
@@ -26,14 +26,14 @@ header = '''
  *   Every function that can fail returns a pnj2k_status, PNJ2K_OK being 0.
  *   A call on a decoder keeps the message of its failure, which
  *   pnj2k_decoder_last_error returns, and the warnings of its success; they
- *   last until the next parse, extend, reach, image info or decode on that
- *   decoder, or its free. A call on an encoder keeps the message of its
- *   failure, which pnj2k_encoder_last_error returns, until the next encode
- *   or resize on that encoder, or its free. A transcode keeps the message
- *   of its failure, which pnj2k_transcoder_last_error returns, and the
- *   warnings of its success, until the next transcode on that transcoder,
- *   or its free. Calls that take none of them keep no message:
- *   pnj2k_status_message describes their status.
+ *   last until the next parse, extend, reach, layer ends, image info or
+ *   decode on that decoder, or its free. A call on an encoder keeps the
+ *   message of its failure, which pnj2k_encoder_last_error returns, until
+ *   the next encode or resize on that encoder, or its free. A transcode
+ *   keeps the message of its failure, which pnj2k_transcoder_last_error
+ *   returns, and the warnings of its success, until the next transcode on
+ *   that transcoder, or its free. Calls that take none of them keep no
+ *   message: pnj2k_status_message describes their status.
  *
  * Ownership
  *   The library keeps no pointer it is handed past the call, but the
@@ -80,6 +80,21 @@ usize_is_size_t = true
 # The headers its declarations use, and no others.
 no_includes = true
 sys_includes = ["stdbool.h", "stddef.h", "stdint.h"]
+after_includes = '''
+
+/*
+ * Starts a struct where it is declared, every field its default:
+ *
+ *   pnj2k_decode_params params = PNJ2K_INIT(pnj2k_decode_params);
+ *
+ * It takes C99 or C++11, and warns in neither of fields left out.
+ */
+#ifdef __cplusplus
+#define PNJ2K_INIT(type) \
+  ([] { type pnj2k_init = type(); pnj2k_init.struct_size = sizeof(type); return pnj2k_init; }())
+#else
+#define PNJ2K_INIT(type) { .struct_size = sizeof(type) }
+#endif'''
 
 [export]
 # Enumerations whose values the structs' uint32_t fields hold.

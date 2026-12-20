@@ -10,9 +10,9 @@ use std::{ptr, slice};
 
 use crate::types::{
     PNJ2K_ALIGNMENT, PNJ2K_BUFFER_TOO_SMALL, PNJ2K_CANCELLED, PNJ2K_DATA_MISMATCH, PNJ2K_INTERNAL,
-    PNJ2K_INVALID_ARGUMENT, PNJ2K_INVALID_DATA, PNJ2K_INVALID_REQUEST, PNJ2K_LIMIT_EXCEEDED,
-    PNJ2K_NOT_JPEG2000, PNJ2K_OK, PNJ2K_OUT_OF_MEMORY, PNJ2K_STRICT, PNJ2K_TRUNCATED,
-    PNJ2K_UNSUPPORTED, pnj2k_allocator, pnj2k_buffer, pnj2k_channel_definition,
+    PNJ2K_INVALID_ARGUMENT, PNJ2K_INVALID_DATA, PNJ2K_INVALID_IMAGE, PNJ2K_INVALID_REQUEST,
+    PNJ2K_LIMIT_EXCEEDED, PNJ2K_NOT_JPEG2000, PNJ2K_OK, PNJ2K_OUT_OF_MEMORY, PNJ2K_STRICT,
+    PNJ2K_TRUNCATED, PNJ2K_UNSUPPORTED, pnj2k_allocator, pnj2k_buffer, pnj2k_channel_definition,
     pnj2k_channel_mapping, pnj2k_codestream_params, pnj2k_comment, pnj2k_component,
     pnj2k_component_params, pnj2k_component_source, pnj2k_components, pnj2k_decode_params,
     pnj2k_encode_params, pnj2k_free_fn, pnj2k_image, pnj2k_info, pnj2k_jp2_params, pnj2k_layer,
@@ -28,9 +28,11 @@ pub(crate) enum Fail {
     Codec(pnj2k::Error),
     /// An argument is wrong.
     Argument(String),
-    /// The request cannot be met: an image the encoder or a resize cannot
-    /// take.
+    /// The request cannot be met.
     Request(String),
+    /// What the caller handed in is no image the encoder or a resize can
+    /// take.
+    Image(String),
     /// The caller's buffer is too small.
     TooSmall(String),
     /// The caller's allocator returned NULL for this many bytes.
@@ -50,6 +52,7 @@ impl Fail {
                 E::Unsupported(_) => PNJ2K_UNSUPPORTED,
                 E::LimitExceeded { .. } => PNJ2K_LIMIT_EXCEEDED,
                 E::InvalidRequest(_) | E::InvalidParameter(_) => PNJ2K_INVALID_REQUEST,
+                E::InvalidImage(_) => PNJ2K_INVALID_IMAGE,
                 E::OutOfMemory => PNJ2K_OUT_OF_MEMORY,
                 E::DataMismatch => PNJ2K_DATA_MISMATCH,
                 E::Strict(_) => PNJ2K_STRICT,
@@ -59,6 +62,7 @@ impl Fail {
             },
             Fail::Argument(_) => PNJ2K_INVALID_ARGUMENT,
             Fail::Request(_) => PNJ2K_INVALID_REQUEST,
+            Fail::Image(_) => PNJ2K_INVALID_IMAGE,
             Fail::TooSmall(_) => PNJ2K_BUFFER_TOO_SMALL,
             Fail::OutOfMemory(_) => PNJ2K_OUT_OF_MEMORY,
             Fail::Panic(_) => PNJ2K_INTERNAL,
@@ -79,9 +83,13 @@ impl Fail {
         use pnj2k::Error as E;
         match self {
             Fail::Codec(E::InvalidRequest(m) | E::Unsupported(m)) => (*m).to_owned(),
+            Fail::Codec(E::InvalidImage(m))
+            | Fail::Argument(m)
+            | Fail::Request(m)
+            | Fail::Image(m)
+            | Fail::TooSmall(m) => m.clone(),
             Fail::Codec(E::Strict(w)) => w.to_string(),
             Fail::Codec(e) => e.to_string(),
-            Fail::Argument(m) | Fail::Request(m) | Fail::TooSmall(m) => m.clone(),
             Fail::OutOfMemory(n) => format!("the allocator returned NULL for {n} bytes"),
             Fail::Panic(m) => format!("internal error (please report it): {m}"),
         }
@@ -208,12 +216,8 @@ unsafe impl Plain for pnj2k_progression_change {}
 unsafe impl Plain for pnj2k_component_params {}
 // SAFETY: raw pointers and integers.
 unsafe impl Plain for pnj2k_roi {}
-// SAFETY: raw pointers, integers and a float.
-unsafe impl Plain for pnj2k_codestream_params {
-    fn reserved_zero(&self) -> bool {
-        self.reserved == 0
-    }
-}
+// SAFETY: raw pointers, integers and floats.
+unsafe impl Plain for pnj2k_codestream_params {}
 // SAFETY: integers.
 unsafe impl Plain for pnj2k_channel_mapping {}
 // SAFETY: integers.
@@ -490,7 +494,7 @@ unsafe fn write_shared<T: Versioned>(ptr: *mut T, value: &T) -> Result<usize, Fa
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Side {
     /// The caller's pixels the call reads: rows that do not fit are an
-    /// image the call cannot take, `PNJ2K_INVALID_REQUEST`.
+    /// image the call cannot take, `PNJ2K_INVALID_IMAGE`.
     Source,
     /// The caller's buffer the call writes: rows that do not fit it are
     /// `PNJ2K_BUFFER_TOO_SMALL`.
@@ -518,7 +522,8 @@ impl Rows {
     ///
     /// Fails with `PNJ2K_INVALID_ARGUMENT` for a stride whose rows run
     /// past any buffer, with `side`'s status for a stride shorter than a
-    /// row, and with `PNJ2K_INVALID_REQUEST` for rows too long for memory.
+    /// row, and for rows too long for memory with `PNJ2K_INVALID_IMAGE` of a
+    /// source and `PNJ2K_INVALID_REQUEST` of an output.
     pub(crate) fn new(
         width: u32,
         pixel: usize,
@@ -527,11 +532,15 @@ impl Rows {
         side: Side,
     ) -> Result<Self, Fail> {
         let fits = |n: &usize| isize::try_from(*n).is_ok();
+        let too_large = |message: String| match side {
+            Side::Source => Fail::Image(message),
+            Side::Output => Fail::Request(message),
+        };
         let row = (width as usize)
             .checked_mul(pixel)
             .filter(fits)
             .ok_or_else(|| {
-                Fail::Request(format!(
+                too_large(format!(
                     "rows of {width} pixels of {pixel} bytes are larger than memory"
                 ))
             })?;
@@ -540,7 +549,7 @@ impl Rows {
         if stride < row {
             let message = format!("the stride is {stride} bytes, shorter than a row of {row}");
             return Err(match side {
-                Side::Source => Fail::Request(message),
+                Side::Source => Fail::Image(message),
                 Side::Output => Fail::TooSmall(message),
             });
         }
@@ -552,7 +561,7 @@ impl Rows {
                 .filter(fits)
                 .ok_or_else(|| {
                     if packed {
-                        Fail::Request(format!("{h} rows of {row} bytes are larger than memory"))
+                        too_large(format!("{h} rows of {row} bytes are larger than memory"))
                     } else {
                         arg(format!(
                             "the stride is {stride} bytes: {h} rows that far apart are larger \
@@ -829,7 +838,7 @@ pub(crate) fn guard(f: impl FnOnce() -> Result<(), Fail>) -> pnj2k_status {
 
 /// A static description of `status`.
 pub(crate) fn status_text(status: u32) -> &'static CStr {
-    const ALL: [(pnj2k_status, &CStr); 14] = [
+    const ALL: [(pnj2k_status, &CStr); 15] = [
         (PNJ2K_OK, c"success"),
         (
             PNJ2K_NOT_JPEG2000,
@@ -859,6 +868,7 @@ pub(crate) fn status_text(status: u32) -> &'static CStr {
         (PNJ2K_BUFFER_TOO_SMALL, c"the buffer is too small"),
         (PNJ2K_OUT_OF_MEMORY, c"out of memory"),
         (PNJ2K_INTERNAL, c"internal error"),
+        (PNJ2K_INVALID_IMAGE, c"not an image to encode"),
     ];
     ALL.iter()
         .find(|(s, _)| *s == status)

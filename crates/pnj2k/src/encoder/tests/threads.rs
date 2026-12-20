@@ -311,10 +311,10 @@ fn threaded_encodes_of_deep_components_match_one_thread() {
         .collect();
     let small: Vec<u8> = texture(w / 2, h / 2, 1, 9);
     let comps = [
-        ComponentRef::new(&*deep, w, h, w as usize).precision(24, true),
-        ComponentRef::new(&*small, w / 2, h / 2, (w / 2) as usize).subsampling(2, 2),
+        PlaneRef::new(&*deep, w, h, w as usize).precision(24, true),
+        PlaneRef::new(&*small, w / 2, h / 2, (w / 2) as usize).subsampling(2, 2),
     ];
-    let planar = Components::new(w, h, &comps);
+    let planar = PlanarImage::new(w, h, &comps);
     let rows: Vec<u16> = (0..w * h * 3).map(|i| (i * 40_503 % 4096) as u16).collect();
     let sixteen = ImageRef16::new(&rows, w, h, (w * 3) as usize, 3).precision(12);
     for reversible in [false, true] {
@@ -462,10 +462,10 @@ fn the_first_block_that_fails_names_the_error() {
     let deep: Vec<i32> = (0..w * h)
         .map(|i| (i.wrapping_mul(2_654_435_761)) as i32)
         .collect();
-    let comps: Vec<ComponentRef<'_>> = (0..3)
-        .map(|_| ComponentRef::new(&*deep, w, h, w as usize).precision(32, true))
+    let comps: Vec<PlaneRef<'_>> = (0..3)
+        .map(|_| PlaneRef::new(&*deep, w, h, w as usize).precision(32, true))
         .collect();
-    let image = Components::new(w, h, &comps);
+    let image = PlanarImage::new(w, h, &comps);
     let params = EncodeParams::builder()
         .reversible(true)
         .colour_transform(Some(false))
@@ -502,7 +502,7 @@ fn an_executor_that_runs_no_job_is_refused() {
     let mut encoder = spreading(&params, false);
     let refused = encoder.on(&idle).encode(&image);
     assert!(
-        matches!(refused, Err(Error::InvalidRequest(_))),
+        matches!(refused, Err(Error::ExecutorStopped)),
         "{refused:?}"
     );
     assert_eq!(idle.0.load(Ordering::Relaxed), 1);
@@ -563,13 +563,12 @@ fn what_the_threads_reserve_counts_against_what_the_image_allows() {
 
     // A byte short of the layouts and the threads' share together.
     encoder.working.most_laid = Some(laid + reserved - 1);
-    let Err(Error::InvalidParameter(refused)) = encoder.on(&eight).encode(&image) else {
+    let refused = encoder.on(&eight).encode(&image);
+    let Err(Error::LimitExceeded { what, value, limit }) = refused else {
         panic!("eight threads within an allowance a byte short of them");
     };
-    assert!(
-        refused.contains("working memory for 8 threads"),
-        "{refused}"
-    );
+    assert!(what.contains("the threads' working memory"), "{what}");
+    assert_eq!((value, limit), (laid + reserved, laid + reserved - 1));
     assert!(
         encoder.encode(&image).unwrap() == want,
         "on one thread, after eight were refused"
@@ -594,12 +593,12 @@ fn what_the_threads_reserve_counts_against_what_the_image_allows() {
     // on any number of threads.
     encoder.working.most_laid = Some(laid - 1);
     let on_one = encoder.encode(&image);
-    let Err(Error::InvalidParameter(layouts)) = &on_one else {
+    let Err(Error::LimitExceeded { what, .. }) = &on_one else {
         panic!("layouts past the allowance");
     };
     assert!(
-        layouts.contains("bytes of tile layouts for an image"),
-        "{layouts}"
+        what.contains("layouts") && !what.contains("threads"),
+        "{what}"
     );
     assert_eq!(encoder.on(&eight).encode(&image), on_one);
 }

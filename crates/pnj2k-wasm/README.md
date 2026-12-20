@@ -137,7 +137,9 @@ const { planes } = decodePlanes(bytes, { floatPlanes: true });
 for (const plane of planes) console.log(plane.width, plane.height, plane.precision);
 ```
 
-A `Decoder` decodes planes too, from a `Codestream`.
+A `Decoder` decodes planes too, from a `Codestream`. `format`, `flipRows`
+and `srgb` are for pixels, and `decodePlanes` throws for them, as `decode`
+does for `floatPlanes`.
 
 ## Streaming
 
@@ -187,7 +189,7 @@ on one thread, so to decode in parallel, keep one of each per worker.
   that holds it and the layers before it.
 - `info`, `components` (each one's precision, signedness and
   subsampling), `comments` (each one's registration, bytes and text),
-  `registration` (CRG offsets) and `minLevels` say what the headers
+  `registration` (CRG offsets) and `maxReduce` say what the headers
   hold.
 - `decodedShape(options)` gives the size and pixel format a decode with
   `options` would give, found without decoding.
@@ -277,7 +279,7 @@ holds whole.
 A parse, decode, encode or transcode that fails throws an `Error` named
 `Pnj2kError`. Its `code` says why: `"notJpeg2000"`, `"truncated"`,
 `"invalid"`, `"unsupported"`, `"limitExceeded"`, `"invalidRequest"`,
-`"invalidParameter"`, `"outOfMemory"` or `"strict"`. A strict mode
+`"invalidParameter"`, `"invalidImage"`, `"outOfMemory"` or `"strict"`. A strict mode
 failure's `warning` says what it refused.
 
 Options are checked before anything is decoded or encoded:

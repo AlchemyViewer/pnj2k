@@ -324,7 +324,7 @@ fn the_forward_colour_transform_undoes_the_inverse() {
 #[test]
 fn a_32_bit_colour_round_trip_comes_back_within_its_step() {
     use crate::decode::Samples;
-    use crate::encode::{ComponentRef, Components, Quantisation};
+    use crate::encode::{PlanarImage, PlaneRef, Quantisation};
     use crate::{Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, Mode};
 
     let (w, h) = (24u32, 20u32);
@@ -340,9 +340,9 @@ fn a_32_bit_colour_round_trip_comes_back_within_its_step() {
                 .collect()
         })
         .collect();
-    let comps: Vec<ComponentRef<'_>> = samples
+    let comps: Vec<PlaneRef<'_>> = samples
         .iter()
-        .map(|s| ComponentRef::new(&**s, w, h, w as usize).precision(32, false))
+        .map(|s| PlaneRef::new(&**s, w, h, w as usize).precision(32, false))
         .collect();
     let mut worst = [0.0f64; 2];
     for (mct, worst) in [false, true].into_iter().zip(&mut worst) {
@@ -354,7 +354,7 @@ fn a_32_bit_colour_round_trip_comes_back_within_its_step() {
             .build()
             .unwrap();
         let bytes = Encoder::new(params)
-            .encode(&Components::new(w, h, &comps))
+            .encode(&PlanarImage::new(w, h, &comps))
             .unwrap();
         let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
         let planes = Decoder::new()
@@ -384,7 +384,7 @@ fn a_32_bit_colour_round_trip_comes_back_within_its_step() {
 #[test]
 fn a_tile_decoded_whole_takes_the_colour_transform_back() {
     use crate::decode::Samples;
-    use crate::encode::{ComponentRef, Components, Quantisation};
+    use crate::encode::{PlanarImage, PlaneRef, Quantisation};
     use crate::{Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, Mode};
 
     let (w, h) = (24u32, 20u32);
@@ -395,9 +395,9 @@ fn a_tile_decoded_whole_takes_the_colour_transform_back() {
                 .collect()
         })
         .collect();
-    let comps: Vec<ComponentRef<'_>> = samples
+    let comps: Vec<PlaneRef<'_>> = samples
         .iter()
-        .map(|s| ComponentRef::new(&**s, w, h, w as usize).precision(20, false))
+        .map(|s| PlaneRef::new(&**s, w, h, w as usize).precision(20, false))
         .collect();
     let params = EncodeParams::builder()
         .reversible(false)
@@ -407,7 +407,7 @@ fn a_tile_decoded_whole_takes_the_colour_transform_back() {
         .build()
         .unwrap();
     let bytes = Encoder::new(params)
-        .encode(&Components::new(w, h, &comps))
+        .encode(&PlanarImage::new(w, h, &comps))
         .unwrap();
     let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
     let planes = Decoder::new()

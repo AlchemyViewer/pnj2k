@@ -144,7 +144,8 @@ test("a stream waits, rather than throws, before its main header is whole", () =
   const cs = new Codestream(secondLife.subarray(0, 1));
   assert.equal(cs.ready, false);
   assert.equal(cs.info, undefined);
-  assert.equal(cs.minLevels, undefined);
+  assert.equal(cs.maxReduce, undefined);
+  assert.throws(() => cs.reduceFor(1, 1), (e) => e.code === "truncated");
   assert.deepEqual(cs.warnings, []);
   assert.throws(() => new Decoder().decode(cs), { name: "Pnj2kError", code: "truncated" });
   const jp2 = encode(rgba, W, H, { jp2: true });

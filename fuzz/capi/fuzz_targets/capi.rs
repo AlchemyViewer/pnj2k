@@ -279,11 +279,12 @@ fn data_at(p: &mut Pick, data: &[u8]) -> (*const u8, bool) {
 /// `s`, of a call handed a NULL pointer whose count says it holds
 /// something, and which it reads, where `hole` is set: refused as an
 /// invalid argument, or, where `request` allows it, as an invalid request
-/// found before the pointer was read.
+/// or image found before the pointer was read.
 fn holed(s: pnj2k_status, hole: bool, request: bool) -> pnj2k_status {
     if hole {
         assert!(
-            s == PNJ2K_INVALID_ARGUMENT || (request && s == PNJ2K_INVALID_REQUEST),
+            s == PNJ2K_INVALID_ARGUMENT
+                || (request && matches!(s, PNJ2K_INVALID_REQUEST | PNJ2K_INVALID_IMAGE)),
             "status {s} for a NULL pointer with a count"
         );
     }
@@ -720,6 +721,33 @@ fn describe(p: &mut Pick, dec: *mut pnj2k_decoder, cs: *mut pnj2k_codestream, da
     // SAFETY: valid decoder, codestream, data and out struct.
     let s = unsafe { pnj2k_codestream_reach(dec, cs, at, data.len(), reach.at()) };
     wrote::<pnj2k_reach>(holed(said(dec, s), missing, false), &reach);
+
+    // Where the layers end: no more of them written than there is room for,
+    // each past the one before and within the data.
+    let mut ends = [u64::MAX; 8];
+    let capacity = p.int(0usize..=ends.len());
+    let mut count = usize::MAX;
+    // SAFETY: valid decoder, codestream and data, and room for what
+    // `capacity` says.
+    let s = unsafe {
+        pnj2k_codestream_layer_ends(
+            dec,
+            cs,
+            data.as_ptr(),
+            data.len(),
+            ends.as_mut_ptr(),
+            capacity,
+            &raw mut count,
+        )
+    };
+    if said(dec, s) == PNJ2K_OK {
+        let held = count.min(capacity);
+        assert!(ends[held..].iter().all(|&e| e == u64::MAX), "{ends:?}");
+        assert!(ends[..held].is_sorted(), "{ends:?}");
+        assert!(ends[..held].iter().all(|&e| e <= data.len() as u64));
+    } else {
+        assert_eq!(count, usize::MAX, "a failed call wrote its count");
+    }
 }
 
 fn decode_parsed(
@@ -910,7 +938,7 @@ fn transcode(p: &mut Pick, data: &[u8]) {
     let s = unsafe { pnj2k_codestream_parse(dec, data.as_ptr(), cut, parse.at(), &mut cs) };
     if refused(said(dec, s), &[&parse]) == PNJ2K_OK {
         let strict = parse_value.mode == pnj2k_mode::PNJ2K_MODE_STRICT as u32;
-        transcode_parsed(p, cs, data, strict);
+        transcode_parsed(p, cs, data, parse.at(), strict);
         // SAFETY: the codestream the parse made, freed once.
         unsafe { pnj2k_codestream_free(cs) };
     }
@@ -918,13 +946,20 @@ fn transcode(p: &mut Pick, data: &[u8]) {
     unsafe { pnj2k_decoder_free(dec) };
 }
 
-/// Transcodes `cs`, parsed from `data` strictly where `strict` says.
+/// Transcodes `cs`, parsed from `data` with `parse`, strictly where `strict`
+/// says.
 ///
 /// A transcode that succeeds sets none but the flags of `REPAIRS`; one
 /// that says it passed its input through gives the input as it is; and one
 /// of a codestream parsed strictly keeps no warning, a strict decode having
 /// refused what it would have warned of.
-fn transcode_parsed(p: &mut Pick, cs: *const pnj2k_codestream, data: &[u8], strict: bool) {
+fn transcode_parsed(
+    p: &mut Pick,
+    cs: *const pnj2k_codestream,
+    data: &[u8],
+    parse: *const pnj2k_parse_params,
+    strict: bool,
+) {
     let alloc = allocator(p);
     // SAFETY: NULL or an allocator struct of the size it claims.
     let tr = unsafe { pnj2k_transcoder_new(ptr_of(&alloc)) };
@@ -955,6 +990,39 @@ fn transcode_parsed(p: &mut Pick, cs: *const pnj2k_codestream, data: &[u8], stri
         )
     };
     let s = holed(transcoded(tr, s), missing, false);
+    // From the bytes in one call, parsed as the codestream was, under its
+    // limits, which can bound what is written: what the two calls gave,
+    // where they gave anything.
+    if s == PNJ2K_OK && params.is_none() && p.bool() {
+        // SAFETY: integers and raw pointers, for which zeros are values.
+        let mut once: pnj2k_buffer = unsafe { zeroed() };
+        once.struct_size = size_of::<pnj2k_buffer>();
+        // SAFETY: a valid transcoder, data, parse parameters and buffer.
+        let again = unsafe {
+            pnj2k_transcode_data(
+                tr,
+                data.as_ptr(),
+                data.len(),
+                parse,
+                null(),
+                &raw mut once,
+                null_mut(),
+            )
+        };
+        if transcoded(tr, again) == PNJ2K_OK {
+            let first = read_back::<pnj2k_buffer>(&buf);
+            // SAFETY: the bytes the two calls handed out, not yet freed.
+            let (a, b) = unsafe {
+                (
+                    std::slice::from_raw_parts(first.data, first.len),
+                    std::slice::from_raw_parts(once.data, once.len),
+                )
+            };
+            assert!(a == b, "one call and two gave other bytes");
+            // SAFETY: the buffer the call filled, freed once.
+            unsafe { pnj2k_buffer_free(&raw mut once) };
+        }
+    }
     let mut structs = vec![&buf];
     structs.extend(&params);
     structs.extend(&report);
@@ -1250,7 +1318,9 @@ fn codestream_params(p: &mut Pick, held: &mut Held) -> pnj2k_codestream_params {
     c.registration = plain(held, p, &registration, named(PNJ2K_CS_REGISTRATION));
     c.registration_count = registration.len() / 2;
     c.ht_sets = p.rarely(1..=2);
-    c.reserved = u32::from(p.int(0u8..=31) == 31);
+    c.drop_opaque_alpha = p.int(0..=2);
+    c.weighting_strength = f64::from(p.int(0u8..=40)) / 32.0;
+    c.alpha_weight = f64::from(p.int(0u16..=700)) / 10.0;
     c
 }
 
