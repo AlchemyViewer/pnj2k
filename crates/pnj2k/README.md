@@ -74,7 +74,7 @@ Rust 1.89 or later is required.
 |---|---|
 | `parallel` | Implements `Executor` for rayon thread pools. An `Executor` is what a decode, an encode or a transcode spreads over threads on ([Threads](#threads)). |
 | `markers` | `Codestream::markers`: the markers a parse meets, for tools that describe a codestream. Without the feature, no other parse carries its code. |
-| `rows` | `Decoder::decode_rows`: hands a decode's rows to a `RowSink` four at a time as they are made, with the mip levels below them, as box mips or from the resolutions the decode passes through. No image of the decode's size is made. |
+| `rows` | `Decoder::decode_rows`: hands a decode's rows to a `RowSink` four at a time as they are made, with the mip levels below them, as box mips or from the resolutions the decode passes through. Most decodes of an image one tile across make no image of the decode's size; the method's documentation lists the conditions. |
 | `timing` | `Decoder::timings`: the time the last decode spent reading packet headers, decoding code-blocks, in the wavelet and packing pixels. It costs every decode about 1% (6% on images of 32 by 32 pixels). |
 | `unstable-measure` | Measurement hooks used by this repository's tools. It is outside semantic versioning. |
 
@@ -194,9 +194,9 @@ fn main() -> Result<(), pnj2k::Error> {
 
 ### The shortest prefix
 
-A prefix that ends before the first tile-part's SOT marker and the two
-bytes after it gives `Error::Truncated`, since a longer one may hold more
-of the main header. `Codestream::parse_main_header` takes it, and decodes
+A prefix that ends before both bytes of the first tile-part's SOT marker
+gives `Error::Truncated`, since a longer one may hold more of the main
+header. `Codestream::parse_main_header` takes it, and decodes
 to every component's mid-level.
 
 ### Rows from a prefix
@@ -207,10 +207,11 @@ can be put on screen at each step of its arrival:
 
 - The first level is the pixels `decode_into` gives of the same prefix,
   byte for byte, with the same `Reach` and warnings.
-- Each mip level the codestream has a resolution for is, within a code
-  value, what a decode of the prefix discarding as many levels gives.
-  Those below are the means of the level above, as for a whole
-  codestream.
+- The mip levels are made as for a whole codestream. By default each is
+  the means of the level above. With `MipFilter::Wavelet`, where the
+  decode makes no image of its size, each level the codestream has a
+  resolution for is, within a code value, what a decode of the prefix
+  discarding as many levels gives.
 - A codestream parsed once and extended as its bytes arrive hands out the
   rows a parse of each prefix afresh does, on one thread or over several.
 - A main header read alone hands out mid-level rows.

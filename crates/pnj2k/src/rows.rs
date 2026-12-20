@@ -1,8 +1,11 @@
 //! Rows a decode hands out as it makes them, and the mip levels below
 //! them ([`Decoder::decode_rows`](crate::Decoder::decode_rows)).
 //!
-//! The rows of the resolution decoded are written a band of four at a
-//! time into a buffer of four rows, and handed out as each band is done.
+//! Under the conditions that method lists, the rows of the resolution
+//! decoded are written a band of four at a time into a buffer of four rows,
+//! and handed out as each band is done. Other decodes make the image first,
+//! and hand out its rows from there.
+//!
 //! A full decode makes every lower resolution's lines on its way up, each
 //! once and in order, as the level above takes it: the pipeline's taps
 //! ([`RowTap`]) copy each such line out as it is made final, and the lines of
@@ -75,6 +78,7 @@ impl std::fmt::Debug for RowTap<'_> {
     not(feature = "rows"),
     expect(
         clippy::elidable_lifetime_names,
+        clippy::unnecessary_wraps,
         clippy::unused_self,
         reason = "the forms the `rows` feature's take"
     )
@@ -133,15 +137,27 @@ impl<'a> RowTap<'a> {
     }
 
     /// Starts a tile, whose colour transform joins the first three
-    /// channels where `mct`.
+    /// channels where `mct`, of a decode that counts `counted` bytes
+    /// against its limit.
     #[inline(always)]
-    pub(crate) fn tile(&self, mct: bool) {
+    pub(crate) fn tile(&self, mct: bool, counted: u64) -> Result<(), crate::Error> {
         #[cfg(feature = "rows")]
         if let Some(to) = self.to {
-            to.tile(mct);
+            return to.tile(mct, counted);
         }
-        #[cfg(not(feature = "rows"))]
-        let _ = mct;
+        let _ = (mct, counted);
+        Ok(())
+    }
+
+    /// Notes that the decode counts `counted` bytes against its limit.
+    #[inline(always)]
+    pub(crate) fn count(&self, counted: u64) -> Result<(), crate::Error> {
+        #[cfg(feature = "rows")]
+        if let Some(to) = self.to {
+            return to.count(counted);
+        }
+        let _ = counted;
+        Ok(())
     }
 
     /// Hands out the band of rows of the resolution decoded from `top`,
@@ -164,13 +180,15 @@ impl<'a> RowTap<'a> {
 
 #[cfg(feature = "rows")]
 mod on {
+    use std::collections::VecDeque;
     use std::sync::Mutex;
 
     use fearless_simd::Level as Isa;
 
-    use crate::Error;
+    use crate::decoder::DECODED_BYTES;
     use crate::output::PixelFormat;
     use crate::transform::{kernels, vector};
+    use crate::{Error, limits};
 
     use super::ChainTap;
 
@@ -279,8 +297,9 @@ mod on {
     pub enum MipFilter {
         /// From the codestream's resolutions below the one decoded, where
         /// it has them, made from the lines a decode passes through with no
-        /// second decode; below the codestream's lowest resolution, the
-        /// rounded mean of each two by two pixels of the level above.
+        /// second decode; below the codestream's lowest resolution, and
+        /// where the image is decoded first, the rounded mean of each two by
+        /// two pixels of the level above.
         ///
         /// A resolution's samples are the wavelet's low band: a sharper
         /// filter than a box, each sample on a pixel of the level above
@@ -306,8 +325,9 @@ mod on {
         pub filter: MipFilter,
         /// An alpha-test cutoff: where set, each level below the first has
         /// its alpha scaled so that the share of its pixels with alpha at
-        /// or above the cutoff is level 0's. An image without alpha, and a
-        /// cutoff of 0, which every pixel passes, are left as made.
+        /// or above the cutoff is as near level 0's as one scale brings it:
+        /// a level of one pixel has none or all. An image without alpha, and
+        /// a cutoff of 0, which every pixel passes, are left as made.
         pub coverage: Option<u8>,
     }
 
@@ -328,8 +348,8 @@ mod on {
             self
         }
 
-        /// These options with the levels' alpha scaled to keep level 0's
-        /// coverage at `cutoff`.
+        /// These options with the levels' alpha scaled to bring their
+        /// coverage at `cutoff` as near level 0's as one scale can.
         #[must_use]
         pub const fn coverage(mut self, cutoff: u8) -> Self {
             self.coverage = Some(cutoff);
@@ -357,6 +377,18 @@ mod on {
         Float(&'a [f32]),
     }
 
+    impl Tapped<'_> {
+        /// The bytes of its samples.
+        fn bytes(&self) -> u64 {
+            let bytes = match self {
+                Self::Fix(s) | Self::Rev16(s) => size_of_val(*s),
+                Self::Rev32(s) => size_of_val(*s),
+                Self::Float(s) => size_of_val(*s),
+            };
+            bytes as u64
+        }
+    }
+
     /// What a decode's taps lead to ([`super::RowTap`]).
     pub(crate) trait Taps: Sync {
         /// Line `v` of resolution `res` of the chain `at`, final.
@@ -367,8 +399,11 @@ mod on {
         fn base(&self, top: u32, count: u32, band: &[u8], stride: usize) -> Result<(), Error>;
 
         /// A tile starts, whose colour transform joins the first three
-        /// channels where `mct`.
-        fn tile(&self, mct: bool);
+        /// channels where `mct`, of a decode that counts `counted` bytes.
+        fn tile(&self, mct: bool, counted: u64) -> Result<(), Error>;
+
+        /// The decode counts `counted` bytes against its limit from here.
+        fn count(&self, counted: u64) -> Result<(), Error>;
     }
 
     /// A line copied out of its chain, waiting for the other channels' at
@@ -382,24 +417,34 @@ mod on {
     }
 
     impl Line {
-        /// Whether a line of `tapped`'s kind could be copied into this
-        /// one's buffer.
+        /// Whether `tapped` could be copied into this line's buffer as it
+        /// is: of its kind, and no longer than it.
         fn holds(&self, tapped: &Tapped<'_>) -> bool {
-            matches!(
+            let alike = matches!(
                 (self, tapped),
                 (Self::Fix(_), Tapped::Fix(_))
                     | (Self::Rev16(_), Tapped::Rev16(_))
                     | (Self::Rev32(_), Tapped::Rev32(_))
                     | (Self::Float(_), Tapped::Float(_))
-            )
+            );
+            alike && tapped.bytes() <= self.bytes()
+        }
+
+        /// The bytes of its buffer.
+        fn bytes(&self) -> u64 {
+            match self {
+                Self::Fix(v) | Self::Rev16(v) => limits::held(v),
+                Self::Rev32(v) => limits::held(v),
+                Self::Float(v) => limits::held(v),
+            }
         }
 
         /// A line of `tapped`, its samples divided by `factor` where that
-        /// is not 1, in `spare`'s buffer where it has one of the kind.
+        /// is not 1, in the buffer of `spare`, which [`holds`](Self::holds)
+        /// it, or in one of its own.
         fn of(tapped: Tapped<'_>, factor: f32, spare: Option<Self>) -> Result<Self, Error> {
             #[expect(clippy::float_cmp, reason = "1.0 is given exactly")]
             let scaled = factor != 1.0;
-            let spare = spare.filter(|s| s.holds(&tapped));
             Ok(match tapped {
                 Tapped::Fix(s) => {
                     let mut v = match spare {
@@ -461,7 +506,7 @@ mod on {
     /// Makes `v` a copy of `from`.
     fn fill<T: Copy>(v: &mut Vec<T>, from: &[T]) -> Result<(), Error> {
         v.clear();
-        v.try_reserve(from.len())?;
+        v.try_reserve_exact(from.len())?;
         v.extend_from_slice(from);
         Ok(())
     }
@@ -497,7 +542,7 @@ mod on {
         made: u32,
         /// Of a resolution passed, each channel's lines waiting for the
         /// others' at their row, by row, and the buffers of lines done.
-        waiting: [Vec<(u32, Line)>; CHANNELS],
+        waiting: [VecDeque<(u32, Line)>; CHANNELS],
         spare: [Vec<Line>; CHANNELS],
         /// Where the level goes out flipped: its last eight rows fed, by
         /// row mod 8, a band of them reversed, the rows fed, and the
@@ -541,6 +586,7 @@ mod on {
         coverage: Option<(u8, usize)>,
         /// Level 0's pixels passing an alpha test at the cutoff, and all.
         passed: (u64, u64),
+        room: Room,
     }
 
     impl std::fmt::Debug for Outlet<'_> {
@@ -562,15 +608,99 @@ mod on {
         pub(crate) source: Source,
     }
 
+    /// The bytes an [`Outlet`] holds of one level.
+    struct Held {
+        /// The band being made, but of the resolution decoded, which the
+        /// decode holds.
+        band: u64,
+        /// The rows fed last and a band of them reversed, where the level
+        /// goes out flipped.
+        ring: u64,
+        reversed: u64,
+        /// Every row, where the level's alpha is scaled.
+        whole: u64,
+    }
+
+    impl Plan {
+        /// What is held of the level, of pixels of `channels`, flipped where
+        /// `flip` and its alpha scaled where `scaled`.
+        fn held(&self, channels: usize, flip: bool, scaled: bool) -> Held {
+            let of = |on: bool, rows: u32, width: u32| {
+                let row = u64::from(width) * channels as u64;
+                if on {
+                    row.saturating_mul(u64::from(rows))
+                } else {
+                    0
+                }
+            };
+            Held {
+                band: of(self.source != Source::Decoded, BAND, self.span),
+                ring: of(flip, 2 * BAND, self.width),
+                reversed: of(flip, BAND, self.width),
+                whole: of(scaled, self.height, self.width),
+            }
+        }
+    }
+
+    /// What a decode counts against
+    /// [`max_decoded_bytes`](crate::Limits::max_decoded_bytes) while it hands
+    /// out its rows.
+    #[derive(Clone, Copy, Debug)]
+    struct Room {
+        limit: u64,
+        /// The decode's count, what is held of the levels in it.
+        counted: u64,
+        /// The lines waiting for other channels', which no count has before
+        /// they come: as many as one channel's come ahead of another's.
+        lines: u64,
+    }
+
+    impl Room {
+        /// Checks that `more` bytes are within the limit.
+        fn check(&self, more: u64) -> Result<(), Error> {
+            let value = self.counted.saturating_add(self.lines).saturating_add(more);
+            limits::check(DECODED_BYTES, value, self.limit)
+        }
+    }
+
     /// A buffer of `len` bytes.
-    fn zeroed(len: usize) -> Result<Vec<u8>, Error> {
+    fn zeroed(len: u64) -> Result<Vec<u8>, Error> {
+        let len = usize::try_from(len).map_err(|_| Error::OutOfMemory)?;
         let mut v = Vec::new();
         v.try_reserve_exact(len)?;
         v.resize(len, 0);
         Ok(v)
     }
 
+    /// The cutoff whose coverage the levels below the first keep, and the
+    /// alpha channel, where `coverage` asks for one that pixels of `format`
+    /// can fail.
+    fn scaled_to(format: PixelFormat, coverage: Option<u8>) -> Option<(u8, usize)> {
+        let channels = format.channels();
+        let alpha = matches!(channels, 2 | 4).then_some(channels - 1);
+        coverage.filter(|&c| c > 0).zip(alpha)
+    }
+
     impl<'s> Outlet<'s> {
+        /// The bytes an outlet for levels as `plans` say holds, as
+        /// [`new`](Self::new) takes them, but for the lines waiting for
+        /// other channels', which it counts as they come
+        /// ([`within`](Self::within)).
+        pub(crate) fn bytes(
+            format: PixelFormat,
+            plans: &[Plan],
+            (flip, coverage): (bool, Option<u8>),
+        ) -> u64 {
+            let scaled = scaled_to(format, coverage).is_some();
+            let lists = plans.len() * (size_of::<Level>() + size_of::<u32>());
+            plans
+                .iter()
+                .enumerate()
+                .map(|(m, p)| p.held(format.channels(), flip, scaled && m > 0))
+                .flat_map(|h| [h.band, h.ring, h.reversed, h.whole])
+                .fold(lists as u64, u64::saturating_add)
+        }
+
         /// An outlet to `sink` for levels as `plans` say, the first the
         /// resolution decoded, of pixels in `format` whose first channel is
         /// component `first`, through the colour transform where `mct`,
@@ -587,45 +717,26 @@ mod on {
             (flip, coverage): (bool, Option<u8>),
         ) -> Result<Self, Error> {
             let channels = format.channels();
-            let alpha = matches!(channels, 2 | 4).then_some(channels - 1);
-            let coverage = coverage.filter(|&c| c > 0).zip(alpha);
+            let coverage = scaled_to(format, coverage);
             let mut levels = Vec::new();
             levels.try_reserve_exact(plans.len())?;
             for (m, p) in plans.iter().enumerate() {
-                let row = p.width as usize * channels;
-                let band = if p.source == Source::Decoded {
-                    Vec::new()
-                } else {
-                    zeroed(BAND as usize * p.span as usize * channels)?
-                };
-                let (ring, reversed) = if flip {
-                    (
-                        zeroed(2 * BAND as usize * row)?,
-                        zeroed(BAND as usize * row)?,
-                    )
-                } else {
-                    (Vec::new(), Vec::new())
-                };
-                let whole = if coverage.is_some() && m > 0 {
-                    zeroed(row * p.height as usize)?
-                } else {
-                    Vec::new()
-                };
+                let held = p.held(channels, flip, coverage.is_some() && m > 0);
                 levels.push(Level {
                     width: p.width,
                     height: p.height,
                     span: p.span as usize,
                     source: p.source,
-                    band,
+                    band: zeroed(held.band)?,
                     top: 0,
                     made: 0,
                     waiting: Default::default(),
                     spare: Default::default(),
-                    ring,
-                    reversed,
+                    ring: zeroed(held.ring)?,
+                    reversed: zeroed(held.reversed)?,
                     fed: 0,
                     next: Some((p.height - 1) / BAND * BAND),
-                    whole,
+                    whole: zeroed(held.whole)?,
                 });
             }
             let mut before = Vec::new();
@@ -645,7 +756,40 @@ mod on {
                 flip,
                 coverage,
                 passed: (0, 0),
+                room: Room {
+                    limit: u64::MAX,
+                    counted: 0,
+                    lines: 0,
+                },
             })
+        }
+
+        /// The outlet holding the lines that wait for other channels' to
+        /// `limit` bytes, with the `counted` bytes the decode counts.
+        pub(crate) fn within(mut self, limit: u64, counted: u64) -> Self {
+            self.room = Room {
+                limit,
+                counted,
+                lines: 0,
+            };
+            self
+        }
+
+        /// Takes `counted` for the bytes the decode counts, and lets the
+        /// buffers of lines done go where they are then past the limit.
+        fn count(&mut self, counted: u64) -> Result<(), Error> {
+            self.room.counted = counted;
+            if self.room.check(0).is_err() {
+                for line in self
+                    .levels
+                    .iter_mut()
+                    .flat_map(|l| &mut l.spare)
+                    .flat_map(|s| s.drain(..))
+                {
+                    self.room.lines -= line.bytes();
+                }
+            }
+            self.room.check(0)
         }
 
         /// Hands out the band of the resolution decoded from row `top`,
@@ -697,8 +841,10 @@ mod on {
                     for top in (0..height).step_by(BAND as usize) {
                         let count = BAND.min(height - top);
                         self.hand_out(m, top, count, &whole[top as usize * row..], row);
+                        if let Some(e) = self.error {
+                            return Err(e);
+                        }
                     }
-                    self.levels[m].whole = whole;
                 }
             }
             match self.error {
@@ -890,19 +1036,48 @@ mod on {
                 return Ok(());
             }
             let factor = if res == 0 { at.lowest } else { 1.0 };
-            let line = Line::of(tapped, factor, level.spare[k].pop())?;
+            // Into a line done's buffer, or one more, counted.
+            let spare = match level.spare[k].pop() {
+                Some(line) if line.holds(&tapped) => Some(line),
+                other => {
+                    self.room.lines -= other.map_or(0, |line| line.bytes());
+                    self.room.check(tapped.bytes())?;
+                    None
+                }
+            };
+            let fresh = spare.is_none();
+            let line = Line::of(tapped, factor, spare)?;
+            if fresh {
+                self.room.lines += line.bytes();
+            }
             if line.len() < level.span {
                 return Err(Error::InvalidRequest(
                     "a resolution's line is narrower than its level",
                 ));
             }
             let waiting = &mut level.waiting[k];
-            match waiting.iter().position(|&(r, _)| r >= row) {
-                Some(i) if waiting[i].0 == row => waiting[i].1 = line,
-                Some(i) => waiting.insert(i, (row, line)),
-                None => {
-                    waiting.try_reserve(1)?;
-                    waiting.push((row, line));
+            if waiting.len() == waiting.capacity() {
+                // Room for as many lines again, and for as many done: a
+                // channel has no more buffers than lines have waited.
+                let (now, more) = (waiting.capacity(), waiting.len().max(BAND as usize));
+                let entry = (size_of::<(u32, Line)>() + size_of::<Line>()) as u64;
+                self.room.check((now + more) as u64 * entry)?;
+                self.room.lines += more as u64 * entry;
+                waiting.try_reserve_exact(more)?;
+                let spare = &mut level.spare[k];
+                spare.try_reserve_exact(now + more - spare.len())?;
+            }
+            // A chain gives its lines in order, mostly: one channel's may
+            // all wait for the next's, so none is looked for among them.
+            if waiting.back().is_none_or(|&(r, _)| r < row) {
+                waiting.push_back((row, line));
+            } else {
+                let i = waiting.partition_point(|&(r, _)| r < row);
+                if waiting[i].0 == row {
+                    let old = std::mem::replace(&mut waiting[i].1, line);
+                    self.room.lines -= old.bytes();
+                } else {
+                    waiting.insert(i, (row, line));
                 }
             }
             // Each row every channel has, in order.
@@ -911,13 +1086,13 @@ mod on {
                 let next = level.made;
                 let ready = level.waiting[..channels]
                     .iter()
-                    .all(|w| w.first().is_some_and(|&(r, _)| r == next));
+                    .all(|w| w.front().is_some_and(|&(r, _)| r == next));
                 if !ready {
                     return Ok(());
                 }
                 let mut lines: [Option<Line>; CHANNELS] = Default::default();
                 for (l, w) in lines.iter_mut().zip(&mut level.waiting[..channels]) {
-                    *l = Some(w.remove(0).1);
+                    *l = w.pop_front().map(|(_, line)| line);
                 }
                 let span = level.span;
                 let at = (next - level.top) as usize * span * channels;
@@ -1051,11 +1226,19 @@ mod on {
             outlet.base_band(top, count, band, stride)
         }
 
-        fn tile(&self, mct: bool) {
+        fn tile(&self, mct: bool, counted: u64) -> Result<(), Error> {
             let mut outlet = self
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             outlet.mct = mct;
+            outlet.count(counted)
+        }
+
+        fn count(&self, counted: u64) -> Result<(), Error> {
+            let mut outlet = self
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            outlet.count(counted)
         }
     }
 
@@ -1138,3 +1321,6 @@ mod on {
         }
     }
 }
+
+#[cfg(all(test, feature = "rows"))]
+mod tests;

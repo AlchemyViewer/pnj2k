@@ -1235,8 +1235,10 @@ enum Target<'t> {
         x0: u32,
         y0: u32,
         flip: bool,
-        /// The bytes of the whole image's pixels before `out`: none,
-        /// but for a band of rows, which has the bytes of its own rows.
+        /// The rows of the whole image before `out`: none, but for a band
+        /// of rows, which has the bytes of its own rows. Their bytes may be
+        /// more than a `usize` counts, where `out` is all that is held of
+        /// the image.
         skip: usize,
         /// Where the rows go as they are written, in a decode that hands
         /// them out a band at a time ([`crate::rows`]): `out` then holds a
@@ -1743,7 +1745,7 @@ const IRR32_PRECISION: u8 = 16;
 /// [`Limits::max_decoded_bytes`](crate::Limits::max_decoded_bytes). A decode
 /// that fails on that limit is tried again without the buffers it kept, so
 /// every check of the limit names it by this.
-const DECODED_BYTES: &str = "decoded bytes";
+pub(crate) const DECODED_BYTES: &str = "decoded bytes";
 
 /// The most components a decode interleaves.
 const MAX_CHANNELS: usize = 4;
@@ -3056,7 +3058,7 @@ impl Decoder {
             }
             Transform::Absent => false,
         };
-        target.tap().tile(mct_ok);
+        target.tap().tile(mct_ok, self.counted)?;
         // The budget works out the paths from the headers ([`tile_path`]),
         // and must come to these.
         debug_assert!(
@@ -3239,7 +3241,8 @@ impl Decoder {
             let (room, contributions) = self.ahead.plan(&input)?;
             // Workers only for the threads the tile's decode starts.
             let started = self.ahead.threads_for(jobs);
-            self.check_copies(cs, &room, contributions, started)?;
+            let counted = self.check_copies(cs, &room, contributions, started)?;
+            target.tap().count(counted)?;
             self.ahead
                 .ready(started, self.level, &room, contributions)?;
             self.t1.reserve(&room)?;
@@ -3341,18 +3344,20 @@ impl Decoder {
     /// `room` and `contributions` as [`Ahead::plan`] gives them, which on
     /// one thread grows with the input: as many times over as there are
     /// decoders beside this one, each making as much for its own tile.
+    /// Gives what the decode counts with them.
     fn check_copies(
         &self,
         cs: &Codestream,
         room: &tier1::Room,
         contributions: usize,
         threads: usize,
-    ) -> Result<(), Error> {
+    ) -> Result<u64, Error> {
         let copy = room.copy_bytes() + (contributions * size_of::<Contribution>()) as u64;
         let beside = self.share.map_or(1, |(_, decoders)| decoders);
         let copies = copy.saturating_mul(threads as u64).saturating_mul(beside);
         let counted = self.counted.saturating_add(copies);
-        limits::check(DECODED_BYTES, counted, cs.limits.max_decoded_bytes)
+        limits::check(DECODED_BYTES, counted, cs.limits.max_decoded_bytes)?;
+        Ok(counted)
     }
 
     /// Decodes a tile line by line as two bands of its rows at once, above
@@ -3557,7 +3562,7 @@ impl Decoder {
         let tap = *tap;
         let rows = (mid - y0) as usize;
         let cut = if flip { height as usize - rows } else { rows };
-        let (head, tail) = out.split_at_mut((cut * stride).saturating_sub(skip));
+        let (head, tail) = out.split_at_mut(cut.saturating_sub(skip) * stride);
         let (head, tail) = (
             Target::Pixels {
                 out: head,
@@ -3577,7 +3582,7 @@ impl Decoder {
                 x0,
                 y0,
                 flip,
-                skip: skip.max(cut * stride),
+                skip: skip.max(cut),
                 rows: tap,
                 rgba,
             },
@@ -5157,7 +5162,7 @@ fn row_written(target: &mut Target<'_>, y: u32) -> Result<(), Error> {
         if next.is_multiple_of(crate::rows::BAND) || next == *height {
             let top = (next - 1) / crate::rows::BAND * crate::rows::BAND;
             rows.base(top, next - top, out, *stride)?;
-            *skip = next as usize * *stride;
+            *skip = next as usize;
         }
     }
     #[cfg(not(feature = "rows"))]
@@ -5254,7 +5259,7 @@ fn pixel_lines<'t>(
     };
     let channels = if *rgba { 4 } else { channels };
     let row = output::flip_row((y - *y0) as usize, *height as usize, *flip);
-    let first = row * *stride + (rect.x0 - *x0) as usize * channels - *skip;
+    let first = (row - *skip) * *stride + (rect.x0 - *x0) as usize * channels;
     // A row's bytes, which no buffer holds more of than `isize::MAX`.
     let step = *stride as isize;
     let at = PixelLines {
@@ -5318,7 +5323,7 @@ fn pixel_row<'t>(
     };
     let channels = if *rgba { 4 } else { channels };
     let row = output::flip_row((y - *y0) as usize, *height as usize, *flip);
-    let start = row * *stride + (rect.x0 - *x0) as usize * channels - *skip;
+    let start = (row - *skip) * *stride + (rect.x0 - *x0) as usize * channels;
     Some(&mut out[start..start + rect.width() as usize * channels])
 }
 
@@ -7353,7 +7358,7 @@ fn fill(target: &mut Target<'_>, index: usize, region: Rect, channels: usize) {
             let size = if *rgba { 4 } else { channels };
             for y in region.y0..region.y1 {
                 let row = output::flip_row((y - *y0) as usize, *height as usize, *flip);
-                let start = row * *stride + (region.x0 - *x0) as usize * size - *skip;
+                let start = (row - *skip) * *stride + (region.x0 - *x0) as usize * size;
                 let pixels =
                     out[start..start + region.width() as usize * size].chunks_exact_mut(size);
                 for px in pixels {
@@ -7411,7 +7416,7 @@ fn put_plane(target: &mut Target<'_>, index: usize, channels: usize, plane: &Pla
     let size = if *rgba { 4 } else { channels };
     for y in 0..plane.height {
         let row = output::flip_row((plane.y0 + y - *y0) as usize, *height as usize, *flip);
-        let start = row * *stride + (plane.x0 - *x0) as usize * size - *skip;
+        let start = (row - *skip) * *stride + (plane.x0 - *x0) as usize * size;
         let pixels = out[start..start + plane.width as usize * size].chunks_exact_mut(size);
         for (x, px) in pixels.enumerate() {
             let v = plane.get(x as u32, y).clamp(0, 255) as u8;

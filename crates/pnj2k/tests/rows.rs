@@ -2,7 +2,9 @@
 //! levels below them ([`Decoder::decode_rows`]).
 #![cfg(feature = "rows")]
 
-use pnj2k::decode::{ImageMut, MipFilter, Mips, RowSink, Rows, ScopedThreads};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use pnj2k::decode::{ImageMut, MipFilter, Mips, PixelFormat, RowSink, Rows, ScopedThreads};
 use pnj2k::encode::Tiles;
 use pnj2k::{Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, Error, ImageRef, Mode};
 
@@ -46,6 +48,7 @@ struct Collect {
 struct Level {
     width: u32,
     height: u32,
+    format: PixelFormat,
     channels: usize,
     pixels: Vec<u8>,
     next: u32,
@@ -53,13 +56,15 @@ struct Level {
 
 impl Collect {
     fn new(cs: &Codestream, req: &DecodeRequest<'_>, levels: u8) -> Self {
-        let channels = cs.decoded_shape(req).unwrap().format.channels();
+        let format = cs.decoded_shape(req).unwrap().format;
+        let channels = format.channels();
         let levels = (0..levels)
             .map(|m| {
                 let (width, height) = cs.mip_size(req, m).unwrap();
                 Level {
                     width,
                     height,
+                    format,
                     channels,
                     pixels: vec![0; width as usize * height as usize * channels],
                     next: 0,
@@ -74,6 +79,7 @@ impl RowSink for Collect {
     fn rows(&mut self, rows: Rows<'_>) -> Result<(), Error> {
         let level = &mut self.levels[usize::from(rows.level())];
         assert_eq!(rows.width(), level.width);
+        assert_eq!(rows.format(), level.format);
         assert_eq!(
             rows.top(),
             level.next,
@@ -81,7 +87,7 @@ impl RowSink for Collect {
             rows.level()
         );
         assert_eq!(rows.top() % 4, 0);
-        assert!(rows.height() == 4 || rows.top() + rows.height() == level.height);
+        assert_eq!(rows.height(), (level.height - level.next).min(4));
         let row = level.width as usize * level.channels;
         for k in 0..rows.height() {
             let y = (rows.top() + k) as usize;
@@ -313,6 +319,60 @@ fn a_sinks_error_ends_the_decode() {
     );
     assert_eq!(r.unwrap_err(), Error::Cancelled);
     assert_eq!(stop.0, 3, "no band after the error");
+}
+
+/// A sink's error is the decode's whatever it says: one that reads as the
+/// decoder's own refusal on `max_decoded_bytes`, after which a decode over
+/// threads is made again on fewer, ends the decode as any other.
+#[test]
+fn a_sinks_refusal_is_not_tried_again() {
+    const REFUSAL: Error = Error::LimitExceeded {
+        what: "decoded bytes",
+        value: 2,
+        limit: 1,
+    };
+    struct RefuseOnce(u32);
+    impl RowSink for RefuseOnce {
+        fn rows(&mut self, _: Rows<'_>) -> Result<(), Error> {
+            self.0 += 1;
+            if self.0 == 1 { Err(REFUSAL) } else { Ok(()) }
+        }
+    }
+    let data = encode(128, 128, 3, EncodeParams::second_life());
+    let cs = Codestream::parse(&data, Mode::Lenient).unwrap();
+    let threads = ScopedThreads::new(2);
+    let req = DecodeRequest::new().executor(&threads);
+    let mut sink = RefuseOnce(0);
+    let r = Decoder::new().decode_rows(&cs, &data, &req, 1, &Mips::default(), &mut sink);
+    assert_eq!(r.unwrap_err(), REFUSAL);
+    assert_eq!(sink.0, 1, "no band after the error");
+}
+
+/// A cancelled decode hands out no more rows, also where the image is
+/// decoded before the first of them: here the sink raises the flag as it
+/// takes one.
+#[test]
+fn a_cancelled_decode_hands_out_no_more_rows() {
+    struct Cancel<'f>(&'f AtomicBool, u32);
+    impl RowSink for Cancel<'_> {
+        fn rows(&mut self, _: Rows<'_>) -> Result<(), Error> {
+            self.0.store(true, Ordering::Relaxed);
+            self.1 += 1;
+            Ok(())
+        }
+    }
+    for side in [32, 128] {
+        let tiles = Tiles::new(side, side);
+        let params = EncodeParams::builder().tiles(tiles).build().unwrap();
+        let data = encode(128, 128, 3, params);
+        let cs = Codestream::parse(&data, Mode::Lenient).unwrap();
+        let flag = AtomicBool::new(false);
+        let mut sink = Cancel(&flag, 0);
+        let req = DecodeRequest::new().cancel(&flag);
+        let r = Decoder::new().decode_rows(&cs, &data, &req, 1, &Mips::default(), &mut sink);
+        assert_eq!(r.unwrap_err(), Error::Cancelled, "tiles of {side}");
+        assert_eq!(sink.1, 1, "tiles of {side}");
+    }
 }
 
 /// What a chain of mip levels cannot be is refused before anything is
