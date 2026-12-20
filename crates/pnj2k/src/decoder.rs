@@ -2629,6 +2629,7 @@ impl Decoder {
             &mut walked,
         )?;
         if let (Some(out), false) = (pixels, rows) {
+            let _pack = timing::scope(Stage::Pack);
             // A JP2 file's palette looks up its components' samples as
             // indices (T.800 I.3.4): two blended give a third, whose entry
             // is the colour of neither, so they are repeated, whatever
@@ -5530,6 +5531,8 @@ impl<'d> Parts<'d> {
                 ctx,
                 !floats,
             )?;
+            // A conversion, as `pixels_run`'s packer makes in itself.
+            let _pack = timing::scope(Stage::Pack);
             for (k, line) in self.lines16[first..last].iter_mut().enumerate() {
                 if floats >> k & 1 != 0 {
                     clear_for(line, width)?;
