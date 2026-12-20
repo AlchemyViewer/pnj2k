@@ -264,10 +264,10 @@ fn a_normal_map_is_refused_before_its_estimates() {
     let (w, h) = (128u32, 128u32);
     let mut samples = vec![100u16; (w * h) as usize];
     samples[0] = 300;
-    let comps: Vec<ComponentRef<'_>> = (0..3)
-        .map(|_| ComponentRef::new(&*samples, w, h, w as usize).precision(8, false))
+    let comps: Vec<PlaneRef<'_>> = (0..3)
+        .map(|_| PlaneRef::new(&*samples, w, h, w as usize).precision(8, false))
         .collect();
-    let image = Components::new(w, h, &comps);
+    let image = PlanarImage::new(w, h, &comps);
     let normal = EncodeParams::builder()
         .reversible(true)
         .content(Content::Normal);

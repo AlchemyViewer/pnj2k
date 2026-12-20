@@ -10,7 +10,7 @@ use super::tests::{
 use super::{Layers, Repairs, TranscodeParams, TranscodeReport, Transcoder};
 use crate::decode::Samples;
 use crate::encode::{
-    BlockStyle, ComponentRef, Components, Layer, Markers, ProgressionChange, TileParts, Tiles,
+    BlockStyle, Layer, Markers, PlanarImage, PlaneRef, ProgressionChange, TileParts, Tiles,
 };
 use crate::executor::ScopedThreads;
 use crate::{Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, Error, Mode, Warning};
@@ -614,14 +614,14 @@ fn a_colour_transform_over_other_bit_depths_is_carried() {
         plane(2).iter().map(|v| v >> 2).collect(),
     ];
     let comps = [
-        ComponentRef::new(&*deep[0], w, h, w as usize),
-        ComponentRef::new(&*deep[1], w, h, w as usize),
-        ComponentRef::new(&*deep[2], w, h, w as usize).precision(6, false),
+        PlaneRef::new(&*deep[0], w, h, w as usize),
+        PlaneRef::new(&*deep[1], w, h, w as usize),
+        PlaneRef::new(&*deep[2], w, h, w as usize).precision(6, false),
     ];
     let lossless = || EncodeParams::builder().reversible(true).levels(2);
     let encode_depths = |params: EncodeParams| {
         Encoder::new(params)
-            .encode(&Components::new(w, h, &comps))
+            .encode(&PlanarImage::new(w, h, &comps))
             .unwrap()
     };
     let mut one = take_apart(&encode_depths(lossless().build().unwrap()));
@@ -1262,10 +1262,10 @@ fn a_jp2_header_the_writer_refuses_is_written_without_what_it_refuses() {
             .build()
             .unwrap(),
     )
-    .encode(&Components::new(
+    .encode(&PlanarImage::new(
         32,
         24,
-        &[ComponentRef::new(&*idx, 32, 24, 32).precision(3, false)],
+        &[PlaneRef::new(&*idx, 32, 24, 32).precision(3, false)],
     ))
     .unwrap();
     let no_mapping = without_header_box(&indexed, b"cmap");
@@ -1335,9 +1335,9 @@ fn a_progression_over_other_sampling_is_written_in_cprl() {
     };
     let planes_of = [plane(0, 1), plane(1, 3), plane(2, 1)];
     let comps = [
-        ComponentRef::new(&*planes_of[0], w, h, w as usize),
-        ComponentRef::new(&*planes_of[1], w / 3, h / 3, (w / 3) as usize).subsampling(3, 3),
-        ComponentRef::new(&*planes_of[2], w, h, w as usize),
+        PlaneRef::new(&*planes_of[0], w, h, w as usize),
+        PlaneRef::new(&*planes_of[1], w / 3, h / 3, (w / 3) as usize).subsampling(3, 3),
+        PlaneRef::new(&*planes_of[2], w, h, w as usize),
     ];
     let renamed = |levels: u8| {
         let params = EncodeParams::builder()
@@ -1348,7 +1348,7 @@ fn a_progression_over_other_sampling_is_written_in_cprl() {
             .build()
             .unwrap();
         let mut data = Encoder::new(params)
-            .encode(&Components::new(w, h, &comps))
+            .encode(&PlanarImage::new(w, h, &comps))
             .unwrap();
         let cod = data.windows(2).position(|w| w == [0xFF, 0x52]).unwrap();
         assert_eq!(data[cod + 5], 4, "CPRL");

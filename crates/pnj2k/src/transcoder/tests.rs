@@ -7,7 +7,7 @@ use crate::decode::Samples;
 use crate::encode::{
     BlockStyle, Layer, Markers, Profile, ProgressionChange, Roi, TileParts, Tiles,
 };
-use crate::encode::{ComponentRef, Components, ImageRef16, Quantisation};
+use crate::encode::{ImageRef16, PlanarImage, PlaneRef, Quantisation};
 use crate::executor::{Executor, ScopedThreads};
 use crate::jp2::Jp2Header;
 use crate::{
@@ -1034,12 +1034,12 @@ fn a_colour_transform_a_decode_skips_is_written_as_none() {
     };
     let planes_of = [plane(0, 1), plane(1, 2), plane(2, 1)];
     let comps = [
-        ComponentRef::new(&*planes_of[0], w, h, w as usize),
-        ComponentRef::new(&*planes_of[1], w / 2, h / 2, (w / 2) as usize).subsampling(2, 2),
-        ComponentRef::new(&*planes_of[2], w, h, w as usize),
+        PlaneRef::new(&*planes_of[0], w, h, w as usize),
+        PlaneRef::new(&*planes_of[1], w / 2, h / 2, (w / 2) as usize).subsampling(2, 2),
+        PlaneRef::new(&*planes_of[2], w, h, w as usize),
     ];
     let mut encoder = Encoder::new(lossless().build().unwrap());
-    let sampled = encoder.encode(&Components::new(w, h, &comps)).unwrap();
+    let sampled = encoder.encode(&PlanarImage::new(w, h, &comps)).unwrap();
     let mut sampled = take_apart(&sampled);
     main_mct(&mut sampled, 1);
     // One component in four tiles, two of them with a COD of their own,
@@ -1857,10 +1857,10 @@ fn a_jp2_file_transcodes_to_a_jph_file() {
             .build()
             .unwrap(),
     )
-    .encode(&Components::new(
+    .encode(&PlanarImage::new(
         40,
         24,
-        &[ComponentRef::new(&*idx, 40, 24, 40).precision(3, false)],
+        &[PlaneRef::new(&*idx, 40, 24, 40).precision(3, false)],
     ))
     .unwrap();
     let files = [("RGBA", rgba(jp2)), ("palette", indexed)];

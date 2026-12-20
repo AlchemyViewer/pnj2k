@@ -494,12 +494,12 @@ impl<'a> DecodeRequest<'a> {
     /// // Grey at every pixel, and a second component at every other one.
     /// let (grey, sparse) = ([0u8; 16], [0u8, 100, 0, 100]);
     /// let planes = [
-    ///     pnj2k::encode::ComponentRef::new(&grey[..], 4, 4, 4),
-    ///     pnj2k::encode::ComponentRef::new(&sparse[..], 2, 2, 2).subsampling(2, 2),
+    ///     pnj2k::encode::PlaneRef::new(&grey[..], 4, 4, 4),
+    ///     pnj2k::encode::PlaneRef::new(&sparse[..], 2, 2, 2).subsampling(2, 2),
     /// ];
     /// let params = pnj2k::EncodeParams::builder().reversible(true).build()?;
     /// let bytes = pnj2k::Encoder::new(params)
-    ///     .encode(&pnj2k::encode::Components::new(4, 4, &planes))?;
+    ///     .encode(&pnj2k::encode::PlanarImage::new(4, 4, &planes))?;
     /// let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Strict)?;
     /// let second = |req: &pnj2k::DecodeRequest<'_>| {
     ///     let image = pnj2k::Decoder::new().decode(&cs, &bytes, req)?;

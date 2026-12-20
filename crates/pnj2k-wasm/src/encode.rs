@@ -4,8 +4,8 @@ use std::cell::RefCell;
 
 use js_sys::{Array, BigInt64Array, Int32Array, Uint8Array, Uint8ClampedArray, Uint16Array};
 use pnj2k::encode::{
-    BlockStyle, ComponentParams, ComponentRef, ComponentSamples, Components, Content, HtSets,
-    ImageRef16, Layer, Markers, Profile, ProgressionChange, Quantisation, QuantisationStyle, Roi,
+    BlockStyle, ComponentParams, ComponentSamples, Content, HtSets, ImageRef16, Layer, Markers,
+    PlanarImage, PlaneRef, Profile, ProgressionChange, Quantisation, QuantisationStyle, Roi,
     TileAllocation, TileParts, Tiles, Weighting,
 };
 use pnj2k::jp2::{ChannelDefinition, Colour, ComponentMapping, Jp2, Palette, Resolution};
@@ -865,10 +865,10 @@ impl Encoder {
                 y0,
                 components,
             } => {
-                let refs: Vec<ComponentRef<'_>> = components
+                let refs: Vec<PlaneRef<'_>> = components
                     .iter()
                     .map(|p| {
-                        let mut c = ComponentRef::new(
+                        let mut c = PlaneRef::new(
                             p.samples.component(),
                             p.width,
                             p.height,
@@ -886,7 +886,7 @@ impl Encoder {
                         c.subsampling(p.dx, p.dy)
                     })
                     .collect();
-                let image = Components::new(width, height, &refs).offset(x0, y0);
+                let image = PlanarImage::new(width, height, &refs).offset(x0, y0);
                 self.with(params).encode(&image)
             }
         };

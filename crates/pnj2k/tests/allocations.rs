@@ -19,7 +19,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use pnj2k::{
     Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, Error, ImageRef, Limits, Mode,
     decode::{ImageMut, PixelFormat},
-    encode::{ComponentRef, Components, Content, Layer},
+    encode::{Content, Layer, PlanarImage, PlaneRef},
     jp2::{Colour, Jp2},
 };
 
@@ -584,9 +584,9 @@ fn a_reused_decoder_counts_buffers_of_previous_sample_types() {
         .into_iter()
         .map(|v| u16::from(v) * 257)
         .collect();
-    let component = ComponentRef::new(&*samples, 2048, 64, 2048);
+    let component = PlaneRef::new(&*samples, 2048, 64, 2048);
     let wide = Encoder::new(EncodeParams::builder().reversible(true).build().unwrap())
-        .encode(&Components::new(2048, 64, &[component]))
+        .encode(&PlanarImage::new(2048, 64, &[component]))
         .unwrap();
 
     // The 9/7 in floating point, which fixed point, a decode's default,
@@ -930,8 +930,8 @@ fn rejected_encodes_do_not_copy_large_parameters() {
     let mut encoder = Encoder::new(params);
     let pixels = [12u8; 4];
     let image = ImageRef::new(&pixels, 2, 2, 2, 1);
-    let component = [ComponentRef::new(&pixels[..], 2, 2, 2)];
-    let planes = Components::new(2, 2, &component);
+    let component = [PlaneRef::new(&pixels[..], 2, 2, 2)];
+    let planes = PlanarImage::new(2, 2, &component);
     for planar in [false, true] {
         let mut out = vec![99; 16];
         let (result, held) = peak(|| {
@@ -1442,11 +1442,11 @@ fn subsampled(bits: u8, offsets: &[(u16, u16)]) -> Vec<u8> {
             grey.iter().map(|&v| i32::from(v) << (bits - 8)).collect()
         })
         .collect();
-    let comps: Vec<ComponentRef<'_>> = samples
+    let comps: Vec<PlaneRef<'_>> = samples
         .iter()
         .zip(sizes)
         .map(|(s, (w, h, d))| {
-            ComponentRef::new(&**s, w, h, w as usize)
+            PlaneRef::new(&**s, w, h, w as usize)
                 .precision(bits, false)
                 .subsampling(d, d)
         })
@@ -1457,7 +1457,7 @@ fn subsampled(bits: u8, offsets: &[(u16, u16)]) -> Vec<u8> {
         .build()
         .unwrap();
     Encoder::new(params)
-        .encode(&Components::new(w, h, &comps))
+        .encode(&PlanarImage::new(w, h, &comps))
         .unwrap()
 }
 
@@ -1508,16 +1508,16 @@ fn planar_in(channels: u8, bits: u8, signed: bool, colour: Option<Colour>) -> Ve
             at.map(|&v| (i32::from(v) << (bits - 8)) - offset).collect()
         })
         .collect();
-    let comps: Vec<ComponentRef<'_>> = samples
+    let comps: Vec<PlaneRef<'_>> = samples
         .iter()
-        .map(|s| ComponentRef::new(&**s, w, h, w as usize).precision(bits, signed))
+        .map(|s| PlaneRef::new(&**s, w, h, w as usize).precision(bits, signed))
         .collect();
     let mut params = EncodeParams::builder().colour_transform(Some(false));
     if let Some(colour) = colour {
         params = params.jp2(Jp2::new().colour(colour));
     }
     Encoder::new(params.build().unwrap())
-        .encode(&Components::new(w, h, &comps))
+        .encode(&PlanarImage::new(w, h, &comps))
         .unwrap()
 }
 

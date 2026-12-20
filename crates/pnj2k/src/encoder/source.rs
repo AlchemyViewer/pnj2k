@@ -81,7 +81,7 @@ impl<'a> From<&'a [i64]> for ComponentSamples<'a> {
 /// It is `width` by `height` samples, `stride` samples from one row to the
 /// next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct ComponentRef<'a> {
+pub struct PlaneRef<'a> {
     pub(crate) samples: ComponentSamples<'a>,
     pub(crate) width: u32,
     pub(crate) height: u32,
@@ -95,7 +95,7 @@ pub struct ComponentRef<'a> {
     pub(crate) dy: u8,
 }
 
-impl<'a> ComponentRef<'a> {
+impl<'a> PlaneRef<'a> {
     /// A component of `samples`, unsigned, one sample per reference grid
     /// point.
     ///
@@ -164,7 +164,7 @@ pub(crate) fn no_image(what: impl Into<String>) -> Error {
 /// reference grid's origin unless [`offset`](Self::offset) places it. An
 /// encode codes each channel as one component of
 /// [`precision`](Self::precision) bits, as it does a
-/// [planar image](Components)'s.
+/// [planar image](PlanarImage)'s.
 ///
 /// # Examples
 ///
@@ -237,7 +237,7 @@ impl<'a> ImageRef16<'a> {
     /// sample, and how many they are. Refuses a count of channels the rows
     /// cannot have and a stride shorter than a row; what a component's own
     /// check covers is left to it.
-    pub(crate) fn components(&self) -> Result<([ComponentRef<'a>; MAX_CHANNELS], usize), Error> {
+    pub(crate) fn components(&self) -> Result<([PlaneRef<'a>; MAX_CHANNELS], usize), Error> {
         let n = usize::from(self.channels);
         if n == 0 || n > MAX_CHANNELS {
             return Err(no_image("an image of no or more than 16 channels"));
@@ -248,7 +248,7 @@ impl<'a> ImageRef16<'a> {
         {
             return Err(no_image("a stride shorter than a row"));
         }
-        let channel = |c: usize| ComponentRef {
+        let channel = |c: usize| PlaneRef {
             // A buffer of fewer samples than channels is too short for any
             // image, which the component's check says of its empty view.
             samples: ComponentSamples::U16(self.samples.get(c..).unwrap_or_default()),
@@ -292,7 +292,7 @@ pub(crate) fn far(x0: u32, y0: u32, width: u32, height: u32) -> Result<(u32, u32
 /// # Examples
 ///
 /// ```
-/// use pnj2k::encode::{ComponentRef, Components};
+/// use pnj2k::encode::{PlanarImage, PlaneRef};
 /// use pnj2k::{EncodeParams, Encoder};
 ///
 /// // A 12-bit image with a chroma-like second component at half the
@@ -300,12 +300,12 @@ pub(crate) fn far(x0: u32, y0: u32, width: u32, height: u32) -> Result<(u32, u32
 /// let full: Vec<u16> = (0..16 * 16).map(|i| (i * 13 % 4096) as u16).collect();
 /// let half: Vec<u16> = (0..8 * 8).map(|i| (i * 51 % 4096) as u16).collect();
 /// let comps = [
-///     ComponentRef::new(&full[..], 16, 16, 16).precision(12, false),
-///     ComponentRef::new(&half[..], 8, 8, 8)
+///     PlaneRef::new(&full[..], 16, 16, 16).precision(12, false),
+///     PlaneRef::new(&half[..], 8, 8, 8)
 ///         .precision(12, false)
 ///         .subsampling(2, 2),
 /// ];
-/// let image = Components::new(16, 16, &comps);
+/// let image = PlanarImage::new(16, 16, &comps);
 /// let params = EncodeParams::builder().reversible(true).build()?;
 /// let bytes = Encoder::new(params).encode(&image)?;
 /// let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Strict)?;
@@ -313,19 +313,19 @@ pub(crate) fn far(x0: u32, y0: u32, width: u32, height: u32) -> Result<(u32, u32
 /// # Ok::<(), pnj2k::Error>(())
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Components<'a> {
-    pub(crate) comps: &'a [ComponentRef<'a>],
+pub struct PlanarImage<'a> {
+    pub(crate) comps: &'a [PlaneRef<'a>],
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) x0: u32,
     pub(crate) y0: u32,
 }
 
-impl<'a> Components<'a> {
+impl<'a> PlanarImage<'a> {
     /// An image `width` by `height` reference grid points from the
     /// origin, of `components`.
     #[must_use]
-    pub fn new(width: u32, height: u32, components: &'a [ComponentRef<'a>]) -> Self {
+    pub fn new(width: u32, height: u32, components: &'a [PlaneRef<'a>]) -> Self {
         Self {
             comps: components,
             width,
@@ -415,7 +415,7 @@ impl<'a> Components<'a> {
 /// An image to encode, of any kind [`Encoder::encode`] takes.
 ///
 /// It is made from a reference to an [`ImageRef`], an [`ImageRef16`] or
-/// [`Components`], so an encode is handed any of them alike. A program
+/// [`PlanarImage`], so an encode is handed any of them alike. A program
 /// names it to write a function that takes them all, as below, or to choose
 /// between them as it runs.
 ///
@@ -444,7 +444,7 @@ pub struct ImageSource<'a>(pub(crate) Given<'a>);
 pub(crate) enum Given<'a> {
     Interleaved(ImageRef<'a>),
     Interleaved16(ImageRef16<'a>),
-    Planar(Components<'a>),
+    Planar(PlanarImage<'a>),
 }
 
 impl<'a> From<&ImageRef<'a>> for ImageSource<'a> {
@@ -459,8 +459,8 @@ impl<'a> From<&ImageRef16<'a>> for ImageSource<'a> {
     }
 }
 
-impl<'a> From<&Components<'a>> for ImageSource<'a> {
-    fn from(image: &Components<'a>) -> Self {
+impl<'a> From<&PlanarImage<'a>> for ImageSource<'a> {
+    fn from(image: &PlanarImage<'a>) -> Self {
         Self(Given::Planar(*image))
     }
 }

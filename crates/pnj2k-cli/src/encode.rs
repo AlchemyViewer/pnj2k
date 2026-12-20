@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use pnj2k::{
     Codestream, EncodeParams, Encoder, ImageRef, Mode, Progression,
     encode::{
-        BlockStyle, ComponentRef, ComponentSamples, Components, Content, HtSets, ImageRef16, Layer,
-        Markers, Profile, ProgressionChange, Quantisation, QuantisationStyle, Roi, ScopedThreads,
+        BlockStyle, ComponentSamples, Content, HtSets, ImageRef16, Layer, Markers, PlanarImage,
+        PlaneRef, Profile, ProgressionChange, Quantisation, QuantisationStyle, Roi, ScopedThreads,
         TileAllocation, TileParts, Tiles, Weighting,
     },
     jp2::{ChannelDefinition, Colour, Jp2},
@@ -978,7 +978,7 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<(), Failure> {
                     )));
                 };
                 refs.push(
-                    ComponentRef::new(
+                    PlaneRef::new(
                         ComponentSamples::I64(&c.samples),
                         c.width,
                         c.height,
@@ -991,7 +991,7 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<(), Failure> {
             let first = &args.component[0];
             let encoded = encoder
                 .on(&executor)
-                .encode(&Components::new(w, h, &refs).offset(x0, y0))
+                .encode(&PlanarImage::new(w, h, &refs).offset(x0, y0))
                 .map_err(|e| cannot_encode(first, &e))?;
             let read = format!(
                 "read {} PGX components: {w}x{h}, {}\n",

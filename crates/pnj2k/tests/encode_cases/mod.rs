@@ -10,8 +10,8 @@
 use pnj2k::{
     EncodeParams, Encoder, ImageRef, Progression,
     encode::{
-        BlockStyle, ComponentParams, ComponentRef, ComponentSamples, Components, Content, Executor,
-        Layer, Markers, Profile, ProgressionChange, Quantisation, QuantisationStyle, Roi,
+        BlockStyle, ComponentParams, ComponentSamples, Content, Executor, Layer, Markers,
+        PlanarImage, PlaneRef, Profile, ProgressionChange, Quantisation, QuantisationStyle, Roi,
         TileAllocation, TileParts, Tiles,
     },
 };
@@ -116,17 +116,17 @@ impl Case {
             Input::Planar(p) => {
                 // Each component in the narrowest type its samples fit.
                 let narrow: Vec<Narrow> = p.comps.iter().map(Narrow::of).collect();
-                let refs: Vec<ComponentRef<'_>> = p
+                let refs: Vec<PlaneRef<'_>> = p
                     .comps
                     .iter()
                     .zip(&narrow)
                     .map(|(c, n)| {
-                        ComponentRef::new(n.samples(), c.width, c.height, c.width as usize)
+                        PlaneRef::new(n.samples(), c.width, c.height, c.width as usize)
                             .precision(c.precision, c.signed)
                             .subsampling(c.dx, c.dy)
                     })
                     .collect();
-                let image = Components::new(p.width, p.height, &refs).offset(p.x0, p.y0);
+                let image = PlanarImage::new(p.width, p.height, &refs).offset(p.x0, p.y0);
                 match executor {
                     Some(executor) => enc.on(executor).encode(&image),
                     None => enc.encode(&image),

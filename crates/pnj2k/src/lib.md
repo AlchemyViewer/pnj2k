@@ -264,7 +264,7 @@ of three kinds of input:
 |---|---|
 | Interleaved 8-bit pixels | [`ImageRef`] |
 | Interleaved 16-bit pixels | [`ImageRef16`] |
-| Planar components of 1 to 38 bits | [`Components`](encode::Components) |
+| Planar components of 1 to 38 bits | [`PlanarImage`](encode::PlanarImage) |
 
 [`EncodeParams::new`] gives Part 1's usual parameters:
 

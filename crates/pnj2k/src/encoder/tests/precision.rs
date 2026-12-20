@@ -28,8 +28,8 @@ fn round_trip(
     signed: bool,
     data: &[i64],
 ) -> Result<(Vec<u8>, Vec<i64>), Error> {
-    let comps = [ComponentRef::new(data, w, h, w as usize).precision(bits, signed)];
-    let bytes = Encoder::new(params).encode(&Components::new(w, h, &comps))?;
+    let comps = [PlaneRef::new(data, w, h, w as usize).precision(bits, signed)];
+    let bytes = Encoder::new(params).encode(&PlanarImage::new(w, h, &comps))?;
     let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
     assert_eq!(cs.components()[0].precision, bits);
     assert_eq!(cs.components()[0].signed, signed);

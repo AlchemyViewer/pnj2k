@@ -2,7 +2,7 @@
 
 use pnj2k::{
     Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, Error, Mode,
-    encode::{ComponentRef, Components, ImageRef16},
+    encode::{ImageRef16, PlanarImage, PlaneRef},
 };
 
 /// Rows of `width * channels` samples `stride` apart, the gaps between
@@ -28,12 +28,12 @@ fn interleaved_rows_encode_as_their_channels_apart_do() {
     let planes: Vec<Vec<u16>> = (0..n)
         .map(|c| packed.iter().skip(c).step_by(n).copied().collect())
         .collect();
-    let refs: Vec<ComponentRef<'_>> = planes
+    let refs: Vec<PlaneRef<'_>> = planes
         .iter()
-        .map(|p| ComponentRef::new(p.as_slice(), w as u32, h as u32, w).precision(12, false))
+        .map(|p| PlaneRef::new(p.as_slice(), w as u32, h as u32, w).precision(12, false))
         .collect();
     let planar = encoder
-        .encode(&Components::new(w as u32, h as u32, &refs).offset(5, 2))
+        .encode(&PlanarImage::new(w as u32, h as u32, &refs).offset(5, 2))
         .unwrap();
     for stride in [w * n, w * n + 1, w * n + 7] {
         let samples = rows(w, h, n, stride);

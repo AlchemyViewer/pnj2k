@@ -88,12 +88,15 @@ Notable changes to the pnj2k crates. The format follows
 ### Changed
 
 - **Breaking.** `Encoder::encode` and `encode_into` take every kind of
-  image: a reference to an `ImageRef`, an `ImageRef16` or `Components`
+  image: a reference to an `ImageRef`, an `ImageRef16` or a `PlanarImage`
   (`encode::ImageSource`). `encode16`, `encode16_into`,
   `encode_components` and `encode_components_into` are gone, from the
   encoder and from what `Encoder::on` gives: call `encode` and
   `encode_into` with the same image. A variable that holds a reference is
   passed as it is, `encode(image)`, not `encode(&image)`.
+- **Breaking.** `encode::Components` is `encode::PlanarImage`, and
+  `encode::ComponentRef` is `encode::PlaneRef`: an image, and a plane of
+  it, as `decode::Plane` is of a decode's.
 - **Breaking, and not always a compile error.** `Transcoder::transcode_into`
   replaces what its buffer holds, as `Encoder::encode_into` does, where it
   wrote after it, and leaves the buffer empty where it fails. A program

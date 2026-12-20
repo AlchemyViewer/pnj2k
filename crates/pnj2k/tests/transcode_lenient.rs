@@ -27,7 +27,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use pnj2k::encode::{
-    BlockStyle, ComponentRef, Components, EncodeParamsBuilder, Layer, Markers, ProgressionChange,
+    BlockStyle, EncodeParamsBuilder, Layer, Markers, PlanarImage, PlaneRef, ProgressionChange,
     Quantisation, Roi, TileParts, Tiles,
 };
 use pnj2k::jp2::Jp2;
@@ -841,16 +841,16 @@ fn colour_inputs() -> Vec<Input> {
         plane(2).iter().map(|v| v >> 2).collect(),
     ];
     let comps = [
-        ComponentRef::new(&*planes[0], w, h, w as usize),
-        ComponentRef::new(&*planes[1], w, h, w as usize),
-        ComponentRef::new(&*planes[2], w, h, w as usize).precision(6, false),
+        PlaneRef::new(&*planes[0], w, h, w as usize),
+        PlaneRef::new(&*planes[1], w, h, w as usize),
+        PlaneRef::new(&*planes[2], w, h, w as usize).precision(6, false),
     ];
     for (what, params) in [
         ("one tile", lossless()),
         ("tiles", lossless().tiles(Tiles::new(16, 16).offset(0, 0))),
     ] {
         let bytes = Encoder::new(params.build().unwrap())
-            .encode(&Components::new(w, h, &comps))
+            .encode(&PlanarImage::new(w, h, &comps))
             .unwrap();
         let mut depths = apart(&bytes);
         seg_mut(&mut depths.main, 0xFF52)[8] = 1;
@@ -890,11 +890,11 @@ fn colour_inputs() -> Vec<Input> {
     let full = texture(w, h, 1, 54);
     let third: Vec<u8> = texture(w / 3, h / 3, 1, 55);
     let comps = [
-        ComponentRef::new(&*full, w, h, w as usize),
-        ComponentRef::new(&*third, w / 3, h / 3, (w / 3) as usize).subsampling(3, 3),
+        PlaneRef::new(&*full, w, h, w as usize),
+        PlaneRef::new(&*third, w / 3, h / 3, (w / 3) as usize).subsampling(3, 3),
     ];
     let lrcp = Encoder::new(lossless().build().unwrap())
-        .encode(&Components::new(w, h, &comps))
+        .encode(&PlanarImage::new(w, h, &comps))
         .unwrap();
     let mut rpcl = apart(&lrcp);
     // Lcod, Scod, then SGcod's progression.

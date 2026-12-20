@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use pnj2k::decode::{Executor, ImageMut, PixelFormat, ScopedThreads, Timings};
-use pnj2k::encode::{ComponentRef, Components, Quantisation};
+use pnj2k::encode::{PlanarImage, PlaneRef, Quantisation};
 use pnj2k::transcode::{TranscodeParams, Transcoder};
 use pnj2k::{Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, Error, ImageRef, Mode};
 
@@ -103,10 +103,10 @@ fn components_decoded_whole_are_split_too() {
     let samples: Vec<i32> = (0..w * h)
         .map(|i| ((i * 7919) % (1 << 20)) as i32)
         .collect();
-    let component = ComponentRef::new(&*samples, w, h, w as usize).precision(20, false);
+    let component = PlaneRef::new(&*samples, w, h, w as usize).precision(20, false);
     let params = EncodeParams::builder().reversible(false).levels(3);
     let data = Encoder::new(params.build().unwrap())
-        .encode(&Components::new(w, h, &[component; 3]))
+        .encode(&PlanarImage::new(w, h, &[component; 3]))
         .unwrap();
     let cs = Codestream::parse(&data, Mode::Strict).unwrap();
     let mut decoder = Decoder::new();

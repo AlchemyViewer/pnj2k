@@ -4080,12 +4080,12 @@ fn the_data_check_costs_little_beside_a_decode() {
 fn layer_ends_are_the_shortest_prefixes_holding_each_layer() {
     use crate::{
         EncodeParams, Encoder,
-        encode::{ComponentRef, Components, Layer, Markers, Tiles},
+        encode::{Layer, Markers, PlanarImage, PlaneRef, Tiles},
     };
 
     let (w, h) = (48u32, 40u32);
     let px: Vec<u8> = (0..w * h).map(|i| (i * 37 % 251) as u8).collect();
-    let comps = [ComponentRef::new(&*px, w, h, w as usize)];
+    let comps = [PlaneRef::new(&*px, w, h, w as usize)];
     let layers = [Layer::Bytes(300), Layer::Bytes(900), Layer::All];
     for (progression, markers) in [
         (Progression::Lrcp, Markers::NONE),
@@ -4101,7 +4101,7 @@ fn layer_ends_are_the_shortest_prefixes_holding_each_layer() {
             .build()
             .unwrap();
         let bytes = Encoder::new(params)
-            .encode(&Components::new(w, h, &comps))
+            .encode(&PlanarImage::new(w, h, &comps))
             .unwrap();
         let held = |n: usize| {
             let prefix = &bytes[..n];
@@ -6906,7 +6906,7 @@ fn a_parse_takes_a_mode_limits_or_both() {
 /// fewer pixels where every component is subsampled.
 #[test]
 fn reduce_for_gives_the_smallest_decode_of_at_least_a_size() {
-    use crate::encode::{ComponentRef, Components};
+    use crate::encode::{PlanarImage, PlaneRef};
     use crate::{DecodeRequest, EncodeParams, Encoder};
     let samples = vec![0u8; 200 * 120];
     for (w, h, x0, y0, separations) in [
@@ -6929,13 +6929,13 @@ fn reduce_for_gives_the_smallest_decode_of_at_least_a_size() {
         });
         let planes: Vec<_> = sizes
             .map(|(w, h, dx, dy)| {
-                ComponentRef::new(&*samples, w, h, w as usize).subsampling(dx as u8, dy as u8)
+                PlaneRef::new(&*samples, w, h, w as usize).subsampling(dx as u8, dy as u8)
             })
             .collect();
         for levels in [0, 3, 5] {
             let params = EncodeParams::builder().levels(levels).build().unwrap();
             let bytes = Encoder::new(params)
-                .encode(&Components::new(w, h, &planes).offset(x0, y0))
+                .encode(&PlanarImage::new(w, h, &planes).offset(x0, y0))
                 .unwrap();
             let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
             assert_eq!(cs.max_reduce(), levels);

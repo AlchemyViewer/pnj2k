@@ -4148,15 +4148,15 @@ fn interpolate_blends_the_samples_upsample_repeats() {
     // other one each way.
     let (grey, sparse) = ([0u8; 16], [0u8, 100, 0, 100]);
     let planes = [
-        pnj2k::encode::ComponentRef::new(&grey[..], 4, 4, 4),
-        pnj2k::encode::ComponentRef::new(&sparse[..], 2, 2, 2).subsampling(2, 2),
+        pnj2k::encode::PlaneRef::new(&grey[..], 4, 4, 4),
+        pnj2k::encode::PlaneRef::new(&sparse[..], 2, 2, 2).subsampling(2, 2),
     ];
     let lossless = pnj2k::EncodeParams::builder()
         .reversible(true)
         .build()
         .unwrap();
     let data = pnj2k::Encoder::new(lossless)
-        .encode(&pnj2k::encode::Components::new(4, 4, &planes))
+        .encode(&pnj2k::encode::PlanarImage::new(4, 4, &planes))
         .unwrap();
     let dec = Dec::new();
     let decode = |flags: u32| {
@@ -5357,7 +5357,7 @@ fn planar_components_encode() {
 /// Components of 8 bits, of 16 signed bits at half size, and of 37 bits,
 /// coded losslessly.
 fn three_depths() -> Vec<u8> {
-    use pnj2k::encode::{ComponentRef, Components};
+    use pnj2k::encode::{PlanarImage, PlaneRef};
     let (w, h, bw, bh) = (18u32, 11u32, 9u32, 6u32);
     let a: Vec<u8> = (0..w * h).map(|i| (i * 4 % 256) as u8).collect();
     let b: Vec<i32> = (0..bw * bh)
@@ -5368,14 +5368,14 @@ fn three_depths() -> Vec<u8> {
         .collect();
     let params = pnj2k::EncodeParams::builder().reversible(true);
     let components = [
-        ComponentRef::new(&*a, w, h, w as usize),
-        ComponentRef::new(&*b, bw, bh, bw as usize)
+        PlaneRef::new(&*a, w, h, w as usize),
+        PlaneRef::new(&*b, bw, bh, bw as usize)
             .precision(16, true)
             .subsampling(2, 2),
-        ComponentRef::new(&*c, w, h, w as usize).precision(37, false),
+        PlaneRef::new(&*c, w, h, w as usize).precision(37, false),
     ];
     pnj2k::Encoder::new(params.build().unwrap())
-        .encode(&Components::new(w, h, &components))
+        .encode(&PlanarImage::new(w, h, &components))
         .unwrap()
 }
 
@@ -6810,7 +6810,7 @@ fn with_colour_transform(mut data: Vec<u8>) -> Vec<u8> {
 #[cfg_attr(miri, ignore = "minutes under Miri")]
 fn repairs_and_warnings_reach_c_as_the_rust_transcoder_gives_them() {
     use pnj2k::Warning as W;
-    use pnj2k::encode::{ComponentRef, Components};
+    use pnj2k::encode::{PlanarImage, PlaneRef};
     use pnj2k::transcode::TranscodeParams;
 
     let clean = encoded_gradient(64, 48);
@@ -6830,9 +6830,9 @@ fn repairs_and_warnings_reach_c_as_the_rust_transcoder_gives_them() {
     let low: Vec<u8> = plane(2).iter().map(|v| v >> 2).collect();
     let (red, green) = (plane(0), plane(1));
     let comps = [
-        ComponentRef::new(&*red, 64, 48, 64),
-        ComponentRef::new(&*green, 64, 48, 64),
-        ComponentRef::new(&*low, 64, 48, 64).precision(6, false),
+        PlaneRef::new(&*red, 64, 48, 64),
+        PlaneRef::new(&*green, 64, 48, 64),
+        PlaneRef::new(&*low, 64, 48, 64).precision(6, false),
     ];
     let depths = pnj2k::Encoder::new(
         pnj2k::EncodeParams::builder()
@@ -6840,7 +6840,7 @@ fn repairs_and_warnings_reach_c_as_the_rust_transcoder_gives_them() {
             .build()
             .unwrap(),
     )
-    .encode(&Components::new(64, 48, &comps))
+    .encode(&PlanarImage::new(64, 48, &comps))
     .unwrap();
     let depths = with_colour_transform(depths);
     let one = with_colour_transform(sample(1));

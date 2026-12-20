@@ -11,7 +11,7 @@ use fearless_simd::{Level, Simd};
 use super::forward::{self, Feed, Forward};
 use super::plan::Plan;
 use super::prepare::Pixels;
-use super::source::{Components, no_image};
+use super::source::{PlanarImage, no_image};
 use super::{kernels, vector};
 use crate::Error;
 use crate::codestream::Rect;
@@ -29,7 +29,7 @@ pub(crate) enum Source<'a> {
     /// Interleaved 8-bit pixels, made ready to code.
     Interleaved(Pixels<'a>),
     /// Planar components; rows bottom to top where `flip`.
-    Planar(&'a Components<'a>, bool),
+    Planar(&'a PlanarImage<'a>, bool),
 }
 
 /// The type a component's samples are transformed in.
@@ -397,7 +397,7 @@ impl Planes {
     /// component's precision.
     fn fill_planar(
         &mut self,
-        image: &Components<'_>,
+        image: &PlanarImage<'_>,
         flip: bool,
         plan: &Plan,
         rects: &[Rect],

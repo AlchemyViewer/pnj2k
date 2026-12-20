@@ -246,11 +246,11 @@ fn every_header_box_reads_back_as_written() {
     let b: Vec<i32> = (0..w * h).map(|i| (i * 11 % 256) as i32 - 128).collect();
     let c: Vec<u16> = (0..w * h).map(|i| (i * 53 % 4096) as u16).collect();
     let comps = [
-        ComponentRef::new(&*a, w, h, w as usize).precision(12, false),
-        ComponentRef::new(&*b, w, h, w as usize).precision(8, true),
-        ComponentRef::new(&*c, w, h, w as usize).precision(12, false),
+        PlaneRef::new(&*a, w, h, w as usize).precision(12, false),
+        PlaneRef::new(&*b, w, h, w as usize).precision(8, true),
+        PlaneRef::new(&*c, w, h, w as usize).precision(12, false),
     ];
-    let image = Components::new(w, h, &comps).offset(3, 5);
+    let image = PlanarImage::new(w, h, &comps).offset(3, 5);
     let capture = Resolution::new((3, 2, 4), (11, 2, -2));
     let display = Resolution::new((72, 1, 0), (96, 1, 0));
     // The colours in another order than the components'.
@@ -322,7 +322,7 @@ fn a_palette_image_decodes_through_its_palette() {
     // unsigned channels alone (T.800 Table I.10).
     let (w, h) = (16u32, 12u32);
     let idx: Vec<u8> = (0..w * h).map(|i| (i * 5 % 8) as u8).collect();
-    let comps = [ComponentRef::new(&*idx, w, h, w as usize).precision(3, false)];
+    let comps = [PlaneRef::new(&*idx, w, h, w as usize).precision(3, false)];
     let columns = [(8u8, false), (12, true), (1, false)];
     let values: Vec<i64> = (0..8)
         .flat_map(|e| [e * 30, e * 500 - 2048, e % 2])
@@ -340,7 +340,7 @@ fn a_palette_image_decodes_through_its_palette() {
         .build()
         .unwrap();
     let bytes = Encoder::new(params)
-        .encode(&Components::new(w, h, &comps))
+        .encode(&PlanarImage::new(w, h, &comps))
         .unwrap();
     let got = header_of(&bytes);
     assert_eq!(got.palette, Some(palette));
@@ -986,7 +986,7 @@ fn headers_t800_does_not_allow_are_refused() {
 
 /// Encodes `comps` into a JP2 file with `jp2`'s header, or gives the
 /// encoder's refusal.
-fn jp2_of(comps: &[ComponentRef<'_>], jp2: Jp2) -> Result<Vec<u8>, Error> {
+fn jp2_of(comps: &[PlaneRef<'_>], jp2: Jp2) -> Result<Vec<u8>, Error> {
     let (w, h) = (comps[0].width, comps[0].height);
     let params = EncodeParams::builder()
         .reversible(true)
@@ -994,7 +994,7 @@ fn jp2_of(comps: &[ComponentRef<'_>], jp2: Jp2) -> Result<Vec<u8>, Error> {
         .jp2(jp2)
         .build()
         .unwrap();
-    Encoder::new(params).encode(&Components::new(w, h, comps))
+    Encoder::new(params).encode(&PlanarImage::new(w, h, comps))
 }
 
 /// Holds `r` to a refusal whose message names `clause`, its words one
@@ -1018,8 +1018,8 @@ fn enumerated_colour_spaces_take_unsigned_channels_alone() {
     let (w, h) = (8u32, 8u32);
     let plain: Vec<u8> = texture(w, h, 1, 2);
     let signed: Vec<i32> = (0..w * h).map(|i| (i * 11 % 256) as i32 - 128).collect();
-    let u = || ComponentRef::new(&*plain, w, h, w as usize);
-    let s = || ComponentRef::new(&*signed, w, h, w as usize).precision(8, true);
+    let u = || PlaneRef::new(&*plain, w, h, w as usize);
+    let s = || PlaneRef::new(&*signed, w, h, w as usize).precision(8, true);
     let clause = "T.800 Table I.10";
     // Grey by default, sRGB by default and named, and sYCC.
     refused_by(jp2_of(&[s()], Jp2::new()), clause);
@@ -1040,7 +1040,7 @@ fn enumerated_colour_spaces_take_unsigned_channels_alone() {
     refused_by(jp2_of(&[u(), s()], Jp2::new().channels(&defs)), clause);
     // A signed palette column as a colour.
     let idx: Vec<u8> = (0..w * h).map(|i| (i % 2) as u8).collect();
-    let index = || ComponentRef::new(&*idx, w, h, w as usize).precision(1, false);
+    let index = || PlaneRef::new(&*idx, w, h, w as usize).precision(1, false);
     let palette = Palette::new(&[(8, false), (8, true)], vec![0, -128, 255, 127]);
     let through = |k: u8| ComponentMapping::palette(0, k);
     let mapping = [through(0), through(1), through(0)];
@@ -1070,8 +1070,8 @@ fn opacity_comes_of_unsigned_components_alone() {
     let (w, h) = (8u32, 8u32);
     let plain: Vec<u8> = texture(w, h, 1, 3);
     let signed: Vec<i32> = (0..w * h).map(|i| (i * 13 % 256) as i32 - 128).collect();
-    let u = || ComponentRef::new(&*plain, w, h, w as usize);
-    let s = || ComponentRef::new(&*signed, w, h, w as usize).precision(8, true);
+    let u = || PlaneRef::new(&*plain, w, h, w as usize);
+    let s = || PlaneRef::new(&*signed, w, h, w as usize).precision(8, true);
     let clause = "T.800 Table I.16";
     let def = |kind: u16, association: u16| [ChannelDefinition::new(1, kind, association)];
     let (opacity, premultiplied) = (
@@ -1088,7 +1088,7 @@ fn opacity_comes_of_unsigned_components_alone() {
     }
     // Through a palette: the column's sign is the channel's.
     let idx: Vec<u8> = (0..w * h).map(|i| (i % 2) as u8).collect();
-    let index = || ComponentRef::new(&*idx, w, h, w as usize).precision(1, false);
+    let index = || PlaneRef::new(&*idx, w, h, w as usize).precision(1, false);
     let mapping = [
         ComponentMapping::palette(0, 0),
         ComponentMapping::palette(0, 1),
@@ -1112,7 +1112,7 @@ fn opacity_comes_of_unsigned_components_alone() {
 fn a_colour_has_one_opacity_channel_at_most() {
     let (w, h) = (8u32, 8u32);
     let plain: Vec<u8> = texture(w, h, 1, 4);
-    let u = || ComponentRef::new(&*plain, w, h, w as usize);
+    let u = || PlaneRef::new(&*plain, w, h, w as usize);
     let rgb_and_two = || [u(), u(), u(), u(), u()];
     let (opacity, premultiplied) = (
         ChannelDefinition::OPACITY,
@@ -1201,8 +1201,8 @@ fn differing_depths_write_bpc_255_and_a_bits_per_component_box() {
     let grey: Vec<u16> = (0..w * h).map(|i| (i * 37 % 4096) as u16).collect();
     let aux: Vec<i32> = (0..w * h).map(|i| (i * 11 % 256) as i32 - 128).collect();
     let comps = [
-        ComponentRef::new(&*grey, w, h, w as usize).precision(12, false),
-        ComponentRef::new(&*aux, w, h, w as usize).precision(8, true),
+        PlaneRef::new(&*grey, w, h, w as usize).precision(12, false),
+        PlaneRef::new(&*aux, w, h, w as usize).precision(8, true),
     ];
     let unspecified = ChannelDefinition::new(
         1,
@@ -1215,7 +1215,7 @@ fn differing_depths_write_bpc_255_and_a_bits_per_component_box() {
         .build()
         .unwrap();
     let bytes = Encoder::new(params)
-        .encode(&Components::new(w, h, &comps))
+        .encode(&PlanarImage::new(w, h, &comps))
         .unwrap();
     let want = [
         &b"\x00\x00\x00\x4Djp2h"[..],

@@ -11,7 +11,7 @@ mod region_check;
 
 use pnj2k::{
     Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, ImageRef, Mode, Warning,
-    encode::{ComponentRef, Components, Layer, Markers, TileParts},
+    encode::{Layer, Markers, PlanarImage, PlaneRef, TileParts},
 };
 
 fn check(bytes: &[u8]) {
@@ -66,8 +66,8 @@ fn region_oracle_checks_empty_subsampled_regions() {
     let first = [30u8; 4 * 4];
     let second = [90u8; 2 * 2];
     let components = [
-        ComponentRef::new(&first[..], 4, 4, 4).subsampling(2, 2),
-        ComponentRef::new(&second[..], 2, 2, 2).subsampling(3, 3),
+        PlaneRef::new(&first[..], 4, 4, 4).subsampling(2, 2),
+        PlaneRef::new(&second[..], 2, 2, 2).subsampling(3, 3),
     ];
     let bytes = Encoder::new(
         EncodeParams::builder()
@@ -76,7 +76,7 @@ fn region_oracle_checks_empty_subsampled_regions() {
             .build()
             .unwrap(),
     )
-    .encode(&Components::new(8, 8, &components).offset(1, 1))
+    .encode(&PlanarImage::new(8, 8, &components).offset(1, 1))
     .unwrap();
     check(&bytes);
 }

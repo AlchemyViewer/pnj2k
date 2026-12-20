@@ -311,10 +311,10 @@ fn threaded_encodes_of_deep_components_match_one_thread() {
         .collect();
     let small: Vec<u8> = texture(w / 2, h / 2, 1, 9);
     let comps = [
-        ComponentRef::new(&*deep, w, h, w as usize).precision(24, true),
-        ComponentRef::new(&*small, w / 2, h / 2, (w / 2) as usize).subsampling(2, 2),
+        PlaneRef::new(&*deep, w, h, w as usize).precision(24, true),
+        PlaneRef::new(&*small, w / 2, h / 2, (w / 2) as usize).subsampling(2, 2),
     ];
-    let planar = Components::new(w, h, &comps);
+    let planar = PlanarImage::new(w, h, &comps);
     let rows: Vec<u16> = (0..w * h * 3).map(|i| (i * 40_503 % 4096) as u16).collect();
     let sixteen = ImageRef16::new(&rows, w, h, (w * 3) as usize, 3).precision(12);
     for reversible in [false, true] {
@@ -462,10 +462,10 @@ fn the_first_block_that_fails_names_the_error() {
     let deep: Vec<i32> = (0..w * h)
         .map(|i| (i.wrapping_mul(2_654_435_761)) as i32)
         .collect();
-    let comps: Vec<ComponentRef<'_>> = (0..3)
-        .map(|_| ComponentRef::new(&*deep, w, h, w as usize).precision(32, true))
+    let comps: Vec<PlaneRef<'_>> = (0..3)
+        .map(|_| PlaneRef::new(&*deep, w, h, w as usize).precision(32, true))
         .collect();
-    let image = Components::new(w, h, &comps);
+    let image = PlanarImage::new(w, h, &comps);
     let params = EncodeParams::builder()
         .reversible(true)
         .colour_transform(Some(false))

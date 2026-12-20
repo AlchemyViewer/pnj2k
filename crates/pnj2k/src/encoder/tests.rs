@@ -421,11 +421,11 @@ fn the_quality_cap_leaves_the_alpha_of_planar_and_deep_images_out() {
     // Two planes of 12 bits.
     let planar = |cap| {
         let comps = [
-            ComponentRef::new(grey.as_slice(), w, h, w as usize).precision(12, false),
-            ComponentRef::new(alpha.as_slice(), w, h, w as usize).precision(12, false),
+            PlaneRef::new(grey.as_slice(), w, h, w as usize).precision(12, false),
+            PlaneRef::new(alpha.as_slice(), w, h, w as usize).precision(12, false),
         ];
         Encoder::new(params(cap))
-            .encode(&Components::new(w, h, &comps))
+            .encode(&PlanarImage::new(w, h, &comps))
             .unwrap()
     };
     // The same samples interleaved.
@@ -949,8 +949,8 @@ fn encoding_errors_preserve_parameters_and_the_previous_report() {
         .2
         .as_ptr();
     let small = ImageRef::new(&pixels, 2, 2, 2, 1);
-    let component = [ComponentRef::new(&*pixels, 2, 2, 2)];
-    let small_planes = Components::new(2, 2, &component);
+    let component = [PlaneRef::new(&*pixels, 2, 2, 2)];
+    let small_planes = PlanarImage::new(2, 2, &component);
     for planar in [false, true] {
         let mut out = expected.clone();
         let result = if planar {
@@ -977,9 +977,9 @@ fn encoding_errors_preserve_parameters_and_the_previous_report() {
         );
         assert_eq!(enc.encode(&image).unwrap(), expected);
     }
-    let component = [ComponentRef::new(&*pixels, 8, 8, 8)];
+    let component = [PlaneRef::new(&*pixels, 8, 8, 8)];
     assert_eq!(
-        enc.encode(&Components::new(8, 8, &component)).unwrap(),
+        enc.encode(&PlanarImage::new(8, 8, &component)).unwrap(),
         expected
     );
 }
@@ -1408,8 +1408,8 @@ fn a_layer_of_every_pass_sends_every_pass_coded() {
         .iter()
         .map(|&v| u16::from(v) << 8 | u16::from(v))
         .collect();
-    let comps = [ComponentRef::new(deep.as_slice(), w, h, w as usize).precision(16, false)];
-    let components = Components::new(w, h, &comps);
+    let comps = [PlaneRef::new(deep.as_slice(), w, h, w as usize).precision(16, false)];
+    let components = PlanarImage::new(w, h, &comps);
     let roi = || Roi::new().rect(10, 10, 20, 20);
     let rev = || EncodeParams::builder().reversible(true);
     let cases: Vec<(&str, EncodeParamsBuilder, bool)> = vec![
@@ -1554,15 +1554,15 @@ fn parameters_ask_no_more_than_the_image_allows() {
     Encoder::new(packets(8)).encode(&image).unwrap();
 
     let one = [7u8];
-    let comps: Vec<ComponentRef<'_>> = (0..64)
-        .map(|_| ComponentRef::new(&one[..], 1, 1, 1).subsampling(255, 255))
+    let comps: Vec<PlaneRef<'_>> = (0..64)
+        .map(|_| PlaneRef::new(&one[..], 1, 1, 1).subsampling(255, 255))
         .collect();
     let tiled = EncodeParams::builder()
         .reversible(true)
         .tiles(Tiles::new(1, 1))
         .build()
         .unwrap();
-    let refused = Encoder::new(tiled).encode(&Components::new(255, 255, &comps));
+    let refused = Encoder::new(tiled).encode(&PlanarImage::new(255, 255, &comps));
     assert!(
         matches!(refused, Err(Error::LimitExceeded { .. })),
         "{refused:?}"
@@ -1586,15 +1586,15 @@ fn parameters_ask_no_more_than_the_image_allows() {
 #[test]
 fn marker_segments_stay_within_their_fields() {
     let one = [7u8];
-    let comps: Vec<ComponentRef<'_>> = (0..16_384)
-        .map(|_| ComponentRef::new(&one[..], 1, 1, 1))
+    let comps: Vec<PlaneRef<'_>> = (0..16_384)
+        .map(|_| PlaneRef::new(&one[..], 1, 1, 1))
         .collect();
     let params = EncodeParams::builder()
         .reversible(true)
         .registration(&vec![(1, 2); 16_384])
         .build()
         .unwrap();
-    let refused = Encoder::new(params).encode(&Components::new(1, 1, &comps));
+    let refused = Encoder::new(params).encode(&PlanarImage::new(1, 1, &comps));
     assert!(
         matches!(refused, Err(Error::InvalidParameter(_))),
         "{refused:?}"
@@ -1650,7 +1650,7 @@ fn a_normal_map_the_transform_cannot_represent_codes_without_it() {
     let values: [[i64; 1]; 3] = [[1 << 36], [-(1 << 36)], [1 << 36]];
     let comps: Vec<_> = values
         .iter()
-        .map(|v| ComponentRef::new(&v[..], 1, 1, 1).precision(38, true))
+        .map(|v| PlaneRef::new(&v[..], 1, 1, 1).precision(38, true))
         .collect();
     let params = EncodeParams::builder()
         .reversible(true)
@@ -1658,7 +1658,7 @@ fn a_normal_map_the_transform_cannot_represent_codes_without_it() {
         .build()
         .unwrap();
     let bytes = Encoder::new(params)
-        .encode(&Components::new(1, 1, &comps))
+        .encode(&PlanarImage::new(1, 1, &comps))
         .unwrap();
     let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
     let planes = Decoder::new()
@@ -1908,7 +1908,7 @@ fn every_kind_of_image_goes_through_one_encode() {
     let channels = [channel(0), channel(1)];
     let planes = channels
         .each_ref()
-        .map(|p| ComponentRef::new(&**p, w, h, w as usize).precision(12, false));
-    let image = Components::new(w, h, &planes);
+        .map(|p| PlaneRef::new(&**p, w, h, w as usize).precision(12, false));
+    let image = PlanarImage::new(w, h, &planes);
     assert!(all("planar", &image) == sixteen);
 }

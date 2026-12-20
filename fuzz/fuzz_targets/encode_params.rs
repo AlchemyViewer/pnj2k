@@ -37,8 +37,8 @@ mod held;
 
 use libfuzzer_sys::fuzz_target;
 use pnj2k::encode::{
-    BlockStyle, ComponentParams, ComponentRef, ComponentSamples, Components, Layer,
-    ProgressionChange, Quantisation, ScopedThreads, TileAllocation, Tiles,
+    BlockStyle, ComponentParams, ComponentSamples, Layer, PlanarImage, PlaneRef, ProgressionChange,
+    Quantisation, ScopedThreads, TileAllocation, Tiles,
 };
 use pnj2k::{
     Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, Error, ImageRef, Mode, Progression,
@@ -126,16 +126,16 @@ fuzz_target!(|input: &[u8]| {
         planes.push(plane);
         dims.push((cw, ch, dx, dy));
     }
-    let refs: Vec<ComponentRef<'_>> = planes
+    let refs: Vec<PlaneRef<'_>> = planes
         .iter()
         .zip(&dims)
         .map(|(p, &(cw, ch, dx, dy))| {
-            ComponentRef::new(ComponentSamples::I64(p), cw, ch, cw as usize)
+            PlaneRef::new(ComponentSamples::I64(p), cw, ch, cw as usize)
                 .precision(precision, signed)
                 .subsampling(dx, dy)
         })
         .collect();
-    let image = Components::new(w, h, &refs).offset(x0, y0);
+    let image = PlanarImage::new(w, h, &refs).offset(x0, y0);
 
     // The parameters.
     let reversible = fl & 1 != 0;

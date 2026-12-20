@@ -35,7 +35,7 @@ pub use params::{
     Layer, Markers, Profile, ProgressionChange, Quantisation, QuantisationStyle, Roi,
     TileAllocation, TileParts, Tiles, Weighting,
 };
-pub use source::{ComponentRef, ComponentSamples, Components, ImageRef16, ImageSource};
+pub use source::{ComponentSamples, ImageRef16, ImageSource, PlanarImage, PlaneRef};
 
 use std::ops::ControlFlow;
 use std::sync::Mutex;
@@ -518,7 +518,7 @@ impl Encoder {
     /// Encodes `image` as a codestream.
     ///
     /// The image is an [`ImageRef`] of 8-bit pixels, an [`ImageRef16`] of
-    /// deeper ones, or [`Components`], a plane for each component, at a
+    /// deeper ones, or [`PlanarImage`], a plane for each component, at a
     /// size, a depth and a sign of its own. The channels of an
     /// [`ImageRef16`] are coded as the components of a planar image are.
     ///
@@ -654,7 +654,7 @@ impl Encoder {
     /// Encodes a planar image.
     fn planar(
         &mut self,
-        image: &Components<'_>,
+        image: &PlanarImage<'_>,
         executor: Option<&dyn Executor>,
         out: &mut Vec<u8>,
     ) -> Result<(), Error> {
@@ -711,7 +711,7 @@ impl Encoder {
     ) -> Result<(), Error> {
         let (width, height, x0, y0) = image.area();
         let (channels, n) = image.components().inspect_err(|_| out.clear())?;
-        let planar = Components::new(width, height, &channels[..n]).offset(x0, y0);
+        let planar = PlanarImage::new(width, height, &channels[..n]).offset(x0, y0);
         self.planar(&planar, executor, out)
     }
 

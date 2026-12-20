@@ -8,8 +8,7 @@ use std::ptr;
 use pnj2k::{
     EncodeParams, Encoder, ImageRef,
     encode::{
-        ComponentRef, ComponentSamples, Components, Content, Executor, ImageRef16, Markers,
-        Weighting,
+        ComponentSamples, Content, Executor, ImageRef16, Markers, PlanarImage, PlaneRef, Weighting,
     },
 };
 
@@ -418,7 +417,7 @@ pub unsafe extern "C" fn pnj2k_encode_components(
                 .iter()
                 .map(|c| component_ref(c))
                 .collect::<Result<Vec<_>, Fail>>()?;
-            let image = Components::new(img.width, img.height, &refs).offset(img.x0, img.y0);
+            let image = PlanarImage::new(img.width, img.height, &refs).offset(img.x0, img.y0);
             encode_with(e, params, over, out, |enc, on, bytes| match on {
                 Some(on) => enc.on(on).encode_into(&image, bytes),
                 None => enc.encode_into(&image, bytes),
@@ -432,7 +431,7 @@ pub unsafe extern "C" fn pnj2k_encode_components(
 /// # Safety
 ///
 /// `c.samples` points to `c.size` readable bytes aligned for its samples.
-unsafe fn component_ref<'a>(c: &pnj2k_component_source) -> Result<ComponentRef<'a>, Fail> {
+unsafe fn component_ref<'a>(c: &pnj2k_component_source) -> Result<PlaneRef<'a>, Fail> {
     const U8: u32 = pnj2k_sample_type::PNJ2K_SAMPLES_U8 as u32;
     const U16: u32 = pnj2k_sample_type::PNJ2K_SAMPLES_U16 as u32;
     const I32: u32 = pnj2k_sample_type::PNJ2K_SAMPLES_I32 as u32;
@@ -469,7 +468,7 @@ unsafe fn component_ref<'a>(c: &pnj2k_component_source) -> Result<ComponentRef<'
             _ => ComponentSamples::I64(elements(c.samples.cast::<i64>(), n, "samples")?),
         }
     };
-    // C sizes and strides are in bytes. ComponentRef strides count samples.
+    // C sizes and strides are in bytes. PlaneRef strides count samples.
     let stride = if c.stride == 0 {
         c.width as usize
     } else {
@@ -482,7 +481,7 @@ unsafe fn component_ref<'a>(c: &pnj2k_component_source) -> Result<ComponentRef<'
     };
     let precision = u8::try_from(c.precision)
         .map_err(|_| arg(format!("precision is {}: 1 to 38", c.precision)))?;
-    Ok(ComponentRef::new(samples, c.width, c.height, stride)
+    Ok(PlaneRef::new(samples, c.width, c.height, stride)
         .precision(precision, c.is_signed != 0)
         .subsampling(separation(c.dx, "dx")?, separation(c.dy, "dy")?))
 }

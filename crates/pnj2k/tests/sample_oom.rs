@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use pnj2k::{
     Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, Error, ImageRef, Mode,
-    encode::{ComponentParams, ComponentRef, Components, Layer},
+    encode::{ComponentParams, Layer, PlanarImage, PlaneRef},
     jp2::{Colour, ComponentMapping, Jp2, Palette},
 };
 
@@ -82,9 +82,9 @@ fn input(case: &str) -> (Vec<u8>, usize, usize) {
     let pixels: Vec<u8> = (0..SAMPLES).map(|i| (i % 256) as u8).collect();
     if matches!(case, "plane32" | "line32" | "pixels16") {
         let samples: Vec<u16> = pixels.iter().map(|&v| u16::from(v) * 257).collect();
-        let component = ComponentRef::new(&*samples, WIDTH, HEIGHT, WIDTH as usize);
+        let component = PlaneRef::new(&*samples, WIDTH, HEIGHT, WIDTH as usize);
         let bytes = Encoder::new(EncodeParams::builder().reversible(true).build().unwrap())
-            .encode(&Components::new(WIDTH, HEIGHT, &[component]))
+            .encode(&PlanarImage::new(WIDTH, HEIGHT, &[component]))
             .unwrap();
         let size = match case {
             "plane32" => SAMPLES * size_of::<i32>(),
