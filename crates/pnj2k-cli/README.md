@@ -514,7 +514,8 @@ check: the output decodes to the input's samples
 ### `pnj2k bench <path>...`
 
 Times decodes and encodes of every codestream, JP2 or JPH file in the
-paths given (folders searched throughout), and of prefixes of them, and
+paths given (folders searched throughout, following no link in them),
+and of prefixes of them, and
 reports megapixels a second by size class and channel count, with what
 the machine was and was doing:
 

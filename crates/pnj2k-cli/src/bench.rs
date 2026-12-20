@@ -34,7 +34,8 @@ const CLASSES: [u32; 8] = [32, 64, 128, 256, 512, 1024, 2048, u32::MAX];
 #[derive(Args)]
 pub(crate) struct BenchArgs {
     /// Codestreams, JP2 or JPH files, or folders of them, searched
-    /// throughout: .j2c, .j2k, .jpc, .jp2, .jph, .jhc and .texture.
+    /// throughout, but for links: .j2c, .j2k, .jpc, .jp2, .jph, .jhc and
+    /// .texture.
     #[arg(value_name = "PATH", required = true)]
     paths: Vec<PathBuf>,
     /// Time decodes into pixels. With neither --decode nor --encode, both
@@ -247,12 +248,23 @@ fn collect(paths: &[PathBuf]) -> Result<Vec<PathBuf>, Failure> {
     Ok(out)
 }
 
+/// The codestreams in folder `dir` and the folders in it. A link there is
+/// not followed, to a folder or to a file: one that leads back up would
+/// give each file again for every time round, and another could lead
+/// anywhere.
 fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), Failure> {
-    let entries = std::fs::read_dir(dir).map_err(|e| Failure::failed(dir, "reading", e))?;
-    let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
-    paths.sort();
-    for p in paths {
-        if p.is_dir() {
+    let entries = std::fs::read_dir(dir).map_err(|e| Failure::failed(dir, "cannot read", e))?;
+    let mut found: Vec<(PathBuf, bool)> = entries
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            // The entry's own type, not that of what it links to.
+            let kind = entry.file_type().ok()?;
+            (!kind.is_symlink()).then(|| (entry.path(), kind.is_dir()))
+        })
+        .collect();
+    found.sort();
+    for (p, folder) in found {
+        if folder {
             walk(&p, out)?;
         } else if p
             .extension()

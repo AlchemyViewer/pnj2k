@@ -2268,3 +2268,51 @@ fn bench_exits_with_its_files_failures() {
     );
     assert_exit(&reduced(&[&good, &bad]), 1);
 }
+
+/// Makes `link` a link to the folder `to`: on Windows a junction, which
+/// takes no privilege.
+fn link_folder(to: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(to, link).unwrap();
+    #[cfg(windows)]
+    {
+        let args = ["/C", "mklink", "/J", path_str(link), path_str(to)];
+        let out = Command::new("cmd").args(args).output().unwrap();
+        assert_exit(&out, 0);
+    }
+}
+
+/// Makes `link` a link to the file `to`, where the system lets it: Windows
+/// asks for a privilege.
+fn link_file(to: &Path, link: &Path) -> bool {
+    #[cfg(unix)]
+    return std::os::unix::fs::symlink(to, link).is_ok();
+    #[cfg(windows)]
+    return std::os::windows::fs::symlink_file(to, link).is_ok();
+}
+
+/// `bench` follows no link in a folder it searches, so that one that leads
+/// back up is no loop and none leads out of the folder; but a path given
+/// may be a link.
+#[test]
+fn bench_follows_no_link_in_a_folder() {
+    let dir = scratch("bench-links");
+    let (inside, outside) = (dir.join("inside"), dir.join("outside"));
+    let deep = inside.join("deep");
+    std::fs::create_dir_all(&deep).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    small_texture(&deep.join("a.j2c"));
+    small_texture(&outside.join("b.j2c"));
+    link_folder(&inside, &deep.join("up"));
+    link_folder(&outside, &inside.join("out"));
+    link_file(&outside.join("b.j2c"), &inside.join("c.j2c"));
+    let given = dir.join("given");
+    link_folder(&inside, &given);
+    for folder in [&inside, &given] {
+        let out = bench_json(&[folder]);
+        assert_exit(&out, 0);
+        let json = stdout(&out);
+        assert_eq!(json.matches("\"path\"").count(), 1, "{json}");
+        assert!(json.contains("a.j2c"), "{json}");
+    }
+}
