@@ -639,8 +639,11 @@ fn decode_with<T>(
     if unsafe { opj_end_decompress(codec.0, stream.0) } == 0 {
         return Err(failure("end", &messages));
     }
-    // SAFETY: the image is live until its guard drops, after `take` returns.
-    let image = unsafe { &*image.0 };
+    // SAFETY: NULL, or an image live until its guard drops, after `take`
+    // returns.
+    let Some(image) = (unsafe { image.0.as_ref() }) else {
+        return Err(Error::new("OpenJPEG: no image"));
+    };
     let comps = if image.comps.is_null() {
         &[][..]
     } else {
