@@ -283,8 +283,9 @@ impl Jp2 {
     pub(crate) fn boxes(&self, siz: &Siz, dropped: bool) -> Result<Vec<u8>, Error> {
         // An HTJ2K codestream makes the file a JPH file (T.814 D.3, D.5).
         let jph = siz.rsiz & RSIZ_HT != 0;
-        // An encode's parameters were checked when they were built; a
-        // transcode's header comes here first.
+        // An encode's parameters were built for some image, which may have
+        // had HT code-blocks where this one has none; a transcode's header
+        // comes here first.
         self.check(jph)?;
         let h = self.header(siz, dropped)?;
         let mut out = SIGNATURE.to_vec();

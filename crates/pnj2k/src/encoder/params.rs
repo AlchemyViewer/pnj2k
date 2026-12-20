@@ -1508,6 +1508,18 @@ pub(crate) const MAX_PROGRESSION_CHANGES: usize = (65_535 - 2) / 7;
 pub(crate) const MAX_WIDE_PROGRESSION_CHANGES: usize = (65_535 - 2) / 9;
 
 impl EncodeParams {
+    /// Whether an interleaved image whose last channel, `alpha`, is an alpha
+    /// ([`alpha_channel`](super::prepare::alpha_channel)) is coded without
+    /// it where it is opaque: asked for, and no channel a JP2 file's palette
+    /// looks up or its header makes a colour.
+    pub(super) fn drops_alpha(&self, alpha: usize) -> bool {
+        self.drop_opaque_alpha
+            && self
+                .jp2
+                .as_ref()
+                .is_none_or(|jp2| !jp2.looks_up(alpha) && jp2.alpha_use(alpha + 1).drop)
+    }
+
     /// These parameters less what they say of component `c` alone: the
     /// alpha an encode dropped for being opaque, which the image coded no
     /// longer has. Its own parameters, its registration offset, its place

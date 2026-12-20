@@ -800,7 +800,8 @@ impl Codestream {
     ///
     /// The pixels are those of components subsampled alike, or, where they
     /// differ, of a decode that
-    /// [upsamples](crate::DecodeRequest::upsample) them to one size.
+    /// [upsamples](crate::DecodeRequest::upsample) them to one size, which
+    /// each keeps a sample for.
     ///
     /// # Examples
     ///
@@ -825,17 +826,20 @@ impl Codestream {
             x1: siz.x1,
             y1: siz.y1,
         };
-        let separation = |c: &Component| (c.dx, c.dy);
-        let mut separations = siz.components.iter().map(separation);
-        let image = match separations.next() {
-            Some((dx, dy)) if separations.all(|s| s == (dx, dy)) => {
-                component_rect(grid, dx.into(), dy.into())
-            }
-            _ => grid,
-        };
+        let samples = |c: &Component| component_rect(grid, c.dx.into(), c.dy.into());
+        let first = &siz.components[0];
+        let alike = siz
+            .components
+            .iter()
+            .all(|c| (c.dx, c.dy) == (first.dx, first.dy));
+        let image = if alike { samples(first) } else { grid };
         let holds = |reduce: u8| {
-            let at = rect_at_level(image, reduce.into());
-            at.width() >= width.max(1) && at.height() >= height.max(1)
+            let at = |rect| rect_at_level(rect, reduce.into());
+            let pixels = at(image);
+            pixels.width() >= width.max(1)
+                && pixels.height() >= height.max(1)
+                // There is nothing to upsample of a component left no sample.
+                && (alike || siz.components.iter().all(|c| !at(samples(c)).is_empty()))
         };
         (1..=self.max_reduce())
             .rev()

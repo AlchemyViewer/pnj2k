@@ -6820,7 +6820,8 @@ fn a_parse_takes_a_mode_limits_or_both() {
 
 /// The levels to discard for a size are the most whose decode, as its shape
 /// says, is at least that size: of images off the grid's origin, of
-/// components subsampled alike and of ones a decode upsamples.
+/// components subsampled alike and of ones a decode upsamples, which it
+/// refuses where one of them is left no sample.
 #[test]
 fn reduce_for_gives_the_smallest_decode_of_at_least_a_size() {
     use crate::encode::{ComponentRef, Components};
@@ -6831,6 +6832,8 @@ fn reduce_for_gives_the_smallest_decode_of_at_least_a_size() {
         (97, 61, 5, 3, &[(1, 1)]),
         (200, 120, 0, 0, &[(2, 2), (2, 2)]),
         (151, 90, 7, 1, &[(1, 1), (2, 2), (2, 2)]),
+        (8, 8, 1, 1, &[(1, 1), (2, 2)]),
+        (40, 9, 1, 1, &[(1, 1), (1, 4)]),
         (33, 7, 1, 0, &[(1, 1)]),
         (1, 1, 0, 0, &[(1, 1)]),
     ] {
@@ -6854,15 +6857,16 @@ fn reduce_for_gives_the_smallest_decode_of_at_least_a_size() {
             let shapes: Vec<_> = (0..=levels)
                 .map(|r| {
                     let req = DecodeRequest::new().reduce(r).upsample(mixed);
-                    let shape = cs.decoded_shape(&req).unwrap();
-                    (shape.width, shape.height)
+                    let shape = cs.decoded_shape(&req);
+                    assert!(shape.is_ok() || mixed && r > 0, "{shape:?}");
+                    shape.map_or((0, 0), |s| (s.width, s.height))
                 })
                 .collect();
             for width in 0..=w + 1 {
                 for height in [0, 1, 2, 5, h / 4, h / 2, h.div_ceil(2), h, h + 1] {
                     let want = shapes
                         .iter()
-                        .rposition(|&(w, h)| w >= width && h >= height)
+                        .rposition(|&(w, h)| w >= width.max(1) && h >= height)
                         .unwrap_or(0);
                     let got = cs.reduce_for(width, height);
                     assert_eq!(
