@@ -137,9 +137,10 @@ impl Decoder {
         let len = stride
             .checked_mul(BAND as usize)
             .ok_or(Error::OutOfMemory)?;
-        // The bands of every level, and the lines.
+        // The band decoded into, those of the levels below, and the lines.
         let bands = plans
             .iter()
+            .filter(|p| p.source != Source::Decoded)
             .map(|p| u64::from(BAND) * u64::from(p.span) * channels as u64)
             .sum::<u64>()
             .saturating_add(len as u64);

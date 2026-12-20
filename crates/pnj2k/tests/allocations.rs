@@ -1102,6 +1102,38 @@ fn a_refused_decode_of_rows_allocates_no_image() {
     assert!(held < pixels.len() / 4, "held {held} bytes");
 }
 
+/// A sink that takes every row and keeps none.
+#[cfg(feature = "rows")]
+struct Drain;
+
+#[cfg(feature = "rows")]
+impl pnj2k::decode::RowSink for Drain {
+    fn rows(&mut self, _: pnj2k::decode::Rows<'_>) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+/// A decode of rows alone counts its band of four once: an image of four
+/// rows takes the limit its decode into pixels does.
+#[cfg(feature = "rows")]
+#[test]
+fn a_band_of_rows_counts_once() {
+    let _turn = turn();
+    let data = texture(256, 4, 3, false, 9);
+    let req = DecodeRequest::new();
+    let pixels = least_limit(&data, Limits::max_decoded_bytes, &|cs| {
+        Decoder::new().decode(cs, &data, &req).map(drop)
+    });
+    let rows = least_limit(&data, Limits::max_decoded_bytes, &|cs| {
+        let mips = pnj2k::decode::Mips::default();
+        Decoder::new()
+            .decode_rows(cs, &data, &req, 1, &mips, &mut Drain)
+            .map(drop)
+    });
+    let band = 256 * 4 * 3;
+    assert!(rows < pixels + band, "{rows} for {pixels}");
+}
+
 /// A conversion to sRGB counts the planes it makes and the tables of its
 /// channels' values: here from sYCC, from matrix and grey ICC profiles,
 /// with tables of 8, 12 and 16-bit channels, and from signed greyscale,
