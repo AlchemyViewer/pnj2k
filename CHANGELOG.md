@@ -43,6 +43,13 @@ Notable changes to the pnj2k crates. The format follows
   and its kept main header across textures; one-shot `pnj2k_decode` and
   `pnj2k_decode_planes` also reuse a kept small raw codestream on the
   decoder when mode and limits match.
+- `Stream`, which parses a file as its bytes arrive. `update` takes the
+  file from its first byte, as far as it has come, and says whether it is
+  waiting for the main header, holds the header alone, or is parsed;
+  `codestream` gives what to decode, and `reset` begins the next file with
+  the memory of the last. It makes the calls a program had to choose among
+  itself: `parse_with_limits`, `parse_main_header_with_limits`, `extend`
+  and `parse_again`. The JavaScript `Codestream` is built on it.
 - `PixelFormat::Rgba8` (C: `PNJ2K_FORMAT_RGBA8`) is taken for images of
   one to three channels, where it was refused: grey is put into red,
   green and blue, and alpha is 255 where there is none. Under the
@@ -79,6 +86,9 @@ Notable changes to the pnj2k crates. The format follows
   the first four, are gone. A program that reads planes is built again
   against the new header; `docs/c-api.md` lists the old values beside the
   new.
+- `Codestream::extend` keeps the main header that `parse_again` kept, so
+  the next file can take it again after one that came in pieces. An
+  extension used to drop it.
 - Encodes are faster, with the same bytes. On one thread of a Zen 5
   machine, at AVX-512 and held to AVX2 alike, as a fraction of the time
   they took before:

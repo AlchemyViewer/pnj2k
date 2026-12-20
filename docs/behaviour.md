@@ -479,9 +479,34 @@ data gives.
 - Where the data begins with the main header it parsed last, byte for
   byte, and the four bytes after it, and that parse warned of nothing in
   the main header, the main header is taken again and only the
-  tile-parts are walked.
+  tile-parts are walked. Extending the codestream in between changes
+  none of this.
 - Every parse again has a cache identity of its own, so no decoder takes
   what it kept for one parse for another.
+
+### A file as it arrives
+
+`Stream::update` takes a file from its first byte, as far as it has
+come, and gives one of three states:
+
+| State | When | What decodes |
+|---|---|---|
+| `Waiting` | `Codestream::parse` and `parse_main_header` both find the data too short | nothing |
+| `HeaderOnly` | `parse_main_header` alone takes the data | mid-level samples |
+| `Parsed` | `Codestream::parse` takes the data | what the data holds |
+
+- From `Parsed` on, an update extends the parse. The first update to
+  reach it parses the data in place of the last file's parse, where
+  `Stream::reset` kept one.
+- An update that fails leaves the state and the codestream as they were,
+  and the next one tries again. In lenient mode an error in the file is
+  nearly always final.
+- Once the main header is out, data that does not begin with the data of
+  the last update that succeeded is `Error::DataMismatch`. While the
+  stream waits, there is nothing to compare.
+- Strict mode judges each prefix as a whole file. It never gives
+  `HeaderOnly`, and a prefix that ends inside a tile-part is
+  `Error::Strict`.
 
 ### Quality as bytes arrive
 
