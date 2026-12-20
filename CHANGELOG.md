@@ -14,12 +14,12 @@ Notable changes to the pnj2k crates. The format follows
   above made from its rows as they come; or, with `MipFilter::Wavelet`,
   each level the codestream has a resolution for made from the lines a
   decode of the resolution decoded passes through, with no second
-  decode, and the levels below 2x2 means. Where the decode writes
-  lines straight into 8-bit pixels and the image is one tile across, no
-  image of the decode's size is made. `Codestream::mip_size` gives each
-  level's size, rounded down as a GPU's mip chain is. Flipped rows are
-  taken, each level flipped, and `Mips::coverage` scales each lower
-  level's alpha to keep level 0's share passing an alpha test.
+  decode, and the levels below 2x2 means. Most decodes of an image one
+  tile across make no image of the decode's size; its documentation lists
+  the conditions. `Codestream::mip_size` gives each level's size, rounded
+  down as a GPU's mip chain is. Flipped rows are taken, each level
+  flipped, and `Mips::coverage` scales each lower level's alpha to keep
+  level 0's share passing an alpha test.
 - JavaScript bindings, `crates/pnj2k-wasm`, which `cargo xtask wasm`
   builds into an npm package of the codec compiled to WebAssembly with
   SIMD, for browsers, workers, bundlers, Deno and Node. They do what the

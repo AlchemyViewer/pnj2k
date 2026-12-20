@@ -7,8 +7,8 @@ use super::{
     Decoder, Joined, Path, Shape, comp_area, has_parts, requested, shape, start, tile_path,
 };
 use crate::codestream::Codestream;
-use crate::output::{Decoded, ImageMut};
-use crate::rows::{BAND, MipFilter, Mips, Outlet, Plan, RowSink, RowTap, Source, mip_size};
+use crate::output::{Decoded, Pixels};
+use crate::rows::{BAND, MipFilter, Mips, Outlet, Plan, RowSink, RowTap, Rows, Source, mip_size};
 use crate::{DecodeRequest, Error};
 
 /// The most mip levels a decode hands out: an image of up to 2^32 - 1
@@ -18,9 +18,10 @@ const MOST_LEVELS: usize = 32;
 impl Decoder {
     /// Decodes as [`decode_into`](Self::decode_into) does, handing the
     /// image's rows to `sink` four at a time, top to bottom, with those of
-    /// the `levels - 1` mip levels below it, made as `mips` says: no image
-    /// of the decode's size is made where the decode writes lines straight
-    /// into pixels.
+    /// the `levels - 1` mip levels below it, made as `mips` says. Most
+    /// decodes of an image one tile across hold four rows of each at a time
+    /// and make no image of the decode's size; the others make it first. The
+    /// conditions are below.
     ///
     /// Mip level `m` is the image halved `m` times each way, rounded down
     /// and at least 1, as a GPU's mip chain is
@@ -47,21 +48,30 @@ impl Decoder {
     /// the flipped level's last band to its first, and a band that takes
     /// rows from two of the image's waits for the second. The sink is
     /// called on one thread at a time, in that order: with an executor,
-    /// maybe one of its threads.
+    /// maybe one of its threads. The request's
+    /// [cancel flag](DecodeRequest::cancel) is checked before each band too.
     ///
     /// The rows are 8-bit pixels of the format the request asks for or its
-    /// components give ([`Codestream::decoded_shape`]). Where the decode
-    /// writes lines straight into pixels (each component asked for of 8
-    /// bits, unsigned and not subsampled, with no JP2 palette or channel
-    /// definitions to apply), the image is one tile across, and no
-    /// tile-component is too deep for line-based decoding, a band of four
-    /// rows is all the decode holds of each level. Otherwise the image is
-    /// decoded first and handed out from there, its mip levels each made
-    /// from the level above.
+    /// components give ([`Codestream::decoded_shape`]). A band of four rows
+    /// is all the decode holds of each level where all of these hold:
     ///
-    /// Tiles are not decoded at once over threads, nor rows in two bands;
-    /// with an executor, code-blocks are decoded ahead and components
-    /// synthesised on its threads as on one thread's decode.
+    /// - Each component asked for is of 8 bits, unsigned and not
+    ///   subsampled, with no JP2 palette, channel definitions, conversion to
+    ///   sRGB or component registration to apply: the decode writes its lines
+    ///   straight into pixels.
+    /// - The image is one tile across, and the data has a tile-part of every
+    ///   tile. A prefix of an image of several tiles may lack some.
+    /// - The request asks for all three components of the colour transform,
+    ///   where a tile has one.
+    /// - No tile-component is too deep for line-based decoding.
+    ///
+    /// Otherwise the image is decoded first and handed out from there, its
+    /// mip levels each made from the level above.
+    ///
+    /// A decode that holds four rows does not decode tiles at once over
+    /// threads, nor rows in two bands; with an executor, code-blocks are
+    /// decoded ahead and components synthesised on its threads. An image
+    /// made first is decoded over threads as [`decode`](Self::decode) does.
     ///
     /// # Errors
     ///
@@ -84,14 +94,21 @@ impl Decoder {
         let how = (req.flip_rows, mips.coverage);
         let req = &req.clone().flip_rows(false);
         let shape = rows_shape(cs, req, levels)?;
+        let mut sink = Guarded {
+            sink,
+            error: None,
+            req,
+        };
         let mut sent = [0u32; MOST_LEVELS];
         let sent = &mut sent[..usize::from(levels)];
-        if let Some(plans) = passed(cs, req, &shape, levels, mips.filter)? {
-            return self.cached(req, |d, req| {
-                d.rows_fused(cs, data, req, &shape, &plans, how, &mut *sink, &mut *sent)
-            });
-        }
-        self.rows_whole(cs, data, req, &shape, levels, how, sink, sent)
+        let decoded = if let Some(plans) = passed(cs, req, &shape, levels, mips.filter)? {
+            self.cached(req, |d, req| {
+                d.rows_fused(cs, data, req, &shape, &plans, how, &mut sink, &mut *sent)
+            })
+        } else {
+            self.rows_whole(cs, data, req, &shape, levels, how, &mut sink, sent)
+        };
+        sink.error.map_or(decoded, Err)
     }
 
     /// Decodes into a band of four rows at a time, handed out with the mip
@@ -114,8 +131,12 @@ impl Decoder {
         let started = start(cs, data, req)?;
         let comps = started.0.clone();
         let channels = shape.format.channels();
-        let stride = shape.width as usize * channels;
-        let len = BAND as usize * stride;
+        let stride = (shape.width as usize)
+            .checked_mul(channels)
+            .ok_or(Error::OutOfMemory)?;
+        let len = stride
+            .checked_mul(BAND as usize)
+            .ok_or(Error::OutOfMemory)?;
         // The bands of every level, and the lines.
         let bands = plans
             .iter()
@@ -178,19 +199,14 @@ impl Decoder {
         sent: &mut [u32],
     ) -> Result<Decoded, Error> {
         let (width, height) = (shape.width, shape.height);
-        let channels = shape.format.channels();
-        let stride = width as usize * channels;
-        let len = stride
-            .checked_mul(height as usize)
-            .ok_or(Error::OutOfMemory)?;
-        let mut image = Vec::new();
-        image.try_reserve_exact(len)?;
-        image.resize(len, 0);
-        let req = req.clone().format(shape.format);
-        let out = ImageMut::new(&mut image, width, height, stride);
-        let decoded = self.decode_into(cs, data, &req, out)?;
+        // The image counts against the limit before it is allocated.
+        let image = self.decode(cs, data, &req.clone().format(shape.format))?;
+        let Pixels::U8(pixels) = &image.pixels else {
+            unreachable!("the format was checked to be of 8 bits");
+        };
+        let stride = width as usize * shape.format.channels();
         let plans = halved_plans(width, height, levels);
-        let (comps, _) = requested(cs, &req)?;
+        let (comps, _) = requested(cs, req)?;
         let mut outlet = Outlet::new(
             sink,
             sent,
@@ -202,10 +218,40 @@ impl Decoder {
         )?;
         for top in (0..height).step_by(BAND as usize) {
             let count = BAND.min(height - top);
-            outlet.base_band(top, count, &image[top as usize * stride..], stride)?;
+            outlet.base_band(top, count, &pixels[top as usize * stride..], stride)?;
         }
         outlet.finish()?;
-        Ok(decoded)
+        Ok(Decoded {
+            format: image.format,
+            reach: image.reach,
+            warnings: image.warnings.into(),
+        })
+    }
+}
+
+/// A caller's sink, called no more once it gives an error or the decode is
+/// cancelled.
+///
+/// The sink's error is kept here, and the decode ends as a cancelled one
+/// does. Given to the decode as it is, one that reads as the decoder's own
+/// refusal on [`max_decoded_bytes`](crate::Limits::max_decoded_bytes) would
+/// have it decode again ([`Decoder::cached`]).
+struct Guarded<'s> {
+    sink: &'s mut dyn RowSink,
+    error: Option<Error>,
+    req: &'s DecodeRequest<'s>,
+}
+
+impl RowSink for Guarded<'_> {
+    fn rows(&mut self, rows: Rows<'_>) -> Result<(), Error> {
+        self.req.cancelled()?;
+        if self.error.is_none() {
+            self.error = self.sink.rows(rows).err();
+        }
+        match self.error {
+            Some(_) => Err(Error::Cancelled),
+            None => Ok(()),
+        }
     }
 }
 
@@ -302,8 +348,10 @@ fn passed(
         if p.mct && n >= 3 && (comps.start != 0 || comps.end < 3) {
             return Ok(None);
         }
+        // All that the decode needs: the colour transform's components are
+        // among them, or it returned above.
         let mut joined = Joined::default();
-        for c in 0..p.comps.len() {
+        for c in usize::from(comps.start)..usize::from(comps.end) {
             if tile_path(cs, t, p, req, &wanted, c, &mut joined) == Some(Path::Deep) {
                 return Ok(None);
             }

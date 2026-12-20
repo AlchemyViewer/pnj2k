@@ -31,7 +31,7 @@ adds components, code-blocks, passes, precincts and packets.
 |---|---|
 | `parallel` | Implements [`Executor`] for rayon thread pools. |
 | `markers` | `Codestream::markers`: the markers a parse meets, for tools that describe a codestream. Without it, no other parse carries its code. |
-| `rows` | `Decoder::decode_rows`: hands a decode's rows to a `RowSink` four at a time as they are made, with the mip levels below them, as box mips or from the resolutions the decode passes through. No image of the decode's size is made. |
+| `rows` | `Decoder::decode_rows`: hands a decode's rows to a `RowSink` four at a time as they are made, with the mip levels below them, as box mips or from the resolutions the decode passes through. Most decodes of an image one tile across make no image of the decode's size; the method's documentation lists the conditions. |
 | `unstable-measure` | Measurement hooks used by this repository's tools. It is outside semantic versioning. |
 
 # Decoding

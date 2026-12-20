@@ -1,8 +1,11 @@
 //! Rows a decode hands out as it makes them, and the mip levels below
 //! them ([`Decoder::decode_rows`](crate::Decoder::decode_rows)).
 //!
-//! The rows of the resolution decoded are written a band of four at a
-//! time into a buffer of four rows, and handed out as each band is done.
+//! Under the conditions that method lists, the rows of the resolution
+//! decoded are written a band of four at a time into a buffer of four rows,
+//! and handed out as each band is done. Other decodes make the image first,
+//! and hand out its rows from there.
+//!
 //! A full decode makes every lower resolution's lines on its way up, each
 //! once and in order, as the level above takes it: the pipeline's taps
 //! ([`RowTap`]) copy each such line out as it is made final, and the lines of

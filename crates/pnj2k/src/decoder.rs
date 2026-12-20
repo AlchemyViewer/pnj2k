@@ -1224,8 +1224,10 @@ enum Target<'t> {
         x0: u32,
         y0: u32,
         flip: bool,
-        /// The bytes of the whole image's pixels before `out`: none,
-        /// but for a band of rows, which has the bytes of its own rows.
+        /// The rows of the whole image before `out`: none, but for a band
+        /// of rows, which has the bytes of its own rows. Their bytes may be
+        /// more than a `usize` counts, where `out` is all that is held of
+        /// the image.
         skip: usize,
         /// Where the rows go as they are written, in a decode that hands
         /// them out a band at a time ([`crate::rows`]): `out` then holds a
@@ -3438,7 +3440,7 @@ impl Decoder {
         let tap = *tap;
         let rows = (mid - y0) as usize;
         let cut = if flip { height as usize - rows } else { rows };
-        let (head, tail) = out.split_at_mut((cut * stride).saturating_sub(skip));
+        let (head, tail) = out.split_at_mut(cut.saturating_sub(skip) * stride);
         let (head, tail) = (
             Target::Pixels {
                 out: head,
@@ -3458,7 +3460,7 @@ impl Decoder {
                 x0,
                 y0,
                 flip,
-                skip: skip.max(cut * stride),
+                skip: skip.max(cut),
                 rows: tap,
                 rgba,
             },
@@ -5035,7 +5037,7 @@ fn row_written(target: &mut Target<'_>, y: u32) -> Result<(), Error> {
         if next.is_multiple_of(crate::rows::BAND) || next == *height {
             let top = (next - 1) / crate::rows::BAND * crate::rows::BAND;
             rows.base(top, next - top, out, *stride)?;
-            *skip = next as usize * *stride;
+            *skip = next as usize;
         }
     }
     #[cfg(not(feature = "rows"))]
@@ -5132,7 +5134,7 @@ fn pixel_lines<'t>(
     };
     let channels = if *rgba { 4 } else { channels };
     let row = output::flip_row((y - *y0) as usize, *height as usize, *flip);
-    let first = row * *stride + (rect.x0 - *x0) as usize * channels - *skip;
+    let first = (row - *skip) * *stride + (rect.x0 - *x0) as usize * channels;
     // A row's bytes, which no buffer holds more of than `isize::MAX`.
     let step = *stride as isize;
     let at = PixelLines {
@@ -5196,7 +5198,7 @@ fn pixel_row<'t>(
     };
     let channels = if *rgba { 4 } else { channels };
     let row = output::flip_row((y - *y0) as usize, *height as usize, *flip);
-    let start = row * *stride + (rect.x0 - *x0) as usize * channels - *skip;
+    let start = (row - *skip) * *stride + (rect.x0 - *x0) as usize * channels;
     Some(&mut out[start..start + rect.width() as usize * channels])
 }
 
@@ -7224,7 +7226,7 @@ fn fill(target: &mut Target<'_>, index: usize, region: Rect, channels: usize) {
             let size = if *rgba { 4 } else { channels };
             for y in region.y0..region.y1 {
                 let row = output::flip_row((y - *y0) as usize, *height as usize, *flip);
-                let start = row * *stride + (region.x0 - *x0) as usize * size - *skip;
+                let start = (row - *skip) * *stride + (region.x0 - *x0) as usize * size;
                 let pixels =
                     out[start..start + region.width() as usize * size].chunks_exact_mut(size);
                 for px in pixels {
@@ -7281,7 +7283,7 @@ fn put_plane(target: &mut Target<'_>, index: usize, channels: usize, plane: &Pla
     let size = if *rgba { 4 } else { channels };
     for y in 0..plane.height {
         let row = output::flip_row((plane.y0 + y - *y0) as usize, *height as usize, *flip);
-        let start = row * *stride + (plane.x0 - *x0) as usize * size - *skip;
+        let start = (row - *skip) * *stride + (plane.x0 - *x0) as usize * size;
         let pixels = out[start..start + plane.width as usize * size].chunks_exact_mut(size);
         for (x, px) in pixels.enumerate() {
             let v = plane.get(x as u32, y).clamp(0, 255) as u8;
