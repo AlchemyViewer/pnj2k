@@ -20,7 +20,9 @@ use std::time::{Duration, Instant};
 
 use clap::Args;
 use pnj2k::decode::{ImageMut, PixelFormat};
-use pnj2k::{Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, ImageRef, Mode};
+use pnj2k::{
+    Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, Error, ImageRef, Limits, Mode,
+};
 
 use crate::failure::{self, Failure};
 use crate::json::Value;
@@ -388,7 +390,7 @@ fn measure(
     pixels: &mut Vec<u8>,
     guard: &mut Guard,
     row: &mut Row,
-) -> Result<(), pnj2k::Error> {
+) -> Result<(), Error> {
     let cs = Codestream::parse(data, Mode::Lenient)?;
     let info = cs.info();
     row.channels = info.components;
@@ -403,9 +405,10 @@ fn measure(
     let req = req.format(shape.format);
     (row.width, row.height) = (shape.width, shape.height);
     row.channels = shape.format.channels() as u16;
-    let stride = shape.width as usize * shape.format.channels();
-    let len = stride * shape.height as usize;
-    pixels.resize(len, 0);
+    let row_bytes = u64::from(shape.width) * shape.format.channels() as u64;
+    let bytes = row_bytes.saturating_mul(u64::from(shape.height));
+    let len = hold(pixels, bytes, cs.limits())?;
+    let stride = row_bytes as usize;
     let decode_into = |data: &[u8], decoder: &mut Decoder, pixels: &mut Vec<u8>| {
         let cs = Codestream::parse(data, Mode::Lenient)?;
         let (w, h) = (shape.width, shape.height);
@@ -478,8 +481,27 @@ fn measure(
     Ok(())
 }
 
+/// Makes `pixels` hold `bytes` bytes, and gives how many that is. A decode
+/// within `limits` refuses an output of more than they allow, but only
+/// once it is handed the buffer: one that large is refused here, before it
+/// is allocated.
+fn hold(pixels: &mut Vec<u8>, bytes: u64, limits: &Limits) -> Result<usize, Error> {
+    let limit = limits.max_decoded_bytes;
+    if bytes > limit {
+        return Err(Error::LimitExceeded {
+            what: "decoded bytes",
+            value: bytes,
+            limit,
+        });
+    }
+    let len = usize::try_from(bytes).map_err(|_| Error::OutOfMemory)?;
+    pixels.try_reserve_exact(len.saturating_sub(pixels.len()))?;
+    pixels.resize(len, 0);
+    Ok(len)
+}
+
 /// The 8-bit format of the channels `req` gives of `cs`.
-fn eight_bits(cs: &Codestream, req: &DecodeRequest<'_>) -> Result<PixelFormat, pnj2k::Error> {
+fn eight_bits(cs: &Codestream, req: &DecodeRequest<'_>) -> Result<PixelFormat, Error> {
     let shape = cs.decoded_shape(req)?;
     Ok(PixelFormat::from_channels(shape.format.channels(), 8).unwrap_or(shape.format))
 }
@@ -1143,4 +1165,29 @@ fn json(m: &Machine, rows: &[Row], prefixes: &[Prefix]) -> Value {
         ("classes", Value::Array(classes)),
         ("files", Value::Array(files)),
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An output past the decode's limit is refused with nothing allocated
+    /// for it, as one of the largest image a parse takes is.
+    #[test]
+    fn a_buffer_past_the_limit_is_not_allocated() {
+        let limits = Limits::new();
+        let mut pixels = Vec::new();
+        assert_eq!(hold(&mut pixels, 64, &limits).unwrap(), 64);
+        let held = pixels.capacity();
+        let largest = 65_535 * 65_535 * 4;
+        for bytes in [limits.max_decoded_bytes + 1, largest, u64::MAX] {
+            assert!(matches!(
+                hold(&mut pixels, bytes, &limits),
+                Err(Error::LimitExceeded { value, .. }) if value == bytes
+            ));
+            assert_eq!((pixels.len(), pixels.capacity()), (64, held));
+        }
+        assert_eq!(hold(&mut pixels, 16, &limits).unwrap(), 16);
+        assert_eq!(pixels.len(), 16);
+    }
 }
