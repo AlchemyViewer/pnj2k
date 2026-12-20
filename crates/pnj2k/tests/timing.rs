@@ -4,11 +4,18 @@
 use std::time::Duration;
 
 use pnj2k::decode::{Executor, ImageMut, PixelFormat, ScopedThreads, Timings};
+use pnj2k::encode::{ComponentRef, Components, Quantisation};
+use pnj2k::transcode::{TranscodeParams, Transcoder};
 use pnj2k::{Codestream, DecodeRequest, Decoder, EncodeParams, Encoder, Error, ImageRef, Mode};
 
 /// An RGB texture with edges, gradients and noise, so that every stage has
 /// work.
 fn texture(width: u32, height: u32, channels: u8) -> Vec<u8> {
+    encoded(width, height, channels, EncodeParams::second_life())
+}
+
+/// [`texture`]'s pixels as `params` codes them.
+fn encoded(width: u32, height: u32, channels: u8, params: EncodeParams) -> Vec<u8> {
     let mut v = Vec::new();
     let mut seed = 0x7f4a_7c15u32;
     for y in 0..height {
@@ -22,9 +29,7 @@ fn texture(width: u32, height: u32, channels: u8) -> Vec<u8> {
     }
     let stride = width as usize * usize::from(channels);
     let image = ImageRef::new(&v, width, height, stride, channels);
-    Encoder::new(EncodeParams::second_life())
-        .encode(&image)
-        .unwrap()
+    Encoder::new(params).encode(&image).unwrap()
 }
 
 fn stages(t: &Timings) -> Duration {
@@ -91,6 +96,55 @@ fn every_decode_is_timed_afresh() {
     let req = DecodeRequest::new().srgb(true);
     let planes = decoder.decode_planes(&cs, &data, &req);
     refused(planes.err(), decoder.timings());
+}
+
+/// Components too deep for line-based decoding are decoded whole, and
+/// split between the stages as lines are.
+#[test]
+fn components_decoded_whole_are_split_too() {
+    let (w, h) = (64u32, 64);
+    let samples: Vec<i32> = (0..w * h)
+        .map(|i| ((i * 7919) % (1 << 20)) as i32)
+        .collect();
+    let component = ComponentRef::new(&*samples, w, h, w as usize).precision(20, false);
+    let params = EncodeParams::builder().reversible(false).levels(3);
+    let data = Encoder::new(params.build().unwrap())
+        .encode_components(&Components::new(w, h, &[component; 3]))
+        .unwrap();
+    let cs = Codestream::parse(&data, Mode::Strict).unwrap();
+    let mut decoder = Decoder::new();
+    decoder
+        .decode_planes(&cs, &data, &DecodeRequest::new())
+        .unwrap();
+    let t = decoder.timings();
+    assert!(t.tier1 > Duration::ZERO, "{t:?}");
+    assert!(t.wavelet > Duration::ZERO, "{t:?}");
+    assert!(t.pack > Duration::ZERO, "{t:?}");
+}
+
+/// HT code-blocks are Tier-1's, also where they are decoded straight into
+/// the samples the 9/7 takes in floating point. Every one is here: at a
+/// step so coarse that no subband has more bit-planes than such samples
+/// hold, and of one level, too large to be held whole.
+#[test]
+fn ht_code_blocks_are_tier1s() {
+    let params = EncodeParams::second_life()
+        .into_builder()
+        .levels(1)
+        .quantisation(Quantisation::new().step(1.0 / 32.0));
+    let data = encoded(512, 512, 3, params.build().unwrap());
+    let cs = Codestream::parse(&data, Mode::Lenient).unwrap();
+    let data = Transcoder::new(TranscodeParams::new())
+        .transcode(&cs, &data)
+        .unwrap();
+    let cs = Codestream::parse(&data, Mode::Lenient).unwrap();
+    let mut decoder = Decoder::new();
+    for fixed in [false, true] {
+        let req = DecodeRequest::new().fixed_point(fixed);
+        decoder.decode(&cs, &data, &req).unwrap();
+        let t = decoder.timings();
+        assert!(t.tier1 > Duration::ZERO, "fixed {fixed}: {t:?}");
+    }
 }
 
 /// Runs each job on a thread of its own, while the caller's only waits.

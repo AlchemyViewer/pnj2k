@@ -3868,6 +3868,8 @@ fn decode_component<T: FromCoefficient>(
     c: usize,
     top: u8,
 ) -> Result<Vec<T>, Error> {
+    // But for the code-blocks' decoding, a stage of its own.
+    let _wavelet = timing::scope(Stage::Wavelet);
     let tile = ctx.tile;
     let cp = &p.comps[c];
     let roi = u32::from(cp.roi_shift);
@@ -5695,6 +5697,7 @@ impl<'d> Parts<'d> {
         if self.floats(path, first, last) != 0 || pixel_row(target, channels, rect, y).is_none() {
             return false;
         }
+        let _pack = timing::scope(Stage::Pack);
         if path == Path::Irr32 {
             let Some(chans) = held_lines(&held.f32[..channels], rect) else {
                 return false;
@@ -7328,6 +7331,7 @@ fn level(plane: &Plane) -> (i64, i64, i64) {
 /// Writes a tile-component's region with the DC level: what coefficients
 /// that are all zero give.
 fn fill(target: &mut Target<'_>, index: usize, region: Rect, channels: usize) {
+    let _pack = timing::scope(Stage::Pack);
     match target {
         Target::Planes(planes) => {
             let plane = &mut planes[index];
@@ -7431,6 +7435,7 @@ fn put_plane(target: &mut Target<'_>, index: usize, channels: usize, plane: &Pla
 /// `decoded` into its plane: level shift, then rounding and clamping for
 /// integer planes.
 fn store(plane: &mut Plane, window: Rect, decoded: Rect, work: &Work) {
+    let _pack = timing::scope(Stage::Pack);
     let (dc, lo, hi) = level(plane);
     let pw = plane.width as usize;
     let dw = decoded.width() as usize;
@@ -7476,6 +7481,7 @@ fn store(plane: &mut Plane, window: Rect, decoded: Rect, work: &Work) {
 /// The inverse colour transform (T.800 G.2 and G.3) on the first three
 /// components: the RCT for reversible components, the ICT otherwise.
 fn colour_transform(work: &mut [Option<(Work, Rect)>]) -> Result<(), Error> {
+    let _pack = timing::scope(Stage::Pack);
     let [a, b, c] = work else {
         return Ok(());
     };
