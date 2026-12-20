@@ -167,6 +167,7 @@ impl<'a> RowTap<'a> {
 
 #[cfg(feature = "rows")]
 mod on {
+    use std::collections::VecDeque;
     use std::sync::Mutex;
 
     use fearless_simd::Level as Isa;
@@ -500,7 +501,7 @@ mod on {
         made: u32,
         /// Of a resolution passed, each channel's lines waiting for the
         /// others' at their row, by row, and the buffers of lines done.
-        waiting: [Vec<(u32, Line)>; CHANNELS],
+        waiting: [VecDeque<(u32, Line)>; CHANNELS],
         spare: [Vec<Line>; CHANNELS],
         /// Where the level goes out flipped: its last eight rows fed, by
         /// row mod 8, a band of them reversed, the rows fed, and the
@@ -900,12 +901,17 @@ mod on {
                 ));
             }
             let waiting = &mut level.waiting[k];
-            match waiting.iter().position(|&(r, _)| r >= row) {
-                Some(i) if waiting[i].0 == row => waiting[i].1 = line,
-                Some(i) => waiting.insert(i, (row, line)),
-                None => {
-                    waiting.try_reserve(1)?;
-                    waiting.push((row, line));
+            waiting.try_reserve(1)?;
+            // A chain gives its lines in order, mostly: one channel's may
+            // all wait for the next's, so none is looked for among them.
+            if waiting.back().is_none_or(|&(r, _)| r < row) {
+                waiting.push_back((row, line));
+            } else {
+                let i = waiting.partition_point(|&(r, _)| r < row);
+                if waiting[i].0 == row {
+                    waiting[i].1 = line;
+                } else {
+                    waiting.insert(i, (row, line));
                 }
             }
             // Each row every channel has, in order.
@@ -914,13 +920,13 @@ mod on {
                 let next = level.made;
                 let ready = level.waiting[..channels]
                     .iter()
-                    .all(|w| w.first().is_some_and(|&(r, _)| r == next));
+                    .all(|w| w.front().is_some_and(|&(r, _)| r == next));
                 if !ready {
                     return Ok(());
                 }
                 let mut lines: [Option<Line>; CHANNELS] = Default::default();
                 for (l, w) in lines.iter_mut().zip(&mut level.waiting[..channels]) {
-                    *l = Some(w.remove(0).1);
+                    *l = w.pop_front().map(|(_, line)| line);
                 }
                 let span = level.span;
                 let at = (next - level.top) as usize * span * channels;
@@ -928,6 +934,7 @@ mod on {
                 pack(self.isa, self.mct, &mut lines[..channels], span, out);
                 for (k, l) in lines.into_iter().take(channels).enumerate() {
                     if let Some(l) = l {
+                        level.spare[k].try_reserve(1)?;
                         level.spare[k].push(l);
                     }
                 }
@@ -1141,3 +1148,6 @@ mod on {
         }
     }
 }
+
+#[cfg(all(test, feature = "rows"))]
+mod tests;
