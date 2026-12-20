@@ -208,6 +208,10 @@ mod on {
         /// Whether the thread already worked for this decode, and keeps
         /// its clock.
         nested: bool,
+        /// When the clock started, and when it stopped where that is
+        /// before the session is dropped ([`end`](Self::end)).
+        started: Instant,
+        ended: Option<Instant>,
     }
 
     /// Starts the thread's clock for the decode whose stages `sums` adds
@@ -221,15 +225,17 @@ mod on {
     pub(crate) fn session(sums: &Arc<Sums>, stage: Stage) -> Session {
         CLOCK.with(|c| {
             let mut c = c.borrow_mut();
+            let now = Instant::now();
             if c.as_ref()
                 .is_some_and(|clock| !clock.outside && Arc::ptr_eq(&clock.sums, sums))
             {
                 return Session {
                     previous: None,
                     nested: true,
+                    started: now,
+                    ended: None,
                 };
             }
-            let now = Instant::now();
             let mut previous = c.replace(Clock {
                 sums: Arc::clone(sums),
                 stage,
@@ -242,6 +248,8 @@ mod on {
             Session {
                 previous,
                 nested: false,
+                started: now,
+                ended: None,
             }
         })
     }
@@ -252,6 +260,15 @@ mod on {
         pub(crate) fn nested(&self) -> bool {
             self.nested
         }
+
+        /// Ends the session, giving the time it took: from the moment its
+        /// clock started to the moment it stopped, so that on one thread
+        /// what it charged comes to just that.
+        pub(crate) fn end(mut self) -> Duration {
+            let now = Instant::now();
+            self.ended = Some(now);
+            now.saturating_duration_since(self.started)
+        }
     }
 
     impl Drop for Session {
@@ -261,7 +278,7 @@ mod on {
             }
             CLOCK.with(|c| {
                 let mut c = c.borrow_mut();
-                let now = Instant::now();
+                let now = self.ended.unwrap_or_else(Instant::now);
                 let mut previous = self.previous.take();
                 if let Some(clock) = c.as_mut() {
                     clock.charge(now);

@@ -38,7 +38,7 @@ fn stages(t: &Timings) -> Duration {
 }
 
 /// On one thread the stages split the call's time between them: they add
-/// up to it, give or take the reading of the clock.
+/// up to it.
 #[test]
 fn one_threads_stages_add_up_to_the_call() {
     let data = texture(512, 512, 3);
@@ -52,12 +52,7 @@ fn one_threads_stages_add_up_to_the_call() {
     ] {
         decoder.decode(&cs, &data, &req).unwrap();
         let t = decoder.timings();
-        let sum = stages(&t);
-        let slack = t.wall / 20 + Duration::from_micros(200);
-        assert!(
-            sum <= t.wall + slack && sum + slack >= t.wall,
-            "{t:?}: the stages {sum:?}"
-        );
+        assert_eq!(stages(&t), t.wall, "{t:?}");
         assert!(t.parse > Duration::ZERO, "{t:?}");
         assert!(t.tier1 > Duration::ZERO, "{t:?}");
         assert!(t.wavelet > Duration::ZERO, "{t:?}");
@@ -186,10 +181,9 @@ fn threads_add_their_stages() {
         assert!(t.tier1 > Duration::ZERO, "{t:?}");
         assert!(t.wavelet > Duration::ZERO, "{t:?}");
         assert!(t.pack > Duration::ZERO, "{t:?}");
-        let slack = t.wall / 20 + Duration::from_micros(200);
         let sum = stages(&t);
         assert!(
-            sum + slack >= t.wall && sum <= t.wall * threads + slack,
+            sum >= t.wall && sum <= t.wall * threads,
             "{t:?}: the stages {sum:?} on {threads} threads"
         );
     }
@@ -243,12 +237,7 @@ fn an_executors_own_work_is_the_rest() {
     assert!(t.tier1 > Duration::ZERO, "{t:?}");
     let took = *took.lock().unwrap();
     assert!(took > Duration::ZERO && t.other >= took, "{t:?}: {took:?}");
-    let slack = t.wall / 20 + Duration::from_micros(200);
-    let sum = stages(&t);
-    assert!(
-        sum <= t.wall + slack && sum + slack >= t.wall,
-        "{t:?}: the stages {sum:?}"
-    );
+    assert_eq!(stages(&t), t.wall, "{t:?}");
 }
 
 #[cfg(feature = "rows")]
@@ -315,12 +304,7 @@ mod rows {
             assert!(t.tier1 > Duration::ZERO, "{t:?}");
             assert!(t.pack > Duration::ZERO, "{t:?}");
             assert!(t.other >= sink.took, "{t:?}: the sink {:?}", sink.took);
-            let slack = t.wall / 20 + Duration::from_micros(200);
-            let sum = stages(&t);
-            assert!(
-                sum <= t.wall + slack && sum + slack >= t.wall,
-                "{t:?}: the stages {sum:?}"
-            );
+            assert_eq!(stages(&t), t.wall, "{t:?}");
         }
     }
 }

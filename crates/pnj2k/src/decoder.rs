@@ -1928,10 +1928,8 @@ impl Decoder {
                 return run(self);
             }
             sums.clear();
-            let start = std::time::Instant::now();
             let out = run(self);
-            drop(session);
-            self.timings = sums.timings(start.elapsed());
+            self.timings = sums.timings(session.end());
             out
         }
         #[cfg(not(feature = "timing"))]
