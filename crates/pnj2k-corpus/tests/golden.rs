@@ -6,9 +6,10 @@
 //!
 //! A digest that changes fails the test, which lists each change, the
 //! encoder's apart from the decoder's. Where a change is intended, run the
-//! test again with `PNJ2K_BLESS=1`, and commit the file with the change:
-//! its diff says which outputs moved. The frozen codestreams are the small
-//! corpus as `cargo xtask corpus --scale small --out
+//! test again with `PNJ2K_BLESS=1` (and `--features rows`, so that the
+//! digests of `decode_rows` are taken too), and commit the file with the
+//! change: its diff says which outputs moved. The frozen codestreams are
+//! the small corpus as `cargo xtask corpus --scale small --out
 //! crates/pnj2k-corpus/tests/golden/frozen` wrote it; they are not written
 //! again when the encoder changes.
 
@@ -26,7 +27,7 @@ const FROZEN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/golden/frozen")
 
 const HEADER: &str = "\
 # Golden outputs of pnj2k-corpus's small corpus: texture, case, SHA-256, note.
-# Regenerate with: PNJ2K_BLESS=1 cargo test -p pnj2k-corpus --test golden
+# Regenerate with: PNJ2K_BLESS=1 cargo test -p pnj2k-corpus --features rows --test golden
 ";
 
 /// A case's digest and a note a reader can follow: the image's format,
@@ -35,6 +36,31 @@ const HEADER: &str = "\
 struct Outcome {
     digest: String,
     note: String,
+}
+
+/// Which feature a case needs, so that a run without it neither checks nor
+/// drops its lines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Family {
+    Core,
+    Rows,
+}
+
+impl Family {
+    fn of(case: &str) -> Self {
+        if case.starts_with("rows") {
+            Self::Rows
+        } else {
+            Self::Core
+        }
+    }
+
+    fn enabled(self) -> bool {
+        match self {
+            Self::Core => true,
+            Self::Rows => cfg!(feature = "rows"),
+        }
+    }
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -237,7 +263,82 @@ fn decoder_cases(bytes: &[u8]) -> Vec<(String, Outcome)> {
         "strict50%".into(),
         decoded(half, Mode::Strict, &base(entry), levels),
     ));
+    #[cfg(feature = "rows")]
+    rows::cases(entry, bytes, levels, &mut out);
     out
+}
+
+#[cfg(feature = "rows")]
+mod rows {
+    use pnj2k::decode::{Mips, RowSink, Rows};
+    use pnj2k::{Codestream, DecodeRequest, Decoder, Error, Mode};
+    use pnj2k_corpus::sha256::{Sha256, hex};
+
+    use super::{Outcome, error_outcome, prefixes, reach_note};
+
+    /// The mip levels of a decode of `cs`: down to a pixel.
+    fn mip_count(cs: &Codestream, req: &DecodeRequest<'_>) -> Result<u8, Error> {
+        let (w, h) = cs.mip_size(req, 0)?;
+        Ok((32 - w.max(h).leading_zeros()) as u8)
+    }
+
+    /// Takes every band's level, place, size, format and pixels.
+    struct Digest(Sha256, u32);
+
+    impl RowSink for Digest {
+        fn rows(&mut self, rows: Rows<'_>) -> Result<(), Error> {
+            let head = format!(
+                "{} {} {}x{} {:?}\n",
+                rows.level(),
+                rows.top(),
+                rows.width(),
+                rows.height(),
+                rows.format()
+            );
+            self.0.update(head.as_bytes());
+            for k in 0..rows.height() {
+                self.0.update(rows.row(k));
+            }
+            self.1 += 1;
+            Ok(())
+        }
+    }
+
+    fn rows_outcome(data: &[u8], req: &DecodeRequest<'_>, levels: u8) -> Outcome {
+        let run = || -> Result<Outcome, Error> {
+            let cs = Codestream::parse(data, Mode::Lenient)?;
+            let req = req.clone();
+            let mips = mip_count(&cs, &req)?;
+            let mut sink = Digest(Sha256::new(), 0);
+            let decoded =
+                Decoder::new().decode_rows(&cs, data, &req, mips, &Mips::new(), &mut sink)?;
+            Ok(Outcome {
+                digest: hex(&sink.0.finish()),
+                note: format!(
+                    "{} bands of {mips} levels {}",
+                    sink.1,
+                    reach_note(decoded.reach(), levels)
+                ),
+            })
+        };
+        run().unwrap_or_else(|e| error_outcome(&e))
+    }
+
+    pub(super) fn cases(
+        entry: &super::Texture,
+        bytes: &[u8],
+        levels: u8,
+        out: &mut Vec<(String, Outcome)>,
+    ) {
+        let req = super::base(entry);
+        out.push(("rows".into(), rows_outcome(bytes, &req, levels)));
+        for (name, n) in prefixes(bytes.len()) {
+            out.push((
+                format!("rows-prefix{name}"),
+                rows_outcome(&bytes[..n], &req, levels),
+            ));
+        }
+    }
 }
 
 type Lines = BTreeMap<(String, String), Outcome>;
@@ -302,6 +403,8 @@ fn outputs_match_their_golden_digests() {
             );
         }
     }
+    // The lines of the cases this run takes: those of the features it has.
+    let checked = |key: &(String, String)| Family::of(&key.1).enabled();
     let mut encoder = Vec::new();
     let mut decoder = Vec::new();
     let mut added = Vec::new();
@@ -323,13 +426,15 @@ fn outputs_match_their_golden_digests() {
             None => added.push(format!("{} {}", key.0, key.1)),
         }
     }
-    for key in golden.keys() {
+    for key in golden.keys().filter(|k| checked(k)) {
         if !computed.contains_key(key) {
             gone.push(format!("{} {}", key.0, key.1));
         }
     }
     if std::env::var_os("PNJ2K_BLESS").is_some() {
-        write_golden(path, &computed);
+        let mut merged: Lines = golden.into_iter().filter(|(k, _)| !checked(k)).collect();
+        merged.extend(computed);
+        write_golden(path, &merged);
         return;
     }
     let mut report = String::new();
@@ -352,6 +457,6 @@ fn outputs_match_their_golden_digests() {
     assert!(
         report.is_empty(),
         "{report}\nWhere the change is intended, run again with PNJ2K_BLESS=1 \
-         and commit tests/golden/digests.tsv with it."
+         (and --features rows) and commit tests/golden/digests.tsv with it."
     );
 }

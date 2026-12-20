@@ -285,14 +285,15 @@ digests in `crates/pnj2k-corpus/tests/golden/digests.tsv`:
   textures as encoded once, less the 512 by 512 cut-out.
 
 It covers every codestream, and its decodes whole, cut short, at
-discards and as RGBA. A change to either's output fails it. It lists the
-decoder's changes on unchanged codestreams apart from the encoder's.
+discards, as RGBA and, with `--features rows`, by `decode_rows`. A change
+to either's output fails it. It lists the decoder's changes on unchanged
+codestreams apart from the encoder's.
 
 Where the change is intended, run it again with `PNJ2K_BLESS=1`, commit
 the file with the change, and say in the changelog which output changed:
 
 ```sh
-PNJ2K_BLESS=1 cargo test -p pnj2k-corpus --test golden
+PNJ2K_BLESS=1 cargo test -p pnj2k-corpus --features rows --test golden
 ```
 
 ## Test data and reference tools

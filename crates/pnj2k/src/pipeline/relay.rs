@@ -279,6 +279,7 @@ impl Crew<'_> {
             level: self.shared.level,
             ahead: Some(self.ahead),
             band: self.band,
+            rows: self.shared.rows,
         };
         let mut chain = lock(chain);
         for i in 0..lines {
@@ -562,6 +563,7 @@ impl<T: Lane> Tap<T> {
                         },
                         cancel: ctx.cancel,
                         level: ctx.level,
+                        rows: ctx.rows,
                     },
                     tile_index: ctx.tile_index,
                     t1: &mut *ctx.t1,
@@ -590,6 +592,7 @@ impl<T: Lane> Tap<T> {
                         },
                         cancel: ctx.cancel,
                         level: ctx.level,
+                        rows: ctx.rows,
                     };
                     ahead.assist(ctx.t1, ctx.gather, &shared, ctx.band)
                 }

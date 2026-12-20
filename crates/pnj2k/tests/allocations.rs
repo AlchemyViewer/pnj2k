@@ -1088,9 +1088,213 @@ fn a_refused_decode_of_rows_allocates_no_image() {
     let limits = Limits::default().max_decoded_bytes(1 << 10);
     let cs = Codestream::parse_with_limits(&data, Mode::Lenient, limits).unwrap();
     let mut decoder = Decoder::new();
-    let (r, held) = peak(|| decoder.decode_rows(&cs, &data, &DecodeRequest::new(), &mut Never));
+    let (r, held) = peak(|| {
+        decoder.decode_rows(
+            &cs,
+            &data,
+            &DecodeRequest::new(),
+            1,
+            &pnj2k::decode::Mips::default(),
+            &mut Never,
+        )
+    });
     assert!(matches!(r, Err(Error::LimitExceeded { .. })), "{r:?}");
     assert!(held < pixels.len() / 4, "held {held} bytes");
+}
+
+/// A sink that takes every row and keeps none.
+#[cfg(feature = "rows")]
+struct Drain;
+
+#[cfg(feature = "rows")]
+impl pnj2k::decode::RowSink for Drain {
+    fn rows(&mut self, _: pnj2k::decode::Rows<'_>) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+/// A decode of rows alone counts its band of four once: an image of four
+/// rows takes the limit its decode into pixels does.
+#[cfg(feature = "rows")]
+#[test]
+fn a_band_of_rows_counts_once() {
+    let _turn = turn();
+    let data = texture(256, 4, 3, false, 9);
+    let req = DecodeRequest::new();
+    let pixels = least_limit(&data, Limits::max_decoded_bytes, &|cs| {
+        Decoder::new().decode(cs, &data, &req).map(drop)
+    });
+    let rows = least_limit(&data, Limits::max_decoded_bytes, &|cs| {
+        let mips = pnj2k::decode::Mips::default();
+        Decoder::new()
+            .decode_rows(cs, &data, &req, 1, &mips, &mut Drain)
+            .map(drop)
+    });
+    let band = 256 * 4 * 3;
+    assert!(rows < pixels + band, "{rows} for {pixels}");
+}
+
+/// A decode of the rows of every mip level, made as `mips` says.
+#[cfg(feature = "rows")]
+fn every_level(
+    d: &mut Decoder,
+    cs: &Codestream,
+    data: &[u8],
+    req: &DecodeRequest<'_>,
+    mips: pnj2k::decode::Mips,
+) -> Result<(), Error> {
+    let shape = cs.decoded_shape(req)?;
+    let levels = 32 - shape.width.max(shape.height).leading_zeros();
+    d.decode_rows(cs, data, req, levels as u8, &mips, &mut Drain)
+        .map(drop)
+}
+
+/// The levels held to go out flipped, or whole for their alpha, count in
+/// full beside all else a decode whose rows go out as they are made holds.
+#[cfg(feature = "rows")]
+#[test]
+fn what_is_held_of_the_levels_counts_in_full() {
+    use pnj2k::decode::Mips;
+    let _turn = turn();
+    let side = 256;
+    let data = texture(side, side, 4, false, 1);
+    let least = |req: &DecodeRequest<'_>, mips: Mips| {
+        least_limit(&data, Limits::max_decoded_bytes, &|cs| {
+            every_level(&mut Decoder::new(), cs, &data, req, mips)
+        })
+    };
+    // Levels 1 to 8 whole, and twelve rows of each of 0 to 8.
+    let whole: u64 = (1..9).map(|m| u64::from(side >> m).pow(2) * 4).sum();
+    let flipped: u64 = (0..9).map(|m| u64::from(side >> m) * 4 * 12).sum();
+    let req = DecodeRequest::new();
+    let plain = least(&req, Mips::new());
+    assert_eq!(least(&req, Mips::new().coverage(128)), plain + whole);
+    assert_eq!(least(&req.flip_rows(true), Mips::new()), plain + flipped);
+}
+
+/// A tall image's levels held whole for their alpha are more than its
+/// decode has to spare: the limit its box mips just fit refuses them, also
+/// where the image is decoded first.
+#[cfg(feature = "rows")]
+#[test]
+fn levels_held_whole_do_not_pass_the_limit() {
+    use pnj2k::decode::Mips;
+    let _turn = turn();
+    let (width, height) = (512, 16384);
+    let pixels = vec![200; width as usize * height as usize * 4];
+    let image = ImageRef::new(&pixels, width, height, width as usize * 4, 4);
+    let tiles = pnj2k::encode::Tiles::new(256, 256);
+    let tiled = EncodeParams::second_life().into_builder().tiles(tiles);
+    for (name, params) in [
+        ("one tile", EncodeParams::second_life()),
+        ("tiled", tiled.build().unwrap()),
+    ] {
+        let data = Encoder::new(params).encode(&image).unwrap();
+        let req = DecodeRequest::new();
+        let limit = least_limit(&data, Limits::max_decoded_bytes, &|cs| {
+            every_level(&mut Decoder::new(), cs, &data, &req, Mips::new())
+        });
+        let limits = Limits::default().max_decoded_bytes(limit);
+        let cs = Codestream::parse_with_limits(&data, Mode::Lenient, limits).unwrap();
+        let (r, held) = peak(|| {
+            let mips = Mips::new().coverage(128);
+            every_level(&mut Decoder::new(), &cs, &data, &req, mips)
+        });
+        eprintln!("{name}: held {held} under a limit of {limit}: {r:?}");
+        assert!(
+            matches!(r, Err(Error::LimitExceeded { .. })),
+            "{name}: {r:?}"
+        );
+        assert!(held as u64 <= limit, "{name}: held {held} under {limit}");
+    }
+}
+
+/// A decode of rows with every mip level counts what it holds of them: each
+/// level's band, its rows waiting to go out flipped, the levels held whole
+/// for their alpha, and the lines of one channel waiting for the others'.
+/// Here of an image whose rows go out as they are made, of one decoded
+/// first, and of one so narrow that a channel's lines are all made before
+/// the next channel's.
+#[cfg(feature = "rows")]
+#[test]
+fn a_decode_of_rows_holds_no_more_than_its_limit() {
+    use pnj2k::decode::{MipFilter, Mips, ScopedThreads};
+    const WAVELET: Mips = Mips::new().filter(MipFilter::Wavelet);
+    let _turn = turn();
+    let decodes: [(&str, Decode); 7] = [
+        ("box", |d, cs, data| {
+            every_level(d, cs, data, &DecodeRequest::new(), Mips::new())
+        }),
+        ("box, flipped", |d, cs, data| {
+            every_level(
+                d,
+                cs,
+                data,
+                &DecodeRequest::new().flip_rows(true),
+                Mips::new(),
+            )
+        }),
+        ("box, coverage", |d, cs, data| {
+            every_level(
+                d,
+                cs,
+                data,
+                &DecodeRequest::new(),
+                Mips::new().coverage(128),
+            )
+        }),
+        ("wavelet", |d, cs, data| {
+            every_level(d, cs, data, &DecodeRequest::new(), WAVELET)
+        }),
+        ("wavelet, flipped, coverage", |d, cs, data| {
+            let req = DecodeRequest::new().flip_rows(true);
+            every_level(d, cs, data, &req, WAVELET.coverage(128))
+        }),
+        ("wavelet in floating point", |d, cs, data| {
+            every_level(
+                d,
+                cs,
+                data,
+                &DecodeRequest::new().fixed_point(false),
+                WAVELET,
+            )
+        }),
+        ("wavelet on four threads", |d, cs, data| {
+            let threads = ScopedThreads::new(4);
+            every_level(
+                d,
+                cs,
+                data,
+                &DecodeRequest::new().executor(&threads),
+                WAVELET,
+            )
+        }),
+    ];
+    let tiled = {
+        let pixels = picture(200, 150, 4, 3);
+        let tiles = pnj2k::encode::Tiles::new(64, 64);
+        let params = EncodeParams::builder().tiles(tiles).build().unwrap();
+        let image = ImageRef::new(&pixels, 200, 150, 800, 4);
+        Encoder::new(params).encode(&image).unwrap()
+    };
+    let stacked = {
+        let pixels = picture(64, 600, 4, 4);
+        let tiles = pnj2k::encode::Tiles::new(64, 200);
+        let params = EncodeParams::builder().tiles(tiles).build().unwrap();
+        let image = ImageRef::new(&pixels, 64, 600, 256, 4);
+        Encoder::new(params).encode(&image).unwrap()
+    };
+    let running = four_threads_running();
+    for (name, data) in [
+        ("256x256 RGBA", texture(256, 256, 4, false, 1)),
+        ("512x512 RGBA", texture(512, 512, 4, false, 2)),
+        ("2x4096 RGBA", texture(2, 4096, 4, false, 5)),
+        ("2x4096 RGBA, reversible", texture(2, 4096, 4, true, 6)),
+        ("200x150 RGBA tiled", tiled),
+        ("64x600 RGBA of stacked tiles", stacked),
+    ] {
+        holds_within_limits(name, &data, &decodes, running);
+    }
 }
 
 /// A conversion to sRGB counts the planes it makes and the tables of its

@@ -58,6 +58,7 @@ fn with_ctx<R>(f: impl FnOnce(&mut Ctx<'_>) -> R) -> R {
         level: Isa::new(),
         ahead: None,
         band: 0,
+        rows: crate::rows::RowTap::NONE,
     })
 }
 
@@ -454,6 +455,7 @@ fn a_waiting_worker_wakes_for_a_slot_the_transform_frees() {
                 },
                 cancel: None,
                 level: Isa::new(),
+                rows: crate::rows::RowTap::NONE,
             };
             ahead.work(0, &shared);
         }
@@ -539,6 +541,7 @@ fn a_worker_that_panics_unblocks_the_transform() {
                 },
                 cancel: None,
                 level: Isa::new(),
+                rows: crate::rows::RowTap::NONE,
             };
             let mut t1 = tier1::Decoder::default();
             let _ = ahead.decode(claim, &mut t1, &mut Vec::new(), &shared);
@@ -582,6 +585,7 @@ fn a_worker_that_panics_wakes_the_waiting_transform() {
                 },
                 cancel: None,
                 level: Isa::new(),
+                rows: crate::rows::RowTap::NONE,
             };
             let mut t1 = tier1::Decoder::default();
             let _ = ahead.decode(claim, &mut t1, &mut Vec::new(), &shared);
@@ -617,6 +621,7 @@ fn a_transform_that_panics_lets_the_workers_return() {
                 },
                 cancel: None,
                 level: Isa::new(),
+                rows: crate::rows::RowTap::NONE,
             };
             ahead.work(0, &shared);
         }
@@ -836,6 +841,7 @@ fn a_worker_that_panics_wakes_both_bands_waiting_at_their_edge() {
                 },
                 cancel: None,
                 level: Isa::new(),
+                rows: crate::rows::RowTap::NONE,
             };
             ahead.decode(
                 claim,
@@ -923,6 +929,7 @@ fn a_worker_waiting_between_two_bands_outputs_returns() {
                 },
                 cancel: None,
                 level: Isa::new(),
+                rows: crate::rows::RowTap::NONE,
             };
             ahead.work(0, &shared);
         }

@@ -38,6 +38,8 @@ use fearless_simd::{
 use super::kernels::{self, ALPHA, Across, BETA, DELTA, GAMMA, Groups};
 use crate::tier1::fast::NEG;
 
+#[cfg(feature = "rows")]
+pub(crate) mod halve;
 pub(crate) mod packs;
 pub(crate) mod rev32;
 

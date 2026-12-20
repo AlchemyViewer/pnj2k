@@ -1732,7 +1732,7 @@ const IRR32_PRECISION: u8 = 16;
 /// [`Limits::max_decoded_bytes`](crate::Limits::max_decoded_bytes). A decode
 /// that fails on that limit is tried again without the buffers it kept, so
 /// every check of the limit names it by this.
-const DECODED_BYTES: &str = "decoded bytes";
+pub(crate) const DECODED_BYTES: &str = "decoded bytes";
 
 /// The most components a decode interleaves.
 const MAX_CHANNELS: usize = 4;
@@ -2939,6 +2939,7 @@ impl Decoder {
             }
             Transform::Absent => false,
         };
+        target.tap().tile(mct_ok, self.counted)?;
         // The budget works out the paths from the headers ([`tile_path`]),
         // and must come to these.
         debug_assert!(
@@ -3121,7 +3122,8 @@ impl Decoder {
             let (room, contributions) = self.ahead.plan(&input)?;
             // Workers only for the threads the tile's decode starts.
             let started = self.ahead.threads_for(jobs);
-            self.check_copies(cs, &room, contributions, started)?;
+            let counted = self.check_copies(cs, &room, contributions, started)?;
+            target.tap().count(counted)?;
             self.ahead
                 .ready(started, self.level, &room, contributions)?;
             self.t1.reserve(&room)?;
@@ -3138,6 +3140,7 @@ impl Decoder {
         }
         let ahead = (jobs > 1).then_some(&self.ahead);
         let layers = req.layers.unwrap_or(u16::MAX);
+        let rows = target.tap();
         let mut ctx = Ctx {
             data,
             tile,
@@ -3150,6 +3153,7 @@ impl Decoder {
             level: self.level,
             ahead,
             band: 0,
+            rows,
         };
         let paths = &*self.paths;
         let (mut parts, helpers) = self.first.split(self.level, paths, &self.windows);
@@ -3170,6 +3174,7 @@ impl Decoder {
             },
             cancel: req.cancel,
             level: self.level,
+            rows,
         };
         let main = Slot::new(Some((&mut parts, &mut ctx, target)));
         let result = Slot::new(None);
@@ -3220,18 +3225,20 @@ impl Decoder {
     /// `room` and `contributions` as [`Ahead::plan`] gives them, which on
     /// one thread grows with the input: as many times over as there are
     /// decoders beside this one, each making as much for its own tile.
+    /// Gives what the decode counts with them.
     fn check_copies(
         &self,
         cs: &Codestream,
         room: &tier1::Room,
         contributions: usize,
         threads: usize,
-    ) -> Result<(), Error> {
+    ) -> Result<u64, Error> {
         let copy = room.copy_bytes() + (contributions * size_of::<Contribution>()) as u64;
         let beside = self.share.map_or(1, |(_, decoders)| decoders);
         let copies = copy.saturating_mul(threads as u64).saturating_mul(beside);
         let counted = self.counted.saturating_add(copies);
-        limits::check(DECODED_BYTES, counted, cs.limits.max_decoded_bytes)
+        limits::check(DECODED_BYTES, counted, cs.limits.max_decoded_bytes)?;
+        Ok(counted)
     }
 
     /// Decodes a tile line by line as two bands of its rows at once, above
@@ -3410,6 +3417,7 @@ impl Decoder {
             level,
             ahead: Some(ahead),
             band: 0,
+            rows: RowTap::NONE,
         };
         let paths = &*self.paths;
         let (mut above, help0) = self.first.split(level, paths, &lower.above);
@@ -3470,6 +3478,7 @@ impl Decoder {
             },
             cancel,
             level,
+            rows: RowTap::NONE,
         };
         let mode = cs.mode;
         let mut w1 = Warnings::new(mode);
@@ -3519,6 +3528,7 @@ impl Decoder {
                             level,
                             ahead: Some(ahead),
                             band: 1,
+                            rows: RowTap::NONE,
                         };
                         // The second band's error is the decode's only
                         // where the first band has none, so the first goes
@@ -3620,6 +3630,7 @@ impl Decoder {
             level: self.level,
             ahead: None,
             band: 0,
+            rows: target.tap(),
         };
         for (c, slot) in work.iter_mut().enumerate() {
             if self.needed[c] && self.paths[c] == Path::Deep {
@@ -4351,7 +4362,7 @@ fn pull_lines(
             let straight = parts.straight(comps, mct).filter(|_| !copied());
             // Rows handed out a band at a time go into a band of four, a
             // line at a time.
-            let banded = target.tap().on();
+            let banded = ctx.rows.on();
             if let Some(path) = straight
                 && !banded
                 && parts.runs(path, comps, ctx, held)
@@ -7484,6 +7495,8 @@ impl ReachAcc {
 mod at_once;
 #[cfg(feature = "rows")]
 mod rows;
+#[cfg(feature = "rows")]
+pub(crate) use rows::mip_size_of;
 
 #[cfg(test)]
 mod tests;

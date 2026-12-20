@@ -74,7 +74,7 @@ Rust 1.89 or later is required.
 |---|---|
 | `parallel` | Implements `Executor` for rayon thread pools. An `Executor` is what a decode, an encode or a transcode spreads over threads on ([Threads](#threads)). |
 | `markers` | `Codestream::markers`: the markers a parse meets, for tools that describe a codestream. Without the feature, no other parse carries its code. |
-| `rows` | `Decoder::decode_rows`: hands a decode's rows to a `RowSink` four at a time as they are made. Most decodes of an image one tile across make no image of the decode's size; the method's documentation lists the conditions. |
+| `rows` | `Decoder::decode_rows`: hands a decode's rows to a `RowSink` four at a time as they are made, with the mip levels below them, as box mips or from the resolutions the decode passes through. Most decodes of an image one tile across make no image of the decode's size; the method's documentation lists the conditions. |
 | `unstable-measure` | Measurement hooks used by this repository's tools. It is outside semantic versioning. |
 
 ### Where things are
@@ -190,6 +190,30 @@ fn main() -> Result<(), pnj2k::Error> {
     Ok(())
 }
 ```
+
+### The shortest prefix
+
+A prefix that ends before both bytes of the first tile-part's SOT marker
+gives `Error::Truncated`, since a longer one may hold more of the main
+header. `Codestream::parse_main_header` takes it, and decodes
+to every component's mid-level.
+
+### Rows from a prefix
+
+The rows a decode hands out as it makes them (`Decoder::decode_rows`,
+feature `rows`) take prefixes as a decode into pixels does. So a texture
+can be put on screen at each step of its arrival:
+
+- The first level is the pixels `decode_into` gives of the same prefix,
+  byte for byte, with the same `Reach` and warnings.
+- The mip levels are made as for a whole codestream. By default each is
+  the means of the level above. With `MipFilter::Wavelet`, where the
+  decode makes no image of its size, each level the codestream has a
+  resolution for is, within a code value, what a decode of the prefix
+  discarding as many levels gives.
+- A codestream parsed once and extended as its bytes arrive hands out the
+  rows a parse of each prefix afresh does, on one thread or over several.
+- A main header read alone hands out mid-level rows.
 
 ## Lenient and strict modes
 
