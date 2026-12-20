@@ -701,8 +701,10 @@ mod on {
                     for top in (0..height).step_by(BAND as usize) {
                         let count = BAND.min(height - top);
                         self.hand_out(m, top, count, &whole[top as usize * row..], row);
+                        if let Some(e) = self.error {
+                            return Err(e);
+                        }
                     }
-                    self.levels[m].whole = whole;
                 }
             }
             match self.error {
