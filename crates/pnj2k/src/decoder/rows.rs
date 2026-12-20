@@ -378,7 +378,7 @@ fn passed(
     if filter == MipFilter::Box {
         return Ok(Some(plans));
     }
-    let below = cs.min_levels().saturating_sub(req.reduce);
+    let below = cs.max_reduce().saturating_sub(req.reduce);
     for (m, plan) in plans.iter_mut().enumerate().skip(1) {
         if m > usize::from(below) {
             break;

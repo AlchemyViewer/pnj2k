@@ -558,8 +558,7 @@ fn ht_under_a_profile_names_it_in_cpf() {
             .block_style(BlockStyle::HT)
             .code_blocks(16, 16),
     ] {
-        let params = b.profile(Profile::Zero).build().unwrap();
-        let refused = Encoder::new(params).encode(&image).unwrap_err();
+        let refused = b.profile(Profile::Zero).build().unwrap_err();
         assert!(matches!(refused, crate::Error::InvalidParameter(_)));
     }
 }

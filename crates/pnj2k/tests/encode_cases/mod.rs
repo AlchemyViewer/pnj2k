@@ -128,8 +128,8 @@ impl Case {
                     .collect();
                 let image = Components::new(p.width, p.height, &refs).offset(p.x0, p.y0);
                 match executor {
-                    Some(executor) => enc.on(executor).encode_components(&image),
-                    None => enc.encode_components(&image),
+                    Some(executor) => enc.on(executor).encode(&image),
+                    None => enc.encode(&image),
                 }
             }
         }
@@ -466,7 +466,8 @@ pub(crate) fn case() -> impl Strategy<Value = Case> {
             ),
         ),
     )
-        .prop_map(
+        .prop_filter_map(
+            "a profile that allows no image the parameters",
             |(
                 input,
                 (levels, (bw, bh), pr, order),
@@ -643,9 +644,17 @@ pub(crate) fn case() -> impl Strategy<Value = Case> {
                 }
                 let bypass_roi = roi.is_some() && style & BlockStyle::BYPASS.bits() != 0;
                 let ht_roi = ht && roi.is_some();
-                Case {
+                let params = match p.build() {
+                    Ok(params) => params,
+                    // Code-blocks or markers the profile does not allow.
+                    Err(pnj2k::Error::InvalidParameter(m)) if m.starts_with("Profile") => {
+                        return None;
+                    }
+                    Err(e) => panic!("{e}"),
+                };
+                Some(Case {
                     input,
-                    params: p.build().unwrap(),
+                    params,
                     lossless,
                     grid,
                     ppm_interleaved: markers.contains(Markers::PPM)
@@ -654,7 +663,7 @@ pub(crate) fn case() -> impl Strategy<Value = Case> {
                     bypass_roi,
                     ht_roi,
                     roi: roi.is_some(),
-                }
+                })
             },
         )
 }

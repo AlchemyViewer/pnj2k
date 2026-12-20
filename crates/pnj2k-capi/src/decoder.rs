@@ -88,7 +88,10 @@ impl pnj2k_decoder {
                 }
             }
         }
-        Ok(Codestream::parse_with_limits(data, mode, limits)?)
+        Ok(Codestream::parse(
+            data,
+            pnj2k::ParseOptions::new().mode(mode).limits(limits),
+        )?)
     }
 
     /// Keeps `cs` for the next one-shot decode where it is a small raw

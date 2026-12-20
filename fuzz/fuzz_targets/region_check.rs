@@ -76,7 +76,8 @@ pub(crate) fn check(input: &[u8]) {
         .max_tiles(1024)
         .max_code_blocks(1 << 14)
         .max_decoded_bytes(64 << 20);
-    let Ok(cs) = Codestream::parse_with_limits(data, mode, limits) else {
+    let Ok(cs) = Codestream::parse(data, pnj2k::ParseOptions::new().mode(mode).limits(limits))
+    else {
         return;
     };
     let n = if planes {

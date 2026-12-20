@@ -152,7 +152,7 @@ fn a_layout_takes_what_it_needs_and_its_limit_counts_it() {
     // 262,144 code-blocks and precincts, about 120 bytes each.
     assert!(peak < 40 * MB, "{} MB", peak / MB);
     let limits = Limits::default().max_layout_bytes(16 << 20);
-    let cs = Codestream::parse_with_limits(&data, Mode::Lenient, limits).unwrap();
+    let cs = Codestream::parse(&data, limits).unwrap();
     let (reach, peak, _) = measure(|| cs.reach(&data));
     assert!(matches!(reach, Err(Error::LimitExceeded { .. })));
     assert!(peak < MB, "{} KB", peak >> 10);
@@ -164,8 +164,7 @@ fn a_layout_takes_what_it_needs_and_its_limit_counts_it() {
 #[test]
 fn extended_tiles_hold_no_more_layout_than_the_limit() {
     let data = many_tiles(32, 256);
-    let parse =
-        |limits| Codestream::parse_with_limits(&data[..data.len() - 2], Mode::Lenient, limits);
+    let parse = |limits| Codestream::parse(&data[..data.len() - 2], limits);
     let limits = Limits::default().max_layout_bytes(16 << 20);
     let mut cs = parse(limits).unwrap();
     let (extended, peak, _) = measure(|| cs.extend(&data));
@@ -211,7 +210,7 @@ fn halved_first_tile() -> Vec<u8> {
 fn a_tile_past_the_count_limit_is_refused_as_such_beside_others() {
     let data = halved_first_tile();
     let limits = Limits::default().max_code_blocks(48);
-    let parse = |data: &[u8]| Codestream::parse_with_limits(data, Mode::Lenient, limits);
+    let parse = |data: &[u8]| Codestream::parse(data, limits);
     let cs = parse(&data).unwrap();
     // A reach lays each tile out alone.
     let alone = cs.reach(&data).unwrap_err();
@@ -338,8 +337,7 @@ fn growing_tiles_hold_no_more_layout_than_the_limit() {
     let limits = Limits::default().max_layout_bytes(limit as u64);
     for (tiles, fits) in [(1, true), (3, false)] {
         let data = growing_tiles(tiles);
-        let mut cs =
-            Codestream::parse_with_limits(&data[..data.len() - 2], Mode::Lenient, limits).unwrap();
+        let mut cs = Codestream::parse(&data[..data.len() - 2], limits).unwrap();
         let (extended, peak, _) = measure(|| cs.extend(&data));
         assert_eq!(extended.is_ok(), fits, "{tiles} tiles: {extended:?}");
         assert!(peak < limit + MB / 4, "{tiles} tiles: {} KB", peak >> 10);

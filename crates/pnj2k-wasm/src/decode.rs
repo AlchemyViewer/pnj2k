@@ -186,7 +186,8 @@ pub fn decode(data: &[u8], options: Option<DecodeFileOptions>) -> Result<Decoded
     )?;
     let (mode, limits) = js::parse_options(&options)?;
     let req = request(&options)?;
-    let cs = pnj2k::Codestream::parse_with_limits(data, mode, limits).map_err(js::thrown)?;
+    let cs = pnj2k::Codestream::parse(data, pnj2k::ParseOptions::new().mode(mode).limits(limits))
+        .map_err(js::thrown)?;
     let image = DECODER
         .with_borrow_mut(|d| d.decode(&cs, data, &req))
         .map_err(js::thrown)?;
@@ -212,7 +213,8 @@ pub fn decode_planes(
     )?;
     let (mode, limits) = js::parse_options(&options)?;
     let req = request(&options)?;
-    let cs = pnj2k::Codestream::parse_with_limits(data, mode, limits).map_err(js::thrown)?;
+    let cs = pnj2k::Codestream::parse(data, pnj2k::ParseOptions::new().mode(mode).limits(limits))
+        .map_err(js::thrown)?;
     let planes = DECODER
         .with_borrow_mut(|d| d.decode_planes(&cs, data, &req))
         .map_err(js::thrown)?;

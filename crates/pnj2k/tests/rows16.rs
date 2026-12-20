@@ -33,14 +33,14 @@ fn interleaved_rows_encode_as_their_channels_apart_do() {
         .map(|p| ComponentRef::new(p.as_slice(), w as u32, h as u32, w).precision(12, false))
         .collect();
     let planar = encoder
-        .encode_components(&Components::new(w as u32, h as u32, &refs).offset(5, 2))
+        .encode(&Components::new(w as u32, h as u32, &refs).offset(5, 2))
         .unwrap();
     for stride in [w * n, w * n + 1, w * n + 7] {
         let samples = rows(w, h, n, stride);
         let image = ImageRef16::new(&samples, w as u32, h as u32, stride, n as u8)
             .precision(12)
             .offset(5, 2);
-        assert_eq!(encoder.encode16(&image).unwrap(), planar, "stride {stride}");
+        assert_eq!(encoder.encode(&image).unwrap(), planar, "stride {stride}");
     }
     // And the samples come back.
     let cs = Codestream::parse(&planar, Mode::Strict).unwrap();
@@ -63,7 +63,7 @@ fn rows_that_do_not_fit_are_refused() {
     let mut encoder = Encoder::new(EncodeParams::new());
     let mut refused = |image: ImageRef16<'_>| {
         let mut out = vec![1, 2, 3];
-        let error = encoder.encode16_into(&image, &mut out).unwrap_err();
+        let error = encoder.encode_into(&image, &mut out).unwrap_err();
         assert!(out.is_empty(), "{error}");
         error
     };
@@ -106,7 +106,7 @@ fn a_resize_of_16_bit_rows_is_refused() {
         EncodeParams::builder().fill_transparent(true),
     ] {
         let error = Encoder::new(params.build().unwrap())
-            .encode16(&image)
+            .encode(&image)
             .unwrap_err();
         assert!(matches!(error, Error::InvalidParameter(_)), "{error}");
     }

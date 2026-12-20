@@ -56,7 +56,7 @@ pub(super) fn decode(
 /// Gives the warnings.
 pub(super) fn assert_repaired(data: &[u8], what: &str, repairs: Repairs) -> Vec<Warning> {
     let cs = Codestream::parse(data, Mode::Lenient).unwrap();
-    let levels = cs.min_levels();
+    let levels = cs.max_reduce();
     let threads = ScopedThreads::new(3);
     let mut warnings = None;
     for form in FORMS {
@@ -621,7 +621,7 @@ fn a_colour_transform_over_other_bit_depths_is_carried() {
     let lossless = || EncodeParams::builder().reversible(true).levels(2);
     let encode_depths = |params: EncodeParams| {
         Encoder::new(params)
-            .encode_components(&Components::new(w, h, &comps))
+            .encode(&Components::new(w, h, &comps))
             .unwrap()
     };
     let mut one = take_apart(&encode_depths(lossless().build().unwrap()));
@@ -1262,7 +1262,7 @@ fn a_jp2_header_the_writer_refuses_is_written_without_what_it_refuses() {
             .build()
             .unwrap(),
     )
-    .encode_components(&Components::new(
+    .encode(&Components::new(
         32,
         24,
         &[ComponentRef::new(&*idx, 32, 24, 32).precision(3, false)],
@@ -1348,7 +1348,7 @@ fn a_progression_over_other_sampling_is_written_in_cprl() {
             .build()
             .unwrap();
         let mut data = Encoder::new(params)
-            .encode_components(&Components::new(w, h, &comps))
+            .encode(&Components::new(w, h, &comps))
             .unwrap();
         let cod = data.windows(2).position(|w| w == [0xFF, 0x52]).unwrap();
         assert_eq!(data[cod + 5], 4, "CPRL");
@@ -1395,7 +1395,7 @@ fn progression_changes_past_the_limits_are_cut_to_those_walked() {
         .unwrap();
     let data = encode(params, 64, 48, 3, 47);
     let limits = crate::Limits::default().max_progression_volumes(2);
-    let parse = |bytes: &[u8]| Codestream::parse_with_limits(bytes, Mode::Lenient, limits);
+    let parse = |bytes: &[u8]| Codestream::parse(bytes, limits);
     let samples = |cs: &Codestream, bytes: &[u8]| {
         let req = DecodeRequest::new().float_planes(true);
         let planes = Decoder::new().decode_planes(cs, bytes, &req).unwrap();
@@ -1479,7 +1479,7 @@ fn htj2k_input_passes_through() {
         let decoded = Decoder::new().decode_planes(&strict, data, &DecodeRequest::new());
         let transcoded = Transcoder::new(TranscodeParams::new()).transcode(&strict, data);
         match decoded {
-            Ok(_) => assert!(transcoded.unwrap() == *data, "{what}"),
+            Ok(_) => assert!(transcoded.unwrap().bytes == *data, "{what}"),
             Err(e) => assert_eq!(transcoded.err(), Some(e), "{what}"),
         }
         if what == "damaged" {

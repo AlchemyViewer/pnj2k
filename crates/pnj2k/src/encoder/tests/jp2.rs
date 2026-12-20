@@ -271,7 +271,7 @@ fn every_header_box_reads_back_as_written() {
         .jp2(jp2)
         .build()
         .unwrap();
-    let bytes = Encoder::new(params).encode_components(&image).unwrap();
+    let bytes = Encoder::new(params).encode(&image).unwrap();
     let got = header_of(&bytes);
     assert_eq!(
         (
@@ -340,7 +340,7 @@ fn a_palette_image_decodes_through_its_palette() {
         .build()
         .unwrap();
     let bytes = Encoder::new(params)
-        .encode_components(&Components::new(w, h, &comps))
+        .encode(&Components::new(w, h, &comps))
         .unwrap();
     let got = header_of(&bytes);
     assert_eq!(got.palette, Some(palette));
@@ -845,7 +845,10 @@ fn headers_t800_does_not_allow_are_refused() {
     let rgb = texture(w, h, 3, 4);
     let refused = |px: &[u8], n: u8, jp2: Jp2| {
         let image = ImageRef::new(px, w, h, (w * u32::from(n)) as usize, n);
-        match Encoder::new(EncodeParams::builder().jp2(jp2).build().unwrap()).encode(&image) {
+        // A palette's own faults when the parameters are built, the rest
+        // with the image.
+        let built = EncodeParams::builder().jp2(jp2).build();
+        match built.and_then(|params| Encoder::new(params).encode(&image)) {
             Err(Error::InvalidParameter(m)) => {
                 assert!(m.starts_with("JP2: ") && !m.contains("  "), "{m}");
             }
@@ -924,15 +927,8 @@ fn headers_t800_does_not_allow_are_refused() {
     // More channels than a channel definition box can describe, refused
     // as that rather than as a missing mapping.
     let long = vec![ComponentMapping::palette(0, 0); 65_536];
-    let image = ImageRef::new(&grey, w, h, w as usize, 1);
-    match Encoder::new(
-        EncodeParams::builder()
-            .jp2(Jp2::new().palette(palette(), &long))
-            .build()
-            .unwrap(),
-    )
-    .encode(&image)
-    {
+    let jp2 = Jp2::new().palette(palette(), &long);
+    match EncodeParams::builder().jp2(jp2).build() {
         Err(Error::InvalidParameter(m)) => {
             assert!(m.contains("65536 channels"), "{m}");
         }
@@ -998,7 +994,7 @@ fn jp2_of(comps: &[ComponentRef<'_>], jp2: Jp2) -> Result<Vec<u8>, Error> {
         .jp2(jp2)
         .build()
         .unwrap();
-    Encoder::new(params).encode_components(&Components::new(w, h, comps))
+    Encoder::new(params).encode(&Components::new(w, h, comps))
 }
 
 /// Holds `r` to a refusal whose message names `clause`, its words one
@@ -1219,7 +1215,7 @@ fn differing_depths_write_bpc_255_and_a_bits_per_component_box() {
         .build()
         .unwrap();
     let bytes = Encoder::new(params)
-        .encode_components(&Components::new(w, h, &comps))
+        .encode(&Components::new(w, h, &comps))
         .unwrap();
     let want = [
         &b"\x00\x00\x00\x4Djp2h"[..],

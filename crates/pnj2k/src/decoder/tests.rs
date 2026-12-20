@@ -427,7 +427,7 @@ fn discarding_past_the_levels_fails_without_tile_data() {
 fn the_output_counts_toward_the_decoded_bytes() {
     let data = header_only(0, 0, 4096, 4096, 64, 64, 0);
     let limits = Limits::default().max_decoded_bytes(1 << 20);
-    let cs = Codestream::parse_with_limits(&data, Mode::Lenient, limits).unwrap();
+    let cs = Codestream::parse(&data, limits).unwrap();
     let mut decoder = Decoder::new();
     for req in [
         DecodeRequest::new(),
@@ -454,7 +454,7 @@ fn the_output_counts_toward_the_decoded_bytes() {
     );
     // Room for the output and the lines.
     let limits = Limits::default().max_decoded_bytes(64 << 20);
-    let cs = Codestream::parse_with_limits(&data, Mode::Lenient, limits).unwrap();
+    let cs = Codestream::parse(&data, limits).unwrap();
     decoder.decode(&cs, &data, &DecodeRequest::new()).unwrap();
     // The largest image the default limits parse: its 4 GiB of pixels pass
     // no limit.
@@ -498,13 +498,13 @@ fn a_tile_decoded_whole_counts_toward_the_decoded_bytes() {
     let limits = Limits::default().max_decoded_bytes(21 * u64::from(side * side));
     let mut decoder = Decoder::new();
     let line = empty_tile(side, None);
-    let cs = Codestream::parse_with_limits(&line, Mode::Lenient, limits).unwrap();
+    let cs = Codestream::parse(&line, limits).unwrap();
     decoder.decode(&cs, &line, &DecodeRequest::new()).unwrap();
     decoder
         .decode_planes(&cs, &line, &DecodeRequest::new())
         .unwrap();
     let deep = empty_tile(side, Some(25));
-    let cs = Codestream::parse_with_limits(&deep, Mode::Lenient, limits).unwrap();
+    let cs = Codestream::parse(&deep, limits).unwrap();
     let r = decoder.decode(&cs, &deep, &DecodeRequest::new());
     assert!(
         matches!(r, Err(Error::LimitExceeded { .. })),
@@ -949,7 +949,7 @@ fn a_colour_transform_joins_reversible_components_on_any_path() {
         .build()
         .unwrap();
     let bytes = Encoder::new(params)
-        .encode_components(&Components::new(w, h, &comps))
+        .encode(&Components::new(w, h, &comps))
         .unwrap();
     let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
     let planes = Decoder::new()
@@ -1025,7 +1025,7 @@ fn a_component_decodes_alike_beside_one_decoded_whole() {
                 .build()
                 .unwrap();
             let bytes = Encoder::new(params)
-                .encode_components(&Components::new(w, h, &comps))
+                .encode(&Components::new(w, h, &comps))
                 .unwrap();
             let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
             let req = DecodeRequest::new().fixed_point(fixed);
@@ -1320,7 +1320,7 @@ fn planes_written_a_line_at_a_time_are_those_written_a_sample_at_a_time() {
             .build()
             .unwrap();
         let bytes = Encoder::new(params)
-            .encode_components(&Components::new(w, h, &comps))
+            .encode(&Components::new(w, h, &comps))
             .unwrap();
         for share in [1, 2, 3, 6] {
             let cut = &bytes[..bytes.len() * share / 6];
@@ -1404,7 +1404,7 @@ fn sixteen_bit_pixels_from_lines_are_those_of_planes() {
             params = params.rate(2.0);
         }
         let bytes = Encoder::new(params.build().unwrap())
-            .encode_components(&Components::new(w, h, &comps))
+            .encode(&Components::new(w, h, &comps))
             .unwrap();
         let format = (bits == 8).then(|| crate::decode::PixelFormat::from_channels(n, 16).unwrap());
         for share in [2, 5, 6] {
@@ -2098,7 +2098,7 @@ fn a_channel_decoded_alone_is_the_channel_of_the_whole() {
                 .unwrap();
             let bytes = Encoder::new(params).encode(&image).unwrap();
             let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
-            for reduce in 0..=cs.min_levels().min(2) {
+            for reduce in 0..=cs.max_reduce().min(2) {
                 let whole = DecodeRequest::new().reduce(reduce).fixed_point(fixed);
                 let full = decoder.decode(&cs, &bytes, &whole).unwrap();
                 let full = full.as_u8().unwrap();
@@ -2149,7 +2149,7 @@ fn regions_decode_as_the_whole_image_cropped() {
                 .unwrap();
             let bytes = Encoder::new(params).encode(&image).unwrap();
             let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
-            for reduce in 0..=cs.min_levels() {
+            for reduce in 0..=cs.max_reduce() {
                 let whole = DecodeRequest::new().reduce(reduce).fixed_point(fixed);
                 let full = decoder.decode(&cs, &bytes, &whole).unwrap();
                 let full_planes = decoder.decode_planes(&cs, &bytes, &whole).unwrap();
@@ -2571,7 +2571,7 @@ fn threaded_decodes_match_one_thread() {
                 .unwrap();
             let bytes = Encoder::new(params).encode(&image).unwrap();
             let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
-            for reduce in 0..=cs.min_levels() {
+            for reduce in 0..=cs.max_reduce() {
                 let whole = DecodeRequest::new().reduce(reduce).fixed_point(fixed);
                 let shape = cs.decoded_shape(&whole).unwrap();
                 let (w, h) = (shape.width, shape.height);
@@ -2645,7 +2645,7 @@ fn tiles_start_the_threads_their_blocks_repay() {
             .build()
             .unwrap();
         let bytes = Encoder::new(params)
-            .encode_components(&Components::new(width, side, &comps))
+            .encode(&Components::new(width, side, &comps))
             .unwrap();
         let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
         let counting = Counting {
@@ -2975,7 +2975,11 @@ fn the_limit_refuses_over_threads_only_what_it_refuses_on_one() {
         .unwrap();
     let parse = |limit: u64| {
         let limits = Limits::default().max_decoded_bytes(limit);
-        Codestream::parse_with_limits(&bytes, Mode::Strict, limits).unwrap()
+        Codestream::parse(
+            &bytes,
+            crate::ParseOptions::new().mode(Mode::Strict).limits(limits),
+        )
+        .unwrap()
     };
     let least = |passes: &dyn Fn(u64) -> bool| {
         let (mut lo, mut hi) = (0u64, 1 << 30);
@@ -3045,7 +3049,11 @@ fn a_tile_beside_others_counts_their_copies_in_one_band_or_two() {
         // A decode under `limit` as one of `decoders` side by side.
         let decode = |limit: u64, decoders: u64| {
             let limits = Limits::default().max_decoded_bytes(limit);
-            let cs = Codestream::parse_with_limits(&bytes, Mode::Strict, limits).unwrap();
+            let cs = Codestream::parse(
+                &bytes,
+                crate::ParseOptions::new().mode(Mode::Strict).limits(limits),
+            )
+            .unwrap();
             let mut decoder = Decoder::new();
             decoder.share = Some((u64::MAX, decoders));
             decoder.decode(&cs, &bytes, &req)
@@ -3124,7 +3132,7 @@ fn threaded_decodes_in_two_bands_match_one_thread() {
                     .unwrap();
                 let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
                 // Whole, and by turns at half the size and at the least.
-                let top = cs.min_levels();
+                let top = cs.max_reduce();
                 for reduce in [0, [1, top][k % 2]] {
                     let whole = DecodeRequest::new().reduce(reduce).fixed_point(fixed);
                     let shape = cs.decoded_shape(&whole).unwrap();
@@ -3629,7 +3637,7 @@ fn a_decode_is_in_fixed_point_unless_asked_for_floating_point() {
     let component = ComponentRef::new(&samples[..(width * height) as usize], width, height, 96);
     let lossy = EncodeParams::builder().reversible(false).build().unwrap();
     let deep = Encoder::new(lossy)
-        .encode_components(&Components::new(width, height, &[component]))
+        .encode(&Components::new(width, height, &[component]))
         .unwrap();
     let cs = Codestream::parse(&deep, Mode::Strict).unwrap();
     assert_eq!(
@@ -3891,10 +3899,11 @@ fn changing_tile_layouts_stays_within_the_layout_limit() {
     let cs = Codestream::parse(&warm, Mode::Strict).unwrap();
     decoder.decode(&cs, &warm, &req).unwrap();
     let limit = decoder.tile.layout_bytes();
-    let cs = Codestream::parse_with_limits(
+    let cs = Codestream::parse(
         &next,
-        Mode::Strict,
-        Limits::default().max_layout_bytes(limit),
+        crate::ParseOptions::new()
+            .mode(Mode::Strict)
+            .limits(Limits::default().max_layout_bytes(limit)),
     )
     .unwrap();
     let expected = Decoder::new().decode(&cs, &next, &req).unwrap();
@@ -3930,10 +3939,11 @@ fn an_oversized_kept_layout_goes_alone() {
     let layout = decoder.tile.layout_bytes();
     let held = decoder.held_bytes();
     assert!(layout > 0 && held > 0);
-    let tight = Codestream::parse_with_limits(
+    let tight = Codestream::parse(
         &bytes,
-        Mode::Strict,
-        Limits::default().max_layout_bytes(layout - 1),
+        crate::ParseOptions::new()
+            .mode(Mode::Strict)
+            .limits(Limits::default().max_layout_bytes(layout - 1)),
     )
     .unwrap();
     let counted = decoder.budget(&tight, &bytes, &req, true, 0).unwrap();
@@ -4184,12 +4194,7 @@ fn an_oversized_tile_layout_is_not_retried() {
         )
         .unwrap();
     let limit = fresh.tile.layout_bytes() - 1;
-    let cs = Codestream::parse_with_limits(
-        &next,
-        Mode::Lenient,
-        Limits::default().max_layout_bytes(limit),
-    )
-    .unwrap();
+    let cs = Codestream::parse(&next, Limits::default().max_layout_bytes(limit)).unwrap();
     let expected = Decoder::new().decode(&cs, &next, &req).unwrap_err();
     assert!(matches!(
         expected,
@@ -4553,7 +4558,7 @@ mod kept_estimates {
         let lenient = parse(&a);
         let strict = Codestream::parse(&a, Mode::Strict).unwrap();
         let limits = Limits::default().max_decoded_bytes(1 << 24);
-        let limited = Codestream::parse_with_limits(&a, Mode::Lenient, limits).unwrap();
+        let limited = Codestream::parse(&a, limits).unwrap();
         let mut decoder = Decoder::new();
         assert!(!kept(&mut decoder, image(&lenient, &a, &req)));
         assert!(!kept(&mut decoder, image(&strict, &a, &req)));
@@ -4571,7 +4576,7 @@ mod kept_estimates {
         let failed = decoder.decode(&limited, &changed, &req);
         assert_eq!(failed, Err(Error::DataMismatch));
         assert!(decoder.estimate.made.is_none());
-        let own = Codestream::parse_with_limits(&changed, Mode::Lenient, limits).unwrap();
+        let own = Codestream::parse(&changed, limits).unwrap();
         assert!(!kept(&mut decoder, image(&own, &changed, &req)));
         assert!(kept(&mut decoder, image(&own, &changed, &req)));
     }
@@ -4580,7 +4585,7 @@ mod kept_estimates {
     /// bytes.
     fn under(data: &[u8], limit: u64) -> Codestream {
         let limits = Limits::default().max_decoded_bytes(limit);
-        Codestream::parse_with_limits(data, Mode::Lenient, limits).unwrap()
+        Codestream::parse(data, limits).unwrap()
     }
 
     /// Whether `e` is a refusal for passing the limit on decoded bytes.
@@ -5229,7 +5234,7 @@ fn interpolated_components_blend_the_samples_about_each_pixel() {
             .build()
             .unwrap();
         Encoder::new(params)
-            .encode_components(&Components::new(width, height, &comps).offset(x0, y0))
+            .encode(&Components::new(width, height, &comps).offset(x0, y0))
             .unwrap()
     };
     // The blend at grid point (x, y) of a component's samples, `dx` and
@@ -5401,7 +5406,7 @@ fn offset_components_at_every_point_are_interpolated_into_pixels() {
         .build()
         .unwrap();
     let bytes = Encoder::new(params)
-        .encode_components(&Components::new(width, height, &comps))
+        .encode(&Components::new(width, height, &comps))
         .unwrap();
     let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
     assert_eq!(cs.registration(), offsets);
@@ -5497,7 +5502,7 @@ fn upsampled_pixels_scale_the_planes_at_any_depth() {
             .collect();
         let params = EncodeParams::builder().reversible(true).build().unwrap();
         let bytes = Encoder::new(params)
-            .encode_components(&Components::new(width, height, &comps))
+            .encode(&Components::new(width, height, &comps))
             .unwrap();
         let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
         let bits = if depths.iter().any(|d| d.0 > 8) {
@@ -5638,7 +5643,7 @@ fn pixels_shallower_than_a_lossy_component_round_once() {
             .build()
             .unwrap();
         let bytes = Encoder::new(params)
-            .encode_components(&Components::new(width, height, &comps))
+            .encode(&Components::new(width, height, &comps))
             .unwrap();
         let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
         let at = format!("{precision} bits, signed {signed}, {format:?}");
@@ -5722,7 +5727,7 @@ fn blended_pixels_shallower_than_their_component_round_once() {
         .collect();
     let params = EncodeParams::builder().reversible(true).build().unwrap();
     let bytes = Encoder::new(params)
-        .encode_components(&Components::new(width, height, &comps))
+        .encode(&Components::new(width, height, &comps))
         .unwrap();
     let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
     let mut decoder = Decoder::new();
@@ -6745,7 +6750,7 @@ fn region_over_a_flat_background(
         .build()
         .unwrap();
     let bytes = Encoder::new(params)
-        .encode_components(&Components::new(w, h, &comps))
+        .encode(&Components::new(w, h, &comps))
         .unwrap();
     let find = |marker: u8| {
         (0..bytes.len() - 1)
@@ -7075,7 +7080,7 @@ fn tiles_decoded_at_once_match_one_thread() {
         for (reversible, fixed) in [(false, false), (false, true), (true, false)] {
             let bytes = tiled(width, height, channels, tile, reversible);
             let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
-            for reduce in [0, 1, cs.min_levels()] {
+            for reduce in [0, 1, cs.max_reduce()] {
                 let whole = DecodeRequest::new().reduce(reduce).fixed_point(fixed);
                 let shape = cs.decoded_shape(&whole).unwrap();
                 let (w, h) = (shape.width, shape.height);
@@ -7343,7 +7348,7 @@ fn the_rows_of_tiles_decoded_at_once_count_against_the_limit() {
         .build()
         .unwrap();
     let bytes = Encoder::new(params)
-        .encode_components(&Components::new(width, height, &comps))
+        .encode(&Components::new(width, height, &comps))
         .unwrap();
     let threads = crate::decode::ScopedThreads::new(4);
     let req = DecodeRequest::new().executor(&threads);
@@ -7351,7 +7356,11 @@ fn the_rows_of_tiles_decoded_at_once_count_against_the_limit() {
     // Whether a decode under `limit` succeeds, and with its tiles at once.
     let mut decode = |limit: u64| {
         let limits = Limits::default().max_decoded_bytes(limit);
-        let cs = Codestream::parse_with_limits(&bytes, Mode::Strict, limits).unwrap();
+        let cs = Codestream::parse(
+            &bytes,
+            crate::ParseOptions::new().mode(Mode::Strict).limits(limits),
+        )
+        .unwrap();
         let before = at_once();
         let decoded = decoder.decode_planes(&cs, &bytes, &req).is_ok();
         (decoded, at_once() > before)
@@ -7382,7 +7391,11 @@ fn the_tiles_widened_at_once_count_against_the_limit() {
         // decoded at once.
         let decode = |req: &DecodeRequest<'_>, limit: u64| {
             let limits = Limits::default().max_decoded_bytes(limit);
-            let cs = Codestream::parse_with_limits(&bytes, Mode::Strict, limits).unwrap();
+            let cs = Codestream::parse(
+                &bytes,
+                crate::ParseOptions::new().mode(Mode::Strict).limits(limits),
+            )
+            .unwrap();
             let before = at_once();
             let image = Decoder::new().decode(&cs, &bytes, req);
             (image, at_once() > before)
@@ -7484,7 +7497,11 @@ fn tiles_go_in_turn_where_the_limits_hold_no_more() {
     let want = Decoder::new().decode(&cs, &bytes, &DecodeRequest::new());
     assert!(want.is_ok());
     let decode = |limits: Limits| {
-        let cs = Codestream::parse_with_limits(&bytes, Mode::Strict, limits).unwrap();
+        let cs = Codestream::parse(
+            &bytes,
+            crate::ParseOptions::new().mode(Mode::Strict).limits(limits),
+        )
+        .unwrap();
         let before = at_once();
         let got = Decoder::new().decode(&cs, &bytes, &req);
         (got, at_once() - before)
@@ -7579,7 +7596,7 @@ fn subsampled_tiles_decoded_at_once_match_one_thread() {
             .build()
             .unwrap();
         let bytes = Encoder::new(params)
-            .encode_components(&Components::new(width, height, &comps))
+            .encode(&Components::new(width, height, &comps))
             .unwrap();
         let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
         for req in [
@@ -8662,7 +8679,7 @@ mod counted_chains {
             prop_assume!(!empty, "a component with no samples");
             let image = Components::new(width, height, &comps).offset(x0, y0);
             let mut bytes = Encoder::new(params.build().unwrap())
-                .encode_components(&image)
+                .encode(&image)
                 .unwrap();
             let segments: Vec<_> = splices.iter().map(|s| (s.tile, s.segment(channels))).collect();
             if let Some(with) = spliced_into(&bytes, &segments) {

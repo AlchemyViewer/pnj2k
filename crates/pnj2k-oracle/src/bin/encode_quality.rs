@@ -47,7 +47,7 @@ use std::time::Instant;
 use pnj2k::{
     Codestream, DecodeRequest, EncodeParams, ImageRef, Mode,
     decode::PixelFormat,
-    encode::{Content, Weighting},
+    encode::{Content, Markers, Weighting},
 };
 use pnj2k_oracle::command::{Command, EncodeCommand};
 use pnj2k_oracle::quality::{self, Image};
@@ -151,7 +151,7 @@ fn pnj2k_params(name: &str) -> Option<EncodeParams> {
         "pnj2k" => {}
         "pnj2k-off" => p = p.weighting(Weighting::Off),
         "pnj2k-chroma" => p = p.weighting(Weighting::Chroma),
-        "pnj2k-plt" => p = p.packet_lengths(true),
+        "pnj2k-plt" => p = p.markers(Markers::PLT),
         "pnj2k-nocap" => p = p.quality_cap(None),
         d if d.starts_with("pnj2k-cw") => {
             let w: Vec<f64> = d["pnj2k-cw".len()..]
@@ -173,7 +173,7 @@ fn pnj2k_params(name: &str) -> Option<EncodeParams> {
     }
     for extra in parts {
         match extra {
-            "plt" => p = p.packet_lengths(true),
+            "plt" => p = p.markers(Markers::PLT),
             "nocap" => p = p.quality_cap(None),
             "noskip" => p = p.pass_skipping(false),
             "bypass" => p = p.bypass(true),
@@ -243,7 +243,7 @@ fn decode_pnj2k(
     let n = cs.components().len().min(4) as u16;
     let req = DecodeRequest::new()
         .fixed_point(false)
-        .reduce(reduce.min(cs.min_levels()))
+        .reduce(reduce.min(cs.max_reduce()))
         .components(0..n)
         .format(PixelFormat::from_channels(usize::from(n), 8).unwrap());
     let img = dec.decode(&cs, bytes, &req).map_err(|e| e.to_string())?;

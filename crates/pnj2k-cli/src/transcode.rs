@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use pnj2k::decode::{Planes, Samples};
-use pnj2k::transcode::{Layers, Repairs, ScopedThreads, TranscodeParams, Transcoder};
+use pnj2k::transcode::{Layers, Repairs, ScopedThreads, TranscodeParams, Transcoded, Transcoder};
 use pnj2k::{Codestream, DecodeRequest, Decoder, Mode};
 
 use crate::failure::{Failure, not_an_input, print_warnings, println, read_file, write_file};
@@ -97,11 +97,12 @@ pub(crate) fn run(args: &TranscodeArgs) -> Result<(), Failure> {
         .or_else(|| std::thread::available_parallelism().ok())
         .map_or(1, NonZeroUsize::get);
     let executor = ScopedThreads::new(threads);
-    let mut out = Vec::new();
     let start = Instant::now();
-    let report = Transcoder::new(params)
+    let Transcoded {
+        bytes: out, report, ..
+    } = Transcoder::new(params)
         .on(&executor)
-        .transcode_into(&cs, &data, &mut out)
+        .transcode(&cs, &data)
         .map_err(|e| Failure::codec(&args.input, "cannot transcode", &e))?;
     let elapsed = start.elapsed();
     // What a decode works around beyond the parse: the tiles' packets,

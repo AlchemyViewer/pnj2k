@@ -15,7 +15,10 @@ mod common;
 use std::fmt::Write as _;
 use std::fs;
 
-use pnj2k::{Decoder, EncodeParams, Encoder, ImageRef, encode::Content};
+use pnj2k::{
+    Decoder, EncodeParams, Encoder, ImageRef,
+    encode::{Content, Markers},
+};
 
 /// 64-bit FNV-1a.
 fn fnv1a(bytes: &[u8]) -> u64 {
@@ -35,7 +38,7 @@ fn variants() -> Vec<(&'static str, EncodeParams)> {
             "normal lossless",
             sl().content(Content::Normal).reversible(true),
         ),
-        ("plt comment", sl().packet_lengths(true).comment("pnj2k")),
+        ("plt comment", sl().markers(Markers::PLT).comment("pnj2k")),
         ("no cap", sl().quality_cap(None)),
     ]
     .into_iter()

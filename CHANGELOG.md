@@ -20,6 +20,8 @@ Notable changes to the pnj2k crates. The format follows
   mip chain is. Flipped rows are taken, each level flipped, and
   `Mips::coverage` scales each lower level's alpha to bring the share
   passing an alpha test as near level 0's as one scale can.
+- `Codestream::reduce_for(width, height)`: the most resolution levels a
+  decode can discard and still give an image of at least that size.
 - JavaScript bindings, `crates/pnj2k-wasm`, which `cargo xtask wasm`
   builds into an npm package of the codec compiled to WebAssembly with
   SIMD, for browsers, workers, bundlers, Deno and Node. They do what the
@@ -48,8 +50,9 @@ Notable changes to the pnj2k crates. The format follows
   waiting for the main header, holds the header alone, or is parsed;
   `codestream` gives what to decode, and `reset` begins the next file with
   the memory of the last. It makes the calls a program had to choose among
-  itself: `parse_with_limits`, `parse_main_header_with_limits`, `extend`
-  and `parse_again`. The JavaScript `Codestream` is built on it.
+  itself: `parse`, `parse_main_header`, `extend` and `parse_again`.
+  `Stream::new` takes the options `parse` does. The JavaScript
+  `Codestream` is built on it.
 - `PixelFormat::Rgba8` (C: `PNJ2K_FORMAT_RGBA8`) is taken for images of
   one to three channels, where it was refused: grey is put into red,
   green and blue, and alpha is 255 where there is none. Under the
@@ -78,6 +81,39 @@ Notable changes to the pnj2k crates. The format follows
 
 ### Changed
 
+- **Breaking.** `Encoder::encode` and `encode_into` take every kind of
+  image: a reference to an `ImageRef`, an `ImageRef16` or `Components`
+  (`encode::ImageSource`). `encode16`, `encode16_into`,
+  `encode_components` and `encode_components_into` are gone, from the
+  encoder and from what `Encoder::on` gives: call `encode` and
+  `encode_into` with the same image. A variable that holds a reference is
+  passed as it is, `encode(image)`, not `encode(&image)`.
+- **Breaking, and not always a compile error.** `Transcoder::transcode_into`
+  replaces what its buffer holds, as `Encoder::encode_into` does, where it
+  wrote after it, and leaves the buffer empty where it fails. A program
+  that wrote several transcodes into one buffer still compiles, and keeps
+  only the last.
+- **Breaking.** `Transcoder::transcode` gives a `Transcoded`, the bytes
+  with their `TranscodeReport`, where it gave the bytes and dropped the
+  report: a flaw carried into the output (`Repairs::carried`) went unseen.
+- **Breaking.** `Codestream::parse` and `parse_main_header` take a `Mode`,
+  `Limits`, or the new `ParseOptions` for both, and `parse_with_limits`
+  and `parse_main_header_with_limits` are gone. `parse(&data, mode)` is as
+  it was; `parse_with_limits(&data, mode, limits)` is
+  `parse(&data, ParseOptions::new().mode(mode).limits(limits))`, or
+  `parse(&data, limits)` in lenient mode.
+- **Breaking.** `Codestream::min_levels` is `Codestream::max_reduce`: the
+  most a decode can discard, as the C API's `pnj2k_info.max_reduce` is
+  called.
+- **Breaking.** `EncodeParamsBuilder::packet_lengths` is gone: it was
+  `Markers::PLT`, and a call of `markers` after it took it away. Write
+  `.markers(Markers::PLT)`, with any others, `Markers::SOP | Markers::PLT`.
+- `EncodeParamsBuilder::build` refuses what no image could be encoded with,
+  which an encode refused before: a resize to no pixels or past 32,768 a
+  side, precincts of a sample above the lowest resolution, code-blocks,
+  packed packet headers and progression changes the declared profile does
+  not allow, and a JP2 palette, mapping or parameterised colour no file can
+  hold.
 - **Breaking, C API:** ABI 7. `pnj2k_sample_type` names the sample types
   of decoded planes and of components to encode alike:
   `PNJ2K_SAMPLES_U8` 0, `PNJ2K_SAMPLES_U16` 1, `PNJ2K_SAMPLES_I32` 2,

@@ -1,6 +1,6 @@
 //! A file parsed as its bytes arrive.
 
-use crate::{Codestream, Error, Limits, Mode, Warning};
+use crate::{Codestream, Error, ParseOptions, Warning};
 
 /// A file parsed as its bytes arrive, and the next file after it.
 ///
@@ -41,7 +41,7 @@ use crate::{Codestream, Error, Limits, Mode, Warning};
 /// # Examples
 ///
 /// ```
-/// use pnj2k::{DecodeRequest, Decoder, Limits, Mode, Stream};
+/// use pnj2k::{DecodeRequest, Decoder, Mode, Stream};
 ///
 /// // Two 8x8 textures, encoded as Second Life uploads them.
 /// let texture = |level: u8| {
@@ -51,7 +51,7 @@ use crate::{Codestream, Error, Limits, Mode, Warning};
 /// let files = [texture(64)?, texture(192)?];
 ///
 /// // One stream and one decoder for every texture.
-/// let mut stream = Stream::new(Mode::Lenient, Limits::default());
+/// let mut stream = Stream::new(Mode::Lenient);
 /// let mut decoder = Decoder::new();
 /// for file in &files {
 ///     stream.reset();
@@ -73,8 +73,7 @@ use crate::{Codestream, Error, Limits, Mode, Warning};
 /// ```
 #[derive(Clone, Debug)]
 pub struct Stream {
-    mode: Mode,
-    limits: Limits,
+    options: ParseOptions,
     state: StreamState,
     /// What the state's parse gave: none while waiting alone.
     current: Option<Codestream>,
@@ -109,13 +108,13 @@ fn ends_too_soon(e: &Error) -> bool {
 }
 
 impl Stream {
-    /// A stream that parses each file in `mode`, refusing images larger than
-    /// `limits` allow.
+    /// A stream that parses each file with `options`: a
+    /// [`Mode`](crate::Mode), [`Limits`](crate::Limits), or
+    /// [`ParseOptions`] for both, as [`Codestream::parse`] takes them.
     #[must_use]
-    pub fn new(mode: Mode, limits: Limits) -> Self {
+    pub fn new(options: impl Into<ParseOptions>) -> Self {
         Self {
-            mode,
-            limits,
+            options: options.into(),
             state: StreamState::Waiting,
             current: None,
             spare: None,
@@ -159,8 +158,7 @@ impl Stream {
         // A parse again leaves the codestream it fails on as it was.
         let parsed = match self.spare.as_mut().or(self.current.as_mut()) {
             Some(cs) => cs.parse_again(data),
-            None => Codestream::parse_with_limits(data, self.mode, self.limits)
-                .map(|cs| self.current = Some(cs)),
+            None => Codestream::parse(data, self.options).map(|cs| self.current = Some(cs)),
         };
         match parsed {
             Ok(()) => {
@@ -170,7 +168,7 @@ impl Stream {
                 self.state = StreamState::Parsed;
             }
             Err(e) if ends_too_soon(&e) => {
-                match Codestream::parse_main_header_with_limits(data, self.mode, self.limits) {
+                match Codestream::parse_main_header(data, self.options) {
                     Ok(cs) => {
                         self.current = Some(cs);
                         self.state = StreamState::HeaderOnly;
@@ -202,8 +200,8 @@ impl Stream {
         self.current.as_ref()
     }
 
-    /// Begins another file, with the same mode and limits, keeping the
-    /// memory of the last file's parse for it.
+    /// Begins another file, with the same options, keeping the memory of the
+    /// last file's parse for it.
     ///
     /// The stream waits again: the next [`update`](Self::update) takes the
     /// new file from its first byte. To free the memory, drop the stream.
@@ -222,7 +220,7 @@ mod tests {
     use crate::codestream::HEADERS_TAKEN;
     use crate::encode::Tiles;
     use crate::jp2::Jp2;
-    use crate::{DecodeRequest, Decoder, EncodeParams, Encoder, ImageRef};
+    use crate::{DecodeRequest, Decoder, EncodeParams, Encoder, ImageRef, Limits, Mode};
 
     const MODES: [Mode; 2] = [Mode::Lenient, Mode::Strict];
 
@@ -268,7 +266,7 @@ mod tests {
     }
 
     fn stream(mode: Mode) -> Stream {
-        Stream::new(mode, Limits::default())
+        Stream::new(mode)
     }
 
     /// What the calls a stream makes give of a prefix on their own: the
@@ -293,7 +291,7 @@ mod tests {
         assert_eq!(got.info(), want.info(), "{n} bytes");
         assert_eq!(got.warnings(), want.warnings(), "{n} bytes");
         assert_eq!(got.components(), want.components(), "{n} bytes");
-        assert_eq!(got.min_levels(), want.min_levels(), "{n} bytes");
+        assert_eq!(got.max_reduce(), want.max_reduce(), "{n} bytes");
         assert_eq!(got.reach(data), want.reach(data), "{n} bytes");
         assert_eq!(got.layer_ends(data), want.layer_ends(data), "{n} bytes");
         for reduce in [0, 2] {
@@ -445,19 +443,23 @@ mod tests {
         assert_eq!(s.update(&file), Ok(StreamState::Parsed));
     }
 
-    /// A stream's limits hold for each file, and to the header alone.
+    /// A stream's limits hold for each file, and to the header alone, given
+    /// by themselves and with a mode.
     #[test]
     fn the_limits_hold_for_every_file() {
         let file = raw(0);
+        let narrow = Limits::default().max_width(39);
+        let strict = ParseOptions::new().mode(Mode::Strict).limits(narrow);
         for n in [header_end(&file), file.len()] {
-            let mut s = Stream::new(Mode::Lenient, Limits::default().max_width(39));
-            for _ in 0..2 {
-                let refused = s.update(&file[..n]);
-                assert!(
-                    matches!(refused, Err(Error::LimitExceeded { limit: 39, .. })),
-                    "{refused:?}"
-                );
-                s.reset();
+            for mut s in [Stream::new(narrow), Stream::new(strict)] {
+                for _ in 0..2 {
+                    let refused = s.update(&file[..n]);
+                    assert!(
+                        matches!(refused, Err(Error::LimitExceeded { limit: 39, .. })),
+                        "{refused:?}"
+                    );
+                    s.reset();
+                }
             }
         }
     }

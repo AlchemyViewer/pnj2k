@@ -17,7 +17,7 @@ use crate::{Error, Limits};
 /// header's COD or COC a tile or a tile-component one, and a progression
 /// order change (POC) marker segment the packets another order (A.6's
 /// precedence); none of them changes these fields.
-/// [`Codestream::min_levels`](crate::Codestream::min_levels) gives the
+/// [`Codestream::max_reduce`](crate::Codestream::max_reduce) gives the
 /// fewest levels any tile-component has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -236,7 +236,7 @@ pub fn probe(data: &[u8]) -> Result<Info, Error> {
 /// Reads a main header as [`probe`] does, refusing an image larger than
 /// `limits` allow.
 ///
-/// [`Codestream::parse_with_limits`](crate::Codestream::parse_with_limits)
+/// [`Codestream::parse`](crate::Codestream::parse) with the same limits
 /// refuses the same images, so a probe ahead of a parse with raised limits
 /// takes what the parse takes.
 ///

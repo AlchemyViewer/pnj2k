@@ -354,7 +354,7 @@ fn exercise(data: &[u8]) -> Report {
         let (reach, held) = peak(|| cs.reach(data));
         checks.call(&format!("{mode:?} reach"), reach.as_ref().map(drop), held);
 
-        let levels = cs.min_levels();
+        let levels = cs.max_reduce();
         let mut reduces = vec![0, 1, levels, levels.saturating_add(1)];
         reduces.sort_unstable();
         reduces.dedup();

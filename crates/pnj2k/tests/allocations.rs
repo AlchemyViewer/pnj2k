@@ -195,7 +195,7 @@ fn second_round_on(
     if info.precision != 8 || info.signed || info.subsampled {
         return None;
     }
-    let levels = cs.min_levels().min(5);
+    let levels = cs.max_reduce().min(5);
     let mut warned = !cs.warnings().is_empty();
     let mut count = 0;
     for round in 0..2 {
@@ -272,7 +272,7 @@ fn a_warm_decoder_widening_to_rgba_allocates_nothing() {
     ] {
         let data = texture(width, height, channels, reversible, 11);
         let cs = Codestream::parse(&data, Mode::Lenient).unwrap();
-        let levels = cs.min_levels().min(5);
+        let levels = cs.max_reduce().min(5);
         let mut count = 0;
         for round in 0..2 {
             let before = allocations();
@@ -477,8 +477,7 @@ fn least_limit(
 ) -> u64 {
     let accepts = |limit: u64| {
         let limits = set(Limits::default(), limit);
-        let result =
-            Codestream::parse_with_limits(data, Mode::Lenient, limits).and_then(|cs| decode(&cs));
+        let result = Codestream::parse(data, limits).and_then(|cs| decode(&cs));
         match result {
             Ok(()) => true,
             Err(Error::LimitExceeded { .. }) => false,
@@ -520,7 +519,13 @@ fn sequence_within_limits(cases: &[(&[u8], DecodeRequest<'_>)]) {
     }
     let streams: Vec<_> = cases
         .iter()
-        .map(|(data, _)| Codestream::parse_with_limits(data, Mode::Strict, limits).unwrap())
+        .map(|(data, _)| {
+            Codestream::parse(
+                data,
+                pnj2k::ParseOptions::new().mode(Mode::Strict).limits(limits),
+            )
+            .unwrap()
+        })
         .collect();
     let expected: Vec<_> = cases
         .iter()
@@ -581,7 +586,7 @@ fn a_reused_decoder_counts_buffers_of_previous_sample_types() {
         .collect();
     let component = ComponentRef::new(&*samples, 2048, 64, 2048);
     let wide = Encoder::new(EncodeParams::builder().reversible(true).build().unwrap())
-        .encode_components(&Components::new(2048, 64, &[component]))
+        .encode(&Components::new(2048, 64, &[component]))
         .unwrap();
 
     // The 9/7 in floating point, which fixed point, a decode's default,
@@ -691,7 +696,11 @@ fn a_reused_decoder_releases_storage_when_limits_tighten() {
     let req = DecodeRequest::new();
     let limits = request_limits(&small, &req);
     let large_cs = Codestream::parse(&large, Mode::Strict).unwrap();
-    let small_cs = Codestream::parse_with_limits(&small, Mode::Strict, limits).unwrap();
+    let small_cs = Codestream::parse(
+        &small,
+        pnj2k::ParseOptions::new().mode(Mode::Strict).limits(limits),
+    )
+    .unwrap();
     let expected = Decoder::new().decode(&small_cs, &small, &req).unwrap();
     let threads = pnj2k::decode::ScopedThreads::new(4);
     let base = ALL_HELD.load(Ordering::Relaxed);
@@ -732,7 +741,11 @@ fn a_reused_decoder_counts_the_lock_of_every_chain_it_keeps() {
     let fresh = request_limits(&small, &req);
     let layout = fresh.max_layout_bytes;
     let expected = {
-        let cs = Codestream::parse_with_limits(&small, Mode::Strict, fresh).unwrap();
+        let cs = Codestream::parse(
+            &small,
+            pnj2k::ParseOptions::new().mode(Mode::Strict).limits(fresh),
+        )
+        .unwrap();
         Decoder::new().decode(&cs, &small, &req).unwrap()
     };
     // What a decoder that first decodes `warm`, where given, keeps after
@@ -743,7 +756,11 @@ fn a_reused_decoder_counts_the_lock_of_every_chain_it_keeps() {
         let limits = Limits::default()
             .max_decoded_bytes(decoded)
             .max_layout_bytes(layout);
-        let cs = Codestream::parse_with_limits(&small, Mode::Strict, limits).unwrap();
+        let cs = Codestream::parse(
+            &small,
+            pnj2k::ParseOptions::new().mode(Mode::Strict).limits(limits),
+        )
+        .unwrap();
         let warm = warm.map(|data| (Codestream::parse(data, Mode::Strict).unwrap(), data));
         let base = held();
         let mut decoder = Decoder::new();
@@ -797,7 +814,7 @@ fn a_reused_decoder_tracks_cloned_and_extended_codestreams() {
     let req = DecodeRequest::new();
     let limits = request_limits(&data, &req);
     let prefix = &data[..data.len() / 2];
-    let original = Codestream::parse_with_limits(prefix, Mode::Lenient, limits).unwrap();
+    let original = Codestream::parse(prefix, limits).unwrap();
     let mut extended = original.clone();
     extended.extend(&data).unwrap();
     let cases = [
@@ -843,7 +860,11 @@ fn a_reused_decoder_recovers_after_cancelled_and_invalid_requests() {
     let data = texture(512, 64, 1, true, 3);
     let req = DecodeRequest::new();
     let limits = request_limits(&data, &req);
-    let cs = Codestream::parse_with_limits(&data, Mode::Strict, limits).unwrap();
+    let cs = Codestream::parse(
+        &data,
+        pnj2k::ParseOptions::new().mode(Mode::Strict).limits(limits),
+    )
+    .unwrap();
     let expected = Decoder::new().decode(&cs, &data, &req).unwrap();
     let cancelled = std::sync::atomic::AtomicBool::new(true);
     let base = ALL_HELD.load(Ordering::Relaxed);
@@ -915,7 +936,7 @@ fn rejected_encodes_do_not_copy_large_parameters() {
         let mut out = vec![99; 16];
         let (result, held) = peak(|| {
             if planar {
-                encoder.encode_components_into(&planes, &mut out)
+                encoder.encode_into(&planes, &mut out)
             } else {
                 encoder.encode_into(&image, &mut out)
             }
@@ -1086,7 +1107,7 @@ fn a_refused_decode_of_rows_allocates_no_image() {
         .unwrap();
     let data = Encoder::new(params).encode(&image).unwrap();
     let limits = Limits::default().max_decoded_bytes(1 << 10);
-    let cs = Codestream::parse_with_limits(&data, Mode::Lenient, limits).unwrap();
+    let cs = Codestream::parse(&data, limits).unwrap();
     let mut decoder = Decoder::new();
     let (r, held) = peak(|| {
         decoder.decode_rows(
@@ -1195,7 +1216,7 @@ fn levels_held_whole_do_not_pass_the_limit() {
             every_level(&mut Decoder::new(), cs, &data, &req, Mips::new())
         });
         let limits = Limits::default().max_decoded_bytes(limit);
-        let cs = Codestream::parse_with_limits(&data, Mode::Lenient, limits).unwrap();
+        let cs = Codestream::parse(&data, limits).unwrap();
         let (r, held) = peak(|| {
             let mips = Mips::new().coverage(128);
             every_level(&mut Decoder::new(), &cs, &data, &req, mips)
@@ -1436,7 +1457,7 @@ fn subsampled(bits: u8, offsets: &[(u16, u16)]) -> Vec<u8> {
         .build()
         .unwrap();
     Encoder::new(params)
-        .encode_components(&Components::new(w, h, &comps))
+        .encode(&Components::new(w, h, &comps))
         .unwrap()
 }
 
@@ -1496,7 +1517,7 @@ fn planar_in(channels: u8, bits: u8, signed: bool, colour: Option<Colour>) -> Ve
         params = params.jp2(Jp2::new().colour(colour));
     }
     Encoder::new(params.build().unwrap())
-        .encode_components(&Components::new(w, h, &comps))
+        .encode(&Components::new(w, h, &comps))
         .unwrap()
 }
 
@@ -1573,7 +1594,7 @@ fn holds_within_limits(name: &str, data: &[u8], decodes: &[(&str, Decode)], runn
         let limits = Limits::default()
             .max_decoded_bytes(decoded)
             .max_layout_bytes(layout);
-        let cs = Codestream::parse_with_limits(data, Mode::Lenient, limits).unwrap();
+        let cs = Codestream::parse(data, limits).unwrap();
         let (r, held) = peak(|| fresh(&cs));
         r.unwrap();
         let threads = if kind.ends_with("on four threads") {

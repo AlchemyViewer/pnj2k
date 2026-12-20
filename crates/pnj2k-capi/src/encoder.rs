@@ -8,7 +8,8 @@ use std::ptr;
 use pnj2k::{
     EncodeParams, Encoder, ImageRef,
     encode::{
-        ComponentRef, ComponentSamples, Components, Content, Executor, ImageRef16, Weighting,
+        ComponentRef, ComponentSamples, Components, Content, Executor, ImageRef16, Markers,
+        Weighting,
     },
 };
 
@@ -225,15 +226,19 @@ unsafe fn encode_params<'a>(
             .map_err(|_| arg("pnj2k_encode_params.comment is not UTF-8"))?;
         e = e.comment(text);
     }
-    if !p.codestream.is_null() {
+    // Added to the codestream's markers, where it has any.
+    let markers = if has(PNJ2K_ENCODE_PACKET_LENGTHS) {
+        Markers::PLT
+    } else {
+        Markers::NONE
+    };
+    if p.codestream.is_null() {
+        e = e.markers(markers);
+    } else {
         // SAFETY: as this function's contract.
         let c = unsafe { read_in(p.codestream) }?;
         // SAFETY: as this function's contract.
-        e = unsafe { params::codestream(e, &c) }?;
-    }
-    // After the codestream's markers, which it adds to.
-    if has(PNJ2K_ENCODE_PACKET_LENGTHS) {
-        e = e.packet_lengths(true);
+        e = unsafe { params::codestream(e, &c, markers) }?;
     }
     if !p.jp2.is_null() {
         // SAFETY: as this function's contract.
@@ -301,8 +306,8 @@ pub unsafe extern "C" fn pnj2k_encode(
             let img = ImageRef16::new(&samples, src.width, src.height, stride, channels)
                 .precision(src.bits as u8);
             encode_with(e, params, over, out, |enc, on, bytes| match on {
-                Some(on) => enc.on(on).encode16_into(&img, bytes),
-                None => enc.encode16_into(&img, bytes),
+                Some(on) => enc.on(on).encode_into(&img, bytes),
+                None => enc.encode_into(&img, bytes),
             })
         })
     }
@@ -418,8 +423,8 @@ pub unsafe extern "C" fn pnj2k_encode_components(
                 .collect::<Result<Vec<_>, Fail>>()?;
             let image = Components::new(img.width, img.height, &refs).offset(img.x0, img.y0);
             encode_with(e, params, over, out, |enc, on, bytes| match on {
-                Some(on) => enc.on(on).encode_components_into(&image, bytes),
-                None => enc.encode_components_into(&image, bytes),
+                Some(on) => enc.on(on).encode_into(&image, bytes),
+                None => enc.encode_into(&image, bytes),
             })
         })
     }

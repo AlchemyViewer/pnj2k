@@ -850,7 +850,7 @@ fn colour_inputs() -> Vec<Input> {
         ("tiles", lossless().tiles(Tiles::new(16, 16).offset(0, 0))),
     ] {
         let bytes = Encoder::new(params.build().unwrap())
-            .encode_components(&Components::new(w, h, &comps))
+            .encode(&Components::new(w, h, &comps))
             .unwrap();
         let mut depths = apart(&bytes);
         seg_mut(&mut depths.main, 0xFF52)[8] = 1;
@@ -894,7 +894,7 @@ fn colour_inputs() -> Vec<Input> {
         ComponentRef::new(&*third, w / 3, h / 3, (w / 3) as usize).subsampling(3, 3),
     ];
     let lrcp = Encoder::new(lossless().build().unwrap())
-        .encode_components(&Components::new(w, h, &comps))
+        .encode(&Components::new(w, h, &comps))
         .unwrap();
     let mut rpcl = apart(&lrcp);
     // Lcod, Scod, then SGcod's progression.
@@ -1265,7 +1265,7 @@ fn built_inputs() -> Vec<Input> {
 /// The kinds of warning a lenient parse and a lenient decode of `bytes`
 /// give, under `limits`.
 fn warned(bytes: &[u8], limits: Limits) -> Vec<String> {
-    let Ok(cs) = Codestream::parse_with_limits(bytes, Mode::Lenient, limits) else {
+    let Ok(cs) = Codestream::parse(bytes, limits) else {
         return Vec::new();
     };
     let mut kinds: Vec<String> = cs.warnings().iter().map(warning_kind).collect();

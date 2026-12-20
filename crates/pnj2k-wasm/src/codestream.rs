@@ -70,7 +70,7 @@ impl Codestream {
         let mut cs = Self {
             data: data.unwrap_or_default(),
             parsed: 0,
-            stream: Stream::new(mode, limits),
+            stream: Stream::new(pnj2k::ParseOptions::new().mode(mode).limits(limits)),
         };
         cs.parse()?;
         Ok(cs)
@@ -206,7 +206,7 @@ impl Codestream {
     #[wasm_bindgen(getter, js_name = minLevels)]
     #[must_use]
     pub fn min_levels(&self) -> Option<u8> {
-        self.parsed().ok().map(|(cs, _)| cs.min_levels())
+        self.parsed().ok().map(|(cs, _)| cs.max_reduce())
     }
 
     /// How much of the codestream the data holds, found without decoding.

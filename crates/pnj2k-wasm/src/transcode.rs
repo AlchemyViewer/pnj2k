@@ -51,14 +51,11 @@ fn run(
     cs: &pnj2k::Codestream,
     data: &[u8],
 ) -> Result<Transcoded, JsValue> {
-    let mut out = Vec::new();
-    let report = kept(slot, params)
-        .transcode_into(cs, data, &mut out)
-        .map_err(js::thrown)?;
+    let made = kept(slot, params).transcode(cs, data).map_err(js::thrown)?;
     let o = Object::new();
     // Setting a property of a new, ordinary object cannot fail.
-    let _ = Reflect::set(&o, &"data".into(), &Uint8Array::from(out.as_slice()));
-    let _ = Reflect::set(&o, &"report".into(), &js::transcode_report(&report));
+    let _ = Reflect::set(&o, &"data".into(), &Uint8Array::from(made.bytes.as_slice()));
+    let _ = Reflect::set(&o, &"report".into(), &js::transcode_report(&made.report));
     Ok(o.unchecked_into())
 }
 
@@ -140,6 +137,7 @@ pub fn transcode(
     )?;
     let (mode, limits) = js::parse_options(&options)?;
     let params = params(&options)?;
-    let cs = pnj2k::Codestream::parse_with_limits(data, mode, limits).map_err(js::thrown)?;
+    let cs = pnj2k::Codestream::parse(data, pnj2k::ParseOptions::new().mode(mode).limits(limits))
+        .map_err(js::thrown)?;
     TRANSCODER.with_borrow_mut(|slot| run(slot, params, &cs, data))
 }

@@ -251,7 +251,7 @@ fuzz_target!(|input: &[u8]| {
         Err(Error::InvalidParameter(_)) => return,
         Err(e) => panic!("{e}"),
     };
-    let bytes = match Encoder::new(params.clone()).encode_components(&image) {
+    let bytes = match Encoder::new(params.clone()).encode(&image) {
         Ok(bytes) => bytes,
         // A combination the encoder refuses.
         Err(Error::InvalidParameter(_)) => return,
@@ -285,14 +285,14 @@ fuzz_target!(|input: &[u8]| {
     };
     if before & 3 == 3 {
         assert!(
-            encoder.encode_components(&image).as_ref() == Ok(&bytes),
+            encoder.encode(&image).as_ref() == Ok(&bytes),
             "an encoder encoding again wrote other bytes"
         );
     } else {
         let _ = encoder.encode(&ImageRef::new(&rgb, side, side, side as usize * 3, 3));
         encoder.set_params(params);
     }
-    match encoder.encode_components(&image) {
+    match encoder.encode(&image) {
         Ok(again) => assert!(
             again == bytes,
             "an encoder that encoded before wrote other bytes"
@@ -301,7 +301,7 @@ fuzz_target!(|input: &[u8]| {
     }
     let threads = usize::from(fl >> 5 & 3) + 2;
     let pool = ScopedThreads::new(threads);
-    match encoder.on(&pool).encode_components(&image) {
+    match encoder.on(&pool).encode(&image) {
         Ok(spread) => assert!(spread == bytes, "{threads} threads wrote other bytes"),
         Err(Error::InvalidParameter(_)) => {}
         Err(e) => panic!("on {threads} threads: {e}"),
@@ -315,7 +315,7 @@ fuzz_target!(|input: &[u8]| {
     };
     assert_eq!(cs.info().layers, layer_count);
     let mut decoder = Decoder::new();
-    for reduce in 0..=cs.min_levels() {
+    for reduce in 0..=cs.max_reduce() {
         let holds = |lo: u32, len: u32, d: u8| {
             let step = u32::from(d) << reduce;
             (lo + len).div_ceil(step) > lo.div_ceil(step)

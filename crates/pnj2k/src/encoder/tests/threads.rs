@@ -324,22 +324,16 @@ fn threaded_encodes_of_deep_components_match_one_thread() {
             .build()
             .unwrap();
         let mut one = Encoder::new(params.clone());
-        let want = (
-            one.encode_components(&planar).unwrap(),
-            one.encode16(&sixteen).unwrap(),
-        );
+        let want = (one.encode(&planar).unwrap(), one.encode(&sixteen).unwrap());
         let mut encoder = spreading(&params, true);
         for (executor, ex) in &executors() {
             let mut on = encoder.on(ex.as_ref());
-            let got = (
-                on.encode_components(&planar).unwrap(),
-                on.encode16(&sixteen).unwrap(),
-            );
+            let got = (on.encode(&planar).unwrap(), on.encode(&sixteen).unwrap());
             assert!(got == want, "reversible {reversible}, {executor}");
             let mut out = vec![1, 2, 3];
-            on.encode_components_into(&planar, &mut out).unwrap();
+            on.encode_into(&planar, &mut out).unwrap();
             assert!(out == want.0, "reversible {reversible}, {executor}, into");
-            on.encode16_into(&sixteen, &mut out).unwrap();
+            on.encode_into(&sixteen, &mut out).unwrap();
             assert!(out == want.1, "reversible {reversible}, {executor}, into");
         }
     }
@@ -479,7 +473,7 @@ fn the_first_block_that_fails_names_the_error() {
         .roi(Roi::new().rect(8, 8, 40, 40))
         .build()
         .unwrap();
-    let want = Encoder::new(params.clone()).encode_components(&image);
+    let want = Encoder::new(params.clone()).encode(&image);
     let Err(Error::InvalidParameter(message)) = &want else {
         panic!("an encode of {:?}", want.map(|b| b.len()));
     };
@@ -488,7 +482,7 @@ fn the_first_block_that_fails_names_the_error() {
         for stale in [false, true] {
             let mut encoder = spreading(&params, stale);
             for _ in 0..4 {
-                let got = encoder.on(ex.as_ref()).encode_components(&image);
+                let got = encoder.on(ex.as_ref()).encode(&image);
                 assert_eq!(got, want, "{executor}");
             }
         }

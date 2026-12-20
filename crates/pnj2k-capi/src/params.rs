@@ -96,7 +96,8 @@ unsafe fn precincts(ptr: *const u8, count: usize) -> Result<Vec<(u8, u8)>, Fail>
     Ok(v.chunks(2).map(|p| (p[0], p[1])).collect())
 }
 
-/// `params` with the members of `c` its `fields` name set.
+/// `params` with the members of `c` its `fields` name set, and the markers
+/// `extra` beside those it names.
 ///
 /// # Safety
 ///
@@ -106,6 +107,7 @@ unsafe fn precincts(ptr: *const u8, count: usize) -> Result<Vec<(u8, u8)>, Fail>
 pub(crate) unsafe fn codestream(
     mut e: EncodeParamsBuilder,
     c: &pnj2k_codestream_params,
+    extra: Markers,
 ) -> Result<EncodeParamsBuilder, Fail> {
     let known = (PNJ2K_CS_HT_SETS << 1) - 1;
     if c.fields & !known != 0 {
@@ -219,6 +221,7 @@ pub(crate) unsafe fn codestream(
     if q != (false, false, false) {
         e = e.quantisation(quantisation(q, c.quantisation_style, c.step, c.guard_bits)?);
     }
+    let mut markers = extra;
     if has(PNJ2K_CS_MARKERS) {
         let all = [
             (PNJ2K_MARKER_SOP, Markers::SOP),
@@ -235,12 +238,13 @@ pub(crate) unsafe fn codestream(
                 "markers {unknown:#x} has bits no PNJ2K_MARKER_* flag names"
             )));
         }
-        let markers = all
-            .iter()
-            .filter(|&&(bit, _)| c.markers & bit != 0)
-            .fold(Markers::NONE, |m, &(_, marker)| m | marker);
-        e = e.markers(markers);
+        for (bit, marker) in all {
+            if c.markers & bit != 0 {
+                markers |= marker;
+            }
+        }
     }
+    e = e.markers(markers);
     if has(PNJ2K_CS_PROFILE) {
         e = e.profile(match c.profile {
             0 => Profile::Unrestricted,

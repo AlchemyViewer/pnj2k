@@ -917,7 +917,7 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<(), Failure> {
                     )
                     .offset(x0, y0),
                 ),
-                InputSamples::U16 { samples, .. } => encoder.encode16(
+                InputSamples::U16 { samples, .. } => encoder.encode(
                     &ImageRef16::new(
                         samples,
                         image.width,
@@ -991,7 +991,7 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<(), Failure> {
             let first = &args.component[0];
             let encoded = encoder
                 .on(&executor)
-                .encode_components(&Components::new(w, h, &refs).offset(x0, y0))
+                .encode(&Components::new(w, h, &refs).offset(x0, y0))
                 .map_err(|e| Failure::codec(first, "cannot encode", &e))?;
             let read = format!(
                 "read {} PGX components: {w}x{h}, {}\n",

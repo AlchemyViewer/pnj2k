@@ -15,7 +15,7 @@
 
 use pnj2k::{
     EncodeParams, Encoder, ImageRef,
-    encode::{Content, EncodeParamsBuilder, Executor, ScopedThreads, Weighting},
+    encode::{Content, EncodeParamsBuilder, Executor, Markers, ScopedThreads, Weighting},
 };
 
 /// What a generated image's last channel holds, when it has 2 or 4.
@@ -220,8 +220,8 @@ fn cases() -> Vec<Case> {
     }
     // The other levers, each alone and some together.
     let levers: Vec<(&str, EncodeParamsBuilder)> = vec![
-        ("plt", sl().packet_lengths(true)),
-        ("plt lossless", sl().packet_lengths(true).reversible(true)),
+        ("plt", sl().markers(Markers::PLT)),
+        ("plt lossless", sl().markers(Markers::PLT).reversible(true)),
         ("comment", sl().comment("Second Life upload, été")),
         ("comment bytes", sl().comment_bytes(b"\x00\x01binary\xff")),
         ("flipped", sl().flip_rows(true)),
@@ -249,7 +249,7 @@ fn cases() -> Vec<Case> {
         ),
         (
             "everything",
-            sl().packet_lengths(true)
+            sl().markers(Markers::PLT)
                 .comment("all")
                 .flip_rows(true)
                 .weighting(Weighting::Chroma)

@@ -50,6 +50,8 @@ fn a_codestream_that_keeps_to_its_profile_declares_it() {
     }
 }
 
+/// What the parameters break alone is refused when they are built, and what
+/// they break with the image when it is encoded.
 #[test]
 fn what_breaks_a_profile_is_refused() {
     let (w, h) = (256u32, 256u32);
@@ -57,32 +59,47 @@ fn what_breaks_a_profile_is_refused() {
     let image = ImageRef::new(&px, w, h, w as usize, 1);
     let zero = || EncodeParams::builder().profile(Profile::Zero);
     let one = || EncodeParams::builder().profile(Profile::One);
-    // Each with the profile and the restriction its refusal names.
-    for (profile, what, params) in [
-        (0, "tiles of 64x64", zero().tiles(Tiles::new(64, 64))),
-        (0, "code-blocks of 64x32", zero().code_blocks(64, 32)),
-        (0, "code-blocks of 16x16", zero().code_blocks(16, 16)),
+    // Each with the profile and the restriction its refusal names, and
+    // whether the parameters tell alone.
+    for (profile, alone, what, params) in [
+        (0, false, "tiles of 64x64", zero().tiles(Tiles::new(64, 64))),
+        (0, true, "code-blocks of 64x32", zero().code_blocks(64, 32)),
+        (0, true, "code-blocks of 16x16", zero().code_blocks(16, 16)),
         (
             0,
+            true,
             "bypass, reset or vertically causal",
             zero().block_style(BlockStyle::BYPASS),
         ),
         (
             0,
+            true,
             "bypass, reset or vertically causal",
             zero().block_style(BlockStyle::RESET),
         ),
         (
             0,
+            true,
             "bypass, reset or vertically causal",
             zero().block_style(BlockStyle::VERTICALLY_CAUSAL),
         ),
-        (0, "packed packet headers", zero().markers(Markers::PPT)),
-        (0, "packed packet headers", zero().markers(Markers::PPM)),
-        (0, "lowest resolution of 256x256", zero().levels(0)),
-        (0, "precincts", zero().precincts(&[(6, 6)])),
         (
             0,
+            true,
+            "packed packet headers",
+            zero().markers(Markers::PPT),
+        ),
+        (
+            0,
+            true,
+            "packed packet headers",
+            zero().markers(Markers::PPM),
+        ),
+        (0, false, "lowest resolution of 256x256", zero().levels(0)),
+        (0, false, "precincts", zero().precincts(&[(6, 6)])),
+        (
+            0,
+            true,
             "first progression change",
             zero().progression_changes(&[ProgressionChange::new(
                 Progression::Rpcl,
@@ -91,16 +108,24 @@ fn what_breaks_a_profile_is_refused() {
                 1,
             )]),
         ),
-        (1, "code-blocks of 128x32", one().code_blocks(128, 32)),
-        (1, "tiles of 64x128", one().tiles(Tiles::new(64, 128))),
+        (1, true, "code-blocks of 128x32", one().code_blocks(128, 32)),
         (
             1,
+            false,
+            "tiles of 64x128",
+            one().tiles(Tiles::new(64, 128)),
+        ),
+        (
+            1,
+            false,
             "lowest resolution of component 0, 256x256",
             one().levels(0),
         ),
     ] {
-        let err = Encoder::new(params.build().unwrap())
-            .encode(&image)
+        let built = params.build();
+        assert_eq!(built.is_err(), alone, "{what}");
+        let err = built
+            .and_then(|params| Encoder::new(params).encode(&image))
             .unwrap_err();
         match err {
             Error::InvalidParameter(m) => {
@@ -122,7 +147,7 @@ fn what_breaks_a_profile_is_refused() {
         ComponentRef::new(&b[..], 8, 8, 8).subsampling(8, 8),
     ];
     let err = Encoder::new(zero().build().unwrap())
-        .encode_components(&Components::new(64, 64, &comps))
+        .encode(&Components::new(64, 64, &comps))
         .unwrap_err();
     assert!(
         matches!(err, Error::InvalidParameter(ref m) if m.contains("sampled")),
@@ -130,7 +155,7 @@ fn what_breaks_a_profile_is_refused() {
     );
     let comps = [ComponentRef::new(&*a, 64, 64, 64)];
     let err = Encoder::new(zero().build().unwrap())
-        .encode_components(&Components::new(64, 64, &comps).offset(1, 0))
+        .encode(&Components::new(64, 64, &comps).offset(1, 0))
         .unwrap_err();
     assert!(
         matches!(err, Error::InvalidParameter(ref m) if m.contains("origin")),
@@ -160,7 +185,7 @@ fn profile_1_bounds_its_tiles_by_the_finest_sample_separation() {
         ComponentRef::new(&samples[..(w * h) as usize], w, h, w as usize).subsampling(dx, dy)
     };
     let encode = |comps: &[ComponentRef<'_>]| {
-        Encoder::new(params.clone()).encode_components(&Components::new(2049, 4, comps))
+        Encoder::new(params.clone()).encode(&Components::new(2049, 4, comps))
     };
     let bytes = encode(&[every(2, 2), every(2, 4)]).unwrap();
     assert_eq!(rsiz(&bytes), 2);
@@ -187,7 +212,7 @@ fn profile_1_bounds_its_tiles_by_the_finest_sample_separation() {
         .build()
         .unwrap();
     let bytes = Encoder::new(one)
-        .encode_components(&Components::new(2049, 4, &[every(1, 1)]))
+        .encode(&Components::new(2049, 4, &[every(1, 1)]))
         .unwrap();
     assert_eq!(rsiz(&bytes), 2);
     Codestream::parse(&bytes, Mode::Strict).unwrap();

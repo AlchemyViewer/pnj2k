@@ -50,7 +50,7 @@ let components = [
     ComponentRef::new(&chroma[..], 8, 8, 8).subsampling(2, 2),
 ];
 let bytes = Encoder::new(EncodeParams::builder().reversible(true).build()?)
-    .encode_components(&Components::new(16, 16, &components))?;
+    .encode(&Components::new(16, 16, &components))?;
 
 let cs = Codestream::parse(&bytes, Mode::Strict)?;
 let threads = ScopedThreads::new(4);

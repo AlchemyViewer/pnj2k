@@ -27,12 +27,11 @@ The progression order is the crate root's
 [`Progression`](crate::Progression), which a parse reports too, and a
 JP2 file's metadata is [`jp2::Jp2`](crate::jp2::Jp2).
 
-An encode takes interleaved 8-bit pixels as the crate root's
-[`ImageRef`](crate::ImageRef). Its other images are here: [`ImageRef16`],
-interleaved samples of up to 16 bits, for
-[`Encoder::encode16`](crate::Encoder::encode16); and [`Components`],
-planar [`ComponentRef`]s each of its own size, depth and signedness, for
-[`Encoder::encode_components`](crate::Encoder::encode_components).
+[`Encoder::encode`](crate::Encoder::encode) takes any kind of image
+([`ImageSource`]). Interleaved 8-bit pixels are the crate root's
+[`ImageRef`](crate::ImageRef). The others are here: [`ImageRef16`],
+interleaved samples of up to 16 bits; and [`Components`], planar
+[`ComponentRef`]s each of its own size, depth and signedness.
 [`ComponentSamples`] is the slice a component's samples come in.
 
 [`resize`] resamples pixels as an encode told to resize them
@@ -94,7 +93,7 @@ let params = EncodeParams::builder()
     .tiles(Tiles::new(32, 32))
     .layers(&[Layer::Bytes(2000), Layer::All])
     .build()?;
-let bytes = Encoder::new(params).encode16(&image)?;
+let bytes = Encoder::new(params).encode(&image)?;
 
 let cs = Codestream::parse(&bytes, Mode::Strict)?;
 assert_eq!((cs.info().tiles, cs.info().layers), (4, 2));

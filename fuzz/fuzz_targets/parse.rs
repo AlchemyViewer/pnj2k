@@ -19,7 +19,7 @@ fn seen(cs: &Codestream, data: &[u8]) -> impl PartialEq + std::fmt::Debug {
         cs.components().to_vec(),
         cs.warnings().to_vec(),
         cs.comments().to_vec(),
-        cs.min_levels(),
+        cs.max_reduce(),
         cs.registration().to_vec(),
         cs.jp2_header().cloned(),
         cs.reach(data),
@@ -38,7 +38,7 @@ fuzz_target!(|data: &[u8]| {
             if let Ok(p) = probed {
                 assert_eq!((p.width, p.height, p.components), basics(&header));
             }
-            let _ = header.min_levels();
+            let _ = header.max_reduce();
         }
         let Ok(cs) = Codestream::parse(data, mode) else {
             continue;
@@ -47,7 +47,7 @@ fuzz_target!(|data: &[u8]| {
         if let Ok(p) = probed {
             assert_eq!((p.width, p.height, p.components), basics(&cs));
         }
-        let _ = cs.min_levels();
+        let _ = cs.max_reduce();
         for w in cs.warnings() {
             let _ = w.to_string();
         }

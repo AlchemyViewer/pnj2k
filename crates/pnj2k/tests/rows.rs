@@ -162,7 +162,7 @@ fn check(data: &[u8], req: &DecodeRequest<'_>, passed: bool, off: u8) -> Vec<Lev
         sink.levels[0].pixels == base,
         "the first level is the decode's pixels"
     );
-    let lowest = cs.min_levels();
+    let lowest = cs.max_reduce();
     for m in 1..usize::from(levels) {
         let (above, level) = sink.levels.split_at(m);
         let level = &level[0];

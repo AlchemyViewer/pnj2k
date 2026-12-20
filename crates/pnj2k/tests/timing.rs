@@ -106,7 +106,7 @@ fn components_decoded_whole_are_split_too() {
     let component = ComponentRef::new(&*samples, w, h, w as usize).precision(20, false);
     let params = EncodeParams::builder().reversible(false).levels(3);
     let data = Encoder::new(params.build().unwrap())
-        .encode_components(&Components::new(w, h, &[component; 3]))
+        .encode(&Components::new(w, h, &[component; 3]))
         .unwrap();
     let cs = Codestream::parse(&data, Mode::Strict).unwrap();
     let mut decoder = Decoder::new();
@@ -133,7 +133,8 @@ fn ht_code_blocks_are_tier1s() {
     let cs = Codestream::parse(&data, Mode::Lenient).unwrap();
     let data = Transcoder::new(TranscodeParams::new())
         .transcode(&cs, &data)
-        .unwrap();
+        .unwrap()
+        .bytes;
     let cs = Codestream::parse(&data, Mode::Lenient).unwrap();
     let mut decoder = Decoder::new();
     for fixed in [false, true] {

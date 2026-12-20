@@ -3,6 +3,7 @@
 use std::ops::{BitOr, BitOrAssign, Range};
 
 use super::jp2::Jp2;
+use super::{MAX_SIDE, plan};
 use crate::{Error, Progression};
 
 /// What a texture holds, which decides how its components are coded.
@@ -823,7 +824,16 @@ impl EncodeParamsBuilder {
     /// - a comment with a character ISO/IEC 8859-15 does not have, or
     ///   longer than 65,531 bytes;
     /// - a region of interest mask whose values are not its width times its
-    ///   height.
+    ///   height;
+    /// - a size to resize to of no pixels, or of more than 32,768 per side;
+    /// - precincts whose last pair, which repeats, is of exponent 0 at a
+    ///   resolution above the lowest;
+    /// - what the [profile](Self::profile) declared does not allow any
+    ///   image: its code-blocks' sizes and styles, packed packet headers, and
+    ///   where its first progression change starts;
+    /// - a JP2 file's palette or component mapping that T.800 does not allow,
+    ///   or a parameterised colour specification in a file of no HT
+    ///   code-blocks.
     ///
     /// What depends on the image is checked when it is encoded.
     pub fn build(self) -> Result<EncodeParams, Error> {
@@ -1003,21 +1013,6 @@ impl EncodeParamsBuilder {
         self
     }
 
-    /// Whether the tile-part headers carry every packet's length:
-    /// [`Markers::PLT`].
-    ///
-    /// Decoders that read PLT use it to find any layer's bytes exactly, and
-    /// others skip it.
-    #[must_use]
-    pub fn packet_lengths(mut self, plt: bool) -> Self {
-        if plt {
-            self.params.markers |= Markers::PLT;
-        } else {
-            self.params.markers = Markers(self.params.markers.0 & !Markers::PLT.0);
-        }
-        self
-    }
-
     /// The restrictions the codestream declares and keeps to.
     #[must_use]
     pub fn profile(mut self, profile: Profile) -> Self {
@@ -1057,7 +1052,7 @@ impl EncodeParamsBuilder {
     /// Adds a comment (COM) marker segment holding `text`, written in ISO/IEC
     /// 8859-15 (Latin-9).
     ///
-    /// It is registered as Latin-9 text. An encode refuses text with a
+    /// It is registered as Latin-9 text. [`build`](Self::build) refuses text with a
     /// character Latin-9 does not have, or of more than 65,531 bytes in it.
     /// Empty text writes no segment: a COM marker segment holds at least a
     /// byte of comment (T.800 Table A.43).
@@ -1075,9 +1070,9 @@ impl EncodeParamsBuilder {
     /// Adds a comment (COM) marker segment holding `text`, in the caller's
     /// own bytes.
     ///
-    /// It is registered as text (ISO/IEC 8859-15), whatever its bytes are. An
-    /// encode refuses more than 65,531 bytes, and writes none of no bytes
-    /// (T.800 Table A.43).
+    /// It is registered as text (ISO/IEC 8859-15), whatever its bytes are.
+    /// [`build`](Self::build) refuses more than 65,531 bytes, and an encode
+    /// writes none of no bytes (T.800 Table A.43).
     #[must_use]
     pub fn comment_bytes(mut self, text: &[u8]) -> Self {
         self.params.comments.push((1, Ok(text.to_vec())));
@@ -1086,8 +1081,8 @@ impl EncodeParamsBuilder {
 
     /// Adds a comment (COM) marker segment of binary data (registration 0).
     ///
-    /// An encode refuses more than 65,531 bytes, and writes none of no
-    /// bytes (T.800 Table A.43).
+    /// [`build`](Self::build) refuses more than 65,531 bytes, and an encode
+    /// writes none of no bytes (T.800 Table A.43).
     #[must_use]
     pub fn binary_comment(mut self, data: &[u8]) -> Self {
         self.params.comments.push((0, Ok(data.to_vec())));
@@ -1449,7 +1444,12 @@ impl EncodeParams {
                 m.len()
             ));
         }
-        Ok(())
+        if let Some((w, h)) = self.size
+            && (w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE)
+        {
+            return bad(format!("a resize to {w}x{h}: 1 to {MAX_SIDE} a side"));
+        }
+        plan::check_together(self)
     }
 
     /// The comments' registrations and bytes, once [`check`](Self::check)
@@ -1508,6 +1508,18 @@ pub(crate) const MAX_PROGRESSION_CHANGES: usize = (65_535 - 2) / 7;
 pub(crate) const MAX_WIDE_PROGRESSION_CHANGES: usize = (65_535 - 2) / 9;
 
 impl EncodeParams {
+    /// Whether an interleaved image whose last channel, `alpha`, is an alpha
+    /// ([`alpha_channel`](super::prepare::alpha_channel)) is coded without
+    /// it where it is opaque: asked for, and no channel a JP2 file's palette
+    /// looks up or its header makes a colour.
+    pub(super) fn drops_alpha(&self, alpha: usize) -> bool {
+        self.drop_opaque_alpha
+            && self
+                .jp2
+                .as_ref()
+                .is_none_or(|jp2| !jp2.looks_up(alpha) && jp2.alpha_use(alpha + 1).drop)
+    }
+
     /// These parameters less what they say of component `c` alone: the
     /// alpha an encode dropped for being opaque, which the image coded no
     /// longer has. Its own parameters, its registration offset, its place

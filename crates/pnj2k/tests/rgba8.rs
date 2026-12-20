@@ -204,7 +204,7 @@ fn planes_widen_as_they_are_interleaved() {
                 .reversible(reversible)
                 .build()
                 .unwrap();
-            let data = Encoder::new(params).encode16(&image).unwrap();
+            let data = Encoder::new(params).encode(&image).unwrap();
             let name = format!("12 bits, {n} channels, reversible {reversible}");
             check(
                 &name,
@@ -228,7 +228,7 @@ fn planes_widen_as_they_are_interleaved() {
         ComponentRef::new(&*cr, 32, 32, 32).subsampling(2, 2),
     ];
     let data = Encoder::new(EncodeParams::new())
-        .encode_components(&Components::new(64, 64, &comps))
+        .encode(&Components::new(64, 64, &comps))
         .unwrap();
     for interpolate in [false, true] {
         let req = DecodeRequest::new().upsample(true).interpolate(interpolate);

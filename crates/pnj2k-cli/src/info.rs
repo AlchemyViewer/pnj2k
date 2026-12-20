@@ -108,7 +108,7 @@ fn facts(data: &[u8], mode: Mode, want_ends: bool) -> Result<Facts, String> {
         bytes: data.len(),
         mode: cs.mode(),
         info: cs.info(),
-        min_levels: cs.min_levels(),
+        min_levels: cs.max_reduce(),
         scan: scan::scan(data, components.len()),
         markers,
         components,
@@ -846,7 +846,7 @@ mod tests {
         let params = pnj2k::EncodeParams::second_life()
             .into_builder()
             .comment("sample")
-            .packet_lengths(true)
+            .markers(pnj2k::encode::Markers::PLT)
             .build()
             .unwrap();
         pnj2k::Encoder::new(params).encode(&image).unwrap()

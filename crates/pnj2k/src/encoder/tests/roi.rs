@@ -127,7 +127,7 @@ fn a_region_by_mask_on_some_components_off_the_origin() {
         .roi(roi)
         .build()
         .unwrap();
-    let bytes = Encoder::new(params).encode_components(&image).unwrap();
+    let bytes = Encoder::new(params).encode(&image).unwrap();
     let shifts = rgn(&bytes);
     assert_eq!(shifts.len(), 1);
     assert_eq!(shifts[0].0, 1);
@@ -212,8 +212,7 @@ fn an_htj2k_codestream_holds_the_shift_to_37() {
             comps.push(ComponentRef::new(&*grey, w, h, w as usize));
             b = b.component(1, ComponentParams::new().block_style(other));
         }
-        let bytes =
-            Encoder::new(b.build().unwrap()).encode_components(&Components::new(w, h, &comps));
+        let bytes = Encoder::new(b.build().unwrap()).encode(&Components::new(w, h, &comps));
         bytes.map(|bytes| (bytes, deep))
     };
     let at_37 = |r: Result<(Vec<u8>, Vec<i64>), Error>| match r {
@@ -266,7 +265,7 @@ fn a_deep_ht_block_in_one_layer_holds_every_bit_plane() {
         .build()
         .unwrap();
     let mut enc = Encoder::new(params);
-    let bytes = enc.encode_components(&image).unwrap();
+    let bytes = enc.encode(&image).unwrap();
     let deepest = enc.working.coded.blocks.iter().map(|b| b.planes).max();
     assert!(deepest >= Some(56), "{deepest:?} bit-planes");
     let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
@@ -308,7 +307,7 @@ fn a_packet_adds_at_most_164_passes_to_a_block() {
     };
     // One layer of every pass cannot hold them.
     let err = Encoder::new(params(&[Layer::All]))
-        .encode_components(&image)
+        .encode(&image)
         .unwrap_err();
     assert!(
         matches!(err, Error::InvalidParameter(ref m) if m.contains("Table B.4")),
@@ -320,9 +319,7 @@ fn a_packet_adds_at_most_164_passes_to_a_block() {
         &[Layer::Bytes(4_000)][..],
         &[Layer::Bytes(1_500), Layer::All],
     ] {
-        let bytes = Encoder::new(params(layers))
-            .encode_components(&image)
-            .unwrap();
+        let bytes = Encoder::new(params(layers)).encode(&image).unwrap();
         let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
         let planes = Decoder::new()
             .decode_planes(&cs, &bytes, &request())

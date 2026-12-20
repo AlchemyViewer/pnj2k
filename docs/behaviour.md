@@ -114,7 +114,7 @@ Whatever the mode:
 
 `Limits` bound what headers can make the crate allocate, and how many
 progression volumes a tile's walk takes. Give them to
-`Codestream::parse_with_limits`; every decode of the codestream keeps
+`Codestream::parse`; every decode of the codestream keeps
 them.
 
 | Limit | Bounds | Default |

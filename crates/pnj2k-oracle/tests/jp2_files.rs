@@ -49,7 +49,7 @@ fn openjpeg_reads_a_palette_image() {
         .build()
         .unwrap();
     let bytes = Encoder::new(params)
-        .encode_components(&Components::new(w, h, &comps))
+        .encode(&Components::new(w, h, &comps))
         .unwrap();
     let (ours, theirs) = both(&bytes, 3);
     let want: Vec<u8> = idx

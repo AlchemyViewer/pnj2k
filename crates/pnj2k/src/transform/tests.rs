@@ -354,7 +354,7 @@ fn a_32_bit_colour_round_trip_comes_back_within_its_step() {
             .build()
             .unwrap();
         let bytes = Encoder::new(params)
-            .encode_components(&Components::new(w, h, &comps))
+            .encode(&Components::new(w, h, &comps))
             .unwrap();
         let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
         let planes = Decoder::new()
@@ -407,7 +407,7 @@ fn a_tile_decoded_whole_takes_the_colour_transform_back() {
         .build()
         .unwrap();
     let bytes = Encoder::new(params)
-        .encode_components(&Components::new(w, h, &comps))
+        .encode(&Components::new(w, h, &comps))
         .unwrap();
     let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
     let planes = Decoder::new()

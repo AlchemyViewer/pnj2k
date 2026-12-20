@@ -257,7 +257,7 @@ fn planar_round_trip(
     comps: &[ComponentRef<'_>],
     image: Components<'_>,
 ) -> Vec<Vec<i64>> {
-    let bytes = Encoder::new(params).encode_components(&image).unwrap();
+    let bytes = Encoder::new(params).encode(&image).unwrap();
     let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
     assert_eq!(cs.components().len(), comps.len());
     let planes = Decoder::new()
@@ -304,7 +304,7 @@ fn rpcl_and_pcrl_take_sample_separations_that_are_powers_of_two() {
         let image = Components::new(width, height, &comps);
         let params = b.reversible(true).levels(2).build().unwrap();
         let got = Encoder::new(params.clone())
-            .encode_components(&image)
+            .encode(&image)
             .map(|_| planar_round_trip(params, &comps, image));
         got.map(|got| {
             let want = s.iter().map(|&v| i64::from(v)).collect::<Vec<_>>();
@@ -492,13 +492,12 @@ fn an_image_whose_far_corner_is_2_32_less_1_round_trips_losslessly() {
         let encodes = [
             Encoder::new(params.clone())
                 .encode(&ImageRef::new(&px, w, h, stride, 3).offset(x0, y0)),
-            Encoder::new(params.clone()).encode16(
+            Encoder::new(params.clone()).encode(
                 &ImageRef16::new(&wide, w, h, stride, 3)
                     .precision(12)
                     .offset(x0, y0),
             ),
-            Encoder::new(params.clone())
-                .encode_components(&Components::new(w, h, &comps).offset(x0, y0)),
+            Encoder::new(params.clone()).encode(&Components::new(w, h, &comps).offset(x0, y0)),
         ];
         for (k, (got, want)) in encodes.into_iter().zip(&want).enumerate() {
             let bytes = got.unwrap_or_else(|e| panic!("{at}, image {k}: {e}"));
@@ -577,9 +576,8 @@ fn an_image_whose_far_corner_is_2_32_less_1_round_trips_losslessly() {
         let params = || EncodeParams::builder().reversible(true).build().unwrap();
         for got in [
             Encoder::new(params()).encode(&ImageRef::new(&px, w, h, stride, 3).offset(x0, y0)),
-            Encoder::new(params())
-                .encode16(&ImageRef16::new(&wide, w, h, stride, 3).offset(x0, y0)),
-            Encoder::new(params()).encode_components(&Components::new(w, h, &comps).offset(x0, y0)),
+            Encoder::new(params()).encode(&ImageRef16::new(&wide, w, h, stride, 3).offset(x0, y0)),
+            Encoder::new(params()).encode(&Components::new(w, h, &comps).offset(x0, y0)),
         ] {
             match got.unwrap_err() {
                 Error::InvalidParameter(m) => assert_eq!(m, want),
@@ -595,7 +593,7 @@ fn planar_images_that_do_not_fit_are_refused() {
     let wide = [0u16; 64];
     let refused = |comps: &[ComponentRef<'_>], params: EncodeParams| {
         Encoder::new(params)
-            .encode_components(&Components::new(8, 8, comps))
+            .encode(&Components::new(8, 8, comps))
             .unwrap_err()
     };
     let p = EncodeParams::new;
@@ -644,7 +642,7 @@ fn tile_grids_that_miss_the_image_are_refused() {
         Tiles::new(4, 4).offset(0, 0),
     ] {
         let err = Encoder::new(EncodeParams::builder().tiles(tiles).build().unwrap())
-            .encode_components(&image)
+            .encode(&image)
             .unwrap_err();
         assert!(
             matches!(err, Error::InvalidParameter(_)),
@@ -660,7 +658,7 @@ fn tile_grids_that_miss_the_image_are_refused() {
             .build()
             .unwrap(),
     )
-    .encode_components(&Components::new(256, 256, &comps))
+    .encode(&Components::new(256, 256, &comps))
     .unwrap_err();
     assert!(matches!(err, Error::InvalidParameter(_)), "{err}");
 }
@@ -688,7 +686,7 @@ fn siz_gives_each_component_its_sign_depth_and_separation() {
         .build()
         .unwrap();
     let bytes = Encoder::new(params)
-        .encode_components(&Components::new(16, 8, &comps))
+        .encode(&Components::new(16, 8, &comps))
         .unwrap();
     assert_eq!(bytes[..4], [0xFF, 0x4F, 0xFF, 0x51]);
     let lsiz = usize::from(u16::from_be_bytes([bytes[4], bytes[5]]));

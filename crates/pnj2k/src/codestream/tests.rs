@@ -548,7 +548,7 @@ fn tile_part_headers_override_and_misplaced_ones_are_ignored() {
         cs.warnings(),
         [Warning::MisplacedMarker { code: 0xFF52, .. }]
     ));
-    assert_eq!(cs.min_levels(), 0);
+    assert_eq!(cs.max_reduce(), 0);
 }
 
 /// Each tile-component's code-block style is the one T.800 A.6.1's
@@ -1335,7 +1335,7 @@ fn channel_definitions_must_be_whole_and_distinct() {
 fn limits_refuse_large_images() {
     let lim = Limits::default().max_area(63);
     assert!(matches!(
-        Codestream::parse_with_limits(&tiny_codestream(), Mode::Lenient, lim),
+        Codestream::parse(&tiny_codestream(), lim),
         Err(Error::LimitExceeded {
             what: "image area",
             ..
@@ -1678,10 +1678,10 @@ fn a_prefix_ending_between_main_header_segments_is_truncated() {
     let cut = b.len();
     seg(&mut b, COC, &[0, 0, 0, 4, 4, 0, 1]);
     let b = eoc([b, tile_part(0, &[], &[0], None)].concat());
-    assert_eq!(strict(&b).min_levels(), 0);
+    assert_eq!(strict(&b).max_reduce(), 0);
     for mode in [Mode::Lenient, Mode::Strict] {
         assert_eq!(
-            Codestream::parse(&b[..cut], mode).map(|cs| cs.min_levels()),
+            Codestream::parse(&b[..cut], mode).map(|cs| cs.max_reduce()),
             Err(Error::Truncated)
         );
     }
@@ -1692,7 +1692,7 @@ fn a_prefix_ending_between_main_header_segments_is_truncated() {
     ]);
     let cs = lenient(&file);
     assert_eq!(
-        (cs.min_levels(), cs.warnings()),
+        (cs.max_reduce(), cs.warnings()),
         (2, &[Warning::Truncated][..])
     );
 }
@@ -2806,7 +2806,7 @@ fn a_main_header_alone_parses_as_a_codestream_of_no_tile_part() {
     ] {
         let cs = Codestream::parse_main_header(&whole[..cut], Mode::Lenient).unwrap();
         assert_eq!(
-            (cs.min_levels(), cs.comments().len(), cs.warnings()),
+            (cs.max_reduce(), cs.comments().len(), cs.warnings()),
             (levels, comments, &[Warning::Truncated][..]),
             "cut at {cut}"
         );
@@ -3228,7 +3228,7 @@ fn a_shuffled_tile_takes_its_coding_segments_from_index_0() {
         let second = at + parts[0].len();
         let b = eoc([main_header(1), parts.concat()].concat());
         let cs = lenient(&b);
-        assert_eq!(cs.min_levels(), levels, "{name}");
+        assert_eq!(cs.max_reduce(), levels, "{name}");
         let mut want: Vec<Warning> = if name == "in order" {
             vec![]
         } else {
@@ -3247,7 +3247,7 @@ fn a_shuffled_tile_takes_its_coding_segments_from_index_0() {
     }
     // Index 0 missing: the first tile-part's COD is taken, as it was.
     let b = eoc([main_header(1), part(1, &cod), part(2, &[])].concat());
-    assert_eq!(lenient(&b).min_levels(), 0);
+    assert_eq!(lenient(&b).max_reduce(), 0);
     // POC marker segments in the headers of index 0 and 1, and of index 1
     // and 2 alone.
     let mut rlcp = Vec::new();
@@ -3632,8 +3632,7 @@ fn a_probe_takes_the_limits_a_parse_takes() {
     seg(&mut b, markers::COD, &COD);
     seg(&mut b, markers::QCD, &QCD);
     let b = eoc([b, tile_part(0, &[], &[0, 0], None)].concat());
-    let parse =
-        |limits| Codestream::parse_with_limits(&b, Mode::Lenient, limits).map(|cs| cs.info());
+    let parse = |limits| Codestream::parse(&b, limits).map(|cs| cs.info());
     assert!(matches!(probe(&b), Err(Error::LimitExceeded { .. })));
     assert_eq!(probe(&b), parse(Limits::default()));
     let wide = Limits::default().max_width(70_000);
@@ -3848,12 +3847,12 @@ proptest::proptest! {
         }
         proptest::prop_assert_eq!(p.comps.min_levels(), fewest);
         proptest::prop_assert_eq!(cs.main_params.comps.min_levels(), fewest_main);
-        proptest::prop_assert_eq!(cs.min_levels(), fewest);
+        proptest::prop_assert_eq!(cs.max_reduce(), fewest);
     }
 }
 
 #[test]
-fn min_levels_counts_only_the_levels_components_take() {
+fn max_reduce_counts_only_the_levels_components_take() {
     let cod = |levels: u8| [0, 0, 0, 1, 0, levels, 4, 4, 0, 1];
     let qcd = |levels: u8| {
         let mut q = vec![0x20, 8 << 3];
@@ -3873,10 +3872,10 @@ fn min_levels_counts_only_the_levels_components_take() {
     let mut coc = Vec::new();
     seg(&mut coc, markers::COC, &[0, 0, 1, 4, 4, 0, 1]);
     let b = eoc([header(1, &coc), tile_part(0, &[], &[0, 0], None)].concat());
-    assert_eq!(lenient(&b).min_levels(), 1);
+    assert_eq!(lenient(&b).max_reduce(), 1);
     // The same COC in the tile's own header.
     let b = eoc([header(1, &[]), tile_part(0, &coc, &[0, 0], None)].concat());
-    assert_eq!(lenient(&b).min_levels(), 1);
+    assert_eq!(lenient(&b).max_reduce(), 1);
     // Every tile sets two levels of its own: the main header's are no
     // tile's.
     let mut two = Vec::new();
@@ -3888,7 +3887,7 @@ fn min_levels_counts_only_the_levels_components_take() {
     ]
     .concat());
     let cs = lenient(&b);
-    assert_eq!(cs.min_levels(), 2);
+    assert_eq!(cs.max_reduce(), 2);
     let req = crate::DecodeRequest::new().reduce(2);
     crate::Decoder::new().decode(&cs, &b, &req).unwrap();
     // A tile that sets none keeps the main header's.
@@ -3898,7 +3897,7 @@ fn min_levels_counts_only_the_levels_components_take() {
         tile_part(1, &[], &[0, 0], None),
     ]
     .concat());
-    assert_eq!(lenient(&b).min_levels(), 0);
+    assert_eq!(lenient(&b).max_reduce(), 0);
 }
 
 /// A 64x64 RGBA texture as the encoder writes it for Second Life, its
@@ -4021,7 +4020,7 @@ fn layer_ends_are_the_shortest_prefixes_holding_each_layer() {
             .build()
             .unwrap();
         let bytes = Encoder::new(params)
-            .encode_components(&Components::new(w, h, &comps))
+            .encode(&Components::new(w, h, &comps))
             .unwrap();
         let held = |n: usize| {
             let prefix = &bytes[..n];
@@ -4188,7 +4187,7 @@ fn an_image_has_at_most_the_tiles_isot_numbers() {
     let fewer = Limits::default().max_tiles(65534);
     let b = eoc(most);
     assert_eq!(
-        Codestream::parse_with_limits(&b, Mode::Lenient, fewer).unwrap_err(),
+        Codestream::parse(&b, fewer).unwrap_err(),
         Error::LimitExceeded {
             what: "tile count",
             value: 65535,
@@ -6776,5 +6775,115 @@ fn markers_of_many_short_tile_parts_are_each_counted() {
         let count = |code: u16| counts.iter().find(|m| m.0 == code).map_or(0, |m| m.1);
         assert_eq!(count(SOT), repeats);
         assert_eq!(count(markers::COM), repeats, "{repeats} tile-parts");
+    }
+}
+
+/// A parse, and one of the main header alone, take a mode, limits or both,
+/// and what is left unsaid is lenient under the default limits.
+#[test]
+fn a_parse_takes_a_mode_limits_or_both() {
+    let data = tiny_codestream();
+    let few = Limits::new().max_tiles(7);
+    let both = ParseOptions::new().mode(Mode::Strict).limits(few);
+    let (lenient, default) = (Mode::Lenient, Limits::default());
+    for (options, want) in [
+        (ParseOptions::new(), (lenient, default)),
+        (Mode::Strict.into(), (Mode::Strict, default)),
+        (few.into(), (lenient, few)),
+        (both, (Mode::Strict, few)),
+        (
+            ParseOptions::from(Mode::Strict).limits(few),
+            (Mode::Strict, few),
+        ),
+        (
+            ParseOptions::from(few).mode(Mode::Strict),
+            (Mode::Strict, few),
+        ),
+    ] {
+        let cs = Codestream::parse(&data, options).unwrap();
+        assert_eq!((cs.mode(), *cs.limits()), want, "{options:?}");
+        if want.0 == lenient {
+            let cs = Codestream::parse_main_header(&data, options).unwrap();
+            assert_eq!((cs.mode(), *cs.limits()), want, "{options:?}, alone");
+        }
+    }
+    // The limits hold, whichever way they are given.
+    let none = Limits::new().max_width(0);
+    let over = |r: Result<Codestream, Error>| matches!(r, Err(Error::LimitExceeded { .. }));
+    assert!(over(Codestream::parse(&data, none)));
+    assert!(over(Codestream::parse(
+        &data,
+        ParseOptions::new().limits(none)
+    )));
+    assert!(over(Codestream::parse_main_header(&data, none)));
+}
+
+/// The levels to discard for a size are the most whose decodes, as their
+/// shapes say, are at least that size: of images off the grid's origin, of
+/// components subsampled alike and of ones a decode upsamples, which it
+/// refuses where one of them is left no sample, and to sRGB, which gives
+/// fewer pixels where every component is subsampled.
+#[test]
+fn reduce_for_gives_the_smallest_decode_of_at_least_a_size() {
+    use crate::encode::{ComponentRef, Components};
+    use crate::{DecodeRequest, EncodeParams, Encoder};
+    let samples = vec![0u8; 200 * 120];
+    for (w, h, x0, y0, separations) in [
+        (200, 120, 0, 0, &[(1, 1)][..]),
+        (97, 61, 5, 3, &[(1, 1)]),
+        (200, 120, 0, 0, &[(2, 2), (2, 2)]),
+        (151, 90, 7, 1, &[(1, 1), (2, 2), (2, 2)]),
+        (8, 8, 1, 1, &[(1, 1), (2, 2)]),
+        (40, 9, 1, 1, &[(1, 1), (1, 4)]),
+        (64, 64, 0, 0, &[(2, 2), (4, 4), (4, 4)]),
+        (91, 50, 7, 2, &[(2, 4), (6, 2), (4, 2)]),
+        (90, 47, 1, 0, &[(3, 3), (6, 3)]),
+        (70, 33, 0, 5, &[(2, 1), (2, 1), (2, 1)]),
+        (33, 7, 1, 0, &[(1, 1)]),
+        (1, 1, 0, 0, &[(1, 1)]),
+    ] {
+        let sizes = separations.iter().map(|&(dx, dy)| {
+            let side = |from: u32, n: u32, d: u32| (from + n).div_ceil(d) - from.div_ceil(d);
+            (side(x0, w, dx), side(y0, h, dy), dx, dy)
+        });
+        let planes: Vec<_> = sizes
+            .map(|(w, h, dx, dy)| {
+                ComponentRef::new(&*samples, w, h, w as usize).subsampling(dx as u8, dy as u8)
+            })
+            .collect();
+        for levels in [0, 3, 5] {
+            let params = EncodeParams::builder().levels(levels).build().unwrap();
+            let bytes = Encoder::new(params)
+                .encode(&Components::new(w, h, &planes).offset(x0, y0))
+                .unwrap();
+            let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+            assert_eq!(cs.max_reduce(), levels);
+            let mixed = separations.iter().any(|s| *s != separations[0]);
+            let shapes: Vec<_> = (0..=levels)
+                .map(|r| {
+                    let req = DecodeRequest::new().reduce(r);
+                    let least = [req.clone().upsample(mixed), req.srgb(true)].map(|req| {
+                        let shape = cs.decoded_shape(&req);
+                        assert!(shape.is_ok() || mixed && r > 0, "{shape:?}");
+                        shape.map_or((0, 0), |s| (s.width, s.height))
+                    });
+                    (least[0].0.min(least[1].0), least[0].1.min(least[1].1))
+                })
+                .collect();
+            for width in 0..=w + 1 {
+                for height in [0, 1, 2, 5, h / 4, h / 2, h.div_ceil(2), h, h + 1] {
+                    let want = shapes
+                        .iter()
+                        .rposition(|&(w, h)| w >= width.max(1) && h >= height)
+                        .unwrap_or(0);
+                    let got = cs.reduce_for(width, height);
+                    assert_eq!(
+                        usize::from(got),
+                        want,
+                        "{width}x{height} of {w}x{h} at ({x0}, {y0}), {levels} levels: {shapes:?}"
+                    );
+                }
+            }
+        }
     }
 }

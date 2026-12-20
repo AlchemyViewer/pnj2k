@@ -121,7 +121,7 @@ impl<'a> DecodeRequest<'a> {
     ///
     /// A decode fails with [`Error::InvalidRequest`] where `levels` passes 32
     /// or the levels of a tile-component it decodes
-    /// ([`Codestream::min_levels`] gives the fewest any has).
+    /// ([`Codestream::max_reduce`] gives the fewest any has).
     #[must_use]
     pub fn reduce(mut self, levels: u8) -> Self {
         self.reduce = levels;
@@ -492,7 +492,7 @@ impl<'a> DecodeRequest<'a> {
     /// ];
     /// let params = pnj2k::EncodeParams::builder().reversible(true).build()?;
     /// let bytes = pnj2k::Encoder::new(params)
-    ///     .encode_components(&pnj2k::encode::Components::new(4, 4, &planes))?;
+    ///     .encode(&pnj2k::encode::Components::new(4, 4, &planes))?;
     /// let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Strict)?;
     /// let second = |req: &pnj2k::DecodeRequest<'_>| {
     ///     let image = pnj2k::Decoder::new().decode(&cs, &bytes, req)?;
@@ -1427,21 +1427,27 @@ impl FromCoefficient for f64 {
 /// How many reference grid points at full resolution apart the pixels of a
 /// decode that upsamples lie.
 ///
-/// A decode that converts to sRGB renders the image, which T.800
-/// I.5.3.1.1 does "lacking other rendering or expansion directives" at
-/// its default size: the grid divided by M, the greatest common divisor of
-/// every component's subsampling either way (Formulas I-1 and I-2), which
-/// is 1 wherever a component is not subsampled. That is the size a decode
-/// that neither converts nor upsamples gives of components subsampled
-/// alike. One also asked to [upsample](DecodeRequest::upsample), an
-/// expansion directive, takes the grid itself, as an upsampling alone
-/// does.
+/// A decode that converts to sRGB renders the image at its default size
+/// ([`default_pitch`]). One also asked to
+/// [upsample](DecodeRequest::upsample), an expansion directive, takes the
+/// grid itself, as an upsampling alone does.
 fn pitch(siz: &Siz, req: &DecodeRequest<'_>) -> u8 {
-    fn gcd(a: u8, b: u8) -> u8 {
-        if b == 0 { a } else { gcd(b, a % b) }
-    }
     if !req.srgb || req.upsample {
         return 1;
+    }
+    default_pitch(siz)
+}
+
+/// How many reference grid points apart the pixels of an image at its
+/// default size lie, at which T.800 I.5.3.1.1 renders it "lacking other
+/// rendering or expansion directives": the grid divided by M, the greatest
+/// common divisor of every component's subsampling either way (Formulas
+/// I-1 and I-2), which is 1 wherever a component is not subsampled. That is
+/// the size a decode that neither converts nor upsamples gives of
+/// components subsampled alike.
+pub(crate) fn default_pitch(siz: &Siz) -> u8 {
+    fn gcd(a: u8, b: u8) -> u8 {
+        if b == 0 { a } else { gcd(b, a % b) }
     }
     let m = siz
         .components
@@ -2560,7 +2566,7 @@ impl Decoder {
             rows,
             rgba: widens(req, &comps),
         };
-        let mut reach = ReachAcc::new(cs.min_levels(), req.reduce);
+        let mut reach = ReachAcc::new(cs.max_reduce(), req.reduce);
         let mut walked = Walked::new(cs, req, &comps, area, &mut target);
         self.tiles(
             cs,
@@ -2614,7 +2620,7 @@ impl Decoder {
                 })
             })
             .collect::<Result<_, Error>>()?;
-        let mut reach = ReachAcc::new(cs.min_levels(), req.reduce);
+        let mut reach = ReachAcc::new(cs.max_reduce(), req.reduce);
         let mut target = Target::Planes(&mut planes);
         let mut walked = Walked::new(cs, req, &comps, area, &mut target);
         self.tiles(
@@ -2700,7 +2706,7 @@ impl Decoder {
             line,
             words,
         });
-        let mut reach = ReachAcc::new(cs.min_levels(), req.reduce);
+        let mut reach = ReachAcc::new(cs.max_reduce(), req.reduce);
         let mut walked = Walked::new(cs, req, &comps, area, &mut target);
         self.tiles(
             cs,
@@ -4073,7 +4079,7 @@ fn packed_headers(cs: &Codestream, t: usize) -> impl Iterator<Item = &[Range<usi
 
 /// What `data` holds of every tile's packets, without decoding.
 pub(crate) fn reach(cs: &Codestream, data: &[u8]) -> Result<Reach, Error> {
-    let mut acc = ReachAcc::new(cs.min_levels(), 0);
+    let mut acc = ReachAcc::new(cs.max_reduce(), 0);
     each_tile(cs, data, |tile, layers| match tile {
         Some(tile) => acc.add(tile, layers),
         None => acc.missing(),
@@ -4090,7 +4096,7 @@ pub(crate) fn reach(cs: &Codestream, data: &[u8]) -> Result<Reach, Error> {
 /// such a tile bounds nothing. The two are one where each tile has as many
 /// layers, but for a prefix that holds every one.
 pub(crate) fn layers_held(cs: &Codestream, data: &[u8]) -> Result<u16, Error> {
-    let levels = cs.min_levels();
+    let levels = cs.max_reduce();
     let mut held = u16::MAX;
     each_tile(cs, data, |tile, layers| {
         let mut acc = ReachAcc::new(levels, 0);
@@ -4168,7 +4174,7 @@ fn read_headers(
 /// of the layers before it, ends.
 pub(crate) fn layer_ends(cs: &Codestream, data: &[u8]) -> Result<Vec<u64>, Error> {
     cs.check_data(data)?;
-    let mut acc = ReachAcc::new(cs.min_levels(), 0);
+    let mut acc = ReachAcc::new(cs.max_reduce(), 0);
     let mut tile = Tile::default();
     let mut scratch = tier2::Scratch::default();
     scratch.ends = Some(Vec::new());

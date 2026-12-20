@@ -115,15 +115,17 @@ impl Prepared {
         // nothing is filled under premultiplied opacity, whose colours are
         // 0 where it is, or under opacity of some colours alone, beside
         // which the others stay seen (Jp2::alpha_use).
-        let uses = params.jp2.as_ref().map(|jp2| jp2.alpha_use(n));
-        let (drop, fill) = uses.map_or((true, true), |u| (u.drop, u.fill));
+        let fill = || {
+            let jp2 = params.jp2.as_ref();
+            jp2.is_none_or(|jp2| jp2.alpha_use(n).fill)
+        };
         if let Some(alpha) = alpha {
             let opaque = || rows.rows().all(|row| vector::opaque(level, row, n));
-            if params.drop_opaque_alpha && drop && opaque() {
+            if params.drops_alpha(alpha) && opaque() {
                 // The alpha is the last channel: it is left out where the
                 // pixels are read, with no copy made without it.
                 self.channels -= 1;
-            } else if params.fill_transparent && fill {
+            } else if params.fill_transparent && fill() {
                 // Smooth where it is coded lossily; flat costs a lossless
                 // encode less.
                 self.copy(&rows)?;

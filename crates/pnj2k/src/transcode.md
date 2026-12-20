@@ -137,7 +137,7 @@ let part1 = Encoder::new(EncodeParams::second_life())
 
 let cs = Codestream::parse(&part1, Mode::Strict)?;
 let mut transcoder = Transcoder::new(TranscodeParams::new().layers(Layers::Kept));
-let ht = transcoder.transcode(&cs, &part1)?;
+let ht = transcoder.transcode(&cs, &part1)?.bytes;
 
 // The same pixels, from HT code-blocks.
 let mut decoder = Decoder::new();

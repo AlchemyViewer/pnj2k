@@ -112,18 +112,11 @@ impl Plan {
         }
         check_positions(params, shape)?;
         let comps: Vec<CompPlan> = (0..n).map(|c| comp_plan(params, c as u16)).collect();
+        // The parameters were built for some image. This one may have more
+        // components than those with parameters of their own, and an alpha
+        // another would be coded without.
         for (c, comp) in comps.iter().enumerate() {
-            // The last precinct size given repeats: past the lowest
-            // resolution it must be at least 1.
-            for r in 1..=usize::from(comp.style.levels) {
-                let (x, y) = comp.style.precinct(r);
-                if comp.precincts && (x == 0 || y == 0) {
-                    return Err(invalid(format!(
-                        "component {c}'s precinct exponents ({x}, {y}) at resolution {r}: at \
-                         least 1 past the lowest resolution (T.800 A.21)"
-                    )));
-                }
-            }
+            check_component(params.profile, c as u16, comp)?;
         }
         // Past 256 components a change takes 9 bytes of the one POC marker
         // segment a header holds (T.800 A.6.6, Table A.32).
@@ -381,17 +374,129 @@ pub(crate) fn check_precincts(profile: Profile, layout: &crate::tile::Tile) -> R
     Ok(())
 }
 
-/// Refuses parameters that break the profile they declare (T.800 Table
-/// A.45), as far as the parameters and the image tell: the precincts of
-/// Profile 0 wait for the layout ([`check_precincts`]), and so do its
-/// tile-parts written tile by tile ([`check_tile_parts`]).
-fn check_profile(params: &EncodeParams, siz: &Siz, comps: &[CompPlan]) -> Result<(), Error> {
-    let name = match params.profile {
-        Profile::Unrestricted => return Ok(()),
+/// The refusal of parameters that break `profile`, saying `what` does.
+fn breaks(profile: Profile, what: &str) -> Error {
+    let name = match profile {
+        Profile::Unrestricted => "no profile",
         Profile::Zero => "Profile 0",
         Profile::One => "Profile 1",
     };
-    let fail = |what: String| Err(invalid(format!("{name}: {what} (T.800 Table A.45)")));
+    invalid(format!("{name}: {what} (T.800 Table A.45)"))
+}
+
+/// Refuses what no image could be encoded with, where it shows only in what
+/// a component takes of its own parameters and the image's together, or of
+/// several parameters at once. Each value was checked on its own
+/// ([`EncodeParams::check`]), and what an image has of components is checked
+/// with it ([`Plan::new`]).
+///
+/// The image of the fewest components is tried first. One more, which takes
+/// the image's parameters, may be the one of HT code-blocks a header needs;
+/// and an opaque alpha, where one is dropped, takes what is said of it along.
+pub(crate) fn check_together(params: &EncodeParams) -> Result<(), Error> {
+    let last = params.components.last().map_or(0, |e| e.0);
+    let Err(refused) = check_components(params, last) else {
+        return Ok(());
+    };
+    let dropped = |&alpha: &u16| {
+        params.drops_alpha(usize::from(alpha))
+            && last <= alpha
+            && check_components(&params.without_component(alpha.into()), alpha - 1).is_ok()
+    };
+    if check_components(params, last.saturating_add(1)).is_ok() || [1, 3].iter().any(dropped) {
+        return Ok(());
+    }
+    Err(refused)
+}
+
+/// Refuses what an image of the components up to `last` could not be encoded
+/// with, whatever its samples: the parameters of each, of which those that
+/// take the image's are alike, and what is said of the image.
+fn check_components(params: &EncodeParams, last: u16) -> Result<(), Error> {
+    let own = |c: u16| params.components.binary_search_by_key(&c, |e| e.0).is_ok();
+    let plain = (0..=last).find(|&c| !own(c));
+    let mut comps: Vec<u16> = params.components.iter().map(|e| e.0).collect();
+    comps.extend(plain);
+    comps.sort_unstable();
+    let mut ht = false;
+    for c in comps {
+        let comp = comp_plan(params, c);
+        check_component(params.profile, c, &comp)?;
+        ht |= comp.style.block_style & block_style::HT != 0;
+    }
+    check_declared(params)?;
+    params.jp2.as_ref().map_or(Ok(()), |jp2| jp2.check(ht))
+}
+
+/// Refuses component `c` as `comp` codes it where no image of it could be
+/// encoded: precincts of a sample above the lowest resolution, and
+/// code-blocks `profile` does not allow.
+fn check_component(profile: Profile, c: u16, comp: &CompPlan) -> Result<(), Error> {
+    // The last precinct size given repeats: past the lowest resolution it
+    // must be at least 1.
+    for r in 1..=usize::from(comp.style.levels) {
+        let (x, y) = comp.style.precinct(r);
+        if comp.precincts && (x == 0 || y == 0) {
+            return Err(invalid(format!(
+                "component {c}'s precinct exponents ({x}, {y}) at resolution {r}: at least 1 past \
+                 the lowest resolution (T.800 A.21)"
+            )));
+        }
+    }
+    check_profile_blocks(profile, c, &comp.style)
+}
+
+/// Refuses what Profile 0 does not allow any image, beside its components'
+/// code-blocks ([`check_profile_blocks`]).
+fn check_declared(params: &EncodeParams) -> Result<(), Error> {
+    if params.profile != Profile::Zero {
+        return Ok(());
+    }
+    if params.markers.contains(Markers::PPM) || params.markers.contains(Markers::PPT) {
+        return Err(breaks(Profile::Zero, "packed packet headers (PPM, PPT)"));
+    }
+    if let Some(first) = params.progression_changes.first()
+        && (first.resolutions.start, first.components.start) != (0, 0)
+    {
+        return Err(breaks(
+            Profile::Zero,
+            "a first progression change not from resolution 0 and component 0",
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses code-blocks of component `c` that `profile` does not allow.
+fn check_profile_blocks(profile: Profile, c: u16, style: &CodingStyle) -> Result<(), Error> {
+    let (xcb, ycb) = (style.xcb, style.ycb);
+    let (w, h) = (1 << xcb, 1 << ycb);
+    let banned = BlockStyle::BYPASS | BlockStyle::RESET | BlockStyle::VERTICALLY_CAUSAL;
+    let what = match profile {
+        Profile::One if xcb > 6 || ycb > 6 => {
+            format!("component {c}'s code-blocks of {w}x{h}, at most 64 a side")
+        }
+        Profile::Zero if xcb != ycb || !(5..=6).contains(&xcb) => {
+            format!("component {c}'s code-blocks of {w}x{h}: 32x32 or 64x64")
+        }
+        Profile::Zero if style.block_style & banned.bits() != 0 => {
+            format!("component {c}'s bypass, reset or vertically causal code-blocks")
+        }
+        _ => return Ok(()),
+    };
+    Err(breaks(profile, &what))
+}
+
+/// Refuses an image that breaks the profile the parameters declare (T.800
+/// Table A.45), and what they set that breaks it for this image, but for its
+/// components' code-blocks ([`check_component`]). The precincts of Profile 0
+/// wait for the layout ([`check_precincts`]), and so do its tile-parts
+/// written tile by tile ([`check_tile_parts`]).
+fn check_profile(params: &EncodeParams, siz: &Siz, comps: &[CompPlan]) -> Result<(), Error> {
+    if params.profile == Profile::Unrestricted {
+        return Ok(());
+    }
+    check_declared(params)?;
+    let fail = |what: String| Err(breaks(params.profile, &what));
     if siz.x1 >= 1 << 31 || siz.y1 >= 1 << 31 {
         return fail(format!(
             "an image reaching {}x{} on the reference grid, below 2^31 each",
@@ -400,16 +505,6 @@ fn check_profile(params: &EncodeParams, siz: &Siz, comps: &[CompPlan]) -> Result
     }
     let one_tile = u64::from(siz.tw) + u64::from(siz.tx0) >= u64::from(siz.x1)
         && u64::from(siz.th) + u64::from(siz.ty0) >= u64::from(siz.y1);
-    for (c, comp) in comps.iter().enumerate() {
-        let (xcb, ycb) = (comp.style.xcb, comp.style.ycb);
-        if xcb > 6 || ycb > 6 {
-            return fail(format!(
-                "component {c}'s code-blocks of {}x{}, at most 64 a side",
-                1 << xcb,
-                1 << ycb
-            ));
-        }
-    }
     if params.profile == Profile::One {
         let least = siz
             .components
@@ -457,21 +552,7 @@ fn check_profile(params: &EncodeParams, siz: &Siz, comps: &[CompPlan]) -> Result
             ));
         }
     }
-    let banned = BlockStyle::BYPASS | BlockStyle::RESET | BlockStyle::VERTICALLY_CAUSAL;
     for (c, comp) in comps.iter().enumerate() {
-        let (xcb, ycb) = (comp.style.xcb, comp.style.ycb);
-        if xcb != ycb || !(5..=6).contains(&xcb) {
-            return fail(format!(
-                "component {c}'s code-blocks of {}x{}: 32x32 or 64x64",
-                1 << xcb,
-                1 << ycb
-            ));
-        }
-        if comp.style.block_style & banned.bits() != 0 {
-            return fail(format!(
-                "component {c}'s bypass, reset or vertically causal code-blocks"
-            ));
-        }
         // The lowest resolution of the first four components at most
         // 128x128.
         if c < 4 {
@@ -494,14 +575,6 @@ fn check_profile(params: &EncodeParams, siz: &Siz, comps: &[CompPlan]) -> Result
                 ));
             }
         }
-    }
-    if params.markers.contains(Markers::PPM) || params.markers.contains(Markers::PPT) {
-        return fail("packed packet headers (PPM, PPT)".to_owned());
-    }
-    if let Some(first) = params.progression_changes.first()
-        && (first.resolutions.start, first.components.start) != (0, 0)
-    {
-        return fail("a first progression change not from resolution 0 and component 0".to_owned());
     }
     Ok(())
 }

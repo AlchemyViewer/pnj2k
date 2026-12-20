@@ -38,7 +38,9 @@ mod transform;
 #[doc(inline)]
 pub use codestream::MarkerCount;
 #[doc(inline)]
-pub use codestream::{Codestream, Comment, Component, Info, Progression, probe, probe_with_limits};
+pub use codestream::{
+    Codestream, Comment, Component, Info, ParseOptions, Progression, probe, probe_with_limits,
+};
 #[doc(inline)]
 pub use decoder::{DecodeRequest, Decoder};
 #[doc(inline)]
@@ -78,9 +80,9 @@ pub mod encode {
     #[doc(inline)]
     pub use crate::encoder::{
         BlockStyle, ComponentParams, ComponentRef, ComponentSamples, Components, Content,
-        EncodeParamsBuilder, HtSets, ImageRef16, Layer, Markers, Profile, ProgressionChange,
-        Quantisation, QuantisationStyle, Roi, Threaded, TileAllocation, TileParts, Tiles,
-        Weighting, resize,
+        EncodeParamsBuilder, HtSets, ImageRef16, ImageSource, Layer, Markers, Profile,
+        ProgressionChange, Quantisation, QuantisationStyle, Roi, Threaded, TileAllocation,
+        TileParts, Tiles, Weighting, resize,
     };
     #[doc(inline)]
     pub use crate::executor::{Executor, ScopedThreads};
@@ -93,7 +95,7 @@ pub mod transcode {
     pub use crate::executor::{Executor, ScopedThreads};
     #[doc(inline)]
     pub use crate::transcoder::{
-        Layers, Repairs, Threaded, TranscodeParams, TranscodeReport, Transcoder,
+        Layers, Repairs, Threaded, TranscodeParams, TranscodeReport, Transcoded, Transcoder,
     };
 }
 

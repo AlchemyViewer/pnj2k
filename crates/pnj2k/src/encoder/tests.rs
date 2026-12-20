@@ -425,7 +425,7 @@ fn the_quality_cap_leaves_the_alpha_of_planar_and_deep_images_out() {
             ComponentRef::new(alpha.as_slice(), w, h, w as usize).precision(12, false),
         ];
         Encoder::new(params(cap))
-            .encode_components(&Components::new(w, h, &comps))
+            .encode(&Components::new(w, h, &comps))
             .unwrap()
     };
     // The same samples interleaved.
@@ -436,7 +436,7 @@ fn the_quality_cap_leaves_the_alpha_of_planar_and_deep_images_out() {
         .collect();
     let deep = |cap| {
         let image = ImageRef16::new(&both, w, h, (w * 2) as usize, 2).precision(12);
-        Encoder::new(params(cap)).encode16(&image).unwrap()
+        Encoder::new(params(cap)).encode(&image).unwrap()
     };
     for (name, capped, free) in [
         ("planar", planar(cap), planar(None)),
@@ -954,7 +954,7 @@ fn encoding_errors_preserve_parameters_and_the_previous_report() {
     for planar in [false, true] {
         let mut out = expected.clone();
         let result = if planar {
-            enc.encode_components_into(&small_planes, &mut out)
+            enc.encode_into(&small_planes, &mut out)
         } else {
             enc.encode_into(&small, &mut out)
         };
@@ -979,8 +979,7 @@ fn encoding_errors_preserve_parameters_and_the_previous_report() {
     }
     let component = [ComponentRef::new(&*pixels, 8, 8, 8)];
     assert_eq!(
-        enc.encode_components(&Components::new(8, 8, &component))
-            .unwrap(),
+        enc.encode(&Components::new(8, 8, &component)).unwrap(),
         expected
     );
 }
@@ -1428,7 +1427,7 @@ fn a_layer_of_every_pass_sends_every_pass_coded() {
     for (at, params, wide) in cases {
         let mut enc = Encoder::new(params.build().unwrap());
         let bytes = if wide {
-            enc.encode_components(&components).unwrap()
+            enc.encode(&components).unwrap()
         } else {
             enc.encode(&image).unwrap()
         };
@@ -1446,7 +1445,7 @@ fn a_layer_of_every_pass_sends_every_pass_coded() {
         .roi(roi())
         .build()
         .unwrap();
-    let bytes = Encoder::new(params).encode_components(&components).unwrap();
+    let bytes = Encoder::new(params).encode(&components).unwrap();
     let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
     let planes = Decoder::new()
         .decode_planes(&cs, &bytes, &request())
@@ -1563,7 +1562,7 @@ fn parameters_ask_no_more_than_the_image_allows() {
         .tiles(Tiles::new(1, 1))
         .build()
         .unwrap();
-    let refused = Encoder::new(tiled).encode_components(&Components::new(255, 255, &comps));
+    let refused = Encoder::new(tiled).encode(&Components::new(255, 255, &comps));
     assert!(
         matches!(refused, Err(Error::InvalidParameter(_))),
         "{refused:?}"
@@ -1595,7 +1594,7 @@ fn marker_segments_stay_within_their_fields() {
         .registration(&vec![(1, 2); 16_384])
         .build()
         .unwrap();
-    let refused = Encoder::new(params).encode_components(&Components::new(1, 1, &comps));
+    let refused = Encoder::new(params).encode(&Components::new(1, 1, &comps));
     assert!(
         matches!(refused, Err(Error::InvalidParameter(_))),
         "{refused:?}"
@@ -1659,7 +1658,7 @@ fn a_normal_map_the_transform_cannot_represent_codes_without_it() {
         .build()
         .unwrap();
     let bytes = Encoder::new(params)
-        .encode_components(&Components::new(1, 1, &comps))
+        .encode(&Components::new(1, 1, &comps))
         .unwrap();
     let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
     let planes = Decoder::new()
@@ -1866,4 +1865,50 @@ fn a_strength_or_an_alpha_weight_out_of_range_is_refused() {
         let params = preset().weighting_strength(strength).alpha_weight(weight);
         assert!(params.build().is_ok(), "{strength} and {weight}");
     }
+}
+
+/// An image of any kind encodes to the same bytes into a buffer that held
+/// something else and over threads; and 16-bit pixels to those of the
+/// planar image of their channels.
+#[test]
+fn every_kind_of_image_goes_through_one_encode() {
+    fn all<'a>(what: &str, image: impl Into<ImageSource<'a>> + Copy) -> Vec<u8> {
+        let mut encoder = Encoder::new(EncodeParams::new());
+        let bytes = encoder.encode(image).unwrap();
+        let mut out = vec![1, 2, 3];
+        encoder.encode_into(image, &mut out).unwrap();
+        assert!(out == bytes, "{what}, into a buffer");
+        let threads = crate::encode::ScopedThreads::new(3);
+        assert!(
+            encoder.on(&threads).encode(image).unwrap() == bytes,
+            "{what}, on threads"
+        );
+        encoder.on(&threads).encode_into(image, &mut out).unwrap();
+        assert!(out == bytes, "{what}, on threads into a buffer");
+        bytes
+    }
+    let (w, h) = (96u32, 80u32);
+    let shallow: Vec<u8> = (0..w * h * 2).map(|i| (i * 7 % 251) as u8).collect();
+    let deep: Vec<u16> = (0..w * h * 2).map(|i| (i * 31 % 4096) as u16).collect();
+    let stride = w as usize * 2;
+
+    let image = ImageRef::new(&shallow, w, h, stride, 2);
+    all("8-bit", &image);
+
+    let image = ImageRef16::new(&deep, w, h, stride, 2).precision(12);
+    let sixteen = all("16-bit", &image);
+
+    let channel = |c: usize| {
+        deep.iter()
+            .skip(c)
+            .step_by(2)
+            .copied()
+            .collect::<Vec<u16>>()
+    };
+    let channels = [channel(0), channel(1)];
+    let planes = channels
+        .each_ref()
+        .map(|p| ComponentRef::new(&**p, w, h, w as usize).precision(12, false));
+    let image = Components::new(w, h, &planes);
+    assert!(all("planar", &image) == sixteen);
 }

@@ -77,6 +77,7 @@
 
 pub(crate) mod jp2;
 pub(crate) mod markers;
+mod options;
 mod params;
 mod probe;
 mod profile;
@@ -93,6 +94,7 @@ use fearless_simd::{Level, dispatch, u8x64};
 
 pub use jp2::{ChannelDefinition, Colour, ComponentMapping, Jp2Header, Palette, Resolution};
 pub(crate) use markers::{PPM, PPT};
+pub use options::ParseOptions;
 pub(crate) use params::{CodingParams, CompList};
 pub use probe::{Info, probe, probe_with_limits};
 pub(crate) use segments::{
@@ -105,7 +107,7 @@ use crate::error::{Kind, Kinds, Warnings};
 use crate::few::Few;
 use crate::output::Reach;
 use crate::tier2::Packets;
-use crate::tile::TileParams;
+use crate::tile::{TileParams, component_rect, rect_at_level};
 use crate::{Error, Limits, Mode, Warning, limits};
 use markers::{
     CAP, COC, COD, COM, CPF, CRG, EOC, PLM, PLT, POC, PRF, QCC, QCD, RGN, SIZ, SOC, SOD, SOT, TLM,
@@ -583,7 +585,12 @@ impl Codestream {
         (len == self.data_len).then_some(self.cache_identity)
     }
 
-    /// Parses a raw codestream or a JP2 file, with the default [`Limits`].
+    /// Parses a raw codestream or a JP2 file.
+    ///
+    /// `options` are a [`Mode`], [`Limits`], or [`ParseOptions`] for both;
+    /// what they leave unsaid is lenient, with the default limits. An image
+    /// larger than the limits allow is refused before anything it sizes is
+    /// allocated. What else the parse holds grows with the length of `data`.
     ///
     /// # Errors
     ///
@@ -592,21 +599,14 @@ impl Codestream {
     /// or, in a JP2 file, before the codestream box begins; [`Error::Invalid`] and [`Error::Unsupported`] for headers or
     /// JP2 boxes that cannot be decoded; [`Error::LimitExceeded`]; and in
     /// strict mode [`Error::Strict`].
-    pub fn parse(data: &[u8], mode: Mode) -> Result<Self, Error> {
-        Self::parse_with_limits(data, mode, Limits::default())
+    pub fn parse(data: &[u8], options: impl Into<ParseOptions>) -> Result<Self, Error> {
+        Self::parsed(data, options.into())
     }
 
-    /// Parses a raw codestream or a JP2 file, refusing images larger than
-    /// `limits` allow.
-    ///
-    /// An image is refused before anything it sizes is allocated. What else
-    /// the parse holds grows with the length of `data`.
-    ///
-    /// # Errors
-    ///
-    /// As [`parse`](Self::parse).
-    pub fn parse_with_limits(data: &[u8], mode: Mode, limits: Limits) -> Result<Self, Error> {
-        Parser::<()>::new(data, mode, limits)?.run(None)
+    /// [`parse`](Self::parse), compiled here once, whatever its callers give
+    /// for the options.
+    fn parsed(data: &[u8], options: ParseOptions) -> Result<Self, Error> {
+        Parser::<()>::new(data, options.mode, options.limits)?.run(None)
     }
 
     /// Parses the main header `data` begins with alone, as a codestream of
@@ -662,23 +662,13 @@ impl Codestream {
     /// SOT marker that ends the main header, which is
     /// [`Error::Truncated`] only where the data ends before its SIZ, COD
     /// and QCD marker segments are whole.
-    pub fn parse_main_header(data: &[u8], mode: Mode) -> Result<Self, Error> {
-        Self::parse_main_header_with_limits(data, mode, Limits::default())
+    pub fn parse_main_header(data: &[u8], options: impl Into<ParseOptions>) -> Result<Self, Error> {
+        Self::main_header_parsed(data, options.into())
     }
 
-    /// Parses the main header `data` begins with alone, as
-    /// [`parse_main_header`](Self::parse_main_header) does, refusing images
-    /// larger than `limits` allow.
-    ///
-    /// # Errors
-    ///
-    /// As [`parse_main_header`](Self::parse_main_header).
-    pub fn parse_main_header_with_limits(
-        data: &[u8],
-        mode: Mode,
-        limits: Limits,
-    ) -> Result<Self, Error> {
-        let mut parser = Parser::<()>::new(data, mode, limits)?;
+    /// [`parse_main_header`](Self::parse_main_header), compiled here once.
+    fn main_header_parsed(data: &[u8], options: ParseOptions) -> Result<Self, Error> {
+        let mut parser = Parser::<()>::new(data, options.mode, options.limits)?;
         parser.alone = true;
         parser.run(None)
     }
@@ -778,14 +768,15 @@ impl Codestream {
         &self.limits
     }
 
-    /// The fewest decomposition levels any tile-component has: the most a
-    /// decode can discard.
+    /// The most resolution levels a decode of the whole image can discard
+    /// ([`DecodeRequest::reduce`](crate::DecodeRequest::reduce)): the fewest
+    /// decomposition levels any tile-component has.
     ///
     /// The levels are counted under the precedence of T.800 A.6.1. A tile
     /// whose tile-part headers set none of its own, or that the data does not
     /// reach, counts with the main header's.
     #[must_use]
-    pub fn min_levels(&self) -> u8 {
+    pub fn max_reduce(&self) -> u8 {
         let mut levels = u8::MAX;
         let mut main = false;
         for t in &self.tiles {
@@ -798,6 +789,71 @@ impl Codestream {
             levels = levels.min(self.main_params.comps.min_levels());
         }
         levels
+    }
+
+    /// The most resolution levels a decode of the whole image can discard
+    /// and still give at least `width` by `height` pixels.
+    ///
+    /// It is for a decode that will be shown at that size, or scaled down to
+    /// it. 0 where the image itself is smaller either way, and never past
+    /// [`max_reduce`](Self::max_reduce), so a decode takes it as it is.
+    ///
+    /// The pixels are those of components subsampled alike. Where they
+    /// differ, they are those of a decode to
+    /// [sRGB](crate::DecodeRequest::srgb), the fewest that a decode which
+    /// [upsamples](crate::DecodeRequest::upsample) them gives, and each
+    /// component keeps a sample to upsample.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let grey = vec![128u8; 640 * 480];
+    /// let bytes = pnj2k::Encoder::new(pnj2k::EncodeParams::new())
+    ///     .encode(&pnj2k::ImageRef::new(&grey, 640, 480, 640, 1))?;
+    /// let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Lenient)?;
+    ///
+    /// // A thumbnail of at least 100 by 100.
+    /// let req = pnj2k::DecodeRequest::new().reduce(cs.reduce_for(100, 100));
+    /// let image = pnj2k::Decoder::new().decode(&cs, &bytes, &req)?;
+    /// assert_eq!((image.width(), image.height()), (160, 120));
+    /// # Ok::<(), pnj2k::Error>(())
+    /// ```
+    #[must_use]
+    pub fn reduce_for(&self, width: u32, height: u32) -> u8 {
+        let siz = &self.siz;
+        let grid = Rect {
+            x0: siz.x0,
+            y0: siz.y0,
+            x1: siz.x1,
+            y1: siz.y1,
+        };
+        let samples = |c: &Component| component_rect(grid, c.dx.into(), c.dy.into());
+        let first = &siz.components[0];
+        let alike = siz
+            .components
+            .iter()
+            .all(|c| (c.dx, c.dy) == (first.dx, first.dy));
+        // The fewest pixels a decode of the whole image gives: one to sRGB
+        // is at the default size, smaller than the grid where the
+        // subsamplings have a common divisor.
+        let image = if alike {
+            samples(first)
+        } else {
+            let m = crate::decoder::default_pitch(siz).into();
+            component_rect(grid, m, m)
+        };
+        let holds = |reduce: u8| {
+            let at = |rect| rect_at_level(rect, reduce.into());
+            let pixels = at(image);
+            pixels.width() >= width.max(1)
+                && pixels.height() >= height.max(1)
+                // There is nothing to upsample of a component left no sample.
+                && (alike || siz.components.iter().all(|c| !at(samples(c)).is_empty()))
+        };
+        (1..=self.max_reduce())
+            .rev()
+            .find(|&reduce| holds(reduce))
+            .unwrap_or(0)
     }
 
     /// The code-block style flags of a tile-component, by bit as
@@ -877,7 +933,13 @@ impl Codestream {
     /// [`Error::Strict`] for damaged packets.
     pub fn extend(&mut self, data: &[u8]) -> Result<(), Error> {
         self.check_data(data)?;
-        let mut next = Self::parse_with_limits(data, self.mode, self.limits)?;
+        let mut next = Self::parsed(
+            data,
+            ParseOptions {
+                mode: self.mode,
+                limits: self.limits,
+            },
+        )?;
         // The longer data begins with the bytes a main header was kept for,
         // compared here and not by the digest alone: so `next` read the same
         // header from them, and what was kept for `self` holds for both.
@@ -903,7 +965,7 @@ impl Codestream {
 
     /// Parses `data` in place of the data parsed, with the mode and limits
     /// the codestream was parsed with: it is then what
-    /// [`parse_with_limits`](Self::parse_with_limits) gives with them, made
+    /// [`parse`](Self::parse) gives with them, made
     /// with what can be taken again of this parse. A program that decodes
     /// one texture after another, as a viewer does, keeps one codestream
     /// for them all.
@@ -1140,7 +1202,7 @@ impl Codestream {
     /// different sizes, more than four with no format, more levels
     /// discarded than a codestream can have. A decode can still fail where
     /// a tile-component has fewer levels than `req` discards; a `reduce` no
-    /// larger than [`min_levels`](Self::min_levels) never fails this way.
+    /// larger than [`max_reduce`](Self::max_reduce) never fails this way.
     /// For a request that asks for [sRGB](crate::DecodeRequest::srgb), also
     /// the errors it lists, [`Error::Unsupported`] among them; and
     /// [`Error::OutOfMemory`] where the system refuses memory for a JP2

@@ -120,7 +120,8 @@ fuzz_target!(|input: &[u8]| {
     boxed(&mut file, b"jp2h", &jp2h);
     boxed(&mut file, b"jp2c", cs);
     let limits = Limits::default().max_decoded_bytes(64 << 20);
-    let Ok(parsed) = Codestream::parse_with_limits(&file, mode, limits) else {
+    let Ok(parsed) = Codestream::parse(&file, pnj2k::ParseOptions::new().mode(mode).limits(limits))
+    else {
         return;
     };
     let mut req = DecodeRequest::new().srgb(true);
