@@ -2,6 +2,7 @@
 #![cfg(feature = "timing")]
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use pnj2k::decode::{Executor, ImageMut, PixelFormat, ScopedThreads, Timings};
@@ -238,6 +239,54 @@ fn an_executors_own_work_is_the_rest() {
     let took = *took.lock().unwrap();
     assert!(took > Duration::ZERO && t.other >= took, "{t:?}: {took:?}");
     assert_eq!(stages(&t), t.wall, "{t:?}");
+}
+
+/// Decodes another texture before a decode's jobs, and runs them while
+/// that decode waits for its own, as a thread pool with several textures
+/// to decode does.
+struct Stealing<'a>(&'a Codestream, &'a [u8]);
+
+impl Executor for Stealing<'_> {
+    fn threads(&self) -> usize {
+        2
+    }
+
+    fn run(&self, count: usize, job: &(dyn Fn(usize) + Sync)) {
+        let done = AtomicBool::new(false);
+        let jobs = || {
+            if !done.swap(true, Ordering::Relaxed) {
+                (0..count).for_each(job);
+            }
+        };
+        let busy = Busy(&jobs);
+        let req = DecodeRequest::new().executor(&busy);
+        let mut decoder = Decoder::new();
+        decoder.decode(self.0, self.1, &req).unwrap();
+        assert!(
+            done.into_inner(),
+            "the other decode gave its executor no job"
+        );
+        let t = decoder.timings();
+        assert_eq!(stages(&t), t.wall, "{t:?}");
+        assert!(t.tier1 > Duration::ZERO, "{t:?}");
+    }
+}
+
+/// A decode's job that runs on its own thread inside another decode's wait
+/// is in its stages once: not also in the rest, with the time the other
+/// decode took.
+#[test]
+fn a_job_inside_another_decodes_wait_counts_once() {
+    let (data, other) = (texture(512, 512, 3), texture(512, 256, 3));
+    let cs = Codestream::parse(&data, Mode::Lenient).unwrap();
+    let another = Codestream::parse(&other, Mode::Lenient).unwrap();
+    let stealing = Stealing(&another, &other);
+    let mut decoder = Decoder::new();
+    let req = DecodeRequest::new().executor(&stealing);
+    decoder.decode(&cs, &data, &req).unwrap();
+    let t = decoder.timings();
+    assert_eq!(stages(&t), t.wall, "{t:?}");
+    assert!(t.tier1 > Duration::ZERO, "{t:?}");
 }
 
 #[cfg(feature = "rows")]

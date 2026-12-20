@@ -132,16 +132,78 @@ mod on {
         }
     }
 
+    /// The clocks of a thread.
+    struct Clocks {
+        /// That of the decode the thread works for.
+        running: Option<Clock>,
+        /// Those of the decodes whose calls of the caller's code led to
+        /// it, each from inside the one before.
+        waiting: Vec<Clock>,
+    }
+
+    impl Clocks {
+        /// The clock that waits of the decode whose stages `sums` adds up:
+        /// the last, where a job of the decode waits too.
+        fn waiting(&mut self, sums: &Arc<Sums>) -> Option<&mut Clock> {
+            self.waiting
+                .iter_mut()
+                .rfind(|clock| Arc::ptr_eq(&clock.sums, sums))
+        }
+
+        /// Starts a clock at `now`, in `stage`, for the decode whose stages
+        /// `sums` adds up, where the one running is not its already.
+        fn start(&mut self, sums: &Arc<Sums>, stage: Stage, now: Instant) -> State {
+            if let Some(clock) = &self.running {
+                if !clock.outside && Arc::ptr_eq(&clock.sums, sums) {
+                    return State::Nested;
+                }
+                if self.waiting.try_reserve(1).is_err() {
+                    return State::Untimed;
+                }
+            }
+            self.waiting.extend(self.running.take());
+            if let Some(clock) = self.waiting(sums) {
+                clock.charge(now);
+            }
+            self.running = Some(Clock {
+                sums: Arc::clone(sums),
+                stage,
+                since: now,
+                outside: false,
+            });
+            State::Timed
+        }
+
+        /// Stops the clock running at `now`, and goes back to the one that
+        /// waited last.
+        fn stop(&mut self, now: Instant) {
+            if let Some(mut clock) = self.running.take() {
+                clock.charge(now);
+                // The time since it started is in its decode's stages, and
+                // not also in what the decode waited.
+                if let Some(waiting) = self.waiting(&clock.sums) {
+                    waiting.since = now;
+                }
+            }
+            self.running = self.waiting.pop();
+        }
+    }
+
     thread_local! {
-        static CLOCK: RefCell<Option<Clock>> = const { RefCell::new(None) };
+        static CLOCKS: RefCell<Clocks> = const {
+            RefCell::new(Clocks {
+                running: None,
+                waiting: Vec::new(),
+            })
+        };
     }
 
     /// Makes `stage` the thread's clock's, giving the one it was in, where
     /// the thread has a clock.
     fn switch(stage: Stage) -> Option<Stage> {
-        CLOCK.with(|c| {
+        CLOCKS.with(|c| {
             let mut c = c.borrow_mut();
-            let clock = c.as_mut().filter(|clock| !clock.outside)?;
+            let clock = c.running.as_mut().filter(|clock| !clock.outside)?;
             clock.charge(Instant::now());
             Some(std::mem::replace(&mut clock.stage, stage))
         })
@@ -183,8 +245,8 @@ mod on {
     }
 
     fn set_outside(outside: bool) {
-        CLOCK.with(|c| {
-            if let Some(clock) = c.borrow_mut().as_mut() {
+        CLOCKS.with(|c| {
+            if let Some(clock) = &mut c.borrow_mut().running {
                 clock.outside = outside;
             }
         });
@@ -199,15 +261,24 @@ mod on {
         }
     }
 
+    /// What a [`Session`] did to its thread's clocks.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum State {
+        /// Started one.
+        Timed,
+        /// Nothing: the thread already worked for the decode, and keeps
+        /// its clock.
+        Nested,
+        /// Nothing, for want of memory to keep the one that waits: the
+        /// session is in no stage, and the decode that waits counts it as
+        /// its rest.
+        Untimed,
+    }
+
     /// A thread's clock for a decode, from `stage`, until dropped.
     #[must_use]
     pub(crate) struct Session {
-        /// The clock the thread had, of the decode whose call of the
-        /// caller's code led here, given back as this ends.
-        previous: Option<Clock>,
-        /// Whether the thread already worked for this decode, and keeps
-        /// its clock.
-        nested: bool,
+        state: State,
         /// When the clock started, and when it stopped where that is
         /// before the session is dropped ([`end`](Self::end)).
         started: Instant,
@@ -220,45 +291,23 @@ mod on {
     /// decode, running a job of it, keeps the clock it has.
     ///
     /// What another decode takes of a thread that [waits](outside) for it
-    /// is the waiting one's rest; what a job of the waiting decode itself
-    /// takes is in that job's stages, and is not its rest too.
+    /// is the waiting one's rest. What a job of the waiting decode takes
+    /// inside that wait, however deep in other decodes' own, is in the
+    /// job's stages alone.
     pub(crate) fn session(sums: &Arc<Sums>, stage: Stage) -> Session {
-        CLOCK.with(|c| {
-            let mut c = c.borrow_mut();
-            let now = Instant::now();
-            if c.as_ref()
-                .is_some_and(|clock| !clock.outside && Arc::ptr_eq(&clock.sums, sums))
-            {
-                return Session {
-                    previous: None,
-                    nested: true,
-                    started: now,
-                    ended: None,
-                };
-            }
-            let mut previous = c.replace(Clock {
-                sums: Arc::clone(sums),
-                stage,
-                since: now,
-                outside: false,
-            });
-            if let Some(p) = &mut previous {
-                p.charge(now);
-            }
-            Session {
-                previous,
-                nested: false,
-                started: now,
-                ended: None,
-            }
-        })
+        let started = Instant::now();
+        Session {
+            state: CLOCKS.with(|c| c.borrow_mut().start(sums, stage, started)),
+            started,
+            ended: None,
+        }
     }
 
     impl Session {
         /// Whether the thread already worked for the decode, and this
         /// session starts nothing.
         pub(crate) fn nested(&self) -> bool {
-            self.nested
+            self.state == State::Nested
         }
 
         /// Ends the session, giving the time it took: from the moment its
@@ -273,24 +322,10 @@ mod on {
 
     impl Drop for Session {
         fn drop(&mut self) {
-            if self.nested {
-                return;
-            }
-            CLOCK.with(|c| {
-                let mut c = c.borrow_mut();
+            if self.state == State::Timed {
                 let now = self.ended.unwrap_or_else(Instant::now);
-                let mut previous = self.previous.take();
-                if let Some(clock) = c.as_mut() {
-                    clock.charge(now);
-                    // Charged above: the same decode's, from here on.
-                    if let Some(p) = &mut previous
-                        && Arc::ptr_eq(&p.sums, &clock.sums)
-                    {
-                        p.since = now;
-                    }
-                }
-                *c = previous;
-            });
+                CLOCKS.with(|c| c.borrow_mut().stop(now));
+            }
         }
     }
 }
