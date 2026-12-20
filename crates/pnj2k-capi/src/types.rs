@@ -398,7 +398,7 @@ pub enum pnj2k_warning_kind {
 }
 
 /// `pnj2k_decode_params.flags`: writes the last row first, as images
-/// bottom-up in memory want.
+/// bottom-up in memory want. A decode into planes refuses it.
 ///
 /// Not `PNJ2K_ENCODE_FLIP_ROWS`, the encode flag, which a decode refuses.
 pub const PNJ2K_FLIP_ROWS: u32 = 1;
@@ -434,7 +434,8 @@ pub const PNJ2K_FLIP_ROWS: u32 = 1;
 pub const PNJ2K_FLOATING_POINT: u32 = 2;
 
 /// `pnj2k_decode_params.flags`: gives planes floating-point samples,
-/// unrounded and unclamped, rather than integers.
+/// unrounded and unclamped, rather than integers. A decode into pixels
+/// refuses it.
 pub const PNJ2K_FLOAT_PLANES: u32 = 4;
 
 /// `pnj2k_decode_params.flags`: converts a JP2 file's colours to sRGB.
@@ -620,6 +621,7 @@ pub struct pnj2k_decode_params {
     /// components suggest. `PNJ2K_FORMAT_RGBA8` takes one to three
     /// channels as well as four: grey is put into red, green and blue, and
     /// alpha is 255 where there is none, as the decode packs the pixels.
+    /// A decode into planes takes `PNJ2K_FORMAT_AUTO` alone.
     pub format: u32,
     /// `PNJ2K_FLIP_ROWS`, `PNJ2K_FLOATING_POINT`, `PNJ2K_FLOAT_PLANES`,
     /// `PNJ2K_SRGB`, `PNJ2K_UPSAMPLE` and `PNJ2K_INTERPOLATE`, or'd.

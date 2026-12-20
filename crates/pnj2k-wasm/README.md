@@ -137,7 +137,9 @@ const { planes } = decodePlanes(bytes, { floatPlanes: true });
 for (const plane of planes) console.log(plane.width, plane.height, plane.precision);
 ```
 
-A `Decoder` decodes planes too, from a `Codestream`.
+A `Decoder` decodes planes too, from a `Codestream`. `format`, `flipRows`
+and `srgb` are for pixels, and `decodePlanes` throws for them, as `decode`
+does for `floatPlanes`.
 
 ## Streaming
 

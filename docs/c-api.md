@@ -396,7 +396,7 @@ The rules:
 | `cancel` | a [cancellation](#cancellation) token | none |
 | `reduce` | resolution levels to discard: each side is halved that many times, rounding up | full resolution |
 | `first_component`, `component_count` | the components to decode, in order | every one |
-| `format` | a `pnj2k_pixel_format` ([Pixel formats](#pixel-formats)) | the format the components suggest |
+| `format` | a `pnj2k_pixel_format` ([Pixel formats](#pixel-formats)), for a decode into pixels | the format the components suggest |
 | `flags` | the decode flags below | none |
 | `layers` | the most quality layers | all of them |
 | `region_x`, `region_y`, `region_width`, `region_height` | a rectangle of the image as decoded, in the first component's samples (the image's pixels where the decode upsamples), clipped to the image. Tiles it misses are not read. | the whole image (width and height both 0) |
@@ -407,9 +407,9 @@ The decode flags:
 
 | Flag | Effect |
 |---|---|
-| `PNJ2K_FLIP_ROWS` | Last row first. |
+| `PNJ2K_FLIP_ROWS` | Last row first, in a decode into pixels. |
 | `PNJ2K_FLOATING_POINT` | Runs the 9/7 wavelet of components of up to 8 bits in 32-bit floating point, not the default 16-bit fixed point. A component whose packets read hold fine data, an image's alpha, a component with no level synthesised, and an image of 32 by 32 pixels or fewer run in floating point either way, as [Planes](#planes) lists. |
-| `PNJ2K_FLOAT_PLANES` | Planes of floating-point samples ([Planes](#planes)). |
+| `PNJ2K_FLOAT_PLANES` | Planes of floating-point samples, in a decode into planes ([Planes](#planes)). |
 | `PNJ2K_SRGB` | Converts a JP2 file's colours to sRGB ([Colour and upsampling](#colour-and-upsampling)). |
 | `PNJ2K_UPSAMPLE` | Brings subsampled components to the image's size. |
 | `PNJ2K_INTERPOLATE` | Interpolates between a subsampled component's samples, where one of those two upsamples it, rather than repeat them. |
@@ -673,6 +673,9 @@ The sample types, which `pnj2k_plane.sample_type` names by a
 | Deeper than 31 bits | `int64_t` | `double` |
 
 - Floating-point samples are unrounded and unclamped.
+- A `format`, `PNJ2K_FLIP_ROWS` and `PNJ2K_SRGB` are for pixels: with one
+  of them a decode into planes is `PNJ2K_INVALID_REQUEST`, as a decode
+  into pixels is with `PNJ2K_FLOAT_PLANES`.
 - Samples stay valid until the planes are freed, which does not need the
   decoder.
 - `*out` is NULL after every failure.
@@ -1422,6 +1425,12 @@ wrote `PNJ2K_SOURCE_`. Those values are the same, and a zeroed
 |---|---|
 | the image handed in: a short buffer or stride, its channels or components, a sample outside its precision | `PNJ2K_INVALID_IMAGE`, 14, which is new |
 | parameters that ask more memory or work than the image allows | `PNJ2K_LIMIT_EXCEEDED` |
+
+**Decode parameters that did nothing are refused**, as
+`PNJ2K_INVALID_REQUEST`: a `format` or `PNJ2K_FLIP_ROWS` in a decode into
+planes, and `PNJ2K_FLOAT_PLANES` in one into pixels or in an image info.
+Leave them out. An image info also fails where `reduce` passes the levels
+of a tile the decode would come to, which only the decode found.
 
 **`PNJ2K_ENCODE_NO_QUALITY_CAP` is gone.** It asked for what has been the
 default since ABI 6: leave `quality_cap` 0.

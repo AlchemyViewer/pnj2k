@@ -549,6 +549,49 @@ fn a_request_is_checked_before_decoding() {
     assert_eq!(r.err(), Some(Error::Cancelled));
 }
 
+/// An option that asks for something other than what a decode gives is
+/// refused before anything is decoded, and one that says only how to
+/// decode is taken where nothing is decoded that way.
+#[test]
+fn options_a_decode_cannot_honour_are_refused() {
+    let data = header_only(0, 0, 8, 8, 8, 8, 0);
+    let cs = Codestream::parse(&data, Mode::Lenient).unwrap();
+    let flag = AtomicBool::new(true);
+    let mut decoder = Decoder::new();
+    let req = || DecodeRequest::new().cancel(&flag);
+    for (what, req) in [
+        ("a format", req().format(PixelFormat::Gray8)),
+        ("flipped rows", req().flip_rows(true)),
+        ("sRGB", req().srgb(true)),
+    ] {
+        let r = decoder.decode_planes(&cs, &data, &req);
+        assert!(matches!(r, Err(Error::InvalidRequest(_))), "{what}: {r:?}");
+    }
+    let float = req().float_planes(true);
+    let mut buf = vec![0u8; 64];
+    let refused = [
+        decoder.decode(&cs, &data, &float).err(),
+        decoder
+            .decode_into(&cs, &data, &float, ImageMut::new(&mut buf, 8, 8, 8))
+            .err(),
+        cs.decoded_shape(&float).err(),
+    ];
+    for r in refused {
+        assert!(matches!(r, Some(Error::InvalidRequest(_))), "{r:?}");
+    }
+    // Nothing to upsample, and no irreversible wavelet.
+    for fixed in [false, true] {
+        let hints = DecodeRequest::new().interpolate(true).fixed_point(fixed);
+        decoder.decode(&cs, &data, &hints).unwrap();
+        decoder.decode_planes(&cs, &data, &hints).unwrap();
+        cs.decoded_shape(&hints).unwrap();
+    }
+    // Options set to what they are by default ask for nothing.
+    let plain = DecodeRequest::new().flip_rows(false).float_planes(false);
+    decoder.decode_planes(&cs, &data, &plain).unwrap();
+    decoder.decode(&cs, &data, &plain).unwrap();
+}
+
 fn decode_one(data: &[u8]) -> (Samples, u8) {
     let cs = Codestream::parse(data, Mode::Strict).unwrap();
     let planes = Decoder::new()
@@ -3219,9 +3262,10 @@ fn tiles_are_split_into_bands_where_their_rows_allow() {
         let banded = decoder.decode(&cs, &bytes, &req.clone().executor(&groups));
         assert!(banded == want, "two groups");
         let pixels = super::TILES_IN_BANDS.get();
+        let req = req.flip_rows(false);
         let planes = decoder.decode_planes(&cs, &bytes, &req);
         let grouped = decoder.decode_planes(&cs, &bytes, &req.executor(&groups));
-        assert!(grouped == planes, "planes on two groups");
+        assert!(planes.is_ok() && grouped == planes, "planes on two groups");
         assert_eq!(super::TILES_IN_BANDS.get(), pixels, "planes are not split");
         pixels
     };
@@ -7096,23 +7140,27 @@ fn tiles_decoded_at_once_match_one_thread() {
                     whole.clone().float_planes(true),
                 ];
                 for (i, req) in requests.into_iter().enumerate() {
-                    let pixels = decoder.decode(&cs, &bytes, &req);
-                    let planes = decoder.decode_planes(&cs, &bytes, &req);
+                    // What pixels and what planes can be asked for of it.
+                    let to_pixels = req.clone().float_planes(false);
+                    let to_planes = req.clone().flip_rows(false);
+                    let pixels = decoder.decode(&cs, &bytes, &to_pixels);
+                    let planes = decoder.decode_planes(&cs, &bytes, &to_planes);
                     assert!(pixels.is_ok() && planes.is_ok());
                     let before_all = at_once();
                     for ex in &executors {
-                        let threaded = req.clone().executor(ex.as_ref());
+                        let to_pixels = to_pixels.clone().executor(ex.as_ref());
+                        let to_planes = to_planes.clone().executor(ex.as_ref());
                         let at = format!(
                             "{width}x{height}x{channels} in {tile}s, rev {reversible} fixed \
                              {fixed} reduce {reduce} {req:?}"
                         );
                         let before = at_once();
                         assert!(
-                            decoder.decode(&cs, &bytes, &threaded) == pixels,
+                            decoder.decode(&cs, &bytes, &to_pixels) == pixels,
                             "{at}: pixels"
                         );
                         assert!(
-                            decoder.decode_planes(&cs, &bytes, &threaded) == planes,
+                            decoder.decode_planes(&cs, &bytes, &to_planes) == planes,
                             "{at}: planes"
                         );
                         compared += 2;
@@ -7556,12 +7604,15 @@ fn tiles_decoded_at_once_leave_those_with_no_tile_part() {
     let cs = Codestream::parse(cut, Mode::Lenient).unwrap();
     let mut decoder = Decoder::new();
     for req in [DecodeRequest::new(), DecodeRequest::new().flip_rows(true)] {
+        let to_planes = req.clone().flip_rows(false);
         let pixels = decoder.decode(&cs, cut, &req);
-        let planes = decoder.decode_planes(&cs, cut, &req);
+        let planes = decoder.decode_planes(&cs, cut, &to_planes);
         assert!(!pixels.as_ref().unwrap().reach().is_complete());
+        assert!(planes.is_ok());
         for ex in &executors() {
             let threaded = req.clone().executor(ex.as_ref());
             assert!(decoder.decode(&cs, cut, &threaded) == pixels, "pixels");
+            let threaded = to_planes.clone().executor(ex.as_ref());
             assert!(
                 decoder.decode_planes(&cs, cut, &threaded) == planes,
                 "planes"
@@ -8708,7 +8759,7 @@ mod counted_chains {
                     req = req.executor(executors[i].as_ref());
                 }
                 if let Some((x, y, w, h)) = ask.region
-                    && let Ok(shape) = cs.decoded_shape(&req)
+                    && let Ok(shape) = cs.decoded_shape(&req.clone().float_planes(false))
                 {
                     let (x, y) = (shape.width * x / 100, shape.height * y / 100);
                     let w = (shape.width.saturating_sub(x) * w).div_ceil(100).max(1);

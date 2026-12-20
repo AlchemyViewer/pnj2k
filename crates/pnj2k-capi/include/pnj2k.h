@@ -103,7 +103,7 @@
 
 /**
  * `pnj2k_decode_params.flags`: writes the last row first, as images
- * bottom-up in memory want.
+ * bottom-up in memory want. A decode into planes refuses it.
  *
  * Not `PNJ2K_ENCODE_FLIP_ROWS`, the encode flag, which a decode refuses.
  */
@@ -143,7 +143,8 @@
 
 /**
  * `pnj2k_decode_params.flags`: gives planes floating-point samples,
- * unrounded and unclamped, rather than integers.
+ * unrounded and unclamped, rather than integers. A decode into pixels
+ * refuses it.
  */
 #define PNJ2K_FLOAT_PLANES 4
 
@@ -1724,6 +1725,7 @@ typedef struct pnj2k_decode_params {
    * components suggest. `PNJ2K_FORMAT_RGBA8` takes one to three
    * channels as well as four: grey is put into red, green and blue, and
    * alpha is 255 where there is none, as the decode packs the pixels.
+   * A decode into planes takes `PNJ2K_FORMAT_AUTO` alone.
    */
   uint32_t format;
   /**
@@ -3667,6 +3669,8 @@ void pnj2k_image_free(struct pnj2k_image *image);
  * fine data, an image's alpha, a component with no level synthesised and
  * an image of 32 by 32 pixels or fewer among them, which run in floating
  * point either way.
+ * A `format`, `PNJ2K_FLIP_ROWS` and `PNJ2K_SRGB`, which only pixels have,
+ * are `PNJ2K_INVALID_REQUEST`.
  * `*out` is set to the planes, or to NULL on every failure; free them with
  * `pnj2k_planes_free`.
  *

@@ -3900,6 +3900,87 @@ fn max_reduce_counts_only_the_levels_components_take() {
     assert_eq!(lenient(&b).max_reduce(), 0);
 }
 
+/// `decoded_shape` refuses a reduction past the levels of a tile-component
+/// the decode comes to, with the decode's error: not one of a tile the
+/// region misses, and one the colour transform joins to those asked for.
+#[test]
+fn decoded_shape_refuses_the_reductions_a_decode_refuses() {
+    use crate::{DecodeRequest, Decoder};
+    let cod = |mct: u8, levels: u8| [0, 0, 0, 1, mct, levels, 4, 4, 0, 1];
+    let mut qcd = vec![0x20];
+    qcd.extend([9 << 3; 10]);
+    let header = |tiles: u32, components: u16, mct: u8| {
+        let mut b = vec![0xFF, 0x4F];
+        seg(&mut b, SIZ, &siz(8 * tiles, 8, 8, components));
+        seg(&mut b, markers::COD, &cod(mct, 3));
+        seg(&mut b, markers::QCD, &qcd);
+        b
+    };
+    let mut one = Vec::new();
+    seg(&mut one, markers::COD, &cod(0, 1));
+    // Three levels, but one in the second of three tiles.
+    let tiles = eoc([
+        header(3, 1, 0),
+        tile_part(0, &[], &[0, 0], None),
+        tile_part(1, &one, &[0, 0], None),
+        tile_part(2, &[], &[0, 0], None),
+    ]
+    .concat());
+    // Three levels, but one in the third component, which the colour
+    // transform joins to the others, and then none joined.
+    let mut coc = Vec::new();
+    seg(&mut coc, markers::COC, &[2, 0, 1, 4, 4, 0, 1]);
+    let own = |mct| {
+        let packets = [0; 2 * 4 * 3];
+        eoc([
+            header(1, 3, mct),
+            coc.clone(),
+            tile_part(0, &[], &packets, None),
+        ]
+        .concat())
+    };
+    let whole = DecodeRequest::new;
+    let first = || whole().components(0..1);
+    // Each request with the most levels it can discard.
+    let cases = [
+        (&tiles, whole(), 1),
+        (&tiles, whole().region(0, 0, 1, 1), 3),
+        (&tiles, whole().region(1, 0, 1, 1), 1),
+        (&own(0), whole(), 1),
+        (&own(0), first(), 3),
+        (&own(1), first(), 1),
+    ];
+    for (i, (data, req, most)) in cases.into_iter().enumerate() {
+        let cs = lenient(data);
+        for reduce in 0..=4 {
+            let req = match i {
+                // The region's first tile, at each reduction.
+                1 => req.clone().region(0, 0, (8 >> reduce).max(1), 1),
+                // Its second.
+                2 => req.clone().region((8 >> reduce).max(1), 0, 1, 1),
+                _ => req.clone(),
+            }
+            .reduce(reduce);
+            let shape = cs.decoded_shape(&req);
+            let image = Decoder::new().decode(&cs, data, &req);
+            assert_eq!(
+                shape.is_ok(),
+                reduce <= most,
+                "case {i}, {reduce}: {shape:?}"
+            );
+            let image = image.map(|i| (i.width(), i.height()));
+            let shape = shape.map(|s| (s.width, s.height));
+            assert_eq!(shape, image, "case {i}, {reduce}");
+            #[cfg(feature = "rows")]
+            assert_eq!(cs.mip_size(&req, 0), shape, "case {i}, {reduce}");
+        }
+    }
+    // The main header alone, whose levels are every tile's.
+    let cs = Codestream::parse_main_header(&tiles, Mode::Lenient).unwrap();
+    cs.decoded_shape(&whole().reduce(3)).unwrap();
+    cs.decoded_shape(&whole().reduce(4)).unwrap_err();
+}
+
 /// A 64x64 RGBA texture as the encoder writes it for Second Life, its
 /// pixels drawn from `seed`.
 fn texture(seed: u8) -> Vec<u8> {

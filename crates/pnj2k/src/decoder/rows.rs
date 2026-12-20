@@ -4,8 +4,8 @@
 use std::sync::{Mutex, PoisonError};
 
 use super::{
-    DECODED_BYTES, Decoder, Joined, Path, Shape, comp_area, has_parts, requested, shape, start,
-    tile_path,
+    DECODED_BYTES, Decoder, Joined, Path, Shape, comp_area, decoded_shape, has_parts, requested,
+    shape, start, tile_path,
 };
 use crate::codestream::Codestream;
 use crate::output::{Decoded, Pixels};
@@ -278,7 +278,7 @@ pub(crate) fn mip_size_of(
     req: &DecodeRequest<'_>,
     level: u8,
 ) -> Result<(u32, u32), Error> {
-    let shape = shape(cs, req)?;
+    let shape = decoded_shape(cs, req)?;
     if usize::from(level) >= MOST_LEVELS {
         return Err(Error::InvalidRequest("no image has so many mip levels"));
     }

@@ -87,13 +87,17 @@ export interface DecodeOptions {
   /**
    * The pixel format. Default: one to four channels give gray, grayAlpha,
    * rgb or rgba, 16 bits a channel where any is deeper than 8.
+   * `decodePlanes` throws for one.
    */
   format?: PixelFormat;
-  /** Write the last row first, for bottom-up storage. */
+  /**
+   * Write the last row first, for bottom-up storage. `decodePlanes` throws
+   * for it.
+   */
   flipRows?: boolean;
   /**
    * Convert colours to sRGB as a JP2 file's colour specification says, and
-   * grey to sRGB's greyscale.
+   * grey to sRGB's greyscale. `decodePlanes` throws for it.
    */
   srgb?: boolean;
   /** Upsample subsampled components to the image's size. */
@@ -111,7 +115,7 @@ export interface DecodeOptions {
   fixedPoint?: boolean;
   /**
    * For `decodePlanes`: floating-point samples, unrounded and unclamped,
-   * rather than integers.
+   * rather than integers. A decode into pixels throws for it.
    */
   floatPlanes?: boolean;
 }

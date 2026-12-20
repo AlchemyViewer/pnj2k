@@ -1332,6 +1332,8 @@ pub(crate) unsafe fn decode_planes(
 /// fine data, an image's alpha, a component with no level synthesised and
 /// an image of 32 by 32 pixels or fewer among them, which run in floating
 /// point either way.
+/// A `format`, `PNJ2K_FLIP_ROWS` and `PNJ2K_SRGB`, which only pixels have,
+/// are `PNJ2K_INVALID_REQUEST`.
 /// `*out` is set to the planes, or to NULL on every failure; free them with
 /// `pnj2k_planes_free`.
 ///

@@ -136,6 +136,15 @@ Notable changes to the pnj2k crates. The format follows
   first is the new `PNJ2K_INVALID_IMAGE` and the second
   `PNJ2K_LIMIT_EXCEEDED`, where both were `PNJ2K_INVALID_REQUEST`;
   JavaScript's `code` gains `"invalidImage"` and `"internal"`.
+- **Breaking, and not a compile error.** A decode refuses an option that
+  asks for something other than what it gives, with `InvalidRequest`,
+  where it ignored it: `decode_planes` a format and flipped rows, and
+  `decode`, `decode_into` and `decoded_shape` floating-point planes. The
+  same holds in C and JavaScript. `fixed_point` and `interpolate`, which
+  say only how to decode, still do nothing where nothing is decoded that
+  way.
+- `Codestream::decoded_shape` refuses a `reduce` past the levels of a tile
+  the decode would come to, as the decode does, where it gave a shape.
 - **Breaking.** C API: `PNJ2K_ENCODE_NO_QUALITY_CAP` is gone. It asked for
   the default since ABI 6. Every constant of the header is now a plain
   number, which generators of other languages' bindings read.

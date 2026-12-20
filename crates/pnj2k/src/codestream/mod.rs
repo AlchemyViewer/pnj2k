@@ -1197,12 +1197,13 @@ impl Codestream {
     /// # Errors
     ///
     /// The [`Error::InvalidRequest`] and [`Error::Invalid`] a decode of
-    /// `req` fails with before it decodes anything: components that are not
-    /// in the image, a format whose channels differ from them, channels of
-    /// different sizes, more than four with no format, more levels
-    /// discarded than a codestream can have. A decode can still fail where
-    /// a tile-component has fewer levels than `req` discards; a `reduce` no
-    /// larger than [`max_reduce`](Self::max_reduce) never fails this way.
+    /// `req` into pixels fails with, whatever the data holds: components
+    /// that are not in the image, a format whose channels differ from them,
+    /// channels of different sizes, more than four with no format,
+    /// [floating-point planes](crate::DecodeRequest::float_planes), or more
+    /// levels discarded than a tile-component the decode comes to has. A
+    /// `reduce` no larger than [`max_reduce`](Self::max_reduce) never fails
+    /// this way.
     /// For a request that asks for [sRGB](crate::DecodeRequest::srgb), also
     /// the errors it lists, [`Error::Unsupported`] among them; and
     /// [`Error::OutOfMemory`] where the system refuses memory for a JP2

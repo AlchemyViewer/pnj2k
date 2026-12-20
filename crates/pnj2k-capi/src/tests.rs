@@ -1470,8 +1470,8 @@ fn a_reused_image_takes_the_stride_it_holds() {
     assert_eq!(decode(at(0), &mut img), PNJ2K_OK, "{}", dec.error());
     assert_eq!(img.stride, 8);
     let mut sized = image(&mut []);
-    assert_eq!(describe(at(2), &mut sized), PNJ2K_OK, "{}", dec.error());
-    assert_eq!((sized.stride, sized.size), (2, 4));
+    assert_eq!(describe(at(1), &mut sized), PNJ2K_OK, "{}", dec.error());
+    assert_eq!((sized.stride, sized.size), (4, 16));
     assert_eq!(describe(at(0), &mut sized), PNJ2K_BUFFER_TOO_SMALL);
     sized.stride = 0;
     assert_eq!(describe(at(0), &mut sized), PNJ2K_OK, "{}", dec.error());
@@ -2907,6 +2907,42 @@ fn planes_hold_each_component() {
         assert_eq!(pl.sample_type, pnj2k_sample_type::PNJ2K_SAMPLES_F32 as u32);
         assert_eq!(*pl.samples.cast::<f32>(), 128.0);
         pnj2k_planes_free(planes);
+    }
+}
+
+/// What only pixels have is refused of planes, and the other way round, by
+/// a decode and by the image info that says what it would give.
+#[test]
+fn options_a_decode_cannot_honour_are_refused() {
+    let data = sample(3);
+    let dec = Dec::new();
+    let cs = Cs::parse(&dec, &data);
+    let (at, len) = (data.as_ptr(), data.len());
+    let mut p = params();
+    // SAFETY: valid decoder, codestream, data, params, images and planes.
+    unsafe {
+        for (format, flags) in [
+            (pnj2k_pixel_format::PNJ2K_FORMAT_RGB8 as u32, 0),
+            (0, PNJ2K_FLIP_ROWS),
+            (0, PNJ2K_SRGB),
+        ] {
+            (p.format, p.flags) = (format, flags);
+            let mut planes = null_mut();
+            let s = pnj2k_decode_planes(dec.0, at, len, &raw const p, &raw mut planes);
+            assert_eq!(s, PNJ2K_INVALID_REQUEST, "{format}, {flags}");
+            assert!(planes.is_null());
+            let p = &raw const p;
+            let s = pnj2k_codestream_decode_planes(dec.0, cs.0, at, len, p, &raw mut planes);
+            assert_eq!(s, PNJ2K_INVALID_REQUEST, "{format}, {flags}");
+            assert!(planes.is_null());
+        }
+        (p.format, p.flags) = (0, PNJ2K_FLOAT_PLANES);
+        let mut buf = [0u8; 192];
+        let mut img = image(&mut buf);
+        let s = pnj2k_decode(dec.0, at, len, &raw const p, &raw mut img);
+        assert_eq!(s, PNJ2K_INVALID_REQUEST, "{}", dec.error());
+        let s = pnj2k_codestream_image_info(dec.0, cs.0, &raw const p, &raw mut img);
+        assert_eq!(s, PNJ2K_INVALID_REQUEST, "{}", dec.error());
     }
 }
 
