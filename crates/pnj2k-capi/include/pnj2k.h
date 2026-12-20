@@ -85,8 +85,15 @@
  * Starts a struct where it is declared, every field its default:
  *
  *   pnj2k_decode_params params = PNJ2K_INIT(pnj2k_decode_params);
+ *
+ * It takes C99 or C++11, and warns in neither of fields left out.
  */
-#define PNJ2K_INIT(type) { sizeof(type) }
+#ifdef __cplusplus
+#define PNJ2K_INIT(type) \
+  ([] { type pnj2k_init = type(); pnj2k_init.struct_size = sizeof(type); return pnj2k_init; }())
+#else
+#define PNJ2K_INIT(type) { .struct_size = sizeof(type) }
+#endif
 
 /**
  * The version of the ABI this library implements.
