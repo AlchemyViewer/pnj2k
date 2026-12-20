@@ -44,6 +44,7 @@ use crate::output::{
 use crate::pipeline::ahead::{self, Ahead, Shared};
 use crate::pipeline::relay::{self, Crew, Pipe, Tap};
 use crate::pipeline::{self, Chain, Ctx, HeldRows, Input, Lane, Lines, Ops, Setup};
+use crate::rows::RowTap;
 use crate::tier1;
 use crate::tier2::{self, Keep, Packets, TilePackets};
 use crate::tile::{
@@ -1223,9 +1224,15 @@ enum Target<'t> {
         x0: u32,
         y0: u32,
         flip: bool,
-        /// The bytes of the whole image's pixels before `out`: none,
-        /// but for a band of rows, which has the bytes of its own rows.
+        /// The rows of the whole image before `out`: none, but for a band
+        /// of rows, which has the bytes of its own rows. Their bytes may be
+        /// more than a `usize` counts, where `out` is all that is held of
+        /// the image.
         skip: usize,
+        /// Where the rows go as they are written, in a decode that hands
+        /// them out a band at a time ([`crate::rows`]): `out` then holds a
+        /// band of rows, from the row `skip` says.
+        rows: RowTap<'t>,
         /// Whether the pixels are RGBA of one to three channels: grey put
         /// into red, green and blue, and alpha 255 where the channels
         /// have none ([`widens`]).
@@ -1236,7 +1243,16 @@ enum Target<'t> {
     Wide(Wide<'t>),
 }
 
-impl Target<'_> {
+impl<'t> Target<'t> {
+    /// Where the rows go as they are written, in a decode that hands them
+    /// out ([`crate::rows`]).
+    fn tap(&self) -> RowTap<'t> {
+        match self {
+            Target::Pixels { rows, .. } => *rows,
+            _ => RowTap::NONE,
+        }
+    }
+
     /// Whether the target's pixels are RGBA of fewer channels.
     fn rgba(&self) -> bool {
         matches!(self, Target::Pixels { rgba: true, .. })
@@ -2147,10 +2163,9 @@ impl Decoder {
                 data,
                 req,
                 started,
-                &mut pixels,
-                stride,
-                shape.height,
+                (&mut pixels, stride, shape.height),
                 counted,
+                RowTap::NONE,
             )?;
             return Ok(Image {
                 width: shape.width,
@@ -2305,10 +2320,9 @@ impl Decoder {
                 data,
                 req,
                 started,
-                buf,
-                out.stride,
-                shape.height,
+                (buf, out.stride, shape.height),
                 counted,
+                RowTap::NONE,
             )?;
             return Ok(Decoded {
                 format: shape.format,
@@ -2407,10 +2421,9 @@ impl Decoder {
         data: &[u8],
         req: &DecodeRequest<'_>,
         (comps, area, mut w): (Range<u16>, Rect, Warnings),
-        out: &mut [u8],
-        stride: usize,
-        height: u32,
+        (out, stride, height): (&mut [u8], usize, u32),
         counted: u64,
+        rows: RowTap<'_>,
     ) -> Result<Run, Error> {
         let siz = &cs.siz;
         self.counted = counted;
@@ -2423,6 +2436,7 @@ impl Decoder {
             y0: origin.y0,
             flip: req.flip_rows,
             skip: 0,
+            rows,
             rgba: widens(req, &comps),
         };
         let mut reach = ReachAcc::new(cs.min_levels(), req.reduce);
@@ -2681,7 +2695,7 @@ impl Decoder {
         w: &mut Warnings,
         walked: &mut Walked,
     ) -> Result<(), Error> {
-        if self.tiles_at_once(cs, data, req, comps, area, target, reach, w) {
+        if !target.tap().on() && self.tiles_at_once(cs, data, req, comps, area, target, reach, w) {
             return Ok(());
         }
         for t in 0..cs.siz.tiles() {
@@ -2971,6 +2985,7 @@ impl Decoder {
         let jobs = self.tile_jobs(tile, req);
         let pixels = matches!(target, Target::Pixels { .. });
         if jobs > 1
+            && !target.tap().on()
             && let Some(mid) = band_line(cs, t, p, req, comps, area, pixels)
             && self.lines_tile_bands(
                 cs, data, t, p, req, comps, mct_ok, tile, target, w, mid, jobs,
@@ -3409,6 +3424,7 @@ impl Decoder {
             y0,
             flip,
             skip,
+            rows: tap,
             rgba,
         } = target
         else {
@@ -3416,9 +3432,10 @@ impl Decoder {
         };
         let (stride, height, x0, y0, flip, skip) = (*stride, *height, *x0, *y0, *flip, *skip);
         let rgba = *rgba;
+        let tap = *tap;
         let rows = (mid - y0) as usize;
         let cut = if flip { height as usize - rows } else { rows };
-        let (head, tail) = out.split_at_mut((cut * stride).saturating_sub(skip));
+        let (head, tail) = out.split_at_mut(cut.saturating_sub(skip) * stride);
         let (head, tail) = (
             Target::Pixels {
                 out: head,
@@ -3428,6 +3445,7 @@ impl Decoder {
                 y0,
                 flip,
                 skip,
+                rows: tap,
                 rgba,
             },
             Target::Pixels {
@@ -3437,7 +3455,8 @@ impl Decoder {
                 x0,
                 y0,
                 flip,
-                skip: skip.max(cut * stride),
+                skip: skip.max(cut),
+                rows: tap,
                 rgba,
             },
         );
@@ -4330,7 +4349,11 @@ fn pull_lines(
             };
             let rect = rect_of(parts, usize::from(comps.start));
             let straight = parts.straight(comps, mct).filter(|_| !copied());
+            // Rows handed out a band at a time go into a band of four, a
+            // line at a time.
+            let banded = target.tap().on();
             if let Some(path) = straight
+                && !banded
                 && parts.runs(path, comps, ctx, held)
             {
                 #[cfg(test)]
@@ -4347,6 +4370,7 @@ fn pull_lines(
                     // channel's level holds its lines whole, those after it
                     // go out from where they lie, with nothing to work out.
                     if y == rect.y0 + 1
+                        && !banded
                         && parts.pixels_held(path, target, comps, mct, y, rect.y1, held)
                     {
                         #[cfg(test)]
@@ -4354,6 +4378,7 @@ fn pull_lines(
                         break;
                     }
                     parts.pixels_straight(path, target, comps, mct, y, ctx, held)?;
+                    row_written(target, y)?;
                     continue;
                 }
                 for c in first..last {
@@ -4363,6 +4388,7 @@ fn pull_lines(
                     parts.colour();
                 }
                 parts.pixels(target, comps, rect, y)?;
+                row_written(target, y)?;
             }
         }
         // Into 16-bit pixels, a channel's line at a time as into its plane.
@@ -4974,6 +5000,43 @@ fn run_lines<'h, 'g: 'h, T: Lane>(
     Ok(count)
 }
 
+/// Hands out the band of rows that row `y` of a target of pixels ends,
+/// where the decode hands its rows out a band at a time ([`crate::rows`]):
+/// its rows, the last `y`, from the band's first, and the target goes on
+/// to the next band. Nothing otherwise.
+#[inline(always)]
+#[cfg_attr(
+    not(feature = "rows"),
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "the form the `rows` feature's takes"
+    )
+)]
+fn row_written(target: &mut Target<'_>, y: u32) -> Result<(), Error> {
+    #[cfg(feature = "rows")]
+    if let Target::Pixels {
+        out,
+        stride,
+        height,
+        y0,
+        skip,
+        rows,
+        ..
+    } = target
+        && rows.on()
+    {
+        let next = y - *y0 + 1;
+        if next.is_multiple_of(crate::rows::BAND) || next == *height {
+            let top = (next - 1) / crate::rows::BAND * crate::rows::BAND;
+            rows.base(top, next - top, out, *stride)?;
+            *skip = next as usize;
+        }
+    }
+    #[cfg(not(feature = "rows"))]
+    let _ = (target, y);
+    Ok(())
+}
+
 /// Where lines of pixels lie in a target's bytes: `count` lines of `width`
 /// pixels of `channels`, the first line's first byte at `first` and each
 /// line's `step` bytes on from the one before's, back where the lines are
@@ -5063,7 +5126,7 @@ fn pixel_lines<'t>(
     };
     let channels = if *rgba { 4 } else { channels };
     let row = output::flip_row((y - *y0) as usize, *height as usize, *flip);
-    let first = row * *stride + (rect.x0 - *x0) as usize * channels - *skip;
+    let first = (row - *skip) * *stride + (rect.x0 - *x0) as usize * channels;
     // A row's bytes, which no buffer holds more of than `isize::MAX`.
     let step = *stride as isize;
     let at = PixelLines {
@@ -5127,7 +5190,7 @@ fn pixel_row<'t>(
     };
     let channels = if *rgba { 4 } else { channels };
     let row = output::flip_row((y - *y0) as usize, *height as usize, *flip);
-    let start = row * *stride + (rect.x0 - *x0) as usize * channels - *skip;
+    let start = (row - *skip) * *stride + (rect.x0 - *x0) as usize * channels;
     Some(&mut out[start..start + rect.width() as usize * channels])
 }
 
@@ -6202,6 +6265,13 @@ struct Shape {
     /// where the channels are the components as they stand, in 32-bit
     /// integers of the format's own depth.
     rows: bool,
+    /// Whether the pixels are RGBA of one to three channels, widened as
+    /// they are packed.
+    #[cfg_attr(
+        not(feature = "rows"),
+        expect(dead_code, reason = "rows handed out are not widened")
+    )]
+    rgba: bool,
 }
 
 impl Shape {
@@ -6885,6 +6955,7 @@ fn shape(cs: &Codestream, req: &DecodeRequest<'_>) -> Result<Shape, Error> {
             mapped: 0,
             conversion: None,
             rows: false,
+            rgba: format.channels() != comps.len(),
         });
     }
     let siz = &cs.siz;
@@ -6982,6 +7053,7 @@ fn shape(cs: &Codestream, req: &DecodeRequest<'_>) -> Result<Shape, Error> {
         mapped,
         conversion,
         rows,
+        rgba: format.channels() != planes.len(),
     })
 }
 
@@ -7146,7 +7218,7 @@ fn fill(target: &mut Target<'_>, index: usize, region: Rect, channels: usize) {
             let size = if *rgba { 4 } else { channels };
             for y in region.y0..region.y1 {
                 let row = output::flip_row((y - *y0) as usize, *height as usize, *flip);
-                let start = row * *stride + (region.x0 - *x0) as usize * size - *skip;
+                let start = (row - *skip) * *stride + (region.x0 - *x0) as usize * size;
                 let pixels =
                     out[start..start + region.width() as usize * size].chunks_exact_mut(size);
                 for px in pixels {
@@ -7203,7 +7275,7 @@ fn put_plane(target: &mut Target<'_>, index: usize, channels: usize, plane: &Pla
     let size = if *rgba { 4 } else { channels };
     for y in 0..plane.height {
         let row = output::flip_row((plane.y0 + y - *y0) as usize, *height as usize, *flip);
-        let start = row * *stride + (plane.x0 - *x0) as usize * size - *skip;
+        let start = (row - *skip) * *stride + (plane.x0 - *x0) as usize * size;
         let pixels = out[start..start + plane.width as usize * size].chunks_exact_mut(size);
         for (x, px) in pixels.enumerate() {
             let v = plane.get(x as u32, y).clamp(0, 255) as u8;
@@ -7410,6 +7482,8 @@ impl ReachAcc {
 }
 
 mod at_once;
+#[cfg(feature = "rows")]
+mod rows;
 
 #[cfg(test)]
 mod tests;

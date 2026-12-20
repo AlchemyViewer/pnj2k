@@ -25,6 +25,7 @@ mod latin9;
 mod limits;
 mod output;
 mod pipeline;
+mod rows;
 mod tier1;
 mod tier2;
 mod tile;
@@ -54,6 +55,10 @@ pub mod decode {
     pub use crate::output::{
         Decoded, DecodedShape, Image, ImageMut, PixelFormat, Pixels, Plane, Planes, Reach, Samples,
     };
+    #[cfg(feature = "rows")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "rows")))]
+    #[doc(inline)]
+    pub use crate::rows::{RowSink, Rows};
 }
 
 pub mod encode {

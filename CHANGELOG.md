@@ -8,6 +8,10 @@ Notable changes to the pnj2k crates. The format follows
 
 ### Added
 
+- `Decoder::decode_rows` (feature `rows`) hands a decode's rows to a
+  `RowSink` four at a time as they are made. Most decodes of an image one
+  tile across make no image of the decode's size; its documentation lists
+  the conditions.
 - JavaScript bindings, `crates/pnj2k-wasm`, which `cargo xtask wasm`
   builds into an npm package of the codec compiled to WebAssembly with
   SIMD, for browsers, workers, bundlers, Deno and Node. They do what the
@@ -36,7 +40,8 @@ Notable changes to the pnj2k crates. The format follows
   green and blue, and alpha is 255 where there is none. Under the
   conditions `Decoder::decode_into` gives, the channels are
   widened as the decode packs them into the pixels, so a decode into a
-  caller's buffer still allocates nothing once warm.
+  caller's buffer still allocates nothing once warm. `decode_rows` still
+  gives the channels the components do.
 - `Codestream::code_block_style`: the code-block style a tile-component's
   code-blocks are coded with, from the tile's COC and COD marker segments
   and the main header's, as a decode takes it. `Info::code_block_style`
