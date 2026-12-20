@@ -901,6 +901,9 @@ A corpus sample contains codestreams (`.j2c`), and a tab-separated
 
 ### Timing decoders
 
+`pnj2k bench <dir>` (`pnj2k-cli`) times decodes and encodes of any folder
+of codestreams, and of prefixes of them, by size class.
+
 `cargo xtask baseline <dir> --pin <core>` times pnj2k, OpenJPEG,
 hayro-jpeg2000 and j2k in release mode, on one pinned core. It counts
 allocations, and compares decodes with the decoder in `PNJ2K_REF_DECODE`

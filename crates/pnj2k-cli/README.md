@@ -511,6 +511,74 @@ check: the output decodes to the input's samples
   | A region-of-interest shift past 37 bit-planes, which HTJ2K does not allow | refused | the shift is lowered to the least that still sets the region apart, which HTJ2K always allows |
   | A JP2 file of more than one opacity channel, or of one of a single colour, which a JPH file cannot hold | refused | those channel definitions are left out |
 
+### `pnj2k bench <path>...`
+
+Times decodes and encodes of every codestream, JP2 or JPH file in the
+paths given (folders searched throughout, following no link in them),
+and of prefixes of them, and
+reports megapixels a second by size class and channel count, with what
+the machine was and was doing:
+
+    $ pnj2k bench corpus --cpu 12 --runs 3
+    pnj2k 0.3.0 bench
+    CPU        AMD Ryzen 9 9950X3D 16-Core Processor (32 logical), AVX-512
+    System     Microsoft Windows [Version 10.0.26200.9974]
+    Pinning    pinned to CPU 12
+    Power      power plan Balanced
+    Load       before: all CPUs 7% busy, CPU 12 0%, CPU 13 0%
+               after:  all CPUs 10% busy, CPU 12 0%, CPU 13 1%
+    Runs       least of 3 after one, 1 thread(s), reduce 0; guard 432 us at least, 436 at the end; 219 measurement(s) stayed disturbed
+    Files      160 read, 0 failed
+
+    Megapixels a second, by largest side and channels:
+    side        ch  files        MP    decode    encode
+    ...
+    <= 512       3     19      4.59      71.2      75.5
+    <= 1024      3     51     51.64     116.9     118.9
+    <= 1024      4     14     14.68      94.8      87.9
+    <= 2048      3     25    102.76     120.4     132.2
+    ...
+
+Each figure is a file's least time over its runs, after one that is not
+timed, summed over the files of a size class: a decode takes parsing the
+codestream and decoding it into a buffer kept from one decode to the
+next, as a viewer does. Each measurement is guarded: a fixed piece of
+arithmetic is timed before and after it, and a measurement taken while
+that reads more than 5% over the least of its last 512 readings is
+taken again, up to three times; the report counts those that stayed
+disturbed, as a busy SMT sibling of the CPU pinned to leaves them.
+
+A file that cannot be read, parsed, decoded or encoded is reported with
+why, and the others are timed and make up the figures.
+
+Options:
+
+- `--decode`, `--encode` say what to time; with neither, both. An encode
+  is of each decoded image, with Second Life's preset, lossless where the
+  file is.
+- `--prefixes LIST` decodes prefixes of each file too: percentages of its
+  bytes (`25%`), byte counts (`600`, `2000`, the first fetches a viewer
+  makes), or `layers`, where each quality layer ends. A prefix that ends
+  inside the main header is not timed, since it does not decode.
+- `--cpu N` pins the tool to logical CPU N, or to a list (`0,2,4`), with
+  the system's own tool (PowerShell on Windows, `taskset` on Linux; macOS
+  has no CPU affinity); `--cpu none` does not pin. The last CPU the tool
+  may run on by default, and on Linux only those: the affinity it is
+  started with, as `taskset` sets one, is kept to.
+- `--threads N` decodes and encodes on N threads; one by default.
+- `--runs N` times each file N times after one untimed run; 5 by default.
+- `--reduce N` discards N resolution levels in every decode.
+- `--json` writes the machine, every file's times and the tables as JSON.
+- `--stages` adds each stage's share of the least decode, by size class:
+  packet headers, code-blocks, the wavelet, packing and the rest (the tool
+  built with its `timing` feature, which slows every decode a little).
+
+The power plan is the active Windows power scheme, the CPU governor,
+energy preference and platform profile on Linux, or the low-power mode
+on macOS. The load is the share of every CPU and of the CPUs pinned to
+and their SMT siblings that was busy over a second, on Windows and
+Linux, and the load averages on Linux and macOS.
+
 ## Image formats
 
 `decode` writes, by the output's extension:
@@ -554,8 +622,8 @@ check: the output decodes to the input's samples
 | Code | Meaning |
 |---|---|
 | 0 | Success. |
-| 1 | A file could not be read, parsed, decoded, encoded or written. `info` exits 1 if any file failed, after describing the rest. |
-| 2 | A usage error: arguments that are missing or malformed, an output extension the tool does not write, an output that names an input file (which the tool never writes over), or a request the image cannot meet, such as components it does not have, more levels discarded than it has, or an output format that cannot hold its channels. |
+| 1 | A file could not be read, parsed, decoded, encoded or written. `info` and `bench` exit 1 if any file failed, after describing or timing the rest. |
+| 2 | A usage error: arguments that are missing or malformed, an output extension the tool does not write, an output that names an input file (which the tool never writes over), or a request the image cannot meet, such as components it does not have, more levels discarded than it has, or an output format that cannot hold its channels. `bench` exits 2 if that is why every file that failed did. |
 
 Errors go to standard error as `error: <file>: <what failed>: <why>`,
 and warnings as `warning: <file>: <warning>`.

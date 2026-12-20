@@ -2145,3 +2145,191 @@ fn encode_reads_one_bit_pngs_and_refuses_sides_past_the_encoders() {
     assert_exit(&out, 1);
     assert!(stderr(&out).contains("32768"), "{}", stderr(&out));
 }
+
+/// `bench` times every codestream of a folder, by size, with prefixes,
+/// and says what the machine was doing; JSON or text.
+#[test]
+fn bench_times_a_folder_of_codestreams() {
+    let dir = scratch("bench");
+    let input = dir.join("in.png");
+    for (name, width, height, channels) in [("a", 64, 48, 3), ("b", 33, 20, 4), ("c", 128, 128, 1)]
+    {
+        let pixels = gradient(width, height, channels);
+        write_png(&input, width, height, channels, &pixels);
+        let j2c = dir.join(format!("{name}.j2c"));
+        let out = pnj2k([
+            "encode",
+            path_str(&input),
+            "-o",
+            path_str(&j2c),
+            "--second-life",
+        ]);
+        assert_exit(&out, 0);
+    }
+    std::fs::write(dir.join("notes.txt"), "not a codestream").unwrap();
+    let out = pnj2k([
+        "bench",
+        path_str(&dir),
+        "--runs",
+        "1",
+        "--cpu",
+        "none",
+        "--decode",
+        "--encode",
+        "--prefixes",
+        "600,50%,layers",
+        "--json",
+    ]);
+    assert_exit(&out, 0);
+    let json = stdout(&out);
+    for field in [
+        "\"machine\"",
+        "\"power\"",
+        "\"load_before\"",
+        "\"pinning\": \"not pinned\"",
+        "\"classes\"",
+        "\"decode_mp_s\"",
+        "\"encode_mp_s\"",
+        "\"prefix\": \"50%\"",
+        "\"prefix\": \"layer 1\"",
+    ] {
+        assert!(json.contains(field), "{field} in {json}");
+    }
+    assert_eq!(json.matches("\"path\"").count(), 3, "{json}");
+    let out = pnj2k([
+        "bench",
+        path_str(&dir),
+        "--runs",
+        "1",
+        "--cpu",
+        "none",
+        "--decode",
+    ]);
+    assert_exit(&out, 0);
+    assert!(
+        stdout(&out).contains("Megapixels a second"),
+        "{}",
+        stdout(&out)
+    );
+    let out = pnj2k(["bench", path_str(&dir), "--prefixes", "0%"]);
+    assert_exit(&out, 2);
+    let out = pnj2k(["bench", path_str(&dir), "--cpu", "100000"]);
+    assert_exit(&out, 2);
+}
+
+/// `bench` of `paths`, each decode timed once, as JSON.
+fn bench_json(paths: &[&Path]) -> Output {
+    let mut args = vec!["bench"];
+    args.extend(paths.iter().map(|p| path_str(p)));
+    args.extend(["--runs", "1", "--cpu", "none", "--decode", "--json"]);
+    pnj2k(args)
+}
+
+/// Encodes a small texture at `path`.
+fn small_texture(path: &Path) {
+    let input = path.with_extension("png");
+    write_png(&input, 32, 32, 3, &gradient(32, 32, 3));
+    let args = ["encode", path_str(&input), "-o", path_str(path)];
+    assert_exit(&pnj2k(args), 0);
+    std::fs::remove_file(input).unwrap();
+}
+
+/// `bench` times the files it can, then exits as its failures say: 1 where
+/// a file could not be read or decoded, and 2 where the request does not
+/// fit the images. Each failure is in the report and on standard error.
+#[test]
+fn bench_exits_with_its_files_failures() {
+    let dir = scratch("bench-failures");
+    let (good, bad) = (dir.join("good.j2c"), dir.join("bad.j2c"));
+    small_texture(&good);
+    std::fs::write(&bad, "not a codestream").unwrap();
+    let gone = dir.join("gone.j2c");
+    let out = bench_json(&[&bad, &gone, &good]);
+    assert_exit(&out, 1);
+    let json = stdout(&out);
+    assert_eq!(json.matches("\"path\"").count(), 3, "{json}");
+    assert_eq!(json.matches("\"error\"").count(), 2, "{json}");
+    assert_eq!(json.matches("\"decode_ms\": null").count(), 2, "{json}");
+    for failed in [&bad, &gone] {
+        let message = format!("error: {}: ", path_str(failed));
+        assert!(stderr(&out).contains(&message), "{}", stderr(&out));
+    }
+    let reduced = |paths: &[&Path]| {
+        let mut args = vec!["bench", "--reduce", "30", "--cpu", "none"];
+        args.extend(paths.iter().map(|p| path_str(p)));
+        pnj2k(args)
+    };
+    let out = reduced(&[&good]);
+    assert_exit(&out, 2);
+    assert!(
+        stdout(&out).contains("1 read, 1 failed"),
+        "{}",
+        stdout(&out)
+    );
+    assert_exit(&reduced(&[&good, &bad]), 1);
+}
+
+/// Makes `link` a link to the folder `to`: on Windows a junction, which
+/// takes no privilege.
+fn link_folder(to: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(to, link).unwrap();
+    #[cfg(windows)]
+    {
+        let args = ["/C", "mklink", "/J", path_str(link), path_str(to)];
+        let out = Command::new("cmd").args(args).output().unwrap();
+        assert_exit(&out, 0);
+    }
+}
+
+/// Makes `link` a link to the file `to`, where the system lets it: Windows
+/// asks for a privilege.
+fn link_file(to: &Path, link: &Path) -> bool {
+    #[cfg(unix)]
+    return std::os::unix::fs::symlink(to, link).is_ok();
+    #[cfg(windows)]
+    return std::os::windows::fs::symlink_file(to, link).is_ok();
+}
+
+/// `bench` follows no link in a folder it searches, so that one that leads
+/// back up is no loop and none leads out of the folder; but a path given
+/// may be a link.
+#[test]
+fn bench_follows_no_link_in_a_folder() {
+    let dir = scratch("bench-links");
+    let (inside, outside) = (dir.join("inside"), dir.join("outside"));
+    let deep = inside.join("deep");
+    std::fs::create_dir_all(&deep).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    small_texture(&deep.join("a.j2c"));
+    small_texture(&outside.join("b.j2c"));
+    link_folder(&inside, &deep.join("up"));
+    link_folder(&outside, &inside.join("out"));
+    link_file(&outside.join("b.j2c"), &inside.join("c.j2c"));
+    let given = dir.join("given");
+    link_folder(&inside, &given);
+    for folder in [&inside, &given] {
+        let out = bench_json(&[folder]);
+        assert_exit(&out, 0);
+        let json = stdout(&out);
+        assert_eq!(json.matches("\"path\"").count(), 1, "{json}");
+        assert!(json.contains("a.j2c"), "{json}");
+    }
+}
+
+/// `bench` decodes the first four components of an image of more, and
+/// reports it with the images of four channels.
+#[test]
+fn bench_reports_the_channels_it_decodes() {
+    let dir = scratch("bench-channels");
+    let (input, j2c) = (dir.join("in.pam"), dir.join("five.j2c"));
+    write_pam(&input, 32, 32, 5, &gradient(32, 32, 5));
+    let args = ["encode", path_str(&input), "-o", path_str(&j2c)];
+    assert_exit(&pnj2k(args), 0);
+    let out = bench_json(&[&dir]);
+    assert_exit(&out, 0);
+    let json = stdout(&out);
+    // The file's, and its class's.
+    assert_eq!(json.matches("\"channels\": 4").count(), 2, "{json}");
+    assert!(!json.contains("\"channels\": 5"), "{json}");
+}

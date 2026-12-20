@@ -10,6 +10,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
+mod bench;
 mod decode;
 mod encode;
 mod failure;
@@ -45,6 +46,10 @@ enum Command {
     /// JPH file, without decoding to pixels: the output decodes to the same
     /// samples.
     Transcode(transcode::TranscodeArgs),
+    /// Time decodes and encodes of a folder of codestreams, by image size
+    /// and of prefixes of them, pinned to a core, with the machine's power
+    /// plan or governor and load.
+    Bench(Box<bench::BenchArgs>),
 }
 
 fn main() -> ExitCode {
@@ -54,6 +59,7 @@ fn main() -> ExitCode {
         Command::Decode(args) => decode::run(args),
         Command::Encode(args) => encode::run(args),
         Command::Transcode(args) => transcode::run(args),
+        Command::Bench(args) => bench::run(args),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
