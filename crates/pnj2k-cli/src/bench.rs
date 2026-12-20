@@ -99,6 +99,7 @@ struct Row {
     path: String,
     width: u32,
     height: u32,
+    /// The channels decoded; the codestream's components where it was not.
     channels: u16,
     reversible: bool,
     bytes: usize,
@@ -401,6 +402,7 @@ fn measure(
     let shape = cs.decoded_shape(&req.clone().format(eight_bits(&cs, &req)?))?;
     let req = req.format(shape.format);
     (row.width, row.height) = (shape.width, shape.height);
+    row.channels = shape.format.channels() as u16;
     let stride = shape.width as usize * shape.format.channels();
     let len = stride * shape.height as usize;
     pixels.resize(len, 0);

@@ -2316,3 +2316,20 @@ fn bench_follows_no_link_in_a_folder() {
         assert!(json.contains("a.j2c"), "{json}");
     }
 }
+
+/// `bench` decodes the first four components of an image of more, and
+/// reports it with the images of four channels.
+#[test]
+fn bench_reports_the_channels_it_decodes() {
+    let dir = scratch("bench-channels");
+    let (input, j2c) = (dir.join("in.pam"), dir.join("five.j2c"));
+    write_pam(&input, 32, 32, 5, &gradient(32, 32, 5));
+    let args = ["encode", path_str(&input), "-o", path_str(&j2c)];
+    assert_exit(&pnj2k(args), 0);
+    let out = bench_json(&[&dir]);
+    assert_exit(&out, 0);
+    let json = stdout(&out);
+    // The file's, and its class's.
+    assert_eq!(json.matches("\"channels\": 4").count(), 2, "{json}");
+    assert!(!json.contains("\"channels\": 5"), "{json}");
+}
