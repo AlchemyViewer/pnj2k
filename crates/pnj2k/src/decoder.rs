@@ -1427,21 +1427,27 @@ impl FromCoefficient for f64 {
 /// How many reference grid points at full resolution apart the pixels of a
 /// decode that upsamples lie.
 ///
-/// A decode that converts to sRGB renders the image, which T.800
-/// I.5.3.1.1 does "lacking other rendering or expansion directives" at
-/// its default size: the grid divided by M, the greatest common divisor of
-/// every component's subsampling either way (Formulas I-1 and I-2), which
-/// is 1 wherever a component is not subsampled. That is the size a decode
-/// that neither converts nor upsamples gives of components subsampled
-/// alike. One also asked to [upsample](DecodeRequest::upsample), an
-/// expansion directive, takes the grid itself, as an upsampling alone
-/// does.
+/// A decode that converts to sRGB renders the image at its default size
+/// ([`default_pitch`]). One also asked to
+/// [upsample](DecodeRequest::upsample), an expansion directive, takes the
+/// grid itself, as an upsampling alone does.
 fn pitch(siz: &Siz, req: &DecodeRequest<'_>) -> u8 {
-    fn gcd(a: u8, b: u8) -> u8 {
-        if b == 0 { a } else { gcd(b, a % b) }
-    }
     if !req.srgb || req.upsample {
         return 1;
+    }
+    default_pitch(siz)
+}
+
+/// How many reference grid points apart the pixels of an image at its
+/// default size lie, at which T.800 I.5.3.1.1 renders it "lacking other
+/// rendering or expansion directives": the grid divided by M, the greatest
+/// common divisor of every component's subsampling either way (Formulas
+/// I-1 and I-2), which is 1 wherever a component is not subsampled. That is
+/// the size a decode that neither converts nor upsamples gives of
+/// components subsampled alike.
+pub(crate) fn default_pitch(siz: &Siz) -> u8 {
+    fn gcd(a: u8, b: u8) -> u8 {
+        if b == 0 { a } else { gcd(b, a % b) }
     }
     let m = siz
         .components

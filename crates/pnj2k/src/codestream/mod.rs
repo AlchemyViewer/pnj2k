@@ -798,10 +798,11 @@ impl Codestream {
     /// it. 0 where the image itself is smaller either way, and never past
     /// [`max_reduce`](Self::max_reduce), so a decode takes it as it is.
     ///
-    /// The pixels are those of components subsampled alike, or, where they
-    /// differ, of a decode that
-    /// [upsamples](crate::DecodeRequest::upsample) them to one size, which
-    /// each keeps a sample for.
+    /// The pixels are those of components subsampled alike. Where they
+    /// differ, they are those of a decode to
+    /// [sRGB](crate::DecodeRequest::srgb), the fewest that a decode which
+    /// [upsamples](crate::DecodeRequest::upsample) them gives, and each
+    /// component keeps a sample to upsample.
     ///
     /// # Examples
     ///
@@ -832,7 +833,15 @@ impl Codestream {
             .components
             .iter()
             .all(|c| (c.dx, c.dy) == (first.dx, first.dy));
-        let image = if alike { samples(first) } else { grid };
+        // The fewest pixels a decode of the whole image gives: one to sRGB
+        // is at the default size, smaller than the grid where the
+        // subsamplings have a common divisor.
+        let image = if alike {
+            samples(first)
+        } else {
+            let m = crate::decoder::default_pitch(siz).into();
+            component_rect(grid, m, m)
+        };
         let holds = |reduce: u8| {
             let at = |rect| rect_at_level(rect, reduce.into());
             let pixels = at(image);

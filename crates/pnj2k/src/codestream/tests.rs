@@ -6818,10 +6818,11 @@ fn a_parse_takes_a_mode_limits_or_both() {
     assert!(over(Codestream::parse_main_header(&data, none)));
 }
 
-/// The levels to discard for a size are the most whose decode, as its shape
-/// says, is at least that size: of images off the grid's origin, of
+/// The levels to discard for a size are the most whose decodes, as their
+/// shapes say, are at least that size: of images off the grid's origin, of
 /// components subsampled alike and of ones a decode upsamples, which it
-/// refuses where one of them is left no sample.
+/// refuses where one of them is left no sample, and to sRGB, which gives
+/// fewer pixels where every component is subsampled.
 #[test]
 fn reduce_for_gives_the_smallest_decode_of_at_least_a_size() {
     use crate::encode::{ComponentRef, Components};
@@ -6834,6 +6835,10 @@ fn reduce_for_gives_the_smallest_decode_of_at_least_a_size() {
         (151, 90, 7, 1, &[(1, 1), (2, 2), (2, 2)]),
         (8, 8, 1, 1, &[(1, 1), (2, 2)]),
         (40, 9, 1, 1, &[(1, 1), (1, 4)]),
+        (64, 64, 0, 0, &[(2, 2), (4, 4), (4, 4)]),
+        (91, 50, 7, 2, &[(2, 4), (6, 2), (4, 2)]),
+        (90, 47, 1, 0, &[(3, 3), (6, 3)]),
+        (70, 33, 0, 5, &[(2, 1), (2, 1), (2, 1)]),
         (33, 7, 1, 0, &[(1, 1)]),
         (1, 1, 0, 0, &[(1, 1)]),
     ] {
@@ -6856,10 +6861,13 @@ fn reduce_for_gives_the_smallest_decode_of_at_least_a_size() {
             let mixed = separations.iter().any(|s| *s != separations[0]);
             let shapes: Vec<_> = (0..=levels)
                 .map(|r| {
-                    let req = DecodeRequest::new().reduce(r).upsample(mixed);
-                    let shape = cs.decoded_shape(&req);
-                    assert!(shape.is_ok() || mixed && r > 0, "{shape:?}");
-                    shape.map_or((0, 0), |s| (s.width, s.height))
+                    let req = DecodeRequest::new().reduce(r);
+                    let least = [req.clone().upsample(mixed), req.srgb(true)].map(|req| {
+                        let shape = cs.decoded_shape(&req);
+                        assert!(shape.is_ok() || mixed && r > 0, "{shape:?}");
+                        shape.map_or((0, 0), |s| (s.width, s.height))
+                    });
+                    (least[0].0.min(least[1].0), least[0].1.min(least[1].1))
                 })
                 .collect();
             for width in 0..=w + 1 {
