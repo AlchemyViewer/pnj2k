@@ -1818,6 +1818,7 @@ impl Executor for Timed<'_> {
     }
 
     fn run(&self, count: usize, job: &(dyn Fn(usize) + Sync)) {
+        let _outside = timing::outside();
         self.executor.run(count, &|i| {
             let _clock = timing::session(&self.sums, Stage::Other);
             job(i);
@@ -1825,6 +1826,7 @@ impl Executor for Timed<'_> {
     }
 
     fn run_in(&self, group: usize, count: usize, job: &(dyn Fn(usize) + Sync)) {
+        let _outside = timing::outside();
         self.executor.run_in(group, count, &|i| {
             let _clock = timing::session(&self.sums, Stage::Other);
             job(i);

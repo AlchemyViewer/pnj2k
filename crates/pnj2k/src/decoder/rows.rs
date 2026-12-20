@@ -260,6 +260,8 @@ impl RowSink for Guarded<'_> {
     fn rows(&mut self, rows: Rows<'_>) -> Result<(), Error> {
         self.req.cancelled()?;
         if self.error.is_none() {
+            #[cfg(feature = "timing")]
+            let _outside = crate::timing::outside();
             self.error = self.sink.rows(rows).err();
         }
         match self.error {

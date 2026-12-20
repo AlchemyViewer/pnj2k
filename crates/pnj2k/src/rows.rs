@@ -187,6 +187,7 @@ mod on {
 
     use crate::decoder::DECODED_BYTES;
     use crate::output::PixelFormat;
+    use crate::timing::{self, Stage};
     use crate::transform::{kernels, vector};
     use crate::{Error, limits};
 
@@ -802,6 +803,8 @@ mod on {
             band: &[u8],
             stride: usize,
         ) -> Result<(), Error> {
+            // The levels made; the sink's own time is the rest.
+            let _pack = timing::scope(Stage::Pack);
             self.send(0, top, count, band, stride);
             match &self.error {
                 Some(e) => Err(e.clone()),
@@ -812,6 +815,7 @@ mod on {
         /// Checks that every level was made whole, hands out the levels
         /// held for the alpha coverage, and gives the first error met.
         pub(crate) fn finish(mut self) -> Result<(), Error> {
+            let _pack = timing::scope(Stage::Pack);
             if let Some(e) = self.error {
                 return Err(e);
             }
@@ -1035,6 +1039,7 @@ mod on {
             if row >= level.height || row < level.made {
                 return Ok(());
             }
+            let _pack = timing::scope(Stage::Pack);
             let factor = if res == 0 { at.lowest } else { 1.0 };
             // Into a line done's buffer, or one more, counted.
             let spare = match level.spare[k].pop() {

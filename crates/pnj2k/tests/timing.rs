@@ -1,7 +1,8 @@
 //! The time a decode spends in each stage (`Decoder::timings`).
 #![cfg(feature = "timing")]
 
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use pnj2k::decode::{Executor, ImageMut, PixelFormat, ScopedThreads, Timings};
 use pnj2k::encode::{ComponentRef, Components, Quantisation};
@@ -191,5 +192,135 @@ fn threads_add_their_stages() {
             sum + slack >= t.wall && sum <= t.wall * threads + slack,
             "{t:?}: the stages {sum:?} on {threads} threads"
         );
+    }
+}
+
+/// Runs jobs on the caller's thread, and work of its own before each, as a
+/// thread pool runs other work on a thread that waits for a decode's jobs.
+struct Busy<'a>(&'a (dyn Fn() + Sync));
+
+impl Executor for Busy<'_> {
+    fn threads(&self) -> usize {
+        2
+    }
+
+    fn run(&self, count: usize, job: &(dyn Fn(usize) + Sync)) {
+        for i in 0..count {
+            (self.0)();
+            job(i);
+        }
+    }
+}
+
+/// A codestream whose packets have been read, as `data` came, so that a
+/// decode of it reads none.
+fn read(data: &[u8]) -> Codestream {
+    let mut cs = Codestream::parse(&data[..data.len() / 2], Mode::Lenient).unwrap();
+    cs.extend(data).unwrap();
+    cs
+}
+
+/// What an executor does on a decode's thread beside its jobs is the
+/// decode's rest, whatever it does: no stage of it is the decode's.
+#[test]
+fn an_executors_own_work_is_the_rest() {
+    let (data, small) = (texture(512, 512, 3), texture(64, 64, 3));
+    let cs = read(&data);
+    let took = Mutex::new(Duration::ZERO);
+    let work = || {
+        let start = Instant::now();
+        // Reads the small texture's packets, and waits.
+        read(&small);
+        std::thread::sleep(Duration::from_millis(2));
+        *took.lock().unwrap() += start.elapsed();
+    };
+    let busy = Busy(&work);
+    let mut decoder = Decoder::new();
+    let req = DecodeRequest::new().executor(&busy);
+    decoder.decode(&cs, &data, &req).unwrap();
+    let t = decoder.timings();
+    assert_eq!(t.parse, Duration::ZERO, "{t:?}");
+    assert!(t.tier1 > Duration::ZERO, "{t:?}");
+    let took = *took.lock().unwrap();
+    assert!(took > Duration::ZERO && t.other >= took, "{t:?}: {took:?}");
+    let slack = t.wall / 20 + Duration::from_micros(200);
+    let sum = stages(&t);
+    assert!(
+        sum <= t.wall + slack && sum + slack >= t.wall,
+        "{t:?}: the stages {sum:?}"
+    );
+}
+
+#[cfg(feature = "rows")]
+mod rows {
+    use pnj2k::decode::{MipFilter, Mips, RowSink, Rows};
+    use pnj2k::encode::Tiles;
+
+    use super::*;
+
+    /// A sink that waits, reads another texture's packets and decodes it
+    /// at each band.
+    struct Slow<'a> {
+        other: (&'a Codestream, &'a [u8]),
+        decoder: Decoder,
+        /// What the sink's calls took.
+        took: Duration,
+    }
+
+    impl RowSink for Slow<'_> {
+        fn rows(&mut self, _: Rows<'_>) -> Result<(), Error> {
+            let start = Instant::now();
+            std::thread::sleep(Duration::from_micros(500));
+            let (cs, data) = self.other;
+            read(data);
+            self.decoder.decode(cs, data, &DecodeRequest::new())?;
+            let inner = self.decoder.timings();
+            assert!(inner.parse > Duration::ZERO && inner.tier1 > Duration::ZERO);
+            self.took += start.elapsed();
+            Ok(())
+        }
+    }
+
+    /// A sink's time is the decode's rest, whatever the sink does, a decode
+    /// of its own too: the stages add up to the call, and none is the
+    /// sink's. So where the decode holds a band of rows, with each way of
+    /// making mip levels, and where it makes the image first.
+    #[test]
+    fn a_sinks_time_is_the_rest() {
+        let (across, small) = (texture(128, 128, 3), texture(32, 32, 3));
+        let tiles = EncodeParams::second_life()
+            .into_builder()
+            .tiles(Tiles::new(64, 64));
+        let tiled = encoded(128, 128, 3, tiles.build().unwrap());
+        let inner = Codestream::parse(&small, Mode::Lenient).unwrap();
+        let box_mips = Mips::new();
+        let wavelet = Mips::new().filter(MipFilter::Wavelet);
+        for (data, mips) in [
+            (&across, &box_mips),
+            (&across, &wavelet),
+            (&tiled, &box_mips),
+        ] {
+            let cs = read(data);
+            let mut sink = Slow {
+                other: (&inner, &small),
+                decoder: Decoder::new(),
+                took: Duration::ZERO,
+            };
+            let mut decoder = Decoder::new();
+            decoder
+                .decode_rows(&cs, data, &DecodeRequest::new(), 3, mips, &mut sink)
+                .unwrap();
+            let t = decoder.timings();
+            assert_eq!(t.parse, Duration::ZERO, "{t:?}");
+            assert!(t.tier1 > Duration::ZERO, "{t:?}");
+            assert!(t.pack > Duration::ZERO, "{t:?}");
+            assert!(t.other >= sink.took, "{t:?}: the sink {:?}", sink.took);
+            let slack = t.wall / 20 + Duration::from_micros(200);
+            let sum = stages(&t);
+            assert!(
+                sum <= t.wall + slack && sum + slack >= t.wall,
+                "{t:?}: the stages {sum:?}"
+            );
+        }
     }
 }

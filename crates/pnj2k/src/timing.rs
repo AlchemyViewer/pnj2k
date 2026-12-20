@@ -11,6 +11,11 @@
 //! which is how the stages are told apart in a decode that runs them line
 //! by line.
 //!
+//! The caller's code that a decode calls, a row sink's and an executor's,
+//! is the decode's rest ([`outside`]), whatever it does on the thread:
+//! another decode, which keeps a clock of its own, a transcode, or other
+//! work a thread pool runs while the decode waits for its jobs.
+//!
 //! Without the feature a scope holds nothing and its calls do nothing, so
 //! the decoder's code is what it was.
 
@@ -18,7 +23,7 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Stage {
     /// Whatever no other stage takes: laying a tile out, memory, waiting
-    /// on another thread.
+    /// on another thread, and the caller's own code.
     Other,
     /// Packet headers read (Tier-2).
     Parse,
@@ -26,13 +31,13 @@ pub(crate) enum Stage {
     Tier1,
     /// Dequantisation and the inverse wavelet.
     Wavelet,
-    /// The colour transform, conversions, and samples put into pixels or
-    /// planes.
+    /// The colour transform, conversions, samples put into pixels or
+    /// planes, and mip levels made.
     Pack,
 }
 
 #[cfg(feature = "timing")]
-pub(crate) use on::{Sums, scope, session};
+pub(crate) use on::{Sums, outside, scope, session};
 
 #[cfg(feature = "timing")]
 pub use on::Timings;
@@ -73,11 +78,12 @@ mod on {
         pub tier1: Duration,
         /// Dequantisation and the inverse wavelet.
         pub wavelet: Duration,
-        /// The colour transform, colour conversions, and samples put into
-        /// pixels or planes.
+        /// The colour transform, colour conversions, samples put into
+        /// pixels or planes, and, with the `rows` feature, mip levels made.
         pub pack: Duration,
         /// The rest: laying tiles out, memory, a decode's threads waiting
-        /// on one another.
+        /// on one another, and what a row sink or an executor does of its
+        /// own on them.
         pub other: Duration,
     }
 
@@ -112,6 +118,9 @@ mod on {
         sums: Arc<Sums>,
         stage: Stage,
         since: Instant,
+        /// Whether the thread runs the caller's code ([`outside`]): a stage
+        /// entered there is not this decode's.
+        outside: bool,
     }
 
     impl Clock {
@@ -132,7 +141,7 @@ mod on {
     fn switch(stage: Stage) -> Option<Stage> {
         CLOCK.with(|c| {
             let mut c = c.borrow_mut();
-            let clock = c.as_mut()?;
+            let clock = c.as_mut().filter(|clock| !clock.outside)?;
             clock.charge(Instant::now());
             Some(std::mem::replace(&mut clock.stage, stage))
         })
@@ -158,11 +167,43 @@ mod on {
         }
     }
 
+    /// The caller's code called, until dropped.
+    #[must_use]
+    pub(crate) struct Outside(Option<Stage>);
+
+    /// Takes the thread out of its decode's stages until dropped, while it
+    /// runs code of the caller's: its time is the decode's rest, and a
+    /// stage that code enters is nothing to the decode.
+    pub(crate) fn outside() -> Outside {
+        let stage = switch(Stage::Other);
+        if stage.is_some() {
+            set_outside(true);
+        }
+        Outside(stage)
+    }
+
+    fn set_outside(outside: bool) {
+        CLOCK.with(|c| {
+            if let Some(clock) = c.borrow_mut().as_mut() {
+                clock.outside = outside;
+            }
+        });
+    }
+
+    impl Drop for Outside {
+        fn drop(&mut self) {
+            if let Some(stage) = self.0 {
+                set_outside(false);
+                switch(stage);
+            }
+        }
+    }
+
     /// A thread's clock for a decode, from `stage`, until dropped.
     #[must_use]
     pub(crate) struct Session {
-        /// The clock the thread had, of another decode's work this one's
-        /// interrupts, given back as this ends.
+        /// The clock the thread had, of the decode whose call of the
+        /// caller's code led here, given back as this ends.
         previous: Option<Clock>,
         /// Whether the thread already worked for this decode, and keeps
         /// its clock.
@@ -173,11 +214,15 @@ mod on {
     /// up, in `stage`: on the decode's own thread, and on each thread as
     /// it runs one of the decode's jobs. A thread already working for the
     /// decode, running a job of it, keeps the clock it has.
+    ///
+    /// What another decode takes of a thread that [waits](outside) for it
+    /// is the waiting one's rest; what a job of the waiting decode itself
+    /// takes is in that job's stages, and is not its rest too.
     pub(crate) fn session(sums: &Arc<Sums>, stage: Stage) -> Session {
         CLOCK.with(|c| {
             let mut c = c.borrow_mut();
             if c.as_ref()
-                .is_some_and(|clock| Arc::ptr_eq(&clock.sums, sums))
+                .is_some_and(|clock| !clock.outside && Arc::ptr_eq(&clock.sums, sums))
             {
                 return Session {
                     previous: None,
@@ -189,8 +234,8 @@ mod on {
                 sums: Arc::clone(sums),
                 stage,
                 since: now,
+                outside: false,
             });
-            // The interrupted decode's time up to here is its own.
             if let Some(p) = &mut previous {
                 p.charge(now);
             }
@@ -217,14 +262,15 @@ mod on {
             CLOCK.with(|c| {
                 let mut c = c.borrow_mut();
                 let now = Instant::now();
+                let mut previous = self.previous.take();
                 if let Some(clock) = c.as_mut() {
                     clock.charge(now);
-                }
-                // The interrupted decode goes on from here: the time this
-                // one took is not its.
-                let mut previous = self.previous.take();
-                if let Some(p) = &mut previous {
-                    p.since = now;
+                    // Charged above: the same decode's, from here on.
+                    if let Some(p) = &mut previous
+                        && Arc::ptr_eq(&p.sums, &clock.sums)
+                    {
+                        p.since = now;
+                    }
                 }
                 *c = previous;
             });
