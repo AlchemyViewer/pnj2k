@@ -81,6 +81,7 @@ fn decode_gathered_held(
         let faults = decode_gathered(t1, gather, input, band, cb, planes, style);
         return (faults, false);
     }
+    let _tier1 = crate::timing::scope(crate::timing::Stage::Tier1);
     // One that may be of either kind is decoded as `decode_gathered`
     // decodes it; the rules it is held to keep its samples out of `held`.
     let either = cb.kind == Kind::Either;

@@ -29,6 +29,7 @@ mod rows;
 mod tier1;
 mod tier2;
 mod tile;
+mod timing;
 mod transcoder;
 mod transform;
 
@@ -59,6 +60,10 @@ pub mod decode {
     #[cfg_attr(docsrs, doc(cfg(feature = "rows")))]
     #[doc(inline)]
     pub use crate::rows::{MipFilter, Mips, RowSink, Rows};
+    #[cfg(feature = "timing")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "timing")))]
+    #[doc(inline)]
+    pub use crate::timing::Timings;
 }
 
 pub mod encode {

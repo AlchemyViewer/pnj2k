@@ -50,6 +50,12 @@ Notable changes to the pnj2k crates. The format follows
   widened as the decode packs them into the pixels, so a decode into a
   caller's buffer still allocates nothing once warm. `decode_rows` still
   gives the channels the components do.
+- `Decoder::timings` (feature `timing`) gives the time the last decode
+  spent reading packet headers, decoding code-blocks, in the
+  dequantisation and the wavelet, and packing pixels, each summed over
+  the decode's threads. The stages are timed inside the decode as it
+  enters and leaves each, so a decode that runs them line by line is
+  split too; the feature costs every decode about 1%.
 - `Codestream::code_block_style`: the code-block style a tile-component's
   code-blocks are coded with, from the tile's COC and COD marker segments
   and the main header's, as a decode takes it. `Info::code_block_style`

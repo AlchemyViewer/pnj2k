@@ -33,6 +33,7 @@ use crate::limits::{self, grow_exact, held};
 use crate::output::{Plane, Samples};
 use crate::rows::RowTap;
 use crate::tile::{Tile, items};
+use crate::timing::{self, Stage};
 use crate::{Error, Warning};
 
 /// The samples of the tiles a job is worth starting for: a few times what
@@ -700,6 +701,7 @@ impl Decoder {
             });
             if decoded.is_ok() && self.needed.contains(&true) && len > 0 {
                 let mut band = lock(band);
+                let _pack = timing::scope(Stage::Pack);
                 if let Band::Pixels(target) = &mut *band {
                     for (y, line) in (window.y0..window.y1).zip(staged[..len].chunks_exact(row)) {
                         if let Some(dst) = pixel_row(target, channels, window, y) {
@@ -741,6 +743,7 @@ impl Decoder {
         });
         if decoded.is_ok() && self.needed.contains(&true) {
             let mut band = lock(band);
+            let _pack = timing::scope(Stage::Pack);
             if let Band::Planes(strips) = &mut *band {
                 for (k, (plane, strip)) in planes.iter().zip(strips).enumerate() {
                     let window = window(cs, req, area, t, first + k);

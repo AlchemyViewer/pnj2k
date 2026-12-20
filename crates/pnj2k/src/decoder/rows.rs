@@ -95,25 +95,27 @@ impl Decoder {
         mips: &Mips,
         sink: &mut dyn RowSink,
     ) -> Result<Decoded, Error> {
-        // The decode runs unflipped; each level is flipped as it goes out.
-        let how = (req.flip_rows, mips.coverage);
-        let req = &req.clone().flip_rows(false);
-        let shape = rows_shape(cs, req, levels)?;
-        let mut sink = Guarded {
-            sink,
-            error: None,
-            req,
-        };
-        let mut sent = [0u32; MOST_LEVELS];
-        let sent = &mut sent[..usize::from(levels)];
-        let decoded = if let Some(plans) = passed(cs, req, &shape, levels, mips.filter)? {
-            self.cached(req, |d, req| {
-                d.rows_fused(cs, data, req, &shape, &plans, how, &mut sink, &mut *sent)
-            })
-        } else {
-            self.rows_whole(cs, data, req, &shape, levels, how, &mut sink, sent)
-        };
-        sink.error.map_or(decoded, Err)
+        self.timed(|d| {
+            // The decode runs unflipped; each level is flipped as it goes out.
+            let how = (req.flip_rows, mips.coverage);
+            let req = &req.clone().flip_rows(false);
+            let shape = rows_shape(cs, req, levels)?;
+            let mut sink = Guarded {
+                sink,
+                error: None,
+                req,
+            };
+            let mut sent = [0u32; MOST_LEVELS];
+            let sent = &mut sent[..usize::from(levels)];
+            let decoded = if let Some(plans) = passed(cs, req, &shape, levels, mips.filter)? {
+                d.cached(req, |d, req| {
+                    d.rows_fused(cs, data, req, &shape, &plans, how, &mut sink, &mut *sent)
+                })
+            } else {
+                d.rows_whole(cs, data, req, &shape, levels, how, &mut sink, sent)
+            };
+            sink.error.map_or(decoded, Err)
+        })
     }
 
     /// Decodes into a band of four rows at a time, handed out with the mip
@@ -258,6 +260,8 @@ impl RowSink for Guarded<'_> {
     fn rows(&mut self, rows: Rows<'_>) -> Result<(), Error> {
         self.req.cancelled()?;
         if self.error.is_none() {
+            #[cfg(feature = "timing")]
+            let _outside = crate::timing::outside();
             self.error = self.sink.rows(rows).err();
         }
         match self.error {

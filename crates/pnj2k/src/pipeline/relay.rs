@@ -261,6 +261,7 @@ impl Crew<'_> {
         lines: u32,
         width: usize,
     ) {
+        let _synthesise = crate::timing::scope(crate::timing::Stage::Wavelet);
         // Its own warnings, which the output thread records as it comes
         // to each line: in strict mode the first is the line's error. The
         // code-blocks decoded under them take their mode, which holds them
@@ -457,6 +458,7 @@ impl<T: Lane> Pipe<T> {
                     if !state.tapped {
                         return;
                     }
+                    let _waiting = crate::timing::scope(crate::timing::Stage::Other);
                     state = self
                         .turn
                         .wait(state)
@@ -605,6 +607,7 @@ impl<T: Lane> Tap<T> {
             if !state.helper && !state.filling {
                 continue;
             }
+            let _waiting = crate::timing::scope(crate::timing::Stage::Other);
             state = pipe
                 .turn
                 .wait(state)

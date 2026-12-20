@@ -94,6 +94,13 @@ cargo clippy -p pnj2k --all-targets --features pnj2k/rows -- -D warnings
 cargo nextest run -p pnj2k --features pnj2k/rows
 ```
 
+**The `timing` feature** of `pnj2k`, `Decoder::timings`, likewise:
+
+```sh
+cargo clippy -p pnj2k --all-targets --features pnj2k/timing -- -D warnings
+cargo nextest run -p pnj2k --features pnj2k/timing
+```
+
 ## Continuous integration
 
 CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs checks
@@ -186,7 +193,8 @@ feature the code needs, in a commit of its own and a minor release.
 | Feature | What it does |
 |---|---|
 | `parallel` | Implements `Executor` for rayon's thread pools. The ordinary tests and clippy run both with and without it in CI. |
-| `rows` | Adds `Decoder::decode_rows`. CI tests it. |
+| `rows` | Adds `Decoder::decode_rows`. |
+| `timing` | Adds `Decoder::timings`: the time the last decode spent in each stage. CI tests it with `rows`. |
 | `unstable-measure` | Exposes encoding reports through `Report` and `Encoder::report`, and measurement options through `EncodeParamsBuilder::chroma_weights` and `EncodeParamsBuilder::pass_skipping`. The oracle and fuzz targets enable it. These interfaces are outside semantic versioning, and may change without a compatibility guarantee. |
 
 ## Unsafe code

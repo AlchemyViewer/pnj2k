@@ -51,6 +51,7 @@ use crate::tile::{
     CompParams, Contribution, Orient, Tile, TileParams, band_rect, component_rect, rect_at_level,
     subbands,
 };
+use crate::timing::{self, Stage};
 use crate::transform::kernels::{self, FIX};
 use crate::transform::vector;
 use crate::transform::{
@@ -619,6 +620,12 @@ pub struct Decoder {
     /// limit: such a decode is not tried again without them
     /// ([`retry_without_cache`](Self::retry_without_cache)).
     over_alone: bool,
+    /// What the decode under way has spent in each stage, summed over its
+    /// threads, and what the last one spent ([`Decoder::timings`]).
+    #[cfg(feature = "timing")]
+    timing: std::sync::Arc<timing::Sums>,
+    #[cfg(feature = "timing")]
+    timings: timing::Timings,
 }
 
 /// What a band of a tile's rows is decoded line by line with, the decoder's
@@ -1149,6 +1156,10 @@ impl Default for Decoder {
             estimate: Estimate::default(),
             layouts: Vec::new(),
             over_alone: false,
+            #[cfg(feature = "timing")]
+            timing: std::sync::Arc::default(),
+            #[cfg(feature = "timing")]
+            timings: timing::Timings::default(),
         }
     }
 }
@@ -1300,6 +1311,7 @@ fn pack_lines16(
     rows: &[&[i16]],
     width: usize,
 ) {
+    let _pack = timing::scope(Stage::Pack);
     match (path, mct, rgba) {
         (Path::Irr16, true, false) => vector::ict_pack_fix(level, dst, rows, width),
         (Path::Irr16, false, false) => vector::pack_fix(level, dst, rows, width),
@@ -1321,6 +1333,7 @@ fn pack_lines_f32(
     rows: &[&[f32]],
     width: usize,
 ) {
+    let _pack = timing::scope(Stage::Pack);
     match (mct, rgba) {
         (true, false) => vector::ict_pack_f32(level, dst, rows, width),
         (false, false) => vector::pack_f32(level, dst, rows, width),
@@ -1786,6 +1799,41 @@ impl Executor for Fewer<'_> {
     }
 }
 
+/// An executor whose jobs each run with their thread's clock on, charging
+/// a decode's stages ([`timing::session`]).
+#[cfg(feature = "timing")]
+struct Timed<'e> {
+    executor: &'e dyn Executor,
+    sums: std::sync::Arc<timing::Sums>,
+}
+
+#[cfg(feature = "timing")]
+impl Executor for Timed<'_> {
+    fn threads(&self) -> usize {
+        self.executor.threads()
+    }
+
+    fn groups(&self) -> usize {
+        self.executor.groups()
+    }
+
+    fn run(&self, count: usize, job: &(dyn Fn(usize) + Sync)) {
+        let _outside = timing::outside();
+        self.executor.run(count, &|i| {
+            let _clock = timing::session(&self.sums, Stage::Other);
+            job(i);
+        });
+    }
+
+    fn run_in(&self, group: usize, count: usize, job: &(dyn Fn(usize) + Sync)) {
+        let _outside = timing::outside();
+        self.executor.run_in(group, count, &|i| {
+            let _clock = timing::session(&self.sums, Stage::Other);
+            job(i);
+        });
+    }
+}
+
 /// What a decode's tiles reached and warned of.
 struct Run {
     reach: Reach,
@@ -1828,12 +1876,64 @@ impl Decoder {
         let hook = self.ahead.worker_block_done.take();
         #[cfg(test)]
         let started = self.ahead.transform_started.take();
-        *self = Self::default();
+        // A decode made again without old buffers is the same decode, and
+        // its stages go on adding up where they were.
+        *self = Self {
+            #[cfg(feature = "timing")]
+            timing: std::sync::Arc::clone(&self.timing),
+            ..Self::default()
+        };
         #[cfg(test)]
         {
             self.ahead.worker_block_done = hook;
             self.ahead.transform_started = started;
         }
+    }
+
+    /// What the last decode spent in each stage: of any of
+    /// [`decode`](Self::decode), [`decode_into`](Self::decode_into),
+    /// [`decode_planes`](Self::decode_planes) and, with its feature,
+    /// `decode_rows`, whether it succeeded or failed.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let grey = vec![128u8; 64 * 64];
+    /// # let bytes = pnj2k::Encoder::new(pnj2k::EncodeParams::second_life())
+    /// #     .encode(&pnj2k::ImageRef::new(&grey, 64, 64, 64, 1))?;
+    /// let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Lenient)?;
+    /// let mut decoder = pnj2k::Decoder::new();
+    /// decoder.decode(&cs, &bytes, &pnj2k::DecodeRequest::new())?;
+    /// let t = decoder.timings();
+    /// println!("Tier-1 {:?} of {:?}", t.tier1, t.wall);
+    /// assert!(t.tier1 <= t.wall);
+    /// # Ok::<(), pnj2k::Error>(())
+    /// ```
+    #[cfg(feature = "timing")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "timing")))]
+    #[must_use]
+    pub fn timings(&self) -> timing::Timings {
+        self.timings
+    }
+
+    /// Runs a decode for one of the public calls, timing its stages with
+    /// the `timing` feature: unless it runs within another call's, which
+    /// times it with its own.
+    pub(crate) fn timed<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> T {
+        #[cfg(feature = "timing")]
+        {
+            let sums = std::sync::Arc::clone(&self.timing);
+            let session = timing::session(&sums, Stage::Other);
+            if session.nested() {
+                return run(self);
+            }
+            sums.clear();
+            let out = run(self);
+            self.timings = sums.timings(session.end());
+            out
+        }
+        #[cfg(not(feature = "timing"))]
+        run(self)
     }
 
     /// Deep samples and parallel codeword copies finish their accounting
@@ -1874,6 +1974,23 @@ impl Decoder {
         req: &DecodeRequest<'_>,
         mut run: impl FnMut(&mut Self, &DecodeRequest<'_>) -> Result<T, Error>,
     ) -> Result<T, Error> {
+        // Each job of the decode runs with its thread's clock on it.
+        #[cfg(feature = "timing")]
+        let timed;
+        #[cfg(feature = "timing")]
+        let req = &match req.executor {
+            Some(Exec(executor)) => {
+                timed = Timed {
+                    executor,
+                    sums: std::sync::Arc::clone(&self.timing),
+                };
+                DecodeRequest {
+                    executor: Some(Exec(&timed)),
+                    ..req.clone()
+                }
+            }
+            None => req.clone(),
+        };
         let mut result = self.once(req, &mut run);
         if let (Some(Exec(executor)), true) = (req.executor, fewer_on_refusal()) {
             let mut threads = req.threads();
@@ -2136,7 +2253,7 @@ impl Decoder {
         data: &[u8],
         req: &DecodeRequest<'_>,
     ) -> Result<Image, Error> {
-        self.cached(req, |d, req| d.decode_image(cs, data, req))
+        self.timed(|d| d.cached(req, |d, req| d.decode_image(cs, data, req)))
     }
 
     fn decode_image(
@@ -2196,6 +2313,7 @@ impl Decoder {
         }
         let bits = Some(shape.format.bits());
         let mut out = self.run_planes(cs, data, req, extra, shape.rows, bits)?;
+        let _pack = timing::scope(Stage::Pack);
         if shape.rows {
             let (w, h, format) = (shape.width, shape.height, shape.format);
             let mut pixels = if format.bits() == 8 {
@@ -2287,7 +2405,7 @@ impl Decoder {
         req: &DecodeRequest<'_>,
         mut out: ImageMut<'_>,
     ) -> Result<Decoded, Error> {
-        self.cached(req, |d, req| d.decode_buffer(cs, data, req, &mut out))
+        self.timed(|d| d.cached(req, |d, req| d.decode_buffer(cs, data, req, &mut out)))
     }
 
     fn decode_buffer(
@@ -2345,6 +2463,7 @@ impl Decoder {
         }
         let bits = Some(shape.format.bits());
         let mut run = self.run_planes(cs, data, req, extra, shape.rows, bits)?;
+        let _pack = timing::scope(Stage::Pack);
         if shape.rows {
             pack_upsampled(cs, req, run.planes, shape.format, out)?;
             return Ok(Decoded {
@@ -2401,12 +2520,14 @@ impl Decoder {
         data: &[u8],
         req: &DecodeRequest<'_>,
     ) -> Result<Planes, Error> {
-        if req.srgb {
-            return Err(Error::InvalidRequest(
-                "decode_planes gives components, which no colour conversion applies to",
-            ));
-        }
-        self.cached(req, |d, req| d.run_planes(cs, data, req, 0, false, None))
+        self.timed(|d| {
+            if req.srgb {
+                return Err(Error::InvalidRequest(
+                    "decode_planes gives components, which no colour conversion applies to",
+                ));
+            }
+            d.cached(req, |d, req| d.run_planes(cs, data, req, 0, false, None))
+        })
     }
 
     /// Decodes into 8-bit pixels from what [`start`] gave, `counted` bytes
@@ -2508,6 +2629,7 @@ impl Decoder {
             &mut walked,
         )?;
         if let (Some(out), false) = (pixels, rows) {
+            let _pack = timing::scope(Stage::Pack);
             // A JP2 file's palette looks up its components' samples as
             // indices (T.800 I.3.4): two blended give a third, whose entry
             // is the colour of neither, so they are repeated, whatever
@@ -3747,6 +3869,8 @@ fn decode_component<T: FromCoefficient>(
     c: usize,
     top: u8,
 ) -> Result<Vec<T>, Error> {
+    // But for the code-blocks' decoding, a stage of its own.
+    let _wavelet = timing::scope(Stage::Wavelet);
     let tile = ctx.tile;
     let cp = &p.comps[c];
     let roi = u32::from(cp.roi_shift);
@@ -4345,6 +4469,9 @@ fn pull_lines(
     comps: &Range<u16>,
     mct: bool,
 ) -> Result<(), Error> {
+    // What the lines' pulling does beside decoding code-blocks and
+    // packing pixels, which enter stages of their own, is the wavelet's.
+    let _wavelet = timing::scope(Stage::Wavelet);
     let mut held = Held::new();
     let held = &mut held;
     let rect_of = |parts: &Parts<'_>, c: usize| parts.rect(c);
@@ -5255,6 +5382,7 @@ impl<'d> Parts<'d> {
 
     /// The inverse colour transform on the first three components' lines.
     fn colour(&mut self) {
+        let _pack = timing::scope(Stage::Pack);
         match self.paths[0] {
             Path::Rev16 | Path::Irr16 => {
                 let [a, b, c, ..] = &mut *self.lines16 else {
@@ -5403,6 +5531,8 @@ impl<'d> Parts<'d> {
                 ctx,
                 !floats,
             )?;
+            // A conversion, as `pixels_run`'s packer makes in itself.
+            let _pack = timing::scope(Stage::Pack);
             for (k, line) in self.lines16[first..last].iter_mut().enumerate() {
                 if floats >> k & 1 != 0 {
                     clear_for(line, width)?;
@@ -5503,6 +5633,7 @@ impl<'d> Parts<'d> {
             _ => vector::Packer::Int,
         };
         let place = (at.first, at.step);
+        let _pack = timing::scope(Stage::Pack);
         vector::pack_level(self.level, (packer, mct), out, place, &lines, y);
         true
     }
@@ -5538,6 +5669,7 @@ impl<'d> Parts<'d> {
         let Some((out, at)) = pixel_lines(target, channels, rect, y, end - y) else {
             return false;
         };
+        let _pack = timing::scope(Stage::Pack);
         vector::pack_level_f32(self.level, mct, out, (at.first, at.step), &lines, y);
         true
     }
@@ -5568,6 +5700,7 @@ impl<'d> Parts<'d> {
         if self.floats(path, first, last) != 0 || pixel_row(target, channels, rect, y).is_none() {
             return false;
         }
+        let _pack = timing::scope(Stage::Pack);
         if path == Path::Irr32 {
             let Some(chans) = held_lines(&held.f32[..channels], rect) else {
                 return false;
@@ -5765,6 +5898,7 @@ impl<'d> Parts<'d> {
                         vector::Line::Float(&float[c].line(k)[..at.width])
                     };
                 }
+                let _pack = timing::scope(Stage::Pack);
                 if rgba {
                     vector::pack_fix_floats_rgba(level, mct, dst, &mixed[..channels], at.width);
                 } else {
@@ -5789,6 +5923,7 @@ impl<'d> Parts<'d> {
         rect: Rect,
         y: u32,
     ) -> Result<(), Error> {
+        let _pack = timing::scope(Stage::Pack);
         let channels = comps.len();
         let width = rect.width() as usize;
         let rgba = target.rgba();
@@ -5890,6 +6025,7 @@ impl<'d> Parts<'d> {
     /// Writes line `y` of component `c` into plane `index`, or into
     /// channel `index` of 16-bit pixels as its plane would hold it.
     fn plane_line(&self, target: &mut Target<'_>, index: usize, c: usize, rect: Rect, y: u32) {
+        let _pack = timing::scope(Stage::Pack);
         if let Target::Wide(wide) = target {
             self.wide_line(wide, index, c, rect, y);
             return;
@@ -6052,6 +6188,7 @@ impl<'d> Parts<'d> {
     /// writes each, where the three are components of one precision and
     /// signedness on one path; gives whether it wrote them.
     fn wide_rgb(&self, wide: &mut Wide<'_>, comps: &Range<u16>, rect: Rect, y: u32) -> bool {
+        let _pack = timing::scope(Stage::Pack);
         let path = self.paths[0];
         let width = rect.width() as usize;
         let kind = |k: usize| (wide.kinds[k].0, wide.kinds[k].1);
@@ -7197,6 +7334,7 @@ fn level(plane: &Plane) -> (i64, i64, i64) {
 /// Writes a tile-component's region with the DC level: what coefficients
 /// that are all zero give.
 fn fill(target: &mut Target<'_>, index: usize, region: Rect, channels: usize) {
+    let _pack = timing::scope(Stage::Pack);
     match target {
         Target::Planes(planes) => {
             let plane = &mut planes[index];
@@ -7253,6 +7391,7 @@ fn fill(target: &mut Target<'_>, index: usize, region: Rect, channels: usize) {
 /// Writes an 8-bit plane's samples into channel `index` of the pixels, or
 /// a plane of up to 16 bits' into 16-bit pixels.
 fn put_plane(target: &mut Target<'_>, index: usize, channels: usize, plane: &Plane) {
+    let _pack = timing::scope(Stage::Pack);
     if let Target::Wide(wide) = target {
         let scale = wide.kinds[index].2;
         let rect = Rect {
@@ -7299,6 +7438,7 @@ fn put_plane(target: &mut Target<'_>, index: usize, channels: usize, plane: &Pla
 /// `decoded` into its plane: level shift, then rounding and clamping for
 /// integer planes.
 fn store(plane: &mut Plane, window: Rect, decoded: Rect, work: &Work) {
+    let _pack = timing::scope(Stage::Pack);
     let (dc, lo, hi) = level(plane);
     let pw = plane.width as usize;
     let dw = decoded.width() as usize;
@@ -7344,6 +7484,7 @@ fn store(plane: &mut Plane, window: Rect, decoded: Rect, work: &Work) {
 /// The inverse colour transform (T.800 G.2 and G.3) on the first three
 /// components: the RCT for reversible components, the ICT otherwise.
 fn colour_transform(work: &mut [Option<(Work, Rect)>]) -> Result<(), Error> {
+    let _pack = timing::scope(Stage::Pack);
     let [a, b, c] = work else {
         return Ok(());
     };
