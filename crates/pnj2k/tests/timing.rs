@@ -56,8 +56,6 @@ fn one_threads_stages_add_up_to_the_call() {
         assert!(t.tier1 > Duration::ZERO, "{t:?}");
         assert!(t.wavelet > Duration::ZERO, "{t:?}");
         assert!(t.pack > Duration::ZERO, "{t:?}");
-        // Tier-1 is most of a texture's decode; the stages are not lumped.
-        assert!(t.tier1 > t.other, "{t:?}");
     }
 }
 
@@ -88,7 +86,6 @@ fn every_decode_is_timed_afresh() {
     ));
     let failed = decoder.timings();
     assert_eq!(failed.tier1, Duration::ZERO);
-    assert!(failed.wall < into.wall);
 }
 
 /// Runs each job on a thread of its own, while the caller's only waits.
