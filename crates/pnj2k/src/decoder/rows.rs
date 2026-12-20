@@ -39,8 +39,8 @@ impl Decoder {
     /// the codestream's lowest resolution a level is the rounded mean of
     /// each two by two pixels of the level above either way. With
     /// [`Mips::coverage`], each level below the first has its alpha scaled
-    /// to keep level 0's coverage at the cutoff; those levels are held
-    /// whole and handed out once level 0 is done.
+    /// to bring its coverage at the cutoff near level 0's; those levels are
+    /// held whole and handed out once level 0 is done.
     ///
     /// Each level's rows come every row once, a band of four rows from a
     /// row that is a multiple of four, and the levels' bands in the order

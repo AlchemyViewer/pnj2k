@@ -297,8 +297,9 @@ mod on {
     pub enum MipFilter {
         /// From the codestream's resolutions below the one decoded, where
         /// it has them, made from the lines a decode passes through with no
-        /// second decode; below the codestream's lowest resolution, the
-        /// rounded mean of each two by two pixels of the level above.
+        /// second decode; below the codestream's lowest resolution, and
+        /// where the image is decoded first, the rounded mean of each two by
+        /// two pixels of the level above.
         ///
         /// A resolution's samples are the wavelet's low band: a sharper
         /// filter than a box, each sample on a pixel of the level above
@@ -324,8 +325,9 @@ mod on {
         pub filter: MipFilter,
         /// An alpha-test cutoff: where set, each level below the first has
         /// its alpha scaled so that the share of its pixels with alpha at
-        /// or above the cutoff is level 0's. An image without alpha, and a
-        /// cutoff of 0, which every pixel passes, are left as made.
+        /// or above the cutoff is as near level 0's as one scale brings it:
+        /// a level of one pixel has none or all. An image without alpha, and
+        /// a cutoff of 0, which every pixel passes, are left as made.
         pub coverage: Option<u8>,
     }
 
@@ -346,8 +348,8 @@ mod on {
             self
         }
 
-        /// These options with the levels' alpha scaled to keep level 0's
-        /// coverage at `cutoff`.
+        /// These options with the levels' alpha scaled to bring their
+        /// coverage at `cutoff` as near level 0's as one scale can.
         #[must_use]
         pub const fn coverage(mut self, cutoff: u8) -> Self {
             self.coverage = Some(cutoff);
