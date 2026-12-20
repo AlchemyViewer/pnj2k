@@ -562,8 +562,9 @@ Options:
   inside the main header is not timed, since it does not decode.
 - `--cpu N` pins the tool to logical CPU N, or to a list (`0,2,4`), with
   the system's own tool (PowerShell on Windows, `taskset` on Linux; macOS
-  has no CPU affinity); `--cpu none` does not pin. The last CPU by
-  default.
+  has no CPU affinity); `--cpu none` does not pin. The last CPU the tool
+  may run on by default, and on Linux only those: the affinity it is
+  started with, as `taskset` sets one, is kept to.
 - `--threads N` decodes and encodes on N threads; one by default.
 - `--runs N` times each file N times after one untimed run; 5 by default.
 - `--reduce N` discards N resolution levels in every decode.

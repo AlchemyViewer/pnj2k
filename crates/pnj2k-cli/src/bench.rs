@@ -57,7 +57,7 @@ pub(crate) struct BenchArgs {
     #[arg(long, value_name = "LIST", value_delimiter = ',')]
     prefixes: Vec<String>,
     /// Pin the tool to logical CPU N, or to several (0,2,4), or `none`.
-    /// The default is the last CPU.
+    /// The default is the last CPU the tool may run on.
     #[arg(long, value_name = "CPU")]
     cpu: Option<String>,
     /// Decode and encode threads.
@@ -551,22 +551,8 @@ struct Machine {
 impl Machine {
     fn before(cpu: Option<&str>) -> Result<Self, Failure> {
         let logical = std::thread::available_parallelism().map_or(1, usize::from);
-        let pinned = match cpu {
-            Some("none") => Vec::new(),
-            None => vec![logical - 1],
-            Some(list) => list
-                .split(',')
-                .map(|c| {
-                    c.trim()
-                        .parse::<usize>()
-                        .ok()
-                        .filter(|&c| c < logical)
-                        .ok_or_else(|| {
-                            Failure::usage(format!("--cpu {list}: CPUs 0 to {}", logical - 1))
-                        })
-                })
-                .collect::<Result<_, _>>()?,
-        };
+        let allowed = allowed().unwrap_or_else(|| format!("0-{}", logical - 1));
+        let pinned = chosen(cpu, &allowed)?;
         let mut m = Self {
             cpu: cpu_name(),
             logical,
@@ -588,6 +574,47 @@ impl Machine {
     fn after(&mut self) {
         self.load_after = load(&self.pinned);
     }
+}
+
+/// The CPUs `cpu` asks for of those `allowed` lists: the last of them where
+/// it asks for none by name, and no CPU where it is `none`.
+fn chosen(cpu: Option<&str>, allowed: &str) -> Result<Vec<usize>, Failure> {
+    let cpus = cpu_list(allowed);
+    match cpu {
+        Some("none") => Ok(Vec::new()),
+        None => Ok(cpus.last().copied().into_iter().collect()),
+        Some(list) => list
+            .split(',')
+            .map(|c| {
+                let c = c.trim().parse().ok().filter(|c| cpus.contains(c));
+                c.ok_or_else(|| Failure::usage(format!("--cpu {list}: of CPUs {allowed}")))
+            })
+            .collect(),
+    }
+}
+
+/// The CPUs the tool may run on, as Linux lists them (`0-5,8`): of the
+/// affinity it was started with, whose CPUs have any numbers. `None`
+/// elsewhere.
+fn allowed() -> Option<String> {
+    let status = read("/proc/self/status")?;
+    let list = status
+        .lines()
+        .find_map(|l| l.strip_prefix("Cpus_allowed_list:"))?;
+    Some(list.trim().to_string())
+}
+
+/// The CPUs of a list as Linux writes one: `0-5,8`.
+fn cpu_list(list: &str) -> Vec<usize> {
+    list.split(',')
+        .filter_map(|r| {
+            let (first, last) = r.split_once('-').unwrap_or((r, r));
+            let (first, last): (usize, usize) =
+                (first.trim().parse().ok()?, last.trim().parse().ok()?);
+            Some(first..=last)
+        })
+        .flatten()
+        .collect()
 }
 
 /// A command's standard output, trimmed, where it runs and succeeds.
@@ -724,16 +751,7 @@ fn siblings(cpu: usize, logical: usize) -> Vec<usize> {
     if let Some(list) = read(&format!(
         "/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list"
     )) {
-        return list
-            .split(',')
-            .flat_map(|r| match r.split_once('-') {
-                Some((a, b)) => {
-                    (a.parse().unwrap_or(0)..=b.parse().unwrap_or(0)).collect::<Vec<usize>>()
-                }
-                None => r.parse().into_iter().collect(),
-            })
-            .filter(|&c| c != cpu)
-            .collect();
+        return cpu_list(&list).into_iter().filter(|&c| c != cpu).collect();
     }
     // Windows numbers a core's two threads one after the other.
     if cfg!(windows) && (cpu ^ 1) < logical {
@@ -861,19 +879,18 @@ fn pin(cpus: &[usize]) -> String {
     if cfg!(target_os = "macos") {
         return "not pinned: macOS has no CPU affinity".into();
     }
-    match output("taskset", &["-a", "-p", "-c", &list, &pid]) {
-        Some(_) => {
-            let allowed = read("/proc/self/status").and_then(|s| {
-                s.lines()
-                    .find_map(|l| l.strip_prefix("Cpus_allowed_list:"))
-                    .map(|v| v.trim().to_string())
-            });
-            match allowed {
-                Some(a) => format!("pinned to CPU {a}"),
-                None => format!("pinned to CPU {list}"),
-            }
+    let taskset = Command::new("taskset")
+        .args(["-a", "-p", "-c", &list, &pid])
+        .output();
+    match taskset {
+        Ok(out) if out.status.success() => {
+            format!("pinned to CPU {}", allowed().unwrap_or(list))
         }
-        None => "not pinned: taskset did not run".into(),
+        Ok(out) => {
+            let why = String::from_utf8_lossy(&out.stderr);
+            format!("not pinned: taskset failed: {}", why.trim())
+        }
+        Err(e) => format!("not pinned: taskset did not run: {e}"),
     }
 }
 
@@ -1192,6 +1209,25 @@ mod tests {
         }
         assert_eq!(hold(&mut pixels, 16, &limits).unwrap(), 16);
         assert_eq!(pixels.len(), 16);
+    }
+
+    /// CPUs are chosen of those the tool may run on, by their own numbers,
+    /// which need not start at 0.
+    #[test]
+    fn cpus_are_of_those_the_tool_may_use() {
+        assert_eq!(cpu_list("0-2,8, 10-11"), [0, 1, 2, 8, 10, 11]);
+        assert_eq!(cpu_list("7"), [7]);
+        assert_eq!(cpu_list(""), Vec::<usize>::new());
+        assert_eq!(chosen(None, "12-13").unwrap(), [13]);
+        assert_eq!(chosen(Some("12"), "12-13").unwrap(), [12]);
+        assert_eq!(chosen(Some("3, 12"), "0-3,12").unwrap(), [3, 12]);
+        assert_eq!(chosen(Some("none"), "12-13").unwrap(), Vec::<usize>::new());
+        for asked in ["1", "14", "12,1", "x", ""] {
+            assert!(
+                matches!(chosen(Some(asked), "12-13"), Err(Failure::Usage(m)) if m.contains("12-13")),
+                "--cpu {asked}"
+            );
+        }
     }
 
     /// What a measurement gives beside its time is of the run whose time it
