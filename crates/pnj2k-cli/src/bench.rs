@@ -341,37 +341,39 @@ impl Guard {
     }
 
     /// The least time of `runs` runs of `f`, after one that is not timed,
-    /// each between two quiet probes where it can be; and whether one of
-    /// them stayed disturbed through three tries.
-    fn time<E>(
+    /// each between two quiet probes where it can be, and whether one of
+    /// them stayed disturbed through three tries; and what the run of that
+    /// least time gave.
+    fn time<T, E>(
         &mut self,
         runs: u32,
-        mut f: impl FnMut() -> Result<(), E>,
-    ) -> Result<(Duration, bool), E> {
-        f()?;
+        mut f: impl FnMut() -> Result<T, E>,
+    ) -> Result<((Duration, bool), T), E> {
+        let mut gave = f()?;
         let (mut least, mut disturbed) = (Duration::MAX, false);
         for _ in 0..runs {
             let mut tries = 0;
             loop {
                 let before = self.quiet();
                 let start = Instant::now();
-                f()?;
+                let given = f()?;
                 let t = start.elapsed();
                 let after = self.quiet();
                 tries += 1;
-                if before && after {
-                    least = least.min(t);
-                    break;
-                }
-                if tries == 3 {
-                    least = least.min(t);
-                    disturbed = true;
-                    self.disturbed += 1;
+                let quiet = before && after;
+                if quiet || tries == 3 {
+                    if t < least {
+                        (least, gave) = (t, given);
+                    }
+                    if !quiet {
+                        disturbed = true;
+                        self.disturbed += 1;
+                    }
                     break;
                 }
             }
         }
-        Ok((least, disturbed))
+        Ok(((least, disturbed), gave))
     }
 }
 
@@ -413,31 +415,17 @@ fn measure(
         let cs = Codestream::parse(data, Mode::Lenient)?;
         let (w, h) = (shape.width, shape.height);
         let out = ImageMut::new(&mut pixels[..len], w, h, stride);
-        decoder.decode_into(&cs, data, &req, out).map(|_| ())
+        decoder.decode_into(&cs, data, &req, out)?;
+        Ok::<_, Error>(stages(decoder))
     };
     if opts.decode {
-        row.decode = Some(guard.time(opts.runs, || decode_into(data, decoder, pixels))?);
-        #[cfg(feature = "timing")]
-        if opts.stages {
-            let mut best: Option<pnj2k::decode::Timings> = None;
-            for _ in 0..opts.runs {
-                decode_into(data, decoder, pixels)?;
-                let t = decoder.timings();
-                if best.is_none_or(|b| t.wall < b.wall) {
-                    best = Some(t);
-                }
-            }
-            if let Some(t) = best {
-                let total = [t.parse, t.tier1, t.wavelet, t.pack, t.other]
-                    .iter()
-                    .map(Duration::as_secs_f64)
-                    .sum::<f64>()
-                    .max(f64::MIN_POSITIVE);
-                row.stages = Some(
-                    [t.parse, t.tier1, t.wavelet, t.pack, t.other].map(|d| d.as_secs_f64() / total),
-                );
-            }
-        }
+        let (time, stages) = guard.time(opts.runs, || decode_into(data, decoder, pixels))?;
+        row.decode = Some(time);
+        // The shares of the decode whose time that is.
+        row.stages = opts.stages.then(|| {
+            let total: f64 = stages.iter().map(Duration::as_secs_f64).sum();
+            stages.map(|d| d.as_secs_f64() / total.max(f64::MIN_POSITIVE))
+        });
     }
     for p in prefixes {
         let ends: Vec<(Prefix, usize)> = match *p {
@@ -457,7 +445,7 @@ fn measure(
             if Codestream::parse(prefix, Mode::Lenient).is_err() {
                 continue;
             }
-            let (t, d) = guard.time(opts.runs, || decode_into(prefix, decoder, pixels))?;
+            let ((t, d), _) = guard.time(opts.runs, || decode_into(prefix, decoder, pixels))?;
             row.prefixes.push((p, n, t, d));
         }
     }
@@ -471,14 +459,29 @@ fn measure(
             .expect("the preset's parameters are in range");
         let mut encoder = Encoder::new(params);
         let image = ImageRef::new(&pixels[..len], shape.width, shape.height, stride, channels);
-        row.encode = Some(match threads {
-            Some(t) => guard.time(opts.runs, || encoder.on(t).encode(&image).map(|_| ()))?,
-            None => guard.time(opts.runs, || encoder.encode(&image).map(|_| ()))?,
-        });
+        let (time, ()) = match threads {
+            Some(t) => guard.time(opts.runs, || encoder.on(t).encode(&image).map(drop))?,
+            None => guard.time(opts.runs, || encoder.encode(&image).map(drop))?,
+        };
+        row.encode = Some(time);
+    }
+    Ok(())
+}
+
+/// What `decoder`'s last decode spent in each stage, by [`STAGE_NAMES`]:
+/// nothing where the tool is not built to time them, which refuses
+/// `--stages`.
+fn stages(decoder: &Decoder) -> [Duration; 5] {
+    #[cfg(feature = "timing")]
+    {
+        let t = decoder.timings();
+        [t.parse, t.tier1, t.wavelet, t.pack, t.other]
     }
     #[cfg(not(feature = "timing"))]
-    let _ = opts.stages;
-    Ok(())
+    {
+        let _ = decoder;
+        [Duration::ZERO; 5]
+    }
 }
 
 /// Makes `pixels` hold `bytes` bytes, and gives how many that is. A decode
@@ -1189,5 +1192,29 @@ mod tests {
         }
         assert_eq!(hold(&mut pixels, 16, &limits).unwrap(), 16);
         assert_eq!(pixels.len(), 16);
+    }
+
+    /// What a measurement gives beside its time is of the run whose time it
+    /// is: here the time each run took of itself, which the least holds
+    /// whole, and which no slower run's is under.
+    #[test]
+    fn a_measurement_gives_what_its_least_run_gave() {
+        let mut guard = Guard {
+            least: Duration::MAX,
+            recent: VecDeque::new(),
+            disturbed: 0,
+        };
+        let mut runs = 0;
+        let ((least, _), own) = guard
+            .time(4, || {
+                let start = Instant::now();
+                runs += 1;
+                // The third the fastest, and the one not timed first.
+                std::thread::sleep(Duration::from_millis([20, 15, 1, 25][(runs - 1) % 4]));
+                Ok::<_, Error>(start.elapsed())
+            })
+            .unwrap();
+        assert!(own <= least, "a run of {own:?} for a least of {least:?}");
+        assert!(runs >= 5, "{runs} runs");
     }
 }
