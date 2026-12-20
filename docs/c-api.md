@@ -242,7 +242,7 @@ describing its failure:
 
 | A call that takes | Keeps a message, returned by | Until |
 |---|---|---|
-| a decoder | `pnj2k_decoder_last_error` | the next parse, extend, reach, image info or decode on that decoder, or its free |
+| a decoder | `pnj2k_decoder_last_error` | the next parse, extend, reach, layer ends, image info or decode on that decoder, or its free |
 | an encoder | `pnj2k_encoder_last_error` | the next encode or resize on it, or its free |
 | a transcoder | `pnj2k_transcoder_last_error` | the next transcode on it, or its free |
 
@@ -642,7 +642,9 @@ if (2 < reach.levels && reach.layers[2] > 0) {
 - `pnj2k_codestream_layer_ends` gives the length of the prefix that holds
   each quality layer whole at full resolution, to size the next fetch by.
   It writes as many as `capacity` says, and how many there are to
-  `count`.
+  `count`. The length is the shortest there is, but where the packet
+  headers are packed (PPM, PPT), of which a shorter prefix may hold the
+  layer too.
 
 ## Planes
 
@@ -727,8 +729,8 @@ for (size_t i = 0; i < pnj2k_decoder_warning_count(dec); i++) {
   than the header may give a kind past the last the header names. A
   program reads it as `PNJ2K_WARNING_OTHER`, and the message describes
   it.
-- Messages last until the next parse, extend, reach, image info or
-  decode on the decoder, or its free.
+- Messages last until the next parse, extend, reach, layer ends, image
+  info or decode on the decoder, or its free.
 - A transcoder keeps what a lenient decode of its last successful
   transcode's input warns of, in the same way
   ([Transcoding](#transcoding)).

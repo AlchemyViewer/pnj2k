@@ -467,14 +467,18 @@ pub unsafe extern "C" fn pnj2k_codestream_reach(
 
 /// Gives where each quality layer of the codestream ends in `data`.
 ///
-/// `ends[k]` is the length of the shortest prefix of `data` that holds
-/// layers 0 to `k` whole at full resolution: what a program fetching the
-/// file in pieces asks for next. Nothing is decoded.
+/// `ends[k]` is the length of a prefix of `data` that holds layers 0 to `k`
+/// whole at full resolution: what a program fetching the file in pieces
+/// asks for next. Nothing is decoded. Of a whole, undamaged codestream it is
+/// the shortest such prefix, but where the packet headers are packed (PPM,
+/// PPT), of which a shorter one may hold the layers too.
 ///
 /// Writes the first `capacity` of them to `ends`, and how many there are,
 /// the complete layers `data` holds, to `count`, whether or not `ends`
 /// holds them all. `ends` may be NULL where `capacity` is 0, to ask how
 /// many. `dec` keeps the failure's message; on failure neither is written.
+/// The message and the warnings `dec` kept before are no longer valid,
+/// whether or not the call succeeds.
 ///
 /// # Safety
 ///

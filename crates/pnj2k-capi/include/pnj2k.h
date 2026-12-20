@@ -24,14 +24,14 @@
  *   Every function that can fail returns a pnj2k_status, PNJ2K_OK being 0.
  *   A call on a decoder keeps the message of its failure, which
  *   pnj2k_decoder_last_error returns, and the warnings of its success; they
- *   last until the next parse, extend, reach, image info or decode on that
- *   decoder, or its free. A call on an encoder keeps the message of its
- *   failure, which pnj2k_encoder_last_error returns, until the next encode
- *   or resize on that encoder, or its free. A transcode keeps the message
- *   of its failure, which pnj2k_transcoder_last_error returns, and the
- *   warnings of its success, until the next transcode on that transcoder,
- *   or its free. Calls that take none of them keep no message:
- *   pnj2k_status_message describes their status.
+ *   last until the next parse, extend, reach, layer ends, image info or
+ *   decode on that decoder, or its free. A call on an encoder keeps the
+ *   message of its failure, which pnj2k_encoder_last_error returns, until
+ *   the next encode or resize on that encoder, or its free. A transcode
+ *   keeps the message of its failure, which pnj2k_transcoder_last_error
+ *   returns, and the warnings of its success, until the next transcode on
+ *   that transcoder, or its free. Calls that take none of them keep no
+ *   message: pnj2k_status_message describes their status.
  *
  * Ownership
  *   The library keeps no pointer it is handed past the call, but the
@@ -1941,8 +1941,8 @@ typedef struct pnj2k_warning {
   /**
    * A description of the warning.
    *
-   * It is valid until the next parse, extend, reach, image info or decode
-   * on the decoder, or its free.
+   * It is valid until the next parse, extend, reach, layer ends, image
+   * info or decode on the decoder, or its free.
    */
   const char *message;
   /**
@@ -3367,14 +3367,18 @@ pnj2k_status pnj2k_codestream_reach(struct pnj2k_decoder *dec,
 /**
  * Gives where each quality layer of the codestream ends in `data`.
  *
- * `ends[k]` is the length of the shortest prefix of `data` that holds
- * layers 0 to `k` whole at full resolution: what a program fetching the
- * file in pieces asks for next. Nothing is decoded.
+ * `ends[k]` is the length of a prefix of `data` that holds layers 0 to `k`
+ * whole at full resolution: what a program fetching the file in pieces
+ * asks for next. Nothing is decoded. Of a whole, undamaged codestream it is
+ * the shortest such prefix, but where the packet headers are packed (PPM,
+ * PPT), of which a shorter one may hold the layers too.
  *
  * Writes the first `capacity` of them to `ends`, and how many there are,
  * the complete layers `data` holds, to `count`, whether or not `ends`
  * holds them all. `ends` may be NULL where `capacity` is 0, to ask how
  * many. `dec` keeps the failure's message; on failure neither is written.
+ * The message and the warnings `dec` kept before are no longer valid,
+ * whether or not the call succeeds.
  *
  * # Safety
  *
@@ -3484,9 +3488,9 @@ void pnj2k_decoder_free(struct pnj2k_decoder *dec);
  * The message of the last call on `dec` that failed.
  *
  * It is an empty string after a call that succeeded. It is valid until
- * the next parse, extend, reach, image info or decode on `dec`, or its
- * free. For NULL, the static string "the decoder is NULL": the failure of
- * a call given a NULL decoder.
+ * the next parse, extend, reach, layer ends, image info or decode on
+ * `dec`, or its free. For NULL, the static string "the decoder is NULL":
+ * the failure of a call given a NULL decoder.
  *
  * # Safety
  *
@@ -3519,8 +3523,9 @@ size_t pnj2k_decoder_warning_count(const struct pnj2k_decoder *dec);
 /**
  * Fills `out` with warning `index` of the last successful call on `dec`.
  *
- * Its message is valid until the next parse, extend, reach, image info or
- * decode on `dec`, or its free. Keeps no message of its own failure.
+ * Its message is valid until the next parse, extend, reach, layer ends,
+ * image info or decode on `dec`, or its free. Keeps no message of its own
+ * failure.
  *
  * # Safety
  *

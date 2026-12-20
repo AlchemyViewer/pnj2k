@@ -938,7 +938,7 @@ fn transcode(p: &mut Pick, data: &[u8]) {
     let s = unsafe { pnj2k_codestream_parse(dec, data.as_ptr(), cut, parse.at(), &mut cs) };
     if refused(said(dec, s), &[&parse]) == PNJ2K_OK {
         let strict = parse_value.mode == pnj2k_mode::PNJ2K_MODE_STRICT as u32;
-        transcode_parsed(p, cs, data, strict);
+        transcode_parsed(p, cs, data, parse.at(), strict);
         // SAFETY: the codestream the parse made, freed once.
         unsafe { pnj2k_codestream_free(cs) };
     }
@@ -946,13 +946,20 @@ fn transcode(p: &mut Pick, data: &[u8]) {
     unsafe { pnj2k_decoder_free(dec) };
 }
 
-/// Transcodes `cs`, parsed from `data` strictly where `strict` says.
+/// Transcodes `cs`, parsed from `data` with `parse`, strictly where `strict`
+/// says.
 ///
 /// A transcode that succeeds sets none but the flags of `REPAIRS`; one
 /// that says it passed its input through gives the input as it is; and one
 /// of a codestream parsed strictly keeps no warning, a strict decode having
 /// refused what it would have warned of.
-fn transcode_parsed(p: &mut Pick, cs: *const pnj2k_codestream, data: &[u8], strict: bool) {
+fn transcode_parsed(
+    p: &mut Pick,
+    cs: *const pnj2k_codestream,
+    data: &[u8],
+    parse: *const pnj2k_parse_params,
+    strict: bool,
+) {
     let alloc = allocator(p);
     // SAFETY: NULL or an allocator struct of the size it claims.
     let tr = unsafe { pnj2k_transcoder_new(ptr_of(&alloc)) };
@@ -983,15 +990,11 @@ fn transcode_parsed(p: &mut Pick, cs: *const pnj2k_codestream, data: &[u8], stri
         )
     };
     let s = holed(transcoded(tr, s), missing, false);
-    // From the bytes in one call, lenient or strict as the codestream is,
-    // under the default limits: what the two calls gave, where they gave
-    // anything.
+    // From the bytes in one call, parsed as the codestream was, under its
+    // limits, which can bound what is written: what the two calls gave,
+    // where they gave anything.
     if s == PNJ2K_OK && params.is_none() && p.bool() {
         // SAFETY: integers and raw pointers, for which zeros are values.
-        let mut parse: pnj2k_parse_params = unsafe { zeroed() };
-        parse.struct_size = size_of::<pnj2k_parse_params>();
-        parse.mode = u32::from(strict);
-        // SAFETY: as above.
         let mut once: pnj2k_buffer = unsafe { zeroed() };
         once.struct_size = size_of::<pnj2k_buffer>();
         // SAFETY: a valid transcoder, data, parse parameters and buffer.
@@ -1000,7 +1003,7 @@ fn transcode_parsed(p: &mut Pick, cs: *const pnj2k_codestream, data: &[u8], stri
                 tr,
                 data.as_ptr(),
                 data.len(),
-                &raw const parse,
+                parse,
                 null(),
                 &raw mut once,
                 null_mut(),

@@ -825,8 +825,8 @@ pub struct pnj2k_warning {
     pub struct_size: usize,
     /// A description of the warning.
     ///
-    /// It is valid until the next parse, extend, reach, image info or decode
-    /// on the decoder, or its free.
+    /// It is valid until the next parse, extend, reach, layer ends, image
+    /// info or decode on the decoder, or its free.
     pub message: *const c_char,
     /// The byte offset the kind describes; 0 where it has none.
     pub offset: u64,
