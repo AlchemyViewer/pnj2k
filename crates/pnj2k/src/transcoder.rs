@@ -604,11 +604,10 @@ fn is_htj2k(cs: &Codestream) -> bool {
 /// The report counts the layers held as a Part 1 input's are: of a prefix,
 /// those it holds whole at full size, which may be none; of a whole
 /// codestream, all it has, damaged or not. The layers written are those the
-/// headers copied give.
+/// headers copied give. The count can fail too, so the copy is last: an
+/// error leaves `out` as it was.
 fn pass_through(cs: &Codestream, data: &[u8], out: &mut Vec<u8>) -> Result<TranscodeReport, Error> {
     let decoded = crate::Decoder::new().decode_planes(cs, data, &crate::DecodeRequest::new())?;
-    out.try_reserve(data.len())?;
-    out.extend_from_slice(data);
     let layers = (0..cs.siz.tiles())
         .map(|t| cs.tile_params(t).layers)
         .max()
@@ -618,14 +617,17 @@ fn pass_through(cs: &Codestream, data: &[u8], out: &mut Vec<u8>) -> Result<Trans
     } else {
         u16::MAX
     };
-    Ok(TranscodeReport {
+    let report = TranscodeReport {
         layers_held: layers.min(held),
         layers,
         magnitude_bound: cs.magnitude_bound.unwrap_or(0),
         warnings: decoded.warnings().to_vec(),
         repairs: Repairs::PASSED_THROUGH,
         ..TranscodeReport::default()
-    })
+    };
+    out.try_reserve(data.len())?;
+    out.extend_from_slice(data);
+    Ok(report)
 }
 
 /// Whether a tile of `cs` has more progression volumes than the
@@ -1024,6 +1026,8 @@ impl Transcoder {
     /// ([`Repairs::BOXES_LEFT_OUT`]).
     ///
     /// # Errors
+    ///
+    /// An error leaves the bytes of `out` as they were.
     ///
     /// - [`Error::DataMismatch`] where `data` is not what `cs` was parsed
     ///   from.
