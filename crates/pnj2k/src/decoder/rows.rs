@@ -4,12 +4,13 @@
 use std::sync::{Mutex, PoisonError};
 
 use super::{
-    Decoder, Joined, Path, Shape, comp_area, has_parts, requested, shape, start, tile_path,
+    DECODED_BYTES, Decoder, Joined, Path, Shape, comp_area, has_parts, requested, shape, start,
+    tile_path,
 };
 use crate::codestream::Codestream;
 use crate::output::{Decoded, Pixels};
 use crate::rows::{BAND, MipFilter, Mips, Outlet, Plan, RowSink, RowTap, Rows, Source, mip_size};
-use crate::{DecodeRequest, Error};
+use crate::{DecodeRequest, Error, limits};
 
 /// The most mip levels a decode hands out: an image of up to 2^32 - 1
 /// pixels a side has 32.
@@ -67,6 +68,10 @@ impl Decoder {
     ///
     /// Otherwise the image is decoded first and handed out from there, its
     /// mip levels each made from the level above.
+    ///
+    /// What is held of the levels counts toward
+    /// [`Limits::max_decoded_bytes`](crate::Limits::max_decoded_bytes) as the
+    /// rest of the decode's memory does.
     ///
     /// A decode that holds four rows does not decode tiles at once over
     /// threads, nor rows in two bands; with an executor, code-blocks are
@@ -137,13 +142,8 @@ impl Decoder {
         let len = stride
             .checked_mul(BAND as usize)
             .ok_or(Error::OutOfMemory)?;
-        // The band decoded into, those of the levels below, and the lines.
-        let bands = plans
-            .iter()
-            .filter(|p| p.source != Source::Decoded)
-            .map(|p| u64::from(BAND) * u64::from(p.span) * channels as u64)
-            .sum::<u64>()
-            .saturating_add(len as u64);
+        // The band decoded into, what is held of the levels, and the lines.
+        let bands = Outlet::bytes(shape.format, plans, how).saturating_add(len as u64);
         let (lines, made) = self.estimated_line_bytes(cs, data, req, true);
         let counted = self.budget(cs, data, req, true, lines.saturating_add(bands))?;
         self.keep_estimate(data, made.as_ref());
@@ -161,7 +161,7 @@ impl Decoder {
             plans,
             how,
         )?;
-        let outlet = Mutex::new(outlet);
+        let outlet = Mutex::new(outlet.within(cs.limits.max_decoded_bytes, counted));
         let run = self.run_pixels(
             cs,
             data,
@@ -200,13 +200,24 @@ impl Decoder {
         sent: &mut [u32],
     ) -> Result<Decoded, Error> {
         let (width, height) = (shape.width, shape.height);
-        // The image counts against the limit before it is allocated.
+        let plans = halved_plans(width, height, levels);
+        // The image and what is held of the levels beside it count against
+        // the limit before either is allocated.
+        let limit = cs.limits.max_decoded_bytes;
+        let held = shape
+            .bytes()
+            .saturating_add(Outlet::bytes(shape.format, &plans, how));
+        limits::check(DECODED_BYTES, held, limit)?;
         let image = self.decode(cs, data, &req.clone().format(shape.format))?;
+        // The decoder keeps its buffers for the next decode, but not where
+        // they leave the levels no room.
+        if held.saturating_add(self.held_bytes()) > limit {
+            self.release_cache();
+        }
         let Pixels::U8(pixels) = &image.pixels else {
             unreachable!("the format was checked to be of 8 bits");
         };
         let stride = width as usize * shape.format.channels();
-        let plans = halved_plans(width, height, levels);
         let (comps, _) = requested(cs, req)?;
         let mut outlet = Outlet::new(
             sink,

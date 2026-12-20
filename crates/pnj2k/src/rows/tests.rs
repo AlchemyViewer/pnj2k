@@ -1,9 +1,9 @@
 //! Lines given to an [`Outlet`] by hand, in the order a decode gives them
-//! and out of it.
+//! and out of it, and past what the limit leaves them.
 
 use std::sync::{Mutex, PoisonError};
 
-use super::{ChainTap, Outlet, Plan, RowSink, Rows, Source, Tapped, Taps};
+use super::{BAND, ChainTap, Outlet, Plan, RowSink, Rows, Source, Tapped, Taps};
 use crate::Error;
 use crate::output::PixelFormat;
 
@@ -24,8 +24,9 @@ impl RowSink for Keep {
 }
 
 /// Level 1's rows where the lines of `order`, each a channel and a row of
-/// the resolution it is taken from, are given in that order.
-fn given(order: &[(u32, u32)]) -> Result<Vec<(u32, Vec<u8>)>, Error> {
+/// the resolution it is taken from, are given in that order and held to
+/// `room` bytes as they wait.
+fn given(order: &[(u32, u32)], room: u64) -> Result<Vec<(u32, Vec<u8>)>, Error> {
     let level = |width, height, source| Plan {
         width,
         height,
@@ -47,7 +48,7 @@ fn given(order: &[(u32, u32)]) -> Result<Vec<(u32, Vec<u8>)>, Error> {
         &plans,
         (false, None),
     )?;
-    let outlet = Mutex::new(outlet);
+    let outlet = Mutex::new(outlet.within(room, 0));
     for &(c, v) in order {
         let line: Vec<i16> = (0..WIDTH)
             .map(|x| (c * 40 + v * 3 + x) as i16 - 64)
@@ -78,7 +79,7 @@ fn by_channel() -> Vec<(u32, u32)> {
 /// make the same rows, top to bottom.
 #[test]
 fn lines_make_the_same_rows_in_any_order() {
-    let want = given(&by_row()).unwrap();
+    let want = given(&by_row(), u64::MAX).unwrap();
     assert!(want.iter().map(|(y, _)| *y).eq(0..HEIGHT));
     assert_ne!(want[0].1, want[1].1);
     let backwards = by_channel().into_iter().rev().collect();
@@ -87,6 +88,30 @@ fn lines_make_the_same_rows_in_any_order() {
         .flat_map(|c| (0..HEIGHT).map(move |k| (c, k * 7 % HEIGHT)))
         .collect();
     for order in [by_channel(), backwards, scattered] {
-        assert!(given(&order).unwrap() == want, "{order:?}");
+        assert!(given(&order, u64::MAX).unwrap() == want, "{order:?}");
     }
+}
+
+/// Lines count against the limit while they wait, and their buffers are
+/// used again: given a row at a time they fit in what a channel's at once
+/// do not.
+#[test]
+fn lines_that_wait_count_against_the_limit() {
+    let least = |order: &[(u32, u32)]| {
+        (0..1 << 16)
+            .find(|&room| given(order, room).is_ok())
+            .expect("room for every line")
+    };
+    let line = u64::from(WIDTH) * 2;
+    let (rows, channels) = (least(&by_row()), least(&by_channel()));
+    assert!(rows < channels, "{rows} and {channels}");
+    // A buffer of each channel, and every line of the first two.
+    assert!(rows >= 3 * line);
+    assert!(channels >= 2 * u64::from(HEIGHT) * line);
+    const { assert!(HEIGHT > 2 * BAND, "the lists of lines grow twice") };
+    let r = given(&by_channel(), channels - 1);
+    let Err(Error::LimitExceeded { what, limit, .. }) = r else {
+        panic!("{r:?}");
+    };
+    assert_eq!((what, limit), (crate::decoder::DECODED_BYTES, channels - 1));
 }

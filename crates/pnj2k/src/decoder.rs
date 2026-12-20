@@ -1732,7 +1732,7 @@ const IRR32_PRECISION: u8 = 16;
 /// [`Limits::max_decoded_bytes`](crate::Limits::max_decoded_bytes). A decode
 /// that fails on that limit is tried again without the buffers it kept, so
 /// every check of the limit names it by this.
-const DECODED_BYTES: &str = "decoded bytes";
+pub(crate) const DECODED_BYTES: &str = "decoded bytes";
 
 /// The most components a decode interleaves.
 const MAX_CHANNELS: usize = 4;
@@ -2939,7 +2939,7 @@ impl Decoder {
             }
             Transform::Absent => false,
         };
-        target.tap().tile(mct_ok);
+        target.tap().tile(mct_ok, self.counted)?;
         // The budget works out the paths from the headers ([`tile_path`]),
         // and must come to these.
         debug_assert!(
@@ -3122,7 +3122,8 @@ impl Decoder {
             let (room, contributions) = self.ahead.plan(&input)?;
             // Workers only for the threads the tile's decode starts.
             let started = self.ahead.threads_for(jobs);
-            self.check_copies(cs, &room, contributions, started)?;
+            let counted = self.check_copies(cs, &room, contributions, started)?;
+            target.tap().count(counted)?;
             self.ahead
                 .ready(started, self.level, &room, contributions)?;
             self.t1.reserve(&room)?;
@@ -3224,18 +3225,20 @@ impl Decoder {
     /// `room` and `contributions` as [`Ahead::plan`] gives them, which on
     /// one thread grows with the input: as many times over as there are
     /// decoders beside this one, each making as much for its own tile.
+    /// Gives what the decode counts with them.
     fn check_copies(
         &self,
         cs: &Codestream,
         room: &tier1::Room,
         contributions: usize,
         threads: usize,
-    ) -> Result<(), Error> {
+    ) -> Result<u64, Error> {
         let copy = room.copy_bytes() + (contributions * size_of::<Contribution>()) as u64;
         let beside = self.share.map_or(1, |(_, decoders)| decoders);
         let copies = copy.saturating_mul(threads as u64).saturating_mul(beside);
         let counted = self.counted.saturating_add(copies);
-        limits::check(DECODED_BYTES, counted, cs.limits.max_decoded_bytes)
+        limits::check(DECODED_BYTES, counted, cs.limits.max_decoded_bytes)?;
+        Ok(counted)
     }
 
     /// Decodes a tile line by line as two bands of its rows at once, above
