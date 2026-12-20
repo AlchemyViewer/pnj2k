@@ -19,6 +19,9 @@ pub(crate) enum Failure {
     Failed(String),
     /// Something failed, and every message has been printed already.
     Reported,
+    /// The arguments cannot be met, and every message has been printed
+    /// already.
+    ReportedUsage,
     /// Standard output's reader has gone, as `head` goes once it has its
     /// lines: there is no one left to tell, and nothing has failed.
     OutputClosed,
@@ -52,18 +55,41 @@ impl Failure {
         }
     }
 
+    /// What went wrong, where it has not been printed already.
+    pub(crate) fn message(&self) -> Option<&str> {
+        match self {
+            Self::Usage(message) | Self::Failed(message) => Some(message),
+            Self::Reported | Self::ReportedUsage | Self::OutputClosed => None,
+        }
+    }
+
+    /// Prints what failed of several files, and gives what it comes to:
+    /// nothing where no file failed, a usage failure where the arguments
+    /// could not be met for any that did, and otherwise a failure.
+    pub(crate) fn of_files<'a>(failures: impl Iterator<Item = &'a Self>) -> Result<(), Self> {
+        let mut outcome = Ok(());
+        for failure in failures {
+            failure.print();
+            outcome = match (failure, outcome) {
+                (Self::Usage(_), Ok(()) | Err(Self::ReportedUsage)) => Err(Self::ReportedUsage),
+                _ => Err(Self::Reported),
+            };
+        }
+        outcome
+    }
+
+    fn print(&self) {
+        if let Some(message) = self.message() {
+            eprintln!("error: {message}");
+        }
+    }
+
     /// Prints the failure and gives its exit code.
     pub(crate) fn exit(self) -> ExitCode {
+        self.print();
         match self {
-            Self::Usage(message) => {
-                eprintln!("error: {message}");
-                ExitCode::from(USAGE)
-            }
-            Self::Failed(message) => {
-                eprintln!("error: {message}");
-                ExitCode::from(FAILED)
-            }
-            Self::Reported => ExitCode::from(FAILED),
+            Self::Usage(_) | Self::ReportedUsage => ExitCode::from(USAGE),
+            Self::Failed(_) | Self::Reported => ExitCode::from(FAILED),
             Self::OutputClosed => ExitCode::SUCCESS,
         }
     }

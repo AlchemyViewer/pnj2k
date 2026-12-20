@@ -108,7 +108,8 @@ struct Row {
     prefixes: Vec<(Prefix, usize, Duration, bool)>,
     /// The stages of the least decode, as fractions of its time.
     stages: Option<[f64; 5]>,
-    error: Option<String>,
+    /// Why it could not be read or timed, where it could not.
+    error: Option<Failure>,
 }
 
 impl Row {
@@ -148,10 +149,8 @@ pub(crate) fn run(args: &BenchArgs) -> Result<(), Failure> {
         if !args.json {
             eprint!("\r[{}/{}] {}", i + 1, files.len(), path.display());
         }
-        let data = failure::read_file(path)?;
         let mut row = Row {
             path: path.display().to_string(),
-            bytes: data.len(),
             ..Row::default()
         };
         let mut req = DecodeRequest::new().reduce(args.reduce);
@@ -165,19 +164,22 @@ pub(crate) fn run(args: &BenchArgs) -> Result<(), Failure> {
             stages: args.stages,
         };
         let executor = threads.as_ref().map(|t| t as &dyn pnj2k::decode::Executor);
-        if let Err(e) = measure(
-            &data,
-            &req,
-            executor,
-            &opts,
-            &prefixes,
-            &mut decoder,
-            &mut pixels,
-            &mut guard,
-            &mut row,
-        ) {
-            row.error = Some(e.to_string());
-        }
+        let timed = failure::read_file(path).and_then(|data| {
+            row.bytes = data.len();
+            measure(
+                &data,
+                &req,
+                executor,
+                &opts,
+                &prefixes,
+                &mut decoder,
+                &mut pixels,
+                &mut guard,
+                &mut row,
+            )
+            .map_err(|e| Failure::codec(path, "cannot time", &e))
+        });
+        row.error = timed.err();
         rows.push(row);
     }
     if !args.json {
@@ -187,12 +189,14 @@ pub(crate) fn run(args: &BenchArgs) -> Result<(), Failure> {
     machine.disturbed = guard.disturbed;
     machine.guard = guard.least;
     machine.settled = guard.baseline();
+    let outcome = Failure::of_files(rows.iter().filter_map(|r| r.error.as_ref()));
     let report = if args.json {
         json(&machine, &rows, &prefixes).to_pretty()
     } else {
         text(&machine, &rows, &prefixes, args)
     };
-    failure::print(report)
+    failure::print(report)?;
+    outcome
 }
 
 /// The options each file's measurement takes.
@@ -893,10 +897,10 @@ fn text(m: &Machine, rows: &[Row], prefixes: &[Prefix], args: &BenchArgs) -> Str
         m.settled.as_secs_f64() * 1e6,
         m.disturbed
     );
-    let failed: Vec<&Row> = rows.iter().filter(|r| r.error.is_some()).collect();
+    let failed: Vec<&Failure> = rows.iter().filter_map(|r| r.error.as_ref()).collect();
     let _ = writeln!(s, "Files      {} read, {} failed", rows.len(), failed.len());
-    for r in &failed {
-        let _ = writeln!(s, "  {}: {}", r.path, r.error.as_deref().unwrap_or(""));
+    for message in failed.iter().filter_map(|f| f.message()) {
+        let _ = writeln!(s, "  {message}");
     }
     let _ = writeln!(s, "\nMegapixels a second, by largest side and channels:");
     let _ = writeln!(
@@ -1058,8 +1062,8 @@ fn json(m: &Machine, rows: &[Row], prefixes: &[Prefix]) -> Value {
                     ),
                 ));
             }
-            if let Some(e) = &r.error {
-                fields.push(("error", Value::String(e.clone())));
+            if let Some(message) = r.error.as_ref().and_then(Failure::message) {
+                fields.push(("error", Value::String(message.into())));
             }
             Value::Object(fields)
         })

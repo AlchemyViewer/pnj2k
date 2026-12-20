@@ -2216,3 +2216,55 @@ fn bench_times_a_folder_of_codestreams() {
     let out = pnj2k(["bench", path_str(&dir), "--cpu", "100000"]);
     assert_exit(&out, 2);
 }
+
+/// `bench` of `paths`, each decode timed once, as JSON.
+fn bench_json(paths: &[&Path]) -> Output {
+    let mut args = vec!["bench"];
+    args.extend(paths.iter().map(|p| path_str(p)));
+    args.extend(["--runs", "1", "--cpu", "none", "--decode", "--json"]);
+    pnj2k(args)
+}
+
+/// Encodes a small texture at `path`.
+fn small_texture(path: &Path) {
+    let input = path.with_extension("png");
+    write_png(&input, 32, 32, 3, &gradient(32, 32, 3));
+    let args = ["encode", path_str(&input), "-o", path_str(path)];
+    assert_exit(&pnj2k(args), 0);
+    std::fs::remove_file(input).unwrap();
+}
+
+/// `bench` times the files it can, then exits as its failures say: 1 where
+/// a file could not be read or decoded, and 2 where the request does not
+/// fit the images. Each failure is in the report and on standard error.
+#[test]
+fn bench_exits_with_its_files_failures() {
+    let dir = scratch("bench-failures");
+    let (good, bad) = (dir.join("good.j2c"), dir.join("bad.j2c"));
+    small_texture(&good);
+    std::fs::write(&bad, "not a codestream").unwrap();
+    let gone = dir.join("gone.j2c");
+    let out = bench_json(&[&bad, &gone, &good]);
+    assert_exit(&out, 1);
+    let json = stdout(&out);
+    assert_eq!(json.matches("\"path\"").count(), 3, "{json}");
+    assert_eq!(json.matches("\"error\"").count(), 2, "{json}");
+    assert_eq!(json.matches("\"decode_ms\": null").count(), 2, "{json}");
+    for failed in [&bad, &gone] {
+        let message = format!("error: {}: ", path_str(failed));
+        assert!(stderr(&out).contains(&message), "{}", stderr(&out));
+    }
+    let reduced = |paths: &[&Path]| {
+        let mut args = vec!["bench", "--reduce", "30", "--cpu", "none"];
+        args.extend(paths.iter().map(|p| path_str(p)));
+        pnj2k(args)
+    };
+    let out = reduced(&[&good]);
+    assert_exit(&out, 2);
+    assert!(
+        stdout(&out).contains("1 read, 1 failed"),
+        "{}",
+        stdout(&out)
+    );
+    assert_exit(&reduced(&[&good, &bad]), 1);
+}

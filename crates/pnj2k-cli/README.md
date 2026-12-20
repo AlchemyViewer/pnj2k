@@ -547,6 +547,9 @@ that reads more than 5% over the least of its last 512 readings is
 taken again, up to three times; the report counts those that stayed
 disturbed, as a busy SMT sibling of the CPU pinned to leaves them.
 
+A file that cannot be read, parsed, decoded or encoded is reported with
+why, and the others are timed and make up the figures.
+
 Options:
 
 - `--decode`, `--encode` say what to time; with neither, both. An encode
@@ -617,8 +620,8 @@ Linux, and the load averages on Linux and macOS.
 | Code | Meaning |
 |---|---|
 | 0 | Success. |
-| 1 | A file could not be read, parsed, decoded, encoded or written. `info` exits 1 if any file failed, after describing the rest. |
-| 2 | A usage error: arguments that are missing or malformed, an output extension the tool does not write, an output that names an input file (which the tool never writes over), or a request the image cannot meet, such as components it does not have, more levels discarded than it has, or an output format that cannot hold its channels. |
+| 1 | A file could not be read, parsed, decoded, encoded or written. `info` and `bench` exit 1 if any file failed, after describing or timing the rest. |
+| 2 | A usage error: arguments that are missing or malformed, an output extension the tool does not write, an output that names an input file (which the tool never writes over), or a request the image cannot meet, such as components it does not have, more levels discarded than it has, or an output format that cannot hold its channels. `bench` exits 2 if that is why every file that failed did. |
 
 Errors go to standard error as `error: <file>: <what failed>: <why>`,
 and warnings as `warning: <file>: <warning>`.
