@@ -194,6 +194,13 @@ impl Dec {
         Self(unsafe { pnj2k_decoder_new(null()) })
     }
 
+    /// The decoder itself, for what the C API does not show. The test fails
+    /// here if `pnj2k_decoder_new` gave NULL.
+    fn state(&self) -> &pnj2k_decoder {
+        // SAFETY: NULL, or a decoder live until the guard drops.
+        unsafe { self.0.as_ref() }.expect("a decoder")
+    }
+
     fn error(&self) -> String {
         // SAFETY: a live decoder; the string is read before the next call.
         unsafe { CStr::from_ptr(pnj2k_decoder_last_error(self.0)) }
@@ -2609,8 +2616,8 @@ fn one_shot_decodes_reuse_codestream() {
             PNJ2K_OK
         );
         assert!(out.iter().all(|&v| v.abs_diff(30) <= 2));
-        assert_eq!((*dec.0).reuse_count(), 0);
-        assert!((*dec.0).has_cached_codestream());
+        assert_eq!(dec.state().reuse_count(), 0);
+        assert!(dec.state().has_cached_codestream());
 
         let mut img = image(&mut out);
         assert_eq!(
@@ -2618,7 +2625,7 @@ fn one_shot_decodes_reuse_codestream() {
             PNJ2K_OK
         );
         assert!(out.iter().all(|&v| v.abs_diff(210) <= 2));
-        assert_eq!((*dec.0).reuse_count(), 1);
+        assert_eq!(dec.state().reuse_count(), 1);
 
         let mut grey_out = [0u8; 64];
         let mut img = image(&mut grey_out);
@@ -2627,7 +2634,7 @@ fn one_shot_decodes_reuse_codestream() {
             PNJ2K_OK
         );
         assert!(grey_out.iter().all(|&v| v == 128));
-        assert_eq!((*dec.0).reuse_count(), 2);
+        assert_eq!(dec.state().reuse_count(), 2);
 
         // Non-raw failure does not take or evict the kept codestream.
         let bad = b"not jpeg2000";
@@ -2636,8 +2643,8 @@ fn one_shot_decodes_reuse_codestream() {
             pnj2k_decode(dec.0, bad.as_ptr(), bad.len(), null(), &raw mut img),
             PNJ2K_NOT_JPEG2000
         );
-        assert_eq!((*dec.0).reuse_count(), 2);
-        assert!((*dec.0).has_cached_codestream());
+        assert_eq!(dec.state().reuse_count(), 2);
+        assert!(dec.state().has_cached_codestream());
 
         // Truncated raw input enters parse_again, fails, and puts the kept
         // codestream back for later decodes.
@@ -2646,8 +2653,8 @@ fn one_shot_decodes_reuse_codestream() {
             pnj2k_decode(dec.0, a.as_ptr(), 4, null(), &raw mut img),
             PNJ2K_TRUNCATED
         );
-        assert_eq!((*dec.0).reuse_count(), 3);
-        assert!((*dec.0).has_cached_codestream());
+        assert_eq!(dec.state().reuse_count(), 3);
+        assert!(dec.state().has_cached_codestream());
 
         // Changed limits and mode are respected rather than taking the kept parse's.
         let mut pp_limit = parse_params();
@@ -2659,7 +2666,7 @@ fn one_shot_decodes_reuse_codestream() {
             pnj2k_decode(dec.0, b.as_ptr(), b.len(), &raw const dp, &raw mut img),
             PNJ2K_LIMIT_EXCEEDED
         );
-        assert_eq!((*dec.0).reuse_count(), 3);
+        assert_eq!(dec.state().reuse_count(), 3);
         let mut pp_strict = parse_params();
         pp_strict.mode = pnj2k_mode::PNJ2K_MODE_STRICT as u32;
         dp.parse = &raw const pp_strict;
@@ -2668,13 +2675,13 @@ fn one_shot_decodes_reuse_codestream() {
             pnj2k_decode(dec.0, cut.as_ptr(), cut.len(), &raw const dp, &raw mut img),
             PNJ2K_STRICT
         );
-        assert_eq!((*dec.0).reuse_count(), 3);
+        assert_eq!(dec.state().reuse_count(), 3);
         let mut img = image(&mut out);
         assert_eq!(
             pnj2k_decode(dec.0, cut.as_ptr(), cut.len(), null(), &raw mut img),
             PNJ2K_OK
         );
-        assert_eq!((*dec.0).reuse_count(), 4);
+        assert_eq!(dec.state().reuse_count(), 4);
 
         // One-shot plane decodes share the same path.
         let mut planes = null_mut();
@@ -2682,7 +2689,7 @@ fn one_shot_decodes_reuse_codestream() {
             pnj2k_decode_planes(dec.0, a.as_ptr(), a.len(), null(), &raw mut planes),
             PNJ2K_OK
         );
-        assert_eq!((*dec.0).reuse_count(), 5);
+        assert_eq!(dec.state().reuse_count(), 5);
         let mut pl = plane();
         assert_eq!(pnj2k_planes_get(planes, 0, &raw mut pl), PNJ2K_OK);
         let samples = std::slice::from_raw_parts(pl.samples.cast::<i32>(), 16 * 16);
@@ -2693,7 +2700,7 @@ fn one_shot_decodes_reuse_codestream() {
             pnj2k_decode_planes(dec.0, b.as_ptr(), b.len(), null(), &raw mut planes),
             PNJ2K_OK
         );
-        assert_eq!((*dec.0).reuse_count(), 6);
+        assert_eq!(dec.state().reuse_count(), 6);
         assert_eq!(pnj2k_planes_get(planes, 0, &raw mut pl), PNJ2K_OK);
         let samples = std::slice::from_raw_parts(pl.samples.cast::<i32>(), 16 * 16);
         assert!(samples.iter().all(|&v| (v - 210).abs() <= 2));
@@ -2701,7 +2708,7 @@ fn one_shot_decodes_reuse_codestream() {
 
         // An occasional JP2 decode (valid or failing request) neither evicts a
         // warm raw codestream nor leaves a JP2 parse cached on a fresh decoder.
-        assert!((*dec.0).has_cached_codestream());
+        assert!(dec.state().has_cached_codestream());
         let jp2 = jp2_file(&[], &grey);
         let mut img = image(&mut grey_out);
         assert_eq!(
@@ -2709,8 +2716,8 @@ fn one_shot_decodes_reuse_codestream() {
             PNJ2K_OK
         );
         assert!(grey_out.iter().all(|&v| v == 128));
-        assert_eq!((*dec.0).reuse_count(), 6);
-        assert!((*dec.0).has_cached_codestream());
+        assert_eq!(dec.state().reuse_count(), 6);
+        assert!(dec.state().has_cached_codestream());
 
         let mut bad_req = params();
         bad_req.first_component = 65536;
@@ -2725,8 +2732,8 @@ fn one_shot_decodes_reuse_codestream() {
             ),
             PNJ2K_INVALID_REQUEST
         );
-        assert_eq!((*dec.0).reuse_count(), 6);
-        assert!((*dec.0).has_cached_codestream());
+        assert_eq!(dec.state().reuse_count(), 6);
+        assert!(dec.state().has_cached_codestream());
 
         // The warm raw codestream is still reused after JP2 decodes.
         let mut img = image(&mut out);
@@ -2734,7 +2741,7 @@ fn one_shot_decodes_reuse_codestream() {
             pnj2k_decode(dec.0, a.as_ptr(), a.len(), null(), &raw mut img),
             PNJ2K_OK
         );
-        assert_eq!((*dec.0).reuse_count(), 7);
+        assert_eq!(dec.state().reuse_count(), 7);
 
         let fresh = Dec::new();
         let mut img = image(&mut grey_out);
@@ -2742,7 +2749,7 @@ fn one_shot_decodes_reuse_codestream() {
             pnj2k_decode(fresh.0, jp2.as_ptr(), jp2.len(), null(), &raw mut img),
             PNJ2K_OK
         );
-        assert!(!(*fresh.0).has_cached_codestream());
+        assert!(!fresh.state().has_cached_codestream());
         let mut img = image(&mut grey_out);
         assert_eq!(
             pnj2k_decode(
@@ -2754,7 +2761,7 @@ fn one_shot_decodes_reuse_codestream() {
             ),
             PNJ2K_INVALID_REQUEST
         );
-        assert!(!(*fresh.0).has_cached_codestream());
+        assert!(!fresh.state().has_cached_codestream());
     }
 }
 
@@ -2905,7 +2912,7 @@ fn planes_hold_each_component() {
         assert_eq!(s, PNJ2K_OK);
         assert_eq!(pnj2k_planes_get(planes, 0, &raw mut pl), PNJ2K_OK);
         assert_eq!(pl.sample_type, pnj2k_sample_type::PNJ2K_SAMPLES_F32 as u32);
-        assert_eq!(*pl.samples.cast::<f32>(), 128.0);
+        assert_eq!(pl.samples.cast::<f32>().as_ref(), Some(&128.0));
         pnj2k_planes_free(planes);
     }
 }
@@ -3038,7 +3045,7 @@ fn planes_from_a_callers_allocator_are_copied_and_given_back() {
         assert_eq!(c.live.load(Ordering::Relaxed), 3 * 64 * 4);
         drop(dec);
         assert_eq!(pnj2k_planes_get(planes, 2, &raw mut pl), PNJ2K_OK);
-        assert_eq!(*pl.samples.cast::<i32>(), 128);
+        assert_eq!(pl.samples.cast::<i32>().as_ref(), Some(&128));
         pnj2k_planes_free(planes);
         assert_eq!(c.frees.load(Ordering::Relaxed), 3);
         assert_eq!(c.live.load(Ordering::Relaxed), 0);
@@ -5586,8 +5593,10 @@ fn allocated_pixels_are_zero_between_rows() {
     unsafe extern "C" fn dirty_alloc(user: *mut c_void, size: usize, align: usize) -> *mut c_void {
         // SAFETY: as `counting_alloc`'s contract.
         let p = unsafe { counting_alloc(user, size, align) };
-        // SAFETY: `counting_alloc` gave `size` writable bytes.
-        unsafe { p.cast::<u8>().write_bytes(0xA5, size) };
+        if !p.is_null() {
+            // SAFETY: `counting_alloc` gave `size` writable bytes.
+            unsafe { p.cast::<u8>().write_bytes(0xA5, size) };
+        }
         p
     }
     let c = Counting::default();
