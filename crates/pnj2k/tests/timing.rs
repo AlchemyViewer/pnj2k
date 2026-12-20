@@ -78,14 +78,19 @@ fn every_decode_is_timed_afresh() {
     let planes = decoder.timings();
     assert_ne!(planes, into);
     assert!(planes.tier1 > Duration::ZERO && planes.pack > Duration::ZERO);
-    // A decode that fails is timed too, up to its failure.
+    // A decode that fails is timed too, up to its failure: refused for its
+    // request, with nothing read or decoded.
+    let refused = |r: Option<Error>, t: Timings| {
+        assert!(matches!(r, Some(Error::InvalidRequest(_))), "{r:?}");
+        assert_eq!((t.parse, t.tier1), (Duration::ZERO, Duration::ZERO));
+    };
     let req = DecodeRequest::new().format(PixelFormat::Rgba16);
-    assert!(matches!(
-        decoder.decode(&cs, &data, &req),
-        Err(Error::InvalidRequest(_))
-    ));
-    let failed = decoder.timings();
-    assert_eq!(failed.tier1, Duration::ZERO);
+    refused(decoder.decode(&cs, &data, &req).err(), decoder.timings());
+    decoder.decode(&cs, &data, &DecodeRequest::new()).unwrap();
+    assert!(decoder.timings().tier1 > Duration::ZERO);
+    let req = DecodeRequest::new().srgb(true);
+    let planes = decoder.decode_planes(&cs, &data, &req);
+    refused(planes.err(), decoder.timings());
 }
 
 /// Runs each job on a thread of its own, while the caller's only waits.

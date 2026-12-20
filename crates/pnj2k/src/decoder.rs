@@ -2520,12 +2520,14 @@ impl Decoder {
         data: &[u8],
         req: &DecodeRequest<'_>,
     ) -> Result<Planes, Error> {
-        if req.srgb {
-            return Err(Error::InvalidRequest(
-                "decode_planes gives components, which no colour conversion applies to",
-            ));
-        }
-        self.timed(|d| d.cached(req, |d, req| d.run_planes(cs, data, req, 0, false, None)))
+        self.timed(|d| {
+            if req.srgb {
+                return Err(Error::InvalidRequest(
+                    "decode_planes gives components, which no colour conversion applies to",
+                ));
+            }
+            d.cached(req, |d, req| d.run_planes(cs, data, req, 0, false, None))
+        })
     }
 
     /// Decodes into 8-bit pixels from what [`start`] gave, `counted` bytes
