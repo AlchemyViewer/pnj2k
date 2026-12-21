@@ -109,7 +109,7 @@ impl Case {
                 let image =
                     ImageRef::new(&px, *w, *h, (*w * u32::from(*channels)) as usize, *channels);
                 match executor {
-                    Some(executor) => enc.on(executor).encode(&image),
+                    Some(executor) => enc.parallel_in(executor).encode(&image),
                     None => enc.encode(&image),
                 }
             }
@@ -128,7 +128,7 @@ impl Case {
                     .collect();
                 let image = PlanarImage::new(p.width, p.height, &refs).offset(p.x0, p.y0);
                 match executor {
-                    Some(executor) => enc.on(executor).encode(&image),
+                    Some(executor) => enc.parallel_in(executor).encode(&image),
                     None => enc.encode(&image),
                 }
             }

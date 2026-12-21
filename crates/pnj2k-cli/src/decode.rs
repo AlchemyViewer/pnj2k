@@ -132,7 +132,7 @@ pub(crate) fn run(args: &DecodeArgs) -> Result<(), Failure> {
         .upsample(args.upsample)
         .interpolate(args.interpolate);
     if threads > 1 {
-        req = req.executor(&executor);
+        req = req.parallel_in(&executor);
     }
     if let Some(layers) = args.layers {
         req = req.layers(layers.get());

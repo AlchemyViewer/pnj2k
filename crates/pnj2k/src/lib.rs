@@ -52,6 +52,15 @@ pub use limits::Limits;
 #[doc(inline)]
 pub use stream::{Stream, StreamState};
 
+/// The rayon crate, with the `parallel` feature: the version whose pools
+/// pnj2k's executors take, so that a program builds its pools from the same
+/// one. rayon is a public dependency: moving pnj2k to a new major version of
+/// rayon is a breaking release of pnj2k.
+#[cfg(feature = "parallel")]
+#[cfg_attr(docsrs, doc(cfg(feature = "parallel")))]
+#[doc(no_inline)]
+pub use rayon;
+
 pub mod decode {
     #![doc = include_str!("decode.md")]
 

@@ -1074,7 +1074,7 @@ fn a_component_decodes_alike_beside_one_decoded_whole() {
             let req = DecodeRequest::new().fixed_point(fixed);
             let all = Decoder::new().decode_planes(&cs, &bytes, &req).unwrap();
             for executor in &executors {
-                let spread = req.clone().executor(&**executor);
+                let spread = req.clone().parallel_in(&**executor);
                 let spread = Decoder::new().decode_planes(&cs, &bytes, &spread).unwrap();
                 assert!(spread.planes() == all.planes(), "{depths:?} over threads");
             }
@@ -1144,7 +1144,7 @@ fn a_channel_decodes_alike_beside_one_decoded_whole() {
     assert_eq!(both.warnings(), []);
     let both = both.as_u8().unwrap();
     for executor in executors() {
-        let spread = DecodeRequest::new().executor(&*executor);
+        let spread = DecodeRequest::new().parallel_in(&*executor);
         let spread = decoder.decode(&cs, &bytes, &spread).unwrap();
         assert!(spread.as_u8() == Some(both), "over threads");
     }
@@ -2077,7 +2077,7 @@ fn an_extended_codestream_decodes_fewer_layers_over_threads_as_a_parse() {
             let pixels = decoder.decode(&fresh, &data, &req).unwrap();
             let planes = decoder.decode_planes(&fresh, &data, &req).unwrap();
             for (e, executor) in executors.iter().enumerate() {
-                let threaded = req.clone().executor(executor.as_ref());
+                let threaded = req.clone().parallel_in(executor.as_ref());
                 let at = format!("{style:?} {sets:?}, executor {e}, {req:?}");
                 let again = decoder.decode(&extended, &data, &threaded).unwrap();
                 assert!(again == pixels, "{at}: pixels");
@@ -2627,7 +2627,7 @@ fn threaded_decodes_match_one_thread() {
                     let pixels = decoder.decode(&cs, &bytes, &req);
                     let planes = decoder.decode_planes(&cs, &bytes, &req);
                     for e in [turn + kind, turn + kind + 1].map(|e| e % executors.len()) {
-                        let threaded = req.clone().executor(executors[e].as_ref());
+                        let threaded = req.clone().parallel_in(executors[e].as_ref());
                         let at = format!(
                             "{width}x{height}x{channels} rev {reversible} fixed {fixed} reduce {reduce} {req:?}"
                         );
@@ -2696,7 +2696,7 @@ fn tiles_start_the_threads_their_blocks_repay() {
         };
         let req = DecodeRequest::new();
         let alone = Decoder::new().decode(&cs, &bytes, &req);
-        let spread = Decoder::new().decode(&cs, &bytes, &req.clone().executor(&counting));
+        let spread = Decoder::new().decode(&cs, &bytes, &req.clone().parallel_in(&counting));
         assert!(spread == alone, "{tiles}x{tiles} tiles");
         let most = counting.most.into_inner();
         assert_eq!(most > 1, threaded, "{tiles}x{tiles} tiles ran {most} jobs");
@@ -2727,7 +2727,7 @@ fn tiles_go_to_the_executor_only_where_their_bytes_repay_it() {
         };
         let req = DecodeRequest::new();
         let alone = Decoder::new().decode(&cs, &bytes, &req);
-        let threaded = Decoder::new().decode(&cs, &bytes, &req.clone().executor(&counting));
+        let threaded = Decoder::new().decode(&cs, &bytes, &req.clone().parallel_in(&counting));
         assert!(threaded == alone, "{side}x{side}, busy {busy}");
         let most = counting.most.into_inner();
         if spread {
@@ -2759,7 +2759,7 @@ fn rows_are_claimed_by_the_bytes_they_code() {
     let mut decoder = Decoder::new();
     for reverse in [false, true] {
         let turn = InTurn { reverse };
-        let spread = decoder.decode(&cs, &bytes, &req.clone().executor(&turn));
+        let spread = decoder.decode(&cs, &bytes, &req.clone().parallel_in(&turn));
         assert!(spread == alone, "jobs run backwards: {reverse}");
         let sizes: Vec<u32> = decoder.ahead.claim_sizes().collect();
         assert!(sizes.contains(&1), "no busy row: {sizes:?}");
@@ -2801,7 +2801,7 @@ fn threaded_decodes_warn_and_fail_as_one_thread() {
                 assert!(warned > 0, "reduce {reduce}: no warning to compare");
             }
             for ex in &executors {
-                let got = decoder.decode(&cs, &bytes, &req.clone().executor(ex.as_ref()));
+                let got = decoder.decode(&cs, &bytes, &req.clone().parallel_in(ex.as_ref()));
                 assert!(got == want, "{mode:?} reduce {reduce}");
             }
         }
@@ -2809,7 +2809,9 @@ fn threaded_decodes_warn_and_fail_as_one_thread() {
     let cancel = AtomicBool::new(true);
     let cs = Codestream::parse(&bytes, Mode::Lenient).unwrap();
     for ex in &executors {
-        let req = DecodeRequest::new().cancel(&cancel).executor(ex.as_ref());
+        let req = DecodeRequest::new()
+            .cancel(&cancel)
+            .parallel_in(ex.as_ref());
         assert!(matches!(
             decoder.decode(&cs, &bytes, &req),
             Err(Error::Cancelled)
@@ -2983,10 +2985,10 @@ fn a_decode_on_other_groups_counts_what_the_decoder_keeps() {
         (&one, &two),
     ] {
         let mut decoder = Decoder::new();
-        let req = DecodeRequest::new().executor(first);
+        let req = DecodeRequest::new().parallel_in(first);
         decoder.decode(&cs, &bytes, &req).unwrap();
         let held = decoder.held_bytes();
-        let req = DecodeRequest::new().executor(then);
+        let req = DecodeRequest::new().parallel_in(then);
         decoder.decode(&cs, &bytes, &req).unwrap();
         let charged = decoder.cache.as_ref().map(|c| c.extra);
         assert_eq!(
@@ -3049,7 +3051,7 @@ fn the_limit_refuses_over_threads_only_what_it_refuses_on_one() {
     let eight = ScopedThreads::new(8);
     let grouped = InGroups(ScopedThreads::new(4), 2);
     for executor in [&two as &dyn Executor, &eight, &grouped] {
-        let req = alone.clone().executor(executor);
+        let req = alone.clone().parallel_in(executor);
         let at = format!(
             "{} threads, {} groups",
             executor.threads(),
@@ -3088,7 +3090,7 @@ fn a_tile_beside_others_counts_their_copies_in_one_band_or_two() {
     let two = InGroups(ScopedThreads::new(4), 2);
     let one = ScopedThreads::new(4);
     for executor in [&two as &dyn Executor, &one] {
-        let req = DecodeRequest::new().executor(executor);
+        let req = DecodeRequest::new().parallel_in(executor);
         // A decode under `limit` as one of `decoders` side by side.
         let decode = |limit: u64, decoders: u64| {
             let limits = Limits::default().max_decoded_bytes(limit);
@@ -3199,7 +3201,7 @@ fn threaded_decodes_in_two_bands_match_one_thread() {
                         assert!(pixels.is_ok(), "{pixels:?}");
                         for e in two(kind) {
                             let ex = &executors[e];
-                            let threaded = req.clone().executor(ex.as_ref());
+                            let threaded = req.clone().parallel_in(ex.as_ref());
                             assert!(
                                 decoder.decode(&cs, &bytes, &threaded) == pixels,
                                 "{width}x{height}x{channels} blocks {bw}x{bh} levels {levels} \
@@ -3214,7 +3216,7 @@ fn threaded_decodes_in_two_bands_match_one_thread() {
                     let planes = decoder.decode_planes(&cs, &bytes, &whole);
                     for e in two(7) {
                         let ex = &executors[e];
-                        let threaded = whole.clone().executor(ex.as_ref());
+                        let threaded = whole.clone().parallel_in(ex.as_ref());
                         assert!(
                             decoder.decode_planes(&cs, &bytes, &threaded) == planes,
                             "planes on {} threads",
@@ -3256,15 +3258,15 @@ fn tiles_are_split_into_bands_where_their_rows_allow() {
         let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
         let want = decoder.decode(&cs, &bytes, &req);
         super::TILES_IN_BANDS.set(0);
-        let spread = decoder.decode(&cs, &bytes, &req.clone().executor(&one));
+        let spread = decoder.decode(&cs, &bytes, &req.clone().parallel_in(&one));
         assert!(spread == want, "one group");
         assert_eq!(super::TILES_IN_BANDS.get(), 0, "one group");
-        let banded = decoder.decode(&cs, &bytes, &req.clone().executor(&groups));
+        let banded = decoder.decode(&cs, &bytes, &req.clone().parallel_in(&groups));
         assert!(banded == want, "two groups");
         let pixels = super::TILES_IN_BANDS.get();
         let req = req.flip_rows(false);
         let planes = decoder.decode_planes(&cs, &bytes, &req);
-        let grouped = decoder.decode_planes(&cs, &bytes, &req.executor(&groups));
+        let grouped = decoder.decode_planes(&cs, &bytes, &req.parallel_in(&groups));
         assert!(planes.is_ok() && grouped == planes, "planes on two groups");
         assert_eq!(super::TILES_IN_BANDS.get(), pixels, "planes are not split");
         pixels
@@ -3400,7 +3402,8 @@ fn threaded_decodes_in_two_bands_warn_and_fail_as_one_thread() {
                         kinds = kinds.max(distinct.len());
                     }
                     for ex in &executors {
-                        let got = decoder.decode(&cs, &bytes, &req.clone().executor(ex.as_ref()));
+                        let got =
+                            decoder.decode(&cs, &bytes, &req.clone().parallel_in(ex.as_ref()));
                         assert!(
                             got == want,
                             "{mode:?} reduce {reduce} flip {flip}, markers in quarters \
@@ -3418,7 +3421,9 @@ fn threaded_decodes_in_two_bands_warn_and_fail_as_one_thread() {
     let cancel = AtomicBool::new(true);
     let cs = Codestream::parse(&clean, Mode::Lenient).unwrap();
     for ex in &executors {
-        let req = DecodeRequest::new().cancel(&cancel).executor(ex.as_ref());
+        let req = DecodeRequest::new()
+            .cancel(&cancel)
+            .parallel_in(ex.as_ref());
         assert!(matches!(
             decoder.decode(&cs, &clean, &req),
             Err(Error::Cancelled)
@@ -3514,7 +3519,7 @@ fn threaded_decodes_in_two_bands_warn_in_the_order_of_one_thread() {
                 _ => panic!("{mode:?}, one thread: {:?}", want.as_ref().err()),
             }
             for ex in &all {
-                let got = decoder.decode(&cs, &bytes, &req.clone().executor(ex.as_ref()));
+                let got = decoder.decode(&cs, &bytes, &req.clone().parallel_in(ex.as_ref()));
                 assert!(
                     got == want,
                     "{mode:?}, flip {flip}, on {} threads in {} groups: {:?} against {:?}",
@@ -3562,7 +3567,9 @@ fn threaded_decodes_in_two_bands_stop_when_cancelled_and_decode_again() {
                 }
             }
         }));
-        let req = DecodeRequest::new().cancel(&cancel).executor(ex.as_ref());
+        let req = DecodeRequest::new()
+            .cancel(&cancel)
+            .parallel_in(ex.as_ref());
         let got = decoder.decode(&cs, &bytes, &req);
         assert_eq!(starts.load(Ordering::Relaxed), 2, "two bands start");
         // In turn, the first band's rows are written before the second
@@ -3612,7 +3619,7 @@ fn threaded_decodes_in_two_bands_unwind_when_a_band_panics() {
                         "a band's output thread panics"
                     );
                 }));
-                let req = DecodeRequest::new().executor(ex.as_ref());
+                let req = DecodeRequest::new().parallel_in(ex.as_ref());
                 let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let _ = decoder.decode(&cs, &bytes, &req);
                 }));
@@ -3901,7 +3908,7 @@ fn components_are_synthesised_on_jobs_of_their_own() {
     let turn = InTurn { reverse: true };
     let before = HELPED.get();
     let got = Decoder::new()
-        .decode(&cs, &bytes, &req.clone().executor(&turn))
+        .decode(&cs, &bytes, &req.clone().parallel_in(&turn))
         .unwrap();
     let helped = HELPED.get() - before;
     assert_eq!(got, want);
@@ -3911,7 +3918,7 @@ fn components_are_synthesised_on_jobs_of_their_own() {
     let turn = InTurn { reverse: false };
     let before = HELPED.get();
     let got = Decoder::new()
-        .decode(&cs, &bytes, &req.clone().executor(&turn))
+        .decode(&cs, &bytes, &req.clone().parallel_in(&turn))
         .unwrap();
     assert_eq!(got, want);
     assert_eq!(HELPED.get() - before, 0, "helpers after the output");
@@ -4429,11 +4436,11 @@ mod kept_estimates {
             DecodeRequest::new().fixed_point(false),
             DecodeRequest::new().format(PixelFormat::Rgba16),
             DecodeRequest::new().upsample(true),
-            DecodeRequest::new().executor(&two),
-            DecodeRequest::new().executor(&three),
+            DecodeRequest::new().parallel_in(&two),
+            DecodeRequest::new().parallel_in(&three),
             // As many threads, in groups: the decode may split a tile.
-            DecodeRequest::new().executor(&grouped),
-            DecodeRequest::new().executor(&grouped).reduce(1),
+            DecodeRequest::new().parallel_in(&grouped),
+            DecodeRequest::new().parallel_in(&grouped).reduce(1),
         ];
         for req in &requests {
             assert!(!kept(&mut decoder, image(&cs, &a, req)), "{req:?}");
@@ -4441,7 +4448,7 @@ mod kept_estimates {
         }
         // Tiles split however few their rows, which the estimate counts.
         let small = SmallBands::new();
-        let split = DecodeRequest::new().executor(&grouped);
+        let split = DecodeRequest::new().parallel_in(&grouped);
         assert!(!kept(&mut decoder, image(&cs, &a, &split)));
         assert!(kept(&mut decoder, image(&cs, &a, &split)));
         assert!(small.split() > 0);
@@ -4449,7 +4456,7 @@ mod kept_estimates {
 
         // Into a buffer, as into an image of the decoder's own: a request
         // no decode made before works its own out.
-        let fresh = DecodeRequest::new().executor(&two).reduce(1);
+        let fresh = DecodeRequest::new().parallel_in(&two).reduce(1);
         let threaded = &fresh;
         assert!(!kept(&mut decoder, image(&cs, &a, &whole)));
         assert!(kept(&mut decoder, buffer(&cs, &a, &whole)));
@@ -4702,7 +4709,7 @@ mod kept_estimates {
         let a = texture(64, 64, 4, 5);
         let prefix = &a[..a.len() / 16];
         let threads = ScopedThreads::new(2);
-        let req = DecodeRequest::new().executor(&threads);
+        let req = DecodeRequest::new().parallel_in(&threads);
         let alone = |data: &[u8], limit: u64| {
             Decoder::new()
                 .decode(&under(data, limit), data, &req)
@@ -4872,7 +4879,7 @@ fn threaded_cancellation_after_worker_progress_allows_reuse() {
             let executor = AfterWorker(Mutex::new(progressed));
             let request = DecodeRequest::new()
                 .cancel(&worker_cancel)
-                .executor(&executor);
+                .parallel_in(&executor);
             assert_eq!(decoder.decode(&cs, &bytes, &request), Err(Error::Cancelled));
 
             decoder.ahead.worker_block_done = None;
@@ -4881,7 +4888,7 @@ fn threaded_cancellation_after_worker_progress_allows_reuse() {
             let threads = ScopedThreads::new(2);
             let request = DecodeRequest::new()
                 .cancel(&worker_cancel)
-                .executor(&threads);
+                .parallel_in(&threads);
             let image = decoder.decode(&cs, &bytes, &request).unwrap();
             assert_eq!(image.as_u8().unwrap(), pixels);
         });
@@ -5714,7 +5721,7 @@ fn pixels_shallower_than_a_lossy_component_round_once() {
         let req = DecodeRequest::new().format(format);
         for (how, req) in [
             ("one thread", req.clone()),
-            ("threads", req.clone().executor(&threads)),
+            ("threads", req.clone().parallel_in(&threads)),
         ] {
             let image = decoder.decode(&cs, &bytes, &req).unwrap();
             assert_eq!(image.format(), format, "{at}, {how}");
@@ -6471,7 +6478,7 @@ fn strict_checks_of_code_blocks_hold_on_threads() {
             let at = format!("executor {e}, reduce {reduce}");
             let mut req = DecodeRequest::new().reduce(reduce);
             if let Some(ex) = ex {
-                req = req.executor(ex);
+                req = req.parallel_in(ex);
             }
             let pixels = decoder.decode(&strict, &flagged, &req);
             assert_eq!(pixels.err(), refused, "{at}");
@@ -6857,7 +6864,7 @@ fn background_bits_past_mb_under_a_region_shift_are_cut() {
             let cs = Codestream::parse(data, mode).unwrap();
             let mut req = DecodeRequest::new();
             if let Some(executor) = executor {
-                req = req.executor(executor);
+                req = req.parallel_in(executor);
             }
             Decoder::new().decode_planes(&cs, data, &req)
         };
@@ -7148,8 +7155,8 @@ fn tiles_decoded_at_once_match_one_thread() {
                     assert!(pixels.is_ok() && planes.is_ok());
                     let before_all = at_once();
                     for ex in &executors {
-                        let to_pixels = to_pixels.clone().executor(ex.as_ref());
-                        let to_planes = to_planes.clone().executor(ex.as_ref());
+                        let to_pixels = to_pixels.clone().parallel_in(ex.as_ref());
+                        let to_planes = to_planes.clone().parallel_in(ex.as_ref());
                         let at = format!(
                             "{width}x{height}x{channels} in {tile}s, rev {reversible} fixed \
                              {fixed} reduce {reduce} {req:?}"
@@ -7303,7 +7310,7 @@ fn tiles_decoded_at_once_stay_in_their_jobs_group() {
             let at = format!("{tiles} tiles, {threads} threads, {groups} groups");
             let noting = Noting::new(threads, groups);
             let before = at_once();
-            let threaded = req.clone().executor(&noting);
+            let threaded = req.clone().parallel_in(&noting);
             assert!(decoder.decode(&cs, &bytes, &threaded) == pixels, "{at}");
             assert!(
                 decoder.decode_planes(&cs, &bytes, &threaded) == planes,
@@ -7338,7 +7345,7 @@ fn tiles_decoded_at_once_stay_in_their_jobs_group() {
                 })
                 .collect();
             let before = at_once();
-            let threaded = req.clone().executor(&pools);
+            let threaded = req.clone().parallel_in(&pools);
             assert!(
                 decoder.decode(&cs, &bytes, &threaded) == pixels,
                 "{sizes:?}"
@@ -7399,7 +7406,7 @@ fn the_rows_of_tiles_decoded_at_once_count_against_the_limit() {
         .encode(&PlanarImage::new(width, height, &comps))
         .unwrap();
     let threads = crate::decode::ScopedThreads::new(4);
-    let req = DecodeRequest::new().executor(&threads);
+    let req = DecodeRequest::new().parallel_in(&threads);
     let mut decoder = Decoder::new();
     // Whether a decode under `limit` succeeds, and with its tiles at once.
     let mut decode = |limit: u64| {
@@ -7433,7 +7440,7 @@ fn the_tiles_widened_at_once_count_against_the_limit() {
     let threads = crate::decode::ScopedThreads::new(jobs);
     for channels in 1..4u8 {
         let bytes = tiled(side, side, channels, tile, true);
-        let own = DecodeRequest::new().executor(&threads);
+        let own = DecodeRequest::new().parallel_in(&threads);
         let rgba = own.clone().format(PixelFormat::Rgba8);
         // A fresh decoder's image under `limit`, and whether its tiles were
         // decoded at once.
@@ -7517,7 +7524,7 @@ fn tiles_decoded_at_once_warn_and_fail_as_one_thread() {
         }
         for ex in &executors {
             let before = at_once();
-            let got = decoder.decode(&cs, &bytes, &req.clone().executor(ex.as_ref()));
+            let got = decoder.decode(&cs, &bytes, &req.clone().parallel_in(ex.as_ref()));
             assert!(got == want, "{mode:?}");
             // A decode that fails is not one with its tiles at once: it is
             // made again in turn, for that decode's error.
@@ -7527,7 +7534,9 @@ fn tiles_decoded_at_once_warn_and_fail_as_one_thread() {
     let cancel = AtomicBool::new(true);
     let cs = Codestream::parse(&bytes, Mode::Lenient).unwrap();
     for ex in &executors {
-        let req = DecodeRequest::new().cancel(&cancel).executor(ex.as_ref());
+        let req = DecodeRequest::new()
+            .cancel(&cancel)
+            .parallel_in(ex.as_ref());
         assert_eq!(decoder.decode(&cs, &bytes, &req), Err(Error::Cancelled));
     }
 }
@@ -7540,7 +7549,7 @@ fn tiles_decoded_at_once_warn_and_fail_as_one_thread() {
 fn tiles_go_in_turn_where_the_limits_hold_no_more() {
     let bytes = tiled(300, 200, 3, 64, false);
     let pool = crate::decode::ScopedThreads::new(4);
-    let req = DecodeRequest::new().executor(&pool);
+    let req = DecodeRequest::new().parallel_in(&pool);
     let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
     let want = Decoder::new().decode(&cs, &bytes, &DecodeRequest::new());
     assert!(want.is_ok());
@@ -7610,9 +7619,9 @@ fn tiles_decoded_at_once_leave_those_with_no_tile_part() {
         assert!(!pixels.as_ref().unwrap().reach().is_complete());
         assert!(planes.is_ok());
         for ex in &executors() {
-            let threaded = req.clone().executor(ex.as_ref());
+            let threaded = req.clone().parallel_in(ex.as_ref());
             assert!(decoder.decode(&cs, cut, &threaded) == pixels, "pixels");
-            let threaded = to_planes.clone().executor(ex.as_ref());
+            let threaded = to_planes.clone().parallel_in(ex.as_ref());
             assert!(
                 decoder.decode_planes(&cs, cut, &threaded) == planes,
                 "planes"
@@ -7660,7 +7669,7 @@ fn subsampled_tiles_decoded_at_once_match_one_thread() {
             assert!(planes.is_ok(), "{req:?}");
             let before = at_once();
             for ex in &executors() {
-                let threaded = req.clone().executor(ex.as_ref());
+                let threaded = req.clone().parallel_in(ex.as_ref());
                 assert!(
                     decoder.decode_planes(&cs, &bytes, &threaded) == planes,
                     "tiles of {tile}, {req:?}"
@@ -8755,7 +8764,7 @@ mod counted_chains {
                     req = req.components(first..=last);
                 }
                 if let Some(i) = ask.executor.checked_sub(1) {
-                    req = req.executor(executors[i].as_ref());
+                    req = req.parallel_in(executors[i].as_ref());
                 }
                 if let Some((x, y, w, h)) = ask.region
                     && let Ok(shape) = cs.decoded_shape(&req.clone().float_planes(false))

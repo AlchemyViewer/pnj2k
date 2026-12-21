@@ -257,7 +257,7 @@ fn threads_hand_out_the_same_rows() {
     let data = encode(512, 384, 4, EncodeParams::second_life());
     let alone = check(&data, &DecodeRequest::new(), true, 1);
     let threads = ScopedThreads::new(4);
-    let over = check(&data, &DecodeRequest::new().executor(&threads), true, 1);
+    let over = check(&data, &DecodeRequest::new().parallel_in(&threads), true, 1);
     for (a, b) in alone.iter().zip(&over) {
         assert!(a.pixels == b.pixels);
     }
@@ -341,7 +341,7 @@ fn a_sinks_refusal_is_not_tried_again() {
     let data = encode(128, 128, 3, EncodeParams::second_life());
     let cs = Codestream::parse(&data, Mode::Lenient).unwrap();
     let threads = ScopedThreads::new(2);
-    let req = DecodeRequest::new().executor(&threads);
+    let req = DecodeRequest::new().parallel_in(&threads);
     let mut sink = RefuseOnce(0);
     let r = Decoder::new().decode_rows(&cs, &data, &req, 1, &Mips::default(), &mut sink);
     assert_eq!(r.unwrap_err(), REFUSAL);

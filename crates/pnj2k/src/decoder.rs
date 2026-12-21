@@ -314,7 +314,14 @@ impl<'a> DecodeRequest<'a> {
         self
     }
 
-    /// Uses `executor` to spread a decode over threads.
+    /// Spreads the decode over the threads of `executor`, the caller's
+    /// thread among them: [`ScopedThreads`](crate::decode::ScopedThreads),
+    /// which starts threads for each decode, a rayon pool with the
+    /// `parallel` feature, several pools as a group each, or any
+    /// [`Executor`]. A rayon pool named here takes the decode from any
+    /// thread, the caller's working too; `parallel`, with the `parallel`
+    /// feature, is the pool the caller's thread is in. Of the two, the one
+    /// called last counts.
     ///
     /// The first thread writes the output. The others decode code-blocks
     /// ahead of the inverse transform, and as many of them as there are
@@ -343,8 +350,52 @@ impl<'a> DecodeRequest<'a> {
     /// alone, so that the limit refuses no decode over threads that it lets
     /// through on one.
     #[must_use]
-    pub fn executor(mut self, executor: &'a dyn Executor) -> Self {
+    pub fn parallel_in(mut self, executor: &'a dyn Executor) -> Self {
         self.executor = Some(Exec(executor));
+        self
+    }
+
+    /// Spreads the decode over the threads of the rayon pool the calling
+    /// thread is in, or of rayon's global pool where it is in none.
+    ///
+    /// It is [`parallel_in`](Self::parallel_in) with that pool, and decodes
+    /// as that says. Called inside
+    /// [`ThreadPool::install`](rayon::ThreadPool::install), or from a
+    /// thread of a pool, as a `par_iter` over many textures runs, it decodes
+    /// on that pool; called from no pool, it starts rayon's global pool the
+    /// first time, with a thread for each CPU unless the program set it up.
+    /// To decode on a pool of your own from a thread outside it, with that
+    /// thread working too, name the pool with
+    /// [`parallel_in`](Self::parallel_in). Of the two, the one called last
+    /// counts.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let grey = vec![128u8; 64 * 64];
+    /// # let bytes = pnj2k::Encoder::new(pnj2k::EncodeParams::second_life())
+    /// #     .encode(&pnj2k::ImageRef::new(&grey, 64, 64, 64, 1))?;
+    /// use pnj2k::rayon::prelude::*;
+    ///
+    /// let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Lenient)?;
+    /// // Textures decoded at once on rayon's global pool, each spread over
+    /// // the same pool.
+    /// let req = pnj2k::DecodeRequest::new().parallel();
+    /// let widths: Vec<u32> = [&bytes, &bytes]
+    ///     .par_iter()
+    ///     .map(|bytes| {
+    ///         let image = pnj2k::Decoder::new().decode(&cs, bytes, &req)?;
+    ///         Ok(image.width())
+    ///     })
+    ///     .collect::<Result<_, pnj2k::Error>>()?;
+    /// assert_eq!(widths, [64, 64]);
+    /// # Ok::<(), pnj2k::Error>(())
+    /// ```
+    #[cfg(feature = "parallel")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "parallel")))]
+    #[must_use]
+    pub fn parallel(mut self) -> Self {
+        self.executor = Some(Exec(&crate::executor::Current));
         self
     }
 
@@ -2249,7 +2300,7 @@ impl Decoder {
     /// upsamples, where a component asked for holds no sample; and where it
     /// asks for [floating-point planes](DecodeRequest::float_planes).
     /// [`Error::ExecutorStopped`] where the request's
-    /// [executor](DecodeRequest::executor) returns without having run every
+    /// [executor](DecodeRequest::parallel_in) returns without having run every
     /// job to its end.
     /// [`Error::OutOfMemory`] where the system refuses memory for the
     /// samples or the working planes.

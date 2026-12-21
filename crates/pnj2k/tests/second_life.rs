@@ -316,7 +316,7 @@ fn unchanged(executor: Option<&dyn Executor>) {
         );
         let mut encoder = Encoder::new(c.params.clone());
         let bytes = match executor {
-            Some(executor) => encoder.on(executor).encode(&img),
+            Some(executor) => encoder.parallel_in(executor).encode(&img),
             None => encoder.encode(&img),
         }
         .unwrap_or_else(|e| panic!("{}: {e}", c.name));

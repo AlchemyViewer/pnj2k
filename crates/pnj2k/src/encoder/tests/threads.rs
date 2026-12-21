@@ -283,7 +283,7 @@ fn threaded_encodes_match_one_thread() {
             let stale = (turn / executors.len() + i) % 2 == 1;
             let (executor, ex) = &executors[at];
             let mut encoder = spreading(&params, stale);
-            let got = encoder.on(ex.as_ref()).encode(&image);
+            let got = encoder.parallel_in(ex.as_ref()).encode(&image);
             assert!(
                 got == want,
                 "{name}, {w}x{h}, {executor}, stale {stale}: {} bytes against {}",
@@ -327,7 +327,7 @@ fn threaded_encodes_of_deep_components_match_one_thread() {
         let want = (one.encode(&planar).unwrap(), one.encode(&sixteen).unwrap());
         let mut encoder = spreading(&params, true);
         for (executor, ex) in &executors() {
-            let mut on = encoder.on(ex.as_ref());
+            let mut on = encoder.parallel_in(ex.as_ref());
             let got = (on.encode(&planar).unwrap(), on.encode(&sixteen).unwrap());
             assert!(got == want, "reversible {reversible}, {executor}");
             let mut out = vec![1, 2, 3];
@@ -370,7 +370,10 @@ fn a_block_the_bound_would_have_stopped_sooner_is_staged_again() {
                 threads,
                 reverse: threads == 7,
             };
-            assert!(encoder.on(&ex).encode(&image).unwrap() == want, "{name}");
+            assert!(
+                encoder.parallel_in(&ex).encode(&image).unwrap() == want,
+                "{name}"
+            );
             let again = encoder.working.crew.staged_again;
             assert_eq!(again > 0, threads > 1, "{name}, {threads} threads: {again}");
         }
@@ -378,7 +381,7 @@ fn a_block_the_bound_would_have_stopped_sooner_is_staged_again() {
         // once, few or none are; the bytes are the same.
         for (executor, ex) in executors().iter().skip(2).step_by(3) {
             let mut encoder = spreading(&params, false);
-            let got = encoder.on(ex.as_ref()).encode(&image).unwrap();
+            let got = encoder.parallel_in(ex.as_ref()).encode(&image).unwrap();
             assert!(got == want, "{name}, {executor}");
         }
     }
@@ -409,11 +412,13 @@ fn a_job_that_fails_fails_the_encode_and_leaves_the_encoder_to_encode() {
             for at in [0, 1, 17, 40] {
                 encoder.working.crew.fail_at = Some(at);
                 let mut out = vec![7; 9];
-                let failed = encoder.on(ex.as_ref()).encode_into(&image, &mut out);
+                let failed = encoder
+                    .parallel_in(ex.as_ref())
+                    .encode_into(&image, &mut out);
                 assert_eq!(failed, Err(Error::OutOfMemory), "{name}, {executor}, {at}");
                 assert!(out.is_empty(), "{name}, {executor}, {at}");
                 encoder.working.crew.fail_at = None;
-                let got = encoder.on(ex.as_ref()).encode(&image).unwrap();
+                let got = encoder.parallel_in(ex.as_ref()).encode(&image).unwrap();
                 assert!(got == want, "{name}, {executor}, after {at}");
             }
             // On the caller's thread alone the same.
@@ -443,10 +448,10 @@ fn a_run_refused_room_fails_the_encode_with_the_runs_before_it_handed_over() {
         let ex = ScopedThreads::new(threads);
         let mut encoder = spreading(&params, false);
         encoder.working.crew.refuse = true;
-        let failed = encoder.on(&ex).encode(&image);
+        let failed = encoder.parallel_in(&ex).encode(&image);
         assert_eq!(failed, Err(Error::OutOfMemory), "{threads} threads");
         encoder.working.crew.refuse = false;
-        let got = encoder.on(&ex).encode(&image).unwrap();
+        let got = encoder.parallel_in(&ex).encode(&image).unwrap();
         assert!(got == want, "{threads} threads");
     }
 }
@@ -482,7 +487,7 @@ fn the_first_block_that_fails_names_the_error() {
         for stale in [false, true] {
             let mut encoder = spreading(&params, stale);
             for _ in 0..4 {
-                let got = encoder.on(ex.as_ref()).encode(&image);
+                let got = encoder.parallel_in(ex.as_ref()).encode(&image);
                 assert_eq!(got, want, "{executor}");
             }
         }
@@ -500,7 +505,7 @@ fn an_executor_that_runs_no_job_is_refused() {
     let want = Encoder::new(params.clone()).encode(&image).unwrap();
     let idle = Idle(AtomicUsize::new(0));
     let mut encoder = spreading(&params, false);
-    let refused = encoder.on(&idle).encode(&image);
+    let refused = encoder.parallel_in(&idle).encode(&image);
     assert!(
         matches!(refused, Err(Error::ExecutorStopped)),
         "{refused:?}"
@@ -536,7 +541,7 @@ fn what_the_threads_reserve_counts_against_what_the_image_allows() {
 
     let eight = ScopedThreads::new(8);
     assert!(
-        encoder.on(&eight).encode(&image).unwrap() == want,
+        encoder.parallel_in(&eight).encode(&image).unwrap() == want,
         "on eight threads"
     );
     // The magnitudes of a block of 64 by 64, in 32 bits; and of the
@@ -563,7 +568,7 @@ fn what_the_threads_reserve_counts_against_what_the_image_allows() {
 
     // A byte short of the layouts and the threads' share together.
     encoder.working.most_laid = Some(laid + reserved - 1);
-    let refused = encoder.on(&eight).encode(&image);
+    let refused = encoder.parallel_in(&eight).encode(&image);
     let Err(Error::LimitExceeded { what, value, limit }) = refused else {
         panic!("eight threads within an allowance a byte short of them");
     };
@@ -575,7 +580,7 @@ fn what_the_threads_reserve_counts_against_what_the_image_allows() {
     );
     let two = ScopedThreads::new(2);
     assert!(
-        encoder.on(&two).encode(&image).unwrap() == want,
+        encoder.parallel_in(&two).encode(&image).unwrap() == want,
         "on two threads"
     );
     assert_eq!(
@@ -585,7 +590,7 @@ fn what_the_threads_reserve_counts_against_what_the_image_allows() {
     // The two together.
     encoder.working.most_laid = Some(laid + reserved);
     assert!(
-        encoder.on(&eight).encode(&image).unwrap() == want,
+        encoder.parallel_in(&eight).encode(&image).unwrap() == want,
         "on eight threads, within the allowance"
     );
     assert!(encoder.encode(&image).unwrap() == want, "on one thread");
@@ -600,7 +605,7 @@ fn what_the_threads_reserve_counts_against_what_the_image_allows() {
         what.contains("layouts") && !what.contains("threads"),
         "{what}"
     );
-    assert_eq!(encoder.on(&eight).encode(&image), on_one);
+    assert_eq!(encoder.parallel_in(&eight).encode(&image), on_one);
 }
 
 /// Under a region of interest a component's magnitudes are quantised in
@@ -621,7 +626,7 @@ fn threads_count_the_wide_magnitudes_of_a_region_of_interest() {
     assert_eq!(encoder.working.counted.1, 0);
     let five = ScopedThreads::new(5);
     assert!(
-        encoder.on(&five).encode(&image).unwrap() == want,
+        encoder.parallel_in(&five).encode(&image).unwrap() == want,
         "on five threads"
     );
     let magnitudes = 64 * 64 * (4 + 8);
@@ -674,7 +679,7 @@ fn a_small_tile_stays_on_the_callers_thread() {
         };
         let mut encoder = Encoder::new(params);
         assert!(
-            encoder.on(&counting).encode(&image).unwrap() == want,
+            encoder.parallel_in(&counting).encode(&image).unwrap() == want,
             "{w}x{h}, {channels} channels"
         );
         let samples = u64::from(w) * u64::from(h) * u64::from(channels);

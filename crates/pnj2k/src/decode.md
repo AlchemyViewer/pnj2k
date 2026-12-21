@@ -23,12 +23,14 @@ what it holds, and its reach says how much that was.
 decoding.
 
 A decode runs on the caller's thread unless its request names an
-[`Executor`] ([`DecodeRequest::executor`](crate::DecodeRequest::executor)).
+[`Executor`] ([`DecodeRequest::parallel_in`](crate::DecodeRequest::parallel_in)).
 [`ScopedThreads`] is the executor the crate supplies, and the `parallel`
-feature implements the trait for rayon's thread pools. Another pool
-serves once it implements the trait: a decode's samples, warnings and
-errors are the same on any number of threads. An encode takes the same
-executors ([`Encoder::on`](crate::Encoder::on)). An executor made of a pool
+feature implements the trait for rayon's thread pools, and adds
+`DecodeRequest::parallel`, a decode on the rayon pool the calling thread
+is in. Another pool serves once it implements the trait: a decode's
+samples, warnings and errors are the same on any number of threads. An
+encode takes the same executors
+([`Encoder::parallel_in`](crate::Encoder::parallel_in)). An executor made of a pool
 for each cache group of a processor says how many it has
 ([`Executor::groups`]), and a decode into pixels then keeps each half of an
 image's rows in one group's cache. With the `parallel` feature an array or
@@ -54,7 +56,7 @@ let bytes = Encoder::new(EncodeParams::builder().reversible(true).build()?)
 
 let cs = Codestream::parse(&bytes, Mode::Strict)?;
 let threads = ScopedThreads::new(4);
-let request = DecodeRequest::new().executor(&threads);
+let request = DecodeRequest::new().parallel_in(&threads);
 let planes = Decoder::new().decode_planes(&cs, &bytes, &request)?;
 
 assert!(planes.reach().is_complete());

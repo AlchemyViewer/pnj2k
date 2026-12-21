@@ -2073,7 +2073,7 @@ placeholder passes, since its tag tree cannot wait to learn them.
 
 ### Encoding on threads
 
-An encode made through `Encoder::on` spreads each tile over an
+An encode made through `Encoder::parallel_in` spreads each tile over an
 executor's threads in two steps, each a set of jobs of its own, and gives
 the bytes it gives on one thread.
 
@@ -2327,7 +2327,7 @@ coded, and the headers and packets that say so.
 
 ### On threads
 
-`Transcoder::on` spreads the recoding over an executor's threads
+`Transcoder::parallel_in` spreads the recoding over an executor's threads
 (`transcoder/blocks.rs`), and gives the bytes one thread gives.
 
 - Each code-block of a tile is decoded and coded again alone, from the

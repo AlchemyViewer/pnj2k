@@ -152,7 +152,7 @@ fn a_kept_layout_is_counted_and_kept_where_it_fits() {
         let image = ImageRef::new(&px, w, h, (w * 3) as usize, 3);
         let encode = |e: &mut Encoder| {
             if spread {
-                e.on(&threads).encode(&image)
+                e.parallel_in(&threads).encode(&image)
             } else {
                 e.encode(&image)
             }

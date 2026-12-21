@@ -84,14 +84,28 @@ Notable changes to the pnj2k crates. The format follows
   gives the main header's COD alone, which a tile-part header or a COC
   may override: HT code-blocks where it gives Part 1 ones, or Part 1
   ones where it gives HT.
+- `DecodeRequest::parallel`, `Encoder::parallel` and
+  `Transcoder::parallel` (feature `parallel`) spread a decode, an encode
+  or a transcode over the rayon pool the calling thread is in, or
+  rayon's global pool where it is in none, as rayon's own calls do:
+  inside `ThreadPool::install`, or in a `par_iter` over many textures,
+  they run on that pool. The caller's thread works too.
+- The `parallel` feature re-exports rayon as `pnj2k::rayon`, for building
+  the pools the executors take from the version pnj2k uses. rayon is a
+  public dependency: moving to a new major version of it is a breaking
+  release of pnj2k.
 
 ### Changed
 
+- **Breaking.** `DecodeRequest::executor`, `Encoder::on` and
+  `Transcoder::on` are `parallel_in`, beside the new `parallel`: the
+  pair rayon has itself, `rayon::scope` and `ThreadPool::scope`. They
+  take the same `Executor` as before, and give the same bytes.
 - **Breaking.** `Encoder::encode` and `encode_into` take every kind of
   image: a reference to an `ImageRef`, an `ImageRef16` or a `PlanarImage`
   (`encode::ImageSource`). `encode16`, `encode16_into`,
   `encode_components` and `encode_components_into` are gone, from the
-  encoder and from what `Encoder::on` gives: call `encode` and
+  encoder and from what `Encoder::parallel_in` gives: call `encode` and
   `encode_into` with the same image. A variable that holds a reference is
   passed as it is, `encode(image)`, not `encode(&image)`.
 - **Breaking.** `encode::Components` is `encode::PlanarImage`, and

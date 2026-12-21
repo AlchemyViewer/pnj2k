@@ -18,8 +18,9 @@ rustdoc-args = ["--cfg", "docsrs"]
 # What an encode made, and switches for measuring the encoder: for the
 # repository's own tools, outside semantic versioning.
 unstable-measure = []
-# An Executor on rayon's thread pools, for decodes and encodes spread over
-# threads.
+# Decodes, encodes and transcodes spread over rayon's thread pools: the
+# pool the calling thread is in (`parallel`), or pools named
+# (`parallel_in`), with rayon re-exported as `pnj2k::rayon`.
 parallel = ["dep:rayon"]
 # Codestream::markers, the markers a parse meets, for tools such as
 # `pnj2k info`. Its parse is a second instantiation of the parser, which

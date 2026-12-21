@@ -196,7 +196,7 @@ fn strict_refusal(data: &[u8], what: &str) -> Error {
         let mut transcoder = Transcoder::new(TranscodeParams::new().layers(form));
         let alone = transcoder.transcode(&cs, data).err();
         assert_eq!(alone.as_ref(), Some(&refused), "{what}, {form:?}");
-        let spread = transcoder.on(&threads).transcode(&cs, data).err();
+        let spread = transcoder.parallel_in(&threads).transcode(&cs, data).err();
         assert_eq!(spread.as_ref(), Some(&refused), "{what}, {form:?}, threads");
     }
     refused

@@ -908,7 +908,7 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<(), Failure> {
                 None
             };
             encoder.set_params(params(args, path, area, header)?);
-            let mut encoder = encoder.on(&executor);
+            let mut encoder = encoder.parallel_in(&executor);
             let encoded = match &image.samples {
                 InputSamples::U8(px) => encoder.encode(
                     &ImageRef::new(
@@ -990,7 +990,7 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<(), Failure> {
             }
             let first = &args.component[0];
             let encoded = encoder
-                .on(&executor)
+                .parallel_in(&executor)
                 .encode(&PlanarImage::new(w, h, &refs).offset(x0, y0))
                 .map_err(|e| cannot_encode(first, &e))?;
             let read = format!(

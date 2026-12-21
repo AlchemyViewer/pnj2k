@@ -253,7 +253,7 @@ fn encode_allocation_failure_child() {
     // whichever of them is refused it, the encode fails with that.
     let threads = name.starts_with("worker").then(|| ScopedThreads::new(3));
     let mut encode = || match &threads {
-        Some(threads) => encoder.on(threads).encode(&image),
+        Some(threads) => encoder.parallel_in(threads).encode(&image),
         None => encoder.encode(&image),
     };
     failing(&mut encode);

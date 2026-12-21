@@ -110,7 +110,7 @@ pub(crate) fn check(input: &[u8]) {
         let (x, y, w, h) = region(frame);
         let req = req.region(x, y, w, h);
         let part = decoder.decode_planes(&cs, data, &req);
-        let spread = decoder.decode_planes(&cs, data, &req.clone().executor(threads));
+        let spread = decoder.decode_planes(&cs, data, &req.clone().parallel_in(threads));
         check_threaded(
             &part.as_ref().map(|_| ()).map_err(Clone::clone),
             &spread.as_ref().map(|_| ()).map_err(Clone::clone),
@@ -150,7 +150,7 @@ pub(crate) fn check(input: &[u8]) {
         let (x, y, w, h) = region(frame);
         let req = req.region(x, y, w, h);
         let part = decoder.decode(&cs, data, &req);
-        let spread = decoder.decode(&cs, data, &req.clone().executor(threads));
+        let spread = decoder.decode(&cs, data, &req.clone().parallel_in(threads));
         check_threaded(&part, &spread);
         let Ok(whole) = whole else {
             return;
