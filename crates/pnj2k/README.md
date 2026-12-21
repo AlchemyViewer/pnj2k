@@ -72,7 +72,7 @@ Rust 1.89 or later is required.
 
 | Feature | What it adds |
 |---|---|
-| `parallel` | Implements `Executor` for rayon thread pools. An `Executor` is what a decode, an encode or a transcode spreads over threads on ([Threads](#threads)). |
+| `parallel` | Decodes, encodes and transcodes on rayon's thread pools: `parallel()` on the pool the calling thread is in, and rayon pools as `Executor`s for `parallel_in`. An `Executor` is what a decode, an encode or a transcode spreads over threads on ([Threads](#threads)). Re-exports rayon as `pnj2k::rayon`. |
 | `markers` | `Codestream::markers`: the markers a parse meets, for tools that describe a codestream. Without the feature, no other parse carries its code. |
 | `rows` | `Decoder::decode_rows`: hands a decode's rows to a `RowSink` four at a time as they are made, with the mip levels below them, as box mips or from the resolutions the decode passes through. Most decodes of an image one tile across make no image of the decode's size; the method's documentation lists the conditions. |
 | `timing` | `Decoder::timings`: the time the last decode spent reading packet headers, decoding code-blocks, in the wavelet and packing pixels. It costs every decode about 1% (6% on images of 32 by 32 pixels). |
@@ -452,7 +452,7 @@ Other options:
 
 ### One decode on many threads
 
-`DecodeRequest::executor` spreads one decode over threads. On the
+`DecodeRequest::parallel_in` spreads one decode over threads. On the
 threads past the first, the code-blocks are decoded ahead of the inverse
 transform, and each component's transform runs ahead of the output. The
 pixels, warnings and errors are those of a decode on one thread.
@@ -479,15 +479,46 @@ How the work is split:
   such an executor, a group to each pool. A decode on it hands each pool
   past the first a job from outside that pool.
 
+With the `parallel` feature, `DecodeRequest::parallel` spreads a decode
+over the rayon pool the calling thread is in, or rayon's global pool
+where it is in none, as rayon's own calls do: inside `install`, or in a
+`par_iter` over many textures, it decodes on that pool.
+`DecodeRequest::parallel_in(&pool)` names a pool instead, and the
+calling thread works too from outside it. `Encoder` and `Transcoder`
+have the same pair. rayon is re-exported as `pnj2k::rayon`, so you build
+your pools from the version pnj2k takes.
+
 Spreading one decode suits one large image decoded alone. A program
 decoding many images at once gains more from a decoder for each thread.
 
+#### On rayon's own threads
+
+rayon hands work to a pool with its own calls: `spawn`, `scope`,
+`install` and `par_iter`. pnj2k's types go with all of them. A parsed
+`Codestream` owns what it parsed, a request made with
+`DecodeRequest::parallel` borrows nothing, and decoders, encoders and what
+they give are `Send`. So `pool.spawn` takes a decode, and a channel brings
+its result back: `mpsc`, or an async runtime's one-shot channel to await.
+Inside a job of a pool, `parallel` spreads a decode over that pool
+through rayon's own work stealing, and no thread outside the pool waits.
+Use `parallel` there, not `parallel_in`, whose pool a spawned job, which
+must own all it uses, cannot borrow.
+
+- Spread one large texture that is wanted soon with `parallel`. Give many
+  at once a thread of the pool each, with no executor.
+- A `Decoder` serves one thread at a time: make one in each job, or keep a
+  few to hand out.
+- rayon hands a panic in a spawned job to the pool's panic handler, and
+  aborts the program where it has none. Set one.
+
+The crate's documentation has the example.
+
 ### One encode on many threads
 
-`Encoder::on` spreads one encode over the same executors. It changes no
-bytes: `encoder.on(&threads).encode(&image)` gives the bytes
-`encoder.encode(&image)` gives, on any executor, on any number of
-threads, and whatever order its jobs run in.
+`Encoder::parallel_in` spreads one encode over the same executors. It
+changes no bytes: `encoder.parallel_in(&threads).encode(&image)` gives
+the bytes `encoder.encode(&image)` gives, on any executor, on any number
+of threads, and whatever order its jobs run in.
 
 | On the threads | On the caller's thread |
 |---|---|
@@ -508,8 +539,8 @@ did.
 
 ### One transcode on many threads
 
-`Transcoder::on` does the same for a transcode:
-`transcoder.on(&threads).transcode(&cs, &data)` gives the bytes
+`Transcoder::parallel_in` does the same for a transcode:
+`transcoder.parallel_in(&threads).transcode(&cs, &data)` gives the bytes
 `transcoder.transcode(&cs, &data)` gives, on any executor, on any number
 of threads, and whatever order its jobs run in.
 

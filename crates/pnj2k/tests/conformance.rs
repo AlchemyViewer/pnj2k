@@ -1605,7 +1605,7 @@ fn threaded_decodes_match_one_thread() {
                     let pixels = decoder.decode(&cs, &data, &req);
                     let planes = decoder.decode_planes(&cs, &data, &req);
                     for ex in &threads {
-                        let threaded = req.clone().executor(ex);
+                        let threaded = req.clone().parallel_in(ex);
                         let at = format!("{name} {mode:?} reduce {reduce} {req:?}");
                         if decoder.decode(&cs, &data, &threaded) != pixels {
                             failures.push(format!("{at}: pixels"));

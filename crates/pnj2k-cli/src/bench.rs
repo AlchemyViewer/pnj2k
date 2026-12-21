@@ -159,7 +159,7 @@ pub(crate) fn run(args: &BenchArgs) -> Result<(), Failure> {
         };
         let mut req = DecodeRequest::new().reduce(args.reduce);
         if let Some(t) = &threads {
-            req = req.executor(t);
+            req = req.parallel_in(t);
         }
         let opts = Opts {
             runs: args.runs,
@@ -460,7 +460,9 @@ fn measure(
         let mut encoder = Encoder::new(params);
         let image = ImageRef::new(&pixels[..len], shape.width, shape.height, stride, channels);
         let (time, ()) = match threads {
-            Some(t) => guard.time(opts.runs, || encoder.on(t).encode(&image).map(drop))?,
+            Some(t) => guard.time(opts.runs, || {
+                encoder.parallel_in(t).encode(&image).map(drop)
+            })?,
             None => guard.time(opts.runs, || encoder.encode(&image).map(drop))?,
         };
         row.encode = Some(time);

@@ -77,7 +77,7 @@ fn check(bytes: &[u8], px: &[u8], channels: u8, what: &str) {
         "{what}: in floating point"
     );
     let threads = ScopedThreads::new(4);
-    let threaded = decode(&mut d, &DecodeRequest::new().executor(&threads));
+    let threaded = decode(&mut d, &DecodeRequest::new().parallel_in(&threads));
     assert_eq!(threaded, plain, "{what}: on four threads");
 
     let region = decode(&mut d, &DecodeRequest::new().region(8, 4, 16, 20));

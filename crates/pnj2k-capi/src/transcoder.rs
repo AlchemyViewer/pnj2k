@@ -347,7 +347,10 @@ unsafe fn transcode(
     let mut share = None;
     let executor = t.threads.executor(over, &mut share);
     let transcoded = match executor {
-        Some(on) => t.transcoder.on(on).transcode_into(cs, data, &mut t.bytes),
+        Some(on) => t
+            .transcoder
+            .parallel_in(on)
+            .transcode_into(cs, data, &mut t.bytes),
         None => t.transcoder.transcode_into(cs, data, &mut t.bytes),
     };
     let handed = transcoded.map_err(Fail::from).and_then(|r| {

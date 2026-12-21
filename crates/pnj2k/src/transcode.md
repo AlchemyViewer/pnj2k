@@ -120,7 +120,7 @@ that cannot be read, a channel kind Table I.16 reserves), which the
 report says it carried.
 
 A transcode runs on the caller's thread, or spread over the threads of
-an [`Executor`] the caller gives it ([`Transcoder::on`]): each code-block
+an [`Executor`] the caller gives it ([`Transcoder::parallel_in`]): each code-block
 is decoded and coded again on its own, so the output is the same on any
 number of threads.
 

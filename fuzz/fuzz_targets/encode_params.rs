@@ -301,7 +301,7 @@ fuzz_target!(|input: &[u8]| {
     }
     let threads = usize::from(fl >> 5 & 3) + 2;
     let pool = ScopedThreads::new(threads);
-    match encoder.on(&pool).encode(&image) {
+    match encoder.parallel_in(&pool).encode(&image) {
         Ok(spread) => assert!(spread == bytes, "{threads} threads wrote other bytes"),
         Err(Error::LimitExceeded { .. }) => {}
         Err(e) => panic!("on {threads} threads: {e}"),

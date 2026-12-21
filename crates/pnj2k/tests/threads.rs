@@ -86,7 +86,7 @@ fn corpus_threaded_decodes_match_one_thread() {
                 let req = DecodeRequest::new().reduce(reduce);
                 let want = decoder.decode(&cs, prefix, &req);
                 for ex in &threads {
-                    let got = decoder.decode(&cs, prefix, &req.clone().executor(ex));
+                    let got = decoder.decode(&cs, prefix, &req.clone().parallel_in(ex));
                     if got != want {
                         failures.push(format!(
                             "{} at {cut} bytes, reduce {reduce}, {} threads",
@@ -264,7 +264,7 @@ fn threaded_decodes_on_jobs_in_turn_match_one_thread_and_return() {
                         reverse,
                         skip: None,
                     };
-                    let req = DecodeRequest::new().executor(&ex);
+                    let req = DecodeRequest::new().parallel_in(&ex);
                     let mut decoder = Decoder::new();
                     (
                         decoder.decode(&cs, &bytes, &req),
@@ -307,7 +307,7 @@ fn threaded_decodes_with_a_job_not_run_fail_or_match_one_thread() {
                         reverse: false,
                         skip: Some(skip),
                     };
-                    let req = DecodeRequest::new().executor(&ex);
+                    let req = DecodeRequest::new().parallel_in(&ex);
                     let mut decoder = Decoder::new();
                     (
                         decoder.decode(&cs, &bytes, &req),
@@ -383,13 +383,78 @@ fn threaded_encodes_match_one_thread() {
         let want = encoder.encode(&image).unwrap();
         for threads in counts {
             let executor = ScopedThreads::new(threads);
-            let got = encoder.on(&executor).encode(&image).unwrap();
+            let got = encoder.parallel_in(&executor).encode(&image).unwrap();
             assert!(got == want, "{name}, {w}x{h}, {threads} threads");
         }
         #[cfg(feature = "parallel")]
         on_a_pool(&pool, &mut encoder, &image, &want, name, inside);
         assert!(encoder.encode(&image).unwrap() == want, "{name}, after");
     }
+}
+
+/// A decode, an encode and a transcode spread over the rayon pool the
+/// calling thread is in (`parallel`) give what one thread gives: called
+/// inside `install`, from a `par_iter` over several images on the pool's
+/// threads, and from no pool, on rayon's global pool.
+#[cfg(feature = "parallel")]
+#[test]
+fn spread_over_the_current_pool_matches_one_thread() {
+    use pnj2k::rayon::prelude::*;
+    use pnj2k::transcode::{TranscodeParams, Transcoder};
+
+    let (w, h, channels) = (384u32, 256u32, 3u8);
+    let pixels = gradients(w, h, channels);
+    let image = ImageRef::new(&pixels, w, h, w as usize * 3, channels);
+    let mut encoder = Encoder::new(EncodeParams::second_life());
+    let bytes = encoder.encode(&image).unwrap();
+    let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+    let one = DecodeRequest::new();
+    let decoded = Decoder::new().decode(&cs, &bytes, &one).unwrap();
+    let mut transcoder = Transcoder::new(TranscodeParams::new());
+    let ht = transcoder.transcode(&cs, &bytes).unwrap();
+    let req = DecodeRequest::new().parallel();
+
+    let pool = pnj2k::rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap();
+    let inside = pool.install(|| {
+        let image_ = Decoder::new().decode(&cs, &bytes, &req).unwrap();
+        let bytes_ = encoder.parallel().encode(&image).unwrap();
+        let ht_ = transcoder.parallel().transcode(&cs, &bytes).unwrap();
+        (image_, bytes_, ht_)
+    });
+    assert!(inside.0 == decoded, "a decode inside the pool");
+    assert!(inside.1 == bytes, "an encode inside the pool");
+    assert!(inside.2 == ht, "a transcode inside the pool");
+
+    // Images decoded and encoded at once on the pool's threads, each
+    // spread over the same pool.
+    let many: Vec<_> = pool.install(|| {
+        (0..3)
+            .into_par_iter()
+            .map(|_| {
+                let image_ = Decoder::new().decode(&cs, &bytes, &req).unwrap();
+                let bytes_ = Encoder::new(EncodeParams::second_life())
+                    .parallel()
+                    .encode(&image)
+                    .unwrap();
+                (image_, bytes_)
+            })
+            .collect()
+    });
+    for (n, (image_, bytes_)) in many.iter().enumerate() {
+        assert!(*image_ == decoded, "decode {n} of a par_iter");
+        assert!(*bytes_ == bytes, "encode {n} of a par_iter");
+    }
+
+    // From no pool: rayon's global pool.
+    let image_ = Decoder::new().decode(&cs, &bytes, &req).unwrap();
+    assert!(image_ == decoded, "a decode from no pool");
+    let bytes_ = encoder.parallel().encode(&image).unwrap();
+    assert!(bytes_ == bytes, "an encode from no pool");
+    let ht_ = transcoder.parallel().transcode(&cs, &bytes).unwrap();
+    assert!(ht_ == ht, "a transcode from no pool");
 }
 
 /// Gradients under noise, with edges, `w` by `h` pixels of `channels`
@@ -426,10 +491,10 @@ fn on_a_pool(
     inside: bool,
 ) {
     if inside {
-        let got = pool.install(|| encoder.on(pool).encode(image).unwrap());
+        let got = pool.install(|| encoder.parallel_in(pool).encode(image).unwrap());
         assert!(got == want, "{name}, from inside the pool");
     } else {
-        let got = encoder.on(pool).encode(image).unwrap();
+        let got = encoder.parallel_in(pool).encode(image).unwrap();
         assert!(got == want, "{name}, a pool");
     }
 }

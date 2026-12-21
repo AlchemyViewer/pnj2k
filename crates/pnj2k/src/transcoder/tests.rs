@@ -1273,7 +1273,7 @@ fn a_strict_codestream_transcodes_strictly() {
             let mut transcoder = Transcoder::new(TranscodeParams::new().layers(form));
             let alone = transcoder.transcode(&cs, &bytes);
             assert_eq!(alone.err(), refused, "{what}, {form:?}");
-            let spread = transcoder.on(&threads).transcode(&cs, &bytes);
+            let spread = transcoder.parallel_in(&threads).transcode(&cs, &bytes);
             assert_eq!(spread.err(), refused, "{what}, {form:?}, on threads");
         }
         assert_exact(&bytes, what);
@@ -1362,7 +1362,7 @@ pub(super) fn on_every(
     transcoder.crew.every = true;
     let mut out = Vec::new();
     let report = transcoder
-        .on(executor)
+        .parallel_in(executor)
         .transcode_into(&cs, data, &mut out)?;
     Ok((out, report))
 }
@@ -1450,7 +1450,10 @@ fn a_transcoder_is_kept_on_threads_and_off() {
         let bytes = encode(EncodeParams::second_life(), w, h, 3, 30 + i as u32);
         let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
         let (fresh, _) = transcode(&bytes, TranscodeParams::new().layers(Layers::Kept)).unwrap();
-        let on = transcoder.on(&threads).transcode(&cs, &bytes).unwrap();
+        let on = transcoder
+            .parallel_in(&threads)
+            .transcode(&cs, &bytes)
+            .unwrap();
         assert_eq!(on.bytes, fresh, "{w}x{h} on threads");
         let off = transcoder.transcode(&cs, &bytes).unwrap();
         assert_eq!(off.bytes, fresh, "{w}x{h}");
@@ -1469,7 +1472,7 @@ fn threads_fail_as_one_thread_does() {
         transcoder.crew.every = true;
         transcoder.crew.fail_at = at.to_vec();
         match executor {
-            Some(e) => transcoder.on(e).transcode(&cs, &bytes),
+            Some(e) => transcoder.parallel_in(e).transcode(&cs, &bytes),
             None => transcoder.transcode(&cs, &bytes),
         }
     };
@@ -1487,7 +1490,7 @@ fn threads_fail_as_one_thread_does() {
     let mut transcoder = Transcoder::new(TranscodeParams::new());
     transcoder.crew.every = true;
     assert!(matches!(
-        transcoder.on(&Idle).transcode(&cs, &bytes),
+        transcoder.parallel_in(&Idle).transcode(&cs, &bytes),
         Err(Error::ExecutorStopped)
     ));
 }
@@ -1510,7 +1513,7 @@ fn threads_count_against_the_decoded_bytes_limit() {
         .unwrap();
         let mut transcoder = Transcoder::new(TranscodeParams::new());
         (
-            transcoder.on(&threads).transcode(&cs, &bytes),
+            transcoder.parallel_in(&threads).transcode(&cs, &bytes),
             transcoder.transcode(&cs, &bytes),
         )
     };
@@ -1563,7 +1566,7 @@ fn what_a_transcode_writes_counts_against_the_decoded_bytes_limit() {
             let mut transcoder = Transcoder::new(tp);
             transcoder.crew.every = true;
             match executor {
-                Some(e) => transcoder.on(e).transcode(&cs, &bytes),
+                Some(e) => transcoder.parallel_in(e).transcode(&cs, &bytes),
                 None => transcoder.transcode(&cs, &bytes),
             }
         };
@@ -1899,7 +1902,7 @@ fn a_jp2_file_transcodes_to_a_jph_file() {
             // On threads, and in place of what the output holds.
             let mut out = b"before".to_vec();
             Transcoder::new(params)
-                .on(&ScopedThreads::new(3))
+                .parallel_in(&ScopedThreads::new(3))
                 .transcode_into(&cs, bytes, &mut out)
                 .unwrap();
             assert!(out == jph, "{what}, {form:?}");
@@ -2198,14 +2201,18 @@ fn a_transcode_gives_its_report_and_replaces_its_buffer() {
         let passed = made.report.repairs.contains(Repairs::PASSED_THROUGH);
         assert_eq!(passed, what == "HTJ2K", "{what}");
         assert!(
-            transcoder.on(&threads).transcode(&cs, &input).unwrap() == made,
+            transcoder
+                .parallel_in(&threads)
+                .transcode(&cs, &input)
+                .unwrap()
+                == made,
             "{what}, on threads"
         );
         let mut out = b"before".to_vec();
         let report = transcoder.transcode_into(&cs, &input, &mut out).unwrap();
         assert!(out == made.bytes && report == made.report, "{what}");
         let report = transcoder
-            .on(&threads)
+            .parallel_in(&threads)
             .transcode_into(&cs, &input, &mut out)
             .unwrap();
         assert!(

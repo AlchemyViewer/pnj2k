@@ -117,7 +117,7 @@ impl Pnj2k {
             .reduce(reduce)
             .fixed_point(!self.floating);
         if let Some(spread) = &self.spread {
-            req = req.executor(spread);
+            req = req.parallel_in(spread);
         }
         let info = cs.info();
         let n = usize::from(info.components);

@@ -929,7 +929,7 @@ pub(crate) unsafe fn decode_image(
     let mut req = req.format(l.format);
     let mut share = None;
     if let Some(executor) = d.threads.executor(over, &mut share) {
-        req = req.executor(executor);
+        req = req.parallel_in(executor);
     }
     let owned = image.pixels.is_null();
     // Pixels the decoder allocates go back to the allocator unless the
@@ -1306,7 +1306,7 @@ pub(crate) unsafe fn decode_planes(
     let mut req = req;
     let mut share = None;
     if let Some(executor) = d.threads.executor(over, &mut share) {
-        req = req.executor(executor);
+        req = req.parallel_in(executor);
     }
     let planes = d.decoder.decode_planes(cs, data, &req)?;
     d.record(planes.warnings(), Some(planes.reach().clone()));

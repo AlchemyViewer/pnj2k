@@ -177,7 +177,7 @@ fn threads_add_their_stages() {
     let mut decoder = Decoder::new();
     let scoped = ScopedThreads::new(4);
     for (executor, threads) in [(&scoped as &dyn Executor, 4), (&Elsewhere, 5)] {
-        let req = DecodeRequest::new().executor(executor);
+        let req = DecodeRequest::new().parallel_in(executor);
         decoder.decode(&cs, &data, &req).unwrap();
         let t = decoder.timings();
         assert!(t.tier1 > Duration::ZERO, "{t:?}");
@@ -232,7 +232,7 @@ fn an_executors_own_work_is_the_rest() {
     };
     let busy = Busy(&work);
     let mut decoder = Decoder::new();
-    let req = DecodeRequest::new().executor(&busy);
+    let req = DecodeRequest::new().parallel_in(&busy);
     decoder.decode(&cs, &data, &req).unwrap();
     let t = decoder.timings();
     assert_eq!(t.parse, Duration::ZERO, "{t:?}");
@@ -260,7 +260,7 @@ impl Executor for Stealing<'_> {
             }
         };
         let busy = Busy(&jobs);
-        let req = DecodeRequest::new().executor(&busy);
+        let req = DecodeRequest::new().parallel_in(&busy);
         let mut decoder = Decoder::new();
         decoder.decode(self.0, self.1, &req).unwrap();
         assert!(
@@ -283,7 +283,7 @@ fn a_job_inside_another_decodes_wait_counts_once() {
     let another = Codestream::parse(&other, Mode::Lenient).unwrap();
     let stealing = Stealing(&another, &other);
     let mut decoder = Decoder::new();
-    let req = DecodeRequest::new().executor(&stealing);
+    let req = DecodeRequest::new().parallel_in(&stealing);
     decoder.decode(&cs, &data, &req).unwrap();
     let t = decoder.timings();
     assert_eq!(stages(&t), t.wall, "{t:?}");

@@ -30,7 +30,7 @@ pub(crate) fn check(input: &[u8]) {
     let req = DecodeRequest::new()
         .reduce(c & 3)
         .fixed_point(c & 4 != 0)
-        .executor(&threads);
+        .parallel_in(&threads);
     let planes = c & 8 != 0;
     let Ok(mut extended) = Codestream::parse(&data[..cuts[0]], limits) else {
         return;

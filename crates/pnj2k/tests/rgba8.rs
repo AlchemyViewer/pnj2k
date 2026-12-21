@@ -148,7 +148,7 @@ fn tiles_threads_and_components_widen() {
         for (kind, params) in [("ht", ht.clone()), ("tiled", tiled.clone())] {
             let data = encode(200, 150, n, params);
             check(&format!("{kind} {n}"), &data, &DecodeRequest::new());
-            let req = DecodeRequest::new().executor(&threads);
+            let req = DecodeRequest::new().parallel_in(&threads);
             check(&format!("{kind} {n} threads"), &data, &req);
         }
     }

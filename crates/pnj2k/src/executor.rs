@@ -1,14 +1,15 @@
 //! Threads a decode, an encode or a transcode spreads over: the
 //! [`Executor`] trait, an implementation on scoped threads with no
 //! dependency, and, behind the `parallel` feature, those on rayon's thread
-//! pools: one pool, and several as a group each.
+//! pools: the pool the calling thread is in, one pool named, and several
+//! as a group each.
 
 #[cfg(feature = "parallel")]
 use std::borrow::Borrow;
 
-/// Runs jobs for [`DecodeRequest::executor`](crate::DecodeRequest::executor),
-/// [`Encoder::on`](crate::Encoder::on) and
-/// [`Transcoder::on`](crate::transcode::Transcoder::on).
+/// Runs jobs for [`DecodeRequest::parallel_in`](crate::DecodeRequest::parallel_in),
+/// [`Encoder::parallel_in`](crate::Encoder::parallel_in) and
+/// [`Transcoder::parallel_in`](crate::transcode::Transcoder::parallel_in).
 ///
 /// A decode submits up to [`threads`](Self::threads) jobs per tile, fewer
 /// for tiles with little code-block work, and none for a tile whose
@@ -41,7 +42,8 @@ use std::borrow::Borrow;
 /// them, and a small tile is encoded on the caller's thread with no job
 /// submitted. The bytes do not depend on the executor, thread count or job
 /// order; what the threads reserve counts against what the image allows
-/// its tile layouts ([`Encoder::on`](crate::Encoder::on)), by the jobs
+/// its tile layouts
+/// ([`Encoder::parallel_in`](crate::Encoder::parallel_in)), by the jobs
 /// [`threads`](Self::threads) gives the tile. An encode's jobs wait for
 /// nothing: each takes what is left to
 /// do, so that any one of them, run alone, does it all. An encode takes no
@@ -76,7 +78,7 @@ use std::borrow::Borrow;
 /// # let bytes = pnj2k::Encoder::new(pnj2k::EncodeParams::second_life())
 /// #     .encode(&pnj2k::ImageRef::new(&grey, 64, 64, 64, 1))?;
 /// let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Lenient)?;
-/// let req = pnj2k::DecodeRequest::new().executor(&InTurn);
+/// let req = pnj2k::DecodeRequest::new().parallel_in(&InTurn);
 /// let image = pnj2k::Decoder::new().decode(&cs, &bytes, &req)?;
 /// assert_eq!(image.width(), 64);
 /// # Ok::<(), pnj2k::Error>(())
@@ -132,7 +134,7 @@ pub trait Executor: Sync {
     /// # let bytes = pnj2k::Encoder::new(pnj2k::EncodeParams::second_life())
     /// #     .encode(&pnj2k::ImageRef::new(&grey, 64, 64, 64, 1))?;
     /// let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Lenient)?;
-    /// let req = pnj2k::DecodeRequest::new().executor(&groups);
+    /// let req = pnj2k::DecodeRequest::new().parallel_in(&groups);
     /// let image = pnj2k::Decoder::new().decode(&cs, &bytes, &req)?;
     /// assert_eq!(image.width(), 64);
     /// # }
@@ -199,7 +201,7 @@ pub trait Executor: Sync {
 ///
 /// ```
 /// let threads = pnj2k::decode::ScopedThreads::new(4);
-/// let req = pnj2k::DecodeRequest::new().executor(&threads);
+/// let req = pnj2k::DecodeRequest::new().parallel_in(&threads);
 /// # let _ = req;
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -276,6 +278,41 @@ impl Executor for rayon::ThreadPool {
             self.install(|| (0..count).into_par_iter().for_each(job));
         } else {
             self.in_place_scope(|s| {
+                s.spawn(|_| (1..count).into_par_iter().for_each(job));
+                job(0);
+            });
+        }
+    }
+}
+
+/// The rayon pool the calling thread is in, or rayon's global pool where it
+/// is in none: what [`DecodeRequest::parallel`](crate::DecodeRequest::parallel),
+/// [`Encoder::parallel`](crate::Encoder::parallel) and
+/// [`Transcoder::parallel`](crate::transcode::Transcoder::parallel) run on.
+///
+/// Called from a thread of a pool, the jobs run on that pool's threads,
+/// that one among them. Called from any other, the caller's thread runs the
+/// first job and hands the rest to the global pool, as
+/// [`rayon::ThreadPool`]'s executor does with its own pool; rayon starts
+/// the global pool the first time, as any rayon call outside a pool does.
+#[cfg(feature = "parallel")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Current;
+
+#[cfg(feature = "parallel")]
+impl Executor for Current {
+    fn threads(&self) -> usize {
+        rayon::current_num_threads()
+    }
+
+    fn run(&self, count: usize, job: &(dyn Fn(usize) + Sync)) {
+        use rayon::iter::{IntoParallelIterator, ParallelIterator};
+        if count <= 1 {
+            (0..count).for_each(job);
+        } else if rayon::current_thread_index().is_some() {
+            (0..count).into_par_iter().for_each(job);
+        } else {
+            rayon::in_place_scope(|s| {
                 s.spawn(|_| (1..count).into_par_iter().for_each(job));
                 job(0);
             });

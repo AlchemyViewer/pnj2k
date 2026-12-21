@@ -320,7 +320,7 @@ fn a_codestream_extended_as_bytes_arrive_hands_out_the_same_rows() {
             let req = DecodeRequest::new();
             let (a, ra) = rows_of(extended, prefix, &req, &WAVELET);
             let (b, rb) = rows_of(&fresh, prefix, &req, &WAVELET);
-            let threaded = req.clone().executor(&threads);
+            let threaded = req.clone().parallel_in(&threads);
             let (c, rc) = rows_of(extended, prefix, &threaded, &WAVELET);
             assert_eq!(ra.reach(), rb.reach(), "{name} at {n}");
             assert_eq!(rc.reach(), rb.reach(), "{name} at {n}");

@@ -151,7 +151,7 @@ fn transcode_allocation_failure_child() {
     let mut transcoder = Transcoder::new(params);
     let mut transcode = || {
         if threads > 1 {
-            transcoder.on(&executor).transcode(&cs, &data)
+            transcoder.parallel_in(&executor).transcode(&cs, &data)
         } else {
             transcoder.transcode(&cs, &data)
         }

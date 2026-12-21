@@ -101,7 +101,7 @@ pub(crate) fn run(args: &TranscodeArgs) -> Result<(), Failure> {
     let Transcoded {
         bytes: out, report, ..
     } = Transcoder::new(params)
-        .on(&executor)
+        .parallel_in(&executor)
         .transcode(&cs, &data)
         .map_err(|e| Failure::codec(&args.input, "cannot transcode", &e))?;
     let elapsed = start.elapsed();

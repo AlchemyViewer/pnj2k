@@ -218,7 +218,7 @@ fn second_round_on(
                     .format(format)
                     .fixed_point(fixed);
                 if let Some(executor) = executor {
-                    req = req.executor(executor);
+                    req = req.parallel_in(executor);
                 }
                 let decoded = decoder.decode_into(&cs, data, &req, image).ok()?;
                 warned |= !decoded.warnings().is_empty();
@@ -647,8 +647,8 @@ fn a_decode_whose_fine_data_takes_floating_point_stays_within_its_limits() {
             .unwrap();
         let groups = TwoGroups(&pool);
         pool.install(|| {
-            sequence_within_limits(&[(&fine, DecodeRequest::new().executor(&pool))]);
-            sequence_within_limits(&[(&tall, DecodeRequest::new().executor(&groups))]);
+            sequence_within_limits(&[(&fine, DecodeRequest::new().parallel_in(&pool))]);
+            sequence_within_limits(&[(&tall, DecodeRequest::new().parallel_in(&groups))]);
         });
     }
 }
@@ -664,8 +664,8 @@ fn a_reused_decoder_counts_the_second_bands_buffers() {
     let lossless = texture(96, 640, 3, true, 13);
     let threads = pnj2k::decode::ScopedThreads::new(4);
     let groups = TwoGroups(&threads);
-    let banded = DecodeRequest::new().executor(&groups);
-    let spread = DecodeRequest::new().executor(&threads);
+    let banded = DecodeRequest::new().parallel_in(&groups);
+    let spread = DecodeRequest::new().parallel_in(&threads);
     // Each ends on one thread, whose warm decode starts none and so
     // allocates nothing.
     sequence_within_limits(&[
@@ -707,7 +707,11 @@ fn a_reused_decoder_releases_storage_when_limits_tighten() {
     let mut decoder = Decoder::new();
     drop(
         decoder
-            .decode(&large_cs, &large, &DecodeRequest::new().executor(&threads))
+            .decode(
+                &large_cs,
+                &large,
+                &DecodeRequest::new().parallel_in(&threads),
+            )
             .unwrap(),
     );
     let limit = limits.max_decoded_bytes + limits.max_layout_bytes;
@@ -973,7 +977,7 @@ fn a_decode_holds_no_more_than_its_limit() {
         ("pixels in two bands on four threads", |d, cs, data| {
             let threads = pnj2k::decode::ScopedThreads::new(4);
             let groups = TwoGroups(&threads);
-            let req = DecodeRequest::new().executor(&groups);
+            let req = DecodeRequest::new().parallel_in(&groups);
             d.decode(cs, data, &req).map(drop)
         }),
         (
@@ -981,7 +985,7 @@ fn a_decode_holds_no_more_than_its_limit() {
             |d, cs, data| {
                 let threads = pnj2k::decode::ScopedThreads::new(4);
                 let groups = TwoGroups(&threads);
-                let req = DecodeRequest::new().fixed_point(false).executor(&groups);
+                let req = DecodeRequest::new().fixed_point(false).parallel_in(&groups);
                 d.decode(cs, data, &req).map(drop)
             },
         ),
@@ -990,7 +994,8 @@ fn a_decode_holds_no_more_than_its_limit() {
             |d, cs, data| {
                 let threads = pnj2k::decode::ScopedThreads::new(4);
                 let groups = TwoGroups(&threads);
-                d.decode(cs, data, &region(cs).executor(&groups)).map(drop)
+                d.decode(cs, data, &region(cs).parallel_in(&groups))
+                    .map(drop)
             },
         ),
         ("pixels", |d, cs, data| {
@@ -1006,7 +1011,9 @@ fn a_decode_holds_no_more_than_its_limit() {
         }),
         ("pixels in floating point on four threads", |d, cs, data| {
             let threads = pnj2k::decode::ScopedThreads::new(4);
-            let req = DecodeRequest::new().fixed_point(false).executor(&threads);
+            let req = DecodeRequest::new()
+                .fixed_point(false)
+                .parallel_in(&threads);
             d.decode(cs, data, &req).map(drop)
         }),
         ("16-bit pixels", |d, cs, data| {
@@ -1025,17 +1032,18 @@ fn a_decode_holds_no_more_than_its_limit() {
         }),
         ("pixels on four threads", |d, cs, data| {
             let threads = pnj2k::decode::ScopedThreads::new(4);
-            let req = DecodeRequest::new().executor(&threads);
+            let req = DecodeRequest::new().parallel_in(&threads);
             d.decode(cs, data, &req).map(drop)
         }),
         ("planes on four threads", |d, cs, data| {
             let threads = pnj2k::decode::ScopedThreads::new(4);
-            let req = DecodeRequest::new().executor(&threads);
+            let req = DecodeRequest::new().parallel_in(&threads);
             d.decode_planes(cs, data, &req).map(drop)
         }),
         ("a region's pixels on four threads", |d, cs, data| {
             let threads = pnj2k::decode::ScopedThreads::new(4);
-            d.decode(cs, data, &region(cs).executor(&threads)).map(drop)
+            d.decode(cs, data, &region(cs).parallel_in(&threads))
+                .map(drop)
         }),
     ];
     let streams = [
@@ -1077,7 +1085,7 @@ fn a_decode_of_many_components_holds_no_more_than_its_limit() {
         }),
         ("planes on four threads", |d, cs, data| {
             let threads = pnj2k::decode::ScopedThreads::new(4);
-            let req = DecodeRequest::new().executor(&threads);
+            let req = DecodeRequest::new().parallel_in(&threads);
             d.decode_planes(cs, data, &req).map(drop)
         }),
     ];
@@ -1286,7 +1294,7 @@ fn a_decode_of_rows_holds_no_more_than_its_limit() {
                 d,
                 cs,
                 data,
-                &DecodeRequest::new().executor(&threads),
+                &DecodeRequest::new().parallel_in(&threads),
                 WAVELET,
             )
         }),
@@ -1343,7 +1351,7 @@ fn an_srgb_decode_holds_no_more_than_its_limit() {
         }),
         ("sRGB pixels on four threads", |d, cs, data| {
             let threads = pnj2k::decode::ScopedThreads::new(4);
-            let req = DecodeRequest::new().srgb(true).executor(&threads);
+            let req = DecodeRequest::new().srgb(true).parallel_in(&threads);
             d.decode(cs, data, &req).map(drop)
         }),
     ];
@@ -1411,7 +1419,7 @@ fn an_upsampled_decode_holds_no_more_than_its_limit() {
         ("interpolated pixels on four threads", |d, cs, data| {
             let threads = pnj2k::decode::ScopedThreads::new(4);
             let req = DecodeRequest::new().upsample(true).interpolate(true);
-            d.decode(cs, data, &req.executor(&threads)).map(drop)
+            d.decode(cs, data, &req.parallel_in(&threads)).map(drop)
         }),
     ];
     let centred = [(0, 0), (1 << 14, 1 << 14), (1 << 14, 1 << 14)];

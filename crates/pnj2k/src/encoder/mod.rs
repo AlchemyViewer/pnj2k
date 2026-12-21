@@ -559,7 +559,7 @@ impl Encoder {
     ///   change and each resolution of each tile, past 16 a sample and 2^24;
     /// - the bytes of the tiles' layouts, of code-blocks, precincts and tag
     ///   trees, with what the threads of an encode spread over an executor
-    ///   reserve ([`on`](Self::on)), past 16 a sample and 64 MiB;
+    ///   reserve ([`parallel_in`](Self::parallel_in)), past 16 a sample and 64 MiB;
     /// - the code-blocks and packets the layers' allocation sizes, or a
     ///   region of interest's rectangles over the tile-components it applies
     ///   to, past 16 a sample and 2^24;
@@ -715,16 +715,19 @@ impl Encoder {
         self.planar(&planar, executor, out)
     }
 
-    /// The encoder with its encodes spread over `executor`'s threads.
+    /// The encoder with its encodes spread over `executor`'s threads, the
+    /// caller's thread among them.
     ///
     /// What it gives encodes as the encoder does, to the same bytes: an
     /// encode is the same on any executor, any number of threads and
     /// whatever order its jobs run in. The library starts no thread of its
     /// own; the executor is the caller's, as a decode's is
-    /// ([`DecodeRequest::executor`](crate::DecodeRequest::executor)):
+    /// ([`DecodeRequest::parallel_in`](crate::DecodeRequest::parallel_in)):
     /// [`ScopedThreads`](crate::encode::ScopedThreads), which starts
     /// threads for each encode, a rayon pool with the `parallel` feature,
-    /// or any [`Executor`].
+    /// or any [`Executor`]. A rayon pool named here takes the encode from
+    /// any thread, the caller's working too; `parallel`, with the
+    /// `parallel` feature, is the pool the caller's thread is in.
     ///
     /// Each tile is spread in three steps, each over as many of the
     /// executor's threads as it has work for and on the caller's alone
@@ -761,15 +764,52 @@ impl Encoder {
     /// let image = ImageRef::new(&pixels, 512, 512, 512 * 3, 3);
     /// let mut encoder = Encoder::new(EncodeParams::second_life());
     /// let threads = ScopedThreads::new(4);
-    /// let bytes = encoder.on(&threads).encode(&image)?;
+    /// let bytes = encoder.parallel_in(&threads).encode(&image)?;
     /// assert_eq!(bytes, encoder.encode(&image)?);
     /// # Ok::<(), pnj2k::Error>(())
     /// ```
     #[must_use]
-    pub fn on<'a>(&'a mut self, executor: &'a dyn Executor) -> Threaded<'a> {
+    pub fn parallel_in<'a>(&'a mut self, executor: &'a dyn Executor) -> Threaded<'a> {
         Threaded {
             encoder: self,
             executor,
+        }
+    }
+
+    /// The encoder with its encodes spread over the threads of the rayon
+    /// pool the calling thread is in, or of rayon's global pool where it is
+    /// in none.
+    ///
+    /// It is [`parallel_in`](Self::parallel_in) with that pool, and encodes
+    /// as that says. Called inside
+    /// [`ThreadPool::install`](rayon::ThreadPool::install), or from a
+    /// thread of a pool, it encodes on that pool; called from no pool, it
+    /// starts rayon's global pool the first time, with a thread for each CPU
+    /// unless the program set it up. To encode on a pool of your own from a
+    /// thread outside it, with that thread working too, name the pool with
+    /// [`parallel_in`](Self::parallel_in).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use pnj2k::{EncodeParams, Encoder, ImageRef};
+    ///
+    /// let pixels: Vec<u8> = (0..512 * 512 * 3).map(|i| (i % 251) as u8).collect();
+    /// let image = ImageRef::new(&pixels, 512, 512, 512 * 3, 3);
+    /// let mut encoder = Encoder::new(EncodeParams::second_life());
+    /// let pool = pnj2k::rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+    /// // Inside the pool, an encode spreads over it.
+    /// let bytes = pool.install(|| encoder.parallel().encode(&image))?;
+    /// assert_eq!(bytes, encoder.encode(&image)?);
+    /// # Ok::<(), pnj2k::Error>(())
+    /// ```
+    #[cfg(feature = "parallel")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "parallel")))]
+    #[must_use]
+    pub fn parallel(&mut self) -> Threaded<'_> {
+        Threaded {
+            encoder: self,
+            executor: &crate::executor::Current,
         }
     }
 
@@ -784,7 +824,8 @@ impl Encoder {
 }
 
 /// An [`Encoder`] with its encodes spread over an executor's threads:
-/// what [`Encoder::on`] gives.
+/// what [`Encoder::parallel_in`] gives, and `Encoder::parallel` with the
+/// `parallel` feature.
 ///
 /// Each method is the encoder's own of the same name, and gives the same
 /// bytes or the same error, but for an encode that its threads' working
@@ -810,7 +851,7 @@ impl Threaded<'_> {
     ///
     /// As [`Encoder::encode`]; and [`Error::LimitExceeded`] where
     /// what the threads reserve, counted with the tile layouts, passes
-    /// what the image allows those ([`Encoder::on`]),
+    /// what the image allows those ([`Encoder::parallel_in`]),
     /// [`Error::OutOfMemory`] where the system refuses a thread the
     /// memory it reserves, or [`Error::ExecutorStopped`] where the executor
     /// returns with a job not run to its end.

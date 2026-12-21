@@ -647,10 +647,9 @@ fn lenient(data: &[u8], how: &How) -> Result<(Checked, Option<Transcoded>), Fail
         if how.threads > 1 {
             let executor = ScopedThreads::new(how.threads);
             let mut spread = Vec::new();
-            let again =
-                Transcoder::new(params)
-                    .on(&executor)
-                    .transcode_into(&cs, data, &mut spread);
+            let again = Transcoder::new(params)
+                .parallel_in(&executor)
+                .transcode_into(&cs, data, &mut spread);
             match again {
                 Ok(again) if again == report && spread == out => {}
                 Err(error) if limited(&error) => {}

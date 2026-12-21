@@ -506,7 +506,7 @@ fn an_image_whose_far_corner_is_2_32_less_1_round_trips_losslessly() {
                     let req = DecodeRequest::new().reduce(reduce);
                     let one = Decoder::new().decode_planes(&cs, &bytes, &req).unwrap();
                     let many = Decoder::new()
-                        .decode_planes(&cs, &bytes, &req.clone().executor(&threads))
+                        .decode_planes(&cs, &bytes, &req.clone().parallel_in(&threads))
                         .unwrap();
                     assert!(one.warnings().is_empty(), "{at}, image {k}");
                     assert_eq!(samples(&one), samples(&many), "{at}, image {k}, {reduce}");
@@ -523,7 +523,7 @@ fn an_image_whose_far_corner_is_2_32_less_1_round_trips_losslessly() {
                             .format(PixelFormat::from_channels(3, 8).unwrap());
                         let one = Decoder::new().decode(&cs, &bytes, &req).unwrap();
                         let many = Decoder::new()
-                            .decode(&cs, &bytes, &req.clone().executor(&threads))
+                            .decode(&cs, &bytes, &req.clone().parallel_in(&threads))
                             .unwrap();
                         assert!(one.warnings().is_empty(), "{at}, image {k}");
                         assert!(one.as_u8() == many.as_u8(), "{at}, image {k}, {reduce}");

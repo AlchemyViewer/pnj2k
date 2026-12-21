@@ -886,16 +886,18 @@ impl Transcoder {
     }
 
     /// The transcoder with its transcodes spread over `executor`'s
-    /// threads.
+    /// threads, the caller's thread among them.
     ///
     /// What it gives transcodes as the transcoder does, to the same bytes:
     /// a transcode is the same on any executor, any number of threads and
     /// whatever order its jobs run in. The library starts no thread of its
     /// own; the executor is the caller's, as an encode's is
-    /// ([`Encoder::on`](crate::Encoder::on)):
+    /// ([`Encoder::parallel_in`](crate::Encoder::parallel_in)):
     /// [`ScopedThreads`](crate::transcode::ScopedThreads), which starts
     /// threads for each transcode, a rayon pool with the `parallel`
-    /// feature, or any [`Executor`].
+    /// feature, or any [`Executor`]. A rayon pool named here takes the
+    /// transcode from any thread, the caller's working too; `parallel`,
+    /// with the `parallel` feature, is the pool the caller's thread is in.
     ///
     /// Each tile's code-blocks are decoded and coded again over as many of
     /// the executor's threads as they have work for, and on the caller's
@@ -929,15 +931,37 @@ impl Transcoder {
     ///
     /// let mut transcoder = Transcoder::new(TranscodeParams::new());
     /// let threads = ScopedThreads::new(4);
-    /// let ht = transcoder.on(&threads).transcode(&cs, &part1)?;
+    /// let ht = transcoder.parallel_in(&threads).transcode(&cs, &part1)?;
     /// assert_eq!(ht, transcoder.transcode(&cs, &part1)?);
     /// # Ok::<(), pnj2k::Error>(())
     /// ```
     #[must_use]
-    pub fn on<'a>(&'a mut self, executor: &'a dyn Executor) -> Threaded<'a> {
+    pub fn parallel_in<'a>(&'a mut self, executor: &'a dyn Executor) -> Threaded<'a> {
         Threaded {
             transcoder: self,
             executor,
+        }
+    }
+
+    /// The transcoder with its transcodes spread over the threads of the
+    /// rayon pool the calling thread is in, or of rayon's global pool where
+    /// it is in none.
+    ///
+    /// It is [`parallel_in`](Self::parallel_in) with that pool, and
+    /// transcodes as that says. Called inside
+    /// [`ThreadPool::install`](rayon::ThreadPool::install), or from a
+    /// thread of a pool, it transcodes on that pool; called from no pool, it
+    /// starts rayon's global pool the first time, with a thread for each CPU
+    /// unless the program set it up. To transcode on a pool of your own from
+    /// a thread outside it, with that thread working too, name the pool
+    /// with [`parallel_in`](Self::parallel_in).
+    #[cfg(feature = "parallel")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "parallel")))]
+    #[must_use]
+    pub fn parallel(&mut self) -> Threaded<'_> {
+        Threaded {
+            transcoder: self,
+            executor: &crate::executor::Current,
         }
     }
 
@@ -1644,7 +1668,8 @@ impl Transcoder {
 }
 
 /// A [`Transcoder`] with its transcodes spread over an executor's threads:
-/// what [`Transcoder::on`] gives.
+/// what [`Transcoder::parallel_in`] gives, and `Transcoder::parallel` with
+/// the `parallel` feature.
 ///
 /// Each method is the transcoder's own of the same name, and gives the
 /// same bytes or the same error, but for a transcode whose threads'
@@ -1686,7 +1711,7 @@ impl Threaded<'_> {
     /// As [`Transcoder::transcode_into`]; and [`Error::LimitExceeded`]
     /// where what the threads reserve passes the codestream's
     /// [`max_decoded_bytes`](crate::Limits::max_decoded_bytes)
-    /// ([`Transcoder::on`]), [`Error::OutOfMemory`] where the system
+    /// ([`Transcoder::parallel_in`]), [`Error::OutOfMemory`] where the system
     /// refuses a thread the memory it reserves, or
     /// [`Error::ExecutorStopped`] where the executor returns with a job not
     /// run to its end.

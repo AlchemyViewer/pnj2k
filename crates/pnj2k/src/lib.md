@@ -29,7 +29,7 @@ adds components, code-blocks, passes, precincts and packets.
 
 | Feature | What it adds |
 |---|---|
-| `parallel` | Implements [`Executor`] for rayon thread pools. |
+| `parallel` | Decodes, encodes and transcodes on rayon's thread pools: `parallel()` on the pool the calling thread is in, and rayon pools as [`Executor`]s for `parallel_in`. Re-exports rayon as `pnj2k::rayon`. |
 | `markers` | `Codestream::markers`: the markers a parse meets, for tools that describe a codestream. Without it, no other parse carries its code. |
 | `rows` | `Decoder::decode_rows`: hands a decode's rows to a `RowSink` four at a time as they are made, with the mip levels below them, as box mips or from the resolutions the decode passes through. Most decodes of an image one tile across make no image of the decode's size; the method's documentation lists the conditions. |
 | `timing` | `Decoder::timings`: the time the last decode spent reading packet headers, decoding code-blocks, in the wavelet and packing pixels. It costs every decode about 1% (6% on images of 32 by 32 pixels). |
@@ -392,7 +392,7 @@ Other options:
 
 ## One decode on many threads
 
-[`DecodeRequest::executor`] spreads one decode over threads. On the
+[`DecodeRequest::parallel_in`] spreads one decode over threads. On the
 threads past the first, the code-blocks are decoded ahead of the inverse
 transform, and each component's transform runs ahead of the output. The
 pixels, warnings and errors are those of a decode on one thread.
@@ -420,24 +420,103 @@ How the work is split:
   such an executor, a group to each pool. A decode on it hands each pool
   past the first a job from outside that pool.
 
+With the `parallel` feature, `DecodeRequest::parallel` spreads a decode
+over the rayon pool the calling thread is in, or rayon's global pool
+where it is in none, as rayon's own calls do: inside `install`, or in a
+`par_iter` over many textures, it decodes on that pool.
+`DecodeRequest::parallel_in(&pool)` names a pool instead, and the
+calling thread works too from outside it. `Encoder` and `Transcoder`
+have the same pair. rayon is re-exported as `pnj2k::rayon`, so a program
+builds its pools from the version pnj2k takes.
+
 ```rust
 # let grey = vec![128u8; 256 * 256];
 # let bytes = pnj2k::Encoder::new(pnj2k::EncodeParams::second_life())
 #     .encode(&pnj2k::ImageRef::new(&grey, 256, 256, 256, 1))?;
 let cs = pnj2k::Codestream::parse(&bytes, pnj2k::Mode::Lenient)?;
 let threads = pnj2k::decode::ScopedThreads::new(4);
-let req = pnj2k::DecodeRequest::new().executor(&threads);
+let req = pnj2k::DecodeRequest::new().parallel_in(&threads);
 let image = pnj2k::Decoder::new().decode(&cs, &bytes, &req)?;
 assert_eq!(image.width(), 256);
 # Ok::<(), pnj2k::Error>(())
 ```
 
+### On rayon's own threads
+
+rayon hands work to a pool with its own calls: `spawn`, `scope`,
+`install` and `par_iter`. pnj2k's types go with all of them. A parsed
+[`Codestream`] owns what it parsed, a request made with
+`DecodeRequest::parallel` borrows nothing, and decoders, encoders and what
+they give are `Send`, so a decode can be spawned and its result collected
+later. Inside a job of a pool, `parallel` spreads a decode over that pool
+through rayon's own work stealing, and no thread outside the pool waits.
+Use `parallel` there, not `parallel_in`, whose pool a spawned job, which
+must own all it uses, cannot borrow.
+
+- Spread one large texture that is wanted soon with `parallel`. Give many
+  at once a thread of the pool each, with no executor: a decoder for each
+  thread gains more than spreading every decode, and holds less memory,
+  since a spread decode counts working memory for each of the pool's
+  threads against its limit.
+- A [`Decoder`] serves one thread at a time. Make one in each job, or keep
+  a few to hand out, so that their memory stays warm from decode to decode.
+- rayon hands a panic in a spawned job to the pool's panic handler, and
+  aborts the program where it has none. pnj2k gives its failures as
+  `Result`s, so a panic would be a bug, but a handler keeps one from ending
+  the program.
+
+An async program awaits a result the same way, with its runtime's one-shot
+channel in place of `mpsc`.
+
+```rust
+# #[cfg(feature = "parallel")] {
+# let grey = vec![128u8; 256 * 256];
+# let bytes = pnj2k::Encoder::new(pnj2k::EncodeParams::second_life())
+#     .encode(&pnj2k::ImageRef::new(&grey, 256, 256, 256, 1))?;
+use std::sync::mpsc;
+
+use pnj2k::{Codestream, DecodeRequest, Decoder, Mode};
+
+let pool = pnj2k::rayon::ThreadPoolBuilder::new()
+    .num_threads(4)
+    .panic_handler(|_| eprintln!("a decode panicked"))
+    .build()
+    .unwrap();
+let (results, received) = mpsc::channel();
+
+// One large texture, spread over the pool it is spawned on.
+let cs = Codestream::parse(&bytes, Mode::Lenient)?;
+let (large, sent) = (bytes.clone(), results.clone());
+pool.spawn(move || {
+    let req = DecodeRequest::new().parallel();
+    let _ = sent.send(Decoder::new().decode(&cs, &large, &req));
+});
+
+// Many small ones, each decoded on one thread of the pool.
+for texture in [bytes.clone(), bytes.clone()] {
+    let sent = results.clone();
+    pool.spawn(move || {
+        let decoded = Codestream::parse(&texture, Mode::Lenient)
+            .and_then(|cs| Decoder::new().decode(&cs, &texture, &DecodeRequest::new()));
+        let _ = sent.send(decoded);
+    });
+}
+drop(results);
+
+// Each result as it comes in.
+for decoded in received {
+    assert_eq!(decoded?.width(), 256);
+}
+# }
+# Ok::<(), pnj2k::Error>(())
+```
+
 ## One encode on many threads
 
-[`Encoder::on`] spreads one encode over the same executors. It changes
-no bytes: `encoder.on(&threads).encode(&image)` gives the bytes
-`encoder.encode(&image)` gives, on any executor, on any number of
-threads, and whatever order its jobs run in.
+[`Encoder::parallel_in`] spreads one encode over the same executors. It
+changes no bytes: `encoder.parallel_in(&threads).encode(&image)` gives
+the bytes `encoder.encode(&image)` gives, on any executor, on any number
+of threads, and whatever order its jobs run in.
 
 | On the threads | On the caller's thread |
 |---|---|
@@ -533,7 +612,7 @@ release.
 [`EncodeParamsBuilder::weighting_strength`]: encode::EncodeParamsBuilder::weighting_strength
 [`EncodeParamsBuilder::alpha_weight`]: encode::EncodeParamsBuilder::alpha_weight
 [`EncodeParamsBuilder::reversible`]: encode::EncodeParamsBuilder::reversible
-[`Encoder::on`]: Encoder::on
+[`Encoder::parallel_in`]: Encoder::parallel_in
 [`Executor`]: decode::Executor
 [`Executor::groups`]: decode::Executor::groups
 [`Executor::run_in`]: decode::Executor::run_in

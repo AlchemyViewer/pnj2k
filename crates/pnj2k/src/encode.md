@@ -39,13 +39,14 @@ interleaved samples of up to 16 bits; and [`PlanarImage`], a
 resized image itself.
 
 An encode runs on the caller's thread unless it is made through
-[`Encoder::on`](crate::Encoder::on), which names an [`Executor`] and gives
-a [`Threaded`] encoder: the encoder's own methods, spread over the
-executor's threads. The executor is the one a decode takes
-([`DecodeRequest::executor`](crate::DecodeRequest::executor)), the same
-trait under [`decode`](crate::decode): [`ScopedThreads`] is the one the
-crate supplies, and the `parallel` feature implements the trait for
-rayon's thread pools. The bytes are the same on any executor, any number
+[`Encoder::parallel_in`](crate::Encoder::parallel_in), which names an
+[`Executor`] and gives a [`Threaded`] encoder: the encoder's own methods,
+spread over the executor's threads. The executor is the one a decode takes
+([`DecodeRequest::parallel_in`](crate::DecodeRequest::parallel_in)), the
+same trait under [`decode`](crate::decode): [`ScopedThreads`] is the one
+the crate supplies, and the `parallel` feature implements the trait for
+rayon's thread pools, and adds `Encoder::parallel`, an encode on the rayon
+pool the calling thread is in. The bytes are the same on any executor, any number
 of threads and whatever order its jobs run in, and so is an error, with
 one exception: what each thread past the first reserves counts against
 what the image allows its tile layouts, so an encode whose layouts come
@@ -73,7 +74,7 @@ let pixels: Vec<u8> = (0..256 * 256 * 4).map(|i| (i * 7 % 253) as u8).collect();
 let image = ImageRef::new(&pixels, 256, 256, 256 * 4, 4);
 let mut encoder = Encoder::new(EncodeParams::second_life());
 let threads = ScopedThreads::new(4);
-let bytes = encoder.on(&threads).encode(&image)?;
+let bytes = encoder.parallel_in(&threads).encode(&image)?;
 assert_eq!(bytes, encoder.encode(&image)?);
 # Ok::<(), pnj2k::Error>(())
 ```

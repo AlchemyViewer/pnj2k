@@ -391,7 +391,7 @@ fn every_part_1_stream_transcodes_exactly() {
             }
             let cs = Codestream::parse(&data, Mode::Strict).unwrap();
             let threaded = Transcoder::new(TranscodeParams::new().layers(form))
-                .on(&ScopedThreads::new(4))
+                .parallel_in(&ScopedThreads::new(4))
                 .transcode(&cs, &data)
                 .unwrap();
             if threaded.bytes != ht {

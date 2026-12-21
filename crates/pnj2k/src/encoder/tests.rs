@@ -1880,10 +1880,13 @@ fn every_kind_of_image_goes_through_one_encode() {
         assert!(out == bytes, "{what}, into a buffer");
         let threads = crate::encode::ScopedThreads::new(3);
         assert!(
-            encoder.on(&threads).encode(image).unwrap() == bytes,
+            encoder.parallel_in(&threads).encode(image).unwrap() == bytes,
             "{what}, on threads"
         );
-        encoder.on(&threads).encode_into(image, &mut out).unwrap();
+        encoder
+            .parallel_in(&threads)
+            .encode_into(image, &mut out)
+            .unwrap();
         assert!(out == bytes, "{what}, on threads into a buffer");
         bytes
     }
