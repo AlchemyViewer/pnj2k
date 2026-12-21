@@ -491,6 +491,28 @@ your pools from the version pnj2k takes.
 Spreading one decode suits one large image decoded alone. A program
 decoding many images at once gains more from a decoder for each thread.
 
+#### On rayon's own threads
+
+rayon hands work to a pool with its own calls: `spawn`, `scope`,
+`install` and `par_iter`. pnj2k's types go with all of them. A parsed
+`Codestream` owns what it parsed, a request made with
+`DecodeRequest::parallel` borrows nothing, and decoders, encoders and what
+they give are `Send`. So `pool.spawn` takes a decode, and a channel brings
+its result back: `mpsc`, or an async runtime's one-shot channel to await.
+Inside a job of a pool, `parallel` spreads a decode over that pool
+through rayon's own work stealing, and no thread outside the pool waits.
+Use `parallel` there, not `parallel_in`, whose pool a spawned job, which
+must own all it uses, cannot borrow.
+
+- Spread one large texture that is wanted soon with `parallel`. Give many
+  at once a thread of the pool each, with no executor.
+- A `Decoder` serves one thread at a time: make one in each job, or keep a
+  few to hand out.
+- rayon hands a panic in a spawned job to the pool's panic handler, and
+  aborts the program where it has none. Set one.
+
+The crate's documentation has the example.
+
 ### One encode on many threads
 
 `Encoder::parallel_in` spreads one encode over the same executors. It

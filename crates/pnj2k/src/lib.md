@@ -441,6 +441,76 @@ assert_eq!(image.width(), 256);
 # Ok::<(), pnj2k::Error>(())
 ```
 
+### On rayon's own threads
+
+rayon hands work to a pool with its own calls: `spawn`, `scope`,
+`install` and `par_iter`. pnj2k's types go with all of them. A parsed
+[`Codestream`] owns what it parsed, a request made with
+`DecodeRequest::parallel` borrows nothing, and decoders, encoders and what
+they give are `Send`, so a decode can be spawned and its result collected
+later. Inside a job of a pool, `parallel` spreads a decode over that pool
+through rayon's own work stealing, and no thread outside the pool waits.
+Use `parallel` there, not `parallel_in`, whose pool a spawned job, which
+must own all it uses, cannot borrow.
+
+- Spread one large texture that is wanted soon with `parallel`. Give many
+  at once a thread of the pool each, with no executor: a decoder for each
+  thread gains more than spreading every decode, and holds less memory,
+  since a spread decode counts working memory for each of the pool's
+  threads against its limit.
+- A [`Decoder`] serves one thread at a time. Make one in each job, or keep
+  a few to hand out, so that their memory stays warm from decode to decode.
+- rayon hands a panic in a spawned job to the pool's panic handler, and
+  aborts the program where it has none. pnj2k gives its failures as
+  `Result`s, so a panic would be a bug, but a handler keeps one from ending
+  the program.
+
+An async program awaits a result the same way, with its runtime's one-shot
+channel in place of `mpsc`.
+
+```rust
+# #[cfg(feature = "parallel")] {
+# let grey = vec![128u8; 256 * 256];
+# let bytes = pnj2k::Encoder::new(pnj2k::EncodeParams::second_life())
+#     .encode(&pnj2k::ImageRef::new(&grey, 256, 256, 256, 1))?;
+use std::sync::mpsc;
+
+use pnj2k::{Codestream, DecodeRequest, Decoder, Mode};
+
+let pool = pnj2k::rayon::ThreadPoolBuilder::new()
+    .num_threads(4)
+    .panic_handler(|_| eprintln!("a decode panicked"))
+    .build()
+    .unwrap();
+let (results, received) = mpsc::channel();
+
+// One large texture, spread over the pool it is spawned on.
+let cs = Codestream::parse(&bytes, Mode::Lenient)?;
+let (large, sent) = (bytes.clone(), results.clone());
+pool.spawn(move || {
+    let req = DecodeRequest::new().parallel();
+    let _ = sent.send(Decoder::new().decode(&cs, &large, &req));
+});
+
+// Many small ones, each decoded on one thread of the pool.
+for texture in [bytes.clone(), bytes.clone()] {
+    let sent = results.clone();
+    pool.spawn(move || {
+        let decoded = Codestream::parse(&texture, Mode::Lenient)
+            .and_then(|cs| Decoder::new().decode(&cs, &texture, &DecodeRequest::new()));
+        let _ = sent.send(decoded);
+    });
+}
+drop(results);
+
+// Each result as it comes in.
+for decoded in received {
+    assert_eq!(decoded?.width(), 256);
+}
+# }
+# Ok::<(), pnj2k::Error>(())
+```
+
 ## One encode on many threads
 
 [`Encoder::parallel_in`] spreads one encode over the same executors. It
