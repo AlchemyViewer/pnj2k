@@ -1311,6 +1311,13 @@ How a pool runs depends on the crate's `parallel` feature:
 - Either way, the library starts no thread a program did not ask for. A
   decode with no pool and no `threads` runs on its caller's thread.
 
+`pnj2k_pool_free` waits for the threads the pool kept to end, and so do the
+`_free` functions of a decoder, an encoder and a transcoder that kept
+threads of their own. So a program can unload the library once every object
+is freed. On Windows, don't call them from a DLL's `DllMain`, or from what
+runs there, such as the destructor of a DLL's global object: a thread can't
+end while that runs, so the call can hang.
+
 **Sizing a pool.** A pool that keeps its threads is best made of as many
 as the machine runs at once, which 0 asks for. A decode's threads with
 no code-block to decode wait for its transform, rather than take up

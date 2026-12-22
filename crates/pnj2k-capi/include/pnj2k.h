@@ -3476,7 +3476,8 @@ struct pnj2k_decoder *pnj2k_decoder_new(const struct pnj2k_allocator *alloc);
  * Frees a decoder, and with it its message and warnings.
  *
  * Images and planes it decoded, and codestreams it parsed, stay valid. NULL
- * is ignored.
+ * is ignored. It waits for the threads the decoder kept to end, as
+ * `pnj2k_pool_free` does for a pool's.
  *
  * # Safety
  *
@@ -3754,7 +3755,8 @@ struct pnj2k_encoder *pnj2k_encoder_new(const struct pnj2k_allocator *alloc);
 /**
  * Frees an encoder, and with it its message.
  *
- * Codestreams it made stay valid. NULL is ignored.
+ * Codestreams it made stay valid. NULL is ignored. It waits for the threads
+ * the encoder kept to end, as `pnj2k_pool_free` does for a pool's.
  *
  * # Safety
  *
@@ -3922,6 +3924,12 @@ uint32_t pnj2k_pool_threads(const struct pnj2k_pool *pool);
  * Frees a pool, on any thread, once no decode, encode or transcode given
  * it runs. NULL is ignored.
  *
+ * The call waits for the threads the pool kept to end, a fraction of a
+ * millisecond, so a program can unload the library straight after it. On
+ * Windows, don't call it from a DLL's `DllMain`, or from what runs there,
+ * such as the destructor of a DLL's global object: a thread can't end while
+ * that runs, so the call can hang.
+ *
  * # Safety
  *
  * `pool` is NULL or a pool from `pnj2k_pool_new` that no decode, encode or
@@ -3950,7 +3958,9 @@ struct pnj2k_transcoder *pnj2k_transcoder_new(const struct pnj2k_allocator *allo
 /**
  * Frees a transcoder, and with it its message and warnings.
  *
- * The bytes its transcodes gave stay valid. NULL is ignored.
+ * The bytes its transcodes gave stay valid. NULL is ignored. It waits for
+ * the threads the transcoder kept to end, as `pnj2k_pool_free` does for a
+ * pool's.
  *
  * # Safety
  *

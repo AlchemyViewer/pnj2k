@@ -1,11 +1,15 @@
 //! Pools of threads that decoders, encoders and transcoders share, and a
 //! decode's, an encode's or a transcode's share of one.
 
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::ptr;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread::Builder;
+#[cfg(feature = "parallel")]
+use std::thread::JoinHandle;
 
-use pnj2k::decode::{Executor, ScopedThreads};
+use pnj2k::decode::Executor;
 
 use crate::ffi::catch;
 
@@ -15,6 +19,119 @@ use crate::ffi::catch;
 pub(crate) fn most() -> usize {
     static MOST: OnceLock<usize> = OnceLock::new();
     *MOST.get_or_init(|| std::thread::available_parallelism().map_or(1, usize::from))
+}
+
+/// A rayon pool that has no thread left once it is dropped.
+///
+/// rayon tells a dropped pool's threads to end and does not wait for them,
+/// and one still running the library's code when a program unloads the
+/// library crashes it.
+#[cfg(feature = "parallel")]
+#[derive(Debug)]
+pub(crate) struct Kept {
+    /// Before `_started`, as fields are dropped in order: the threads end
+    /// once this is dropped, and only then can be waited for.
+    pool: rayon::ThreadPool,
+    _started: Started,
+}
+
+/// The threads of a pool, waited for as they are dropped.
+#[cfg(feature = "parallel")]
+#[derive(Debug)]
+struct Started(Vec<JoinHandle<()>>);
+
+#[cfg(feature = "parallel")]
+impl Drop for Started {
+    fn drop(&mut self) {
+        for thread in self.0.drain(..) {
+            // A thread that panicked has ended too.
+            let _ = thread.join();
+        }
+    }
+}
+
+#[cfg(feature = "parallel")]
+impl Kept {
+    /// The pool `builder` describes, or `None` where the system does not
+    /// start its threads.
+    pub(crate) fn new(builder: rayon::ThreadPoolBuilder) -> Option<Self> {
+        // Where only some of the threads start, rayon tells those to end.
+        let mut started = Started(Vec::new());
+        let pool = builder
+            // As rayon starts its threads, but keeping hold of them.
+            .spawn_handler(|thread| {
+                let mut builder = Builder::new();
+                if let Some(name) = thread.name() {
+                    builder = builder.name(name.to_owned());
+                }
+                started.0.push(builder.spawn(|| thread.run())?);
+                Ok(())
+            })
+            .build()
+            .ok()?;
+        Some(Self {
+            pool,
+            _started: started,
+        })
+    }
+
+    /// The pool, to run jobs on.
+    pub(crate) fn pool(&self) -> &rayon::ThreadPool {
+        &self.pool
+    }
+}
+
+/// Threads started for each set of jobs, as `ScopedThreads` starts them, and
+/// none left once the set is done.
+///
+/// A scope waits for its threads' jobs alone, and each thread runs the
+/// library's code for a moment after its own: long enough to crash a program
+/// that unloads the library. Waiting costs a decode on 4 threads some 50 to
+/// 100 microseconds, which `ScopedThreads` spares the Rust programs that never
+/// unload it, and a pool that keeps its threads spares every one.
+#[derive(Debug)]
+pub(crate) struct JoinedThreads {
+    threads: usize,
+}
+
+impl JoinedThreads {
+    /// `threads` threads, the caller's among them.
+    pub(crate) fn new(threads: usize) -> Self {
+        Self { threads }
+    }
+}
+
+impl Executor for JoinedThreads {
+    fn threads(&self) -> usize {
+        self.threads
+    }
+
+    fn run(&self, count: usize, job: &(dyn Fn(usize) + Sync)) {
+        std::thread::scope(|scope| {
+            let mut started = Vec::with_capacity(count.saturating_sub(1));
+            // Caught, so that every thread is waited for whichever job panics.
+            let mut ended = catch_unwind(AssertUnwindSafe(|| {
+                for i in 1..count {
+                    match Builder::new().spawn_scoped(scope, move || job(i)) {
+                        Ok(thread) => started.push(thread),
+                        // The system has no thread to give. A worker run
+                        // before the transform decodes what it can and
+                        // returns, as the trait allows.
+                        Err(_) => job(i),
+                    }
+                }
+                if count > 0 {
+                    job(0);
+                }
+            }));
+            for thread in started {
+                ended = ended.and(thread.join());
+            }
+            if let Err(panic) = ended {
+                resume_unwind(panic);
+            }
+        });
+    }
 }
 
 /// A pool of threads that any number of decoders decode on at once, and
@@ -32,7 +149,7 @@ pub struct pnj2k_pool {
     /// The pool's threads; `None` where they could not be started, and the
     /// pool lends its decodes threads to start instead.
     #[cfg(feature = "parallel")]
-    kept: Option<rayon::ThreadPool>,
+    kept: Option<Kept>,
     /// The threads no decode has borrowed, of those the pool lends where it
     /// keeps none: one fewer than `threads`, a decode's caller being one.
     spare: AtomicUsize,
@@ -45,18 +162,20 @@ impl pnj2k_pool {
         let threads = threads.max(1);
         #[cfg(not(feature = "parallel"))]
         let _ = keep;
+        #[cfg(feature = "parallel")]
+        let kept = (keep && threads > 1)
+            .then(|| {
+                Kept::new(
+                    rayon::ThreadPoolBuilder::new()
+                        .num_threads(threads)
+                        .thread_name(|i| format!("pnj2k-pool-{i}")),
+                )
+            })
+            .flatten();
         Self {
             threads,
             #[cfg(feature = "parallel")]
-            kept: (keep && threads > 1)
-                .then(|| {
-                    rayon::ThreadPoolBuilder::new()
-                        .num_threads(threads)
-                        .thread_name(|i| format!("pnj2k-pool-{i}"))
-                        .build()
-                        .ok()
-                })
-                .flatten(),
+            kept,
             spare: AtomicUsize::new(threads - 1),
         }
     }
@@ -73,13 +192,14 @@ impl pnj2k_pool {
             return None;
         }
         #[cfg(feature = "parallel")]
-        if let Some(pool) = &self.kept {
+        if let Some(kept) = &self.kept {
+            let pool = kept.pool();
             return Some(Share(Shared::Kept { pool, threads }));
         }
         let lent = Lent::of(&self.spare, threads - 1);
         (lent.threads > 0).then(|| {
             Share(Shared::Started {
-                scoped: ScopedThreads::new(1 + lent.threads),
+                scoped: JoinedThreads::new(1 + lent.threads),
                 _lent: lent,
             })
         })
@@ -135,7 +255,7 @@ enum Shared<'a> {
     },
     /// Threads started for the decode, the pool's until it ends.
     Started {
-        scoped: ScopedThreads,
+        scoped: JoinedThreads,
         _lent: Lent<'a>,
     },
 }
@@ -208,6 +328,12 @@ pub unsafe extern "C" fn pnj2k_pool_threads(pool: *const pnj2k_pool) -> u32 {
 /// Frees a pool, on any thread, once no decode, encode or transcode given
 /// it runs. NULL is ignored.
 ///
+/// The call waits for the threads the pool kept to end, a fraction of a
+/// millisecond, so a program can unload the library straight after it. On
+/// Windows, don't call it from a DLL's `DllMain`, or from what runs there,
+/// such as the destructor of a DLL's global object: a thread can't end while
+/// that runs, so the call can hang.
+///
 /// # Safety
 ///
 /// `pool` is NULL or a pool from `pnj2k_pool_new` that no decode, encode or
@@ -228,7 +354,88 @@ mod tests {
 
     use pnj2k::decode::Executor;
 
-    use super::pnj2k_pool;
+    use super::{JoinedThreads, pnj2k_pool};
+
+    /// The threads started for a set of jobs have ended once it is done, down
+    /// to what each keeps for itself, whichever job panics, and the panic is
+    /// passed on as it was.
+    #[test]
+    fn threads_started_end_with_their_jobs() {
+        static ENDED: AtomicUsize = AtomicUsize::new(0);
+
+        /// Counts the thread that drops it as it ends.
+        struct Last;
+
+        impl Drop for Last {
+            fn drop(&mut self) {
+                // Late enough that a run that doesn't wait returns first.
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                ENDED.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        thread_local!(static LAST: Last = const { Last });
+
+        let caller = std::thread::current().id();
+        let run = |panics: Option<usize>| {
+            JoinedThreads::new(4).run(4, &|i| {
+                if std::thread::current().id() != caller {
+                    LAST.with(|_| ());
+                }
+                assert!(panics != Some(i), "a job's panic");
+            });
+        };
+        run(None);
+        assert_eq!(ENDED.load(Ordering::Relaxed), 3);
+        for i in 0..4 {
+            let panic = catch_unwind(AssertUnwindSafe(|| run(Some(i)))).unwrap_err();
+            assert_eq!(panic.downcast_ref::<&str>(), Some(&"a job's panic"));
+            assert_eq!(ENDED.load(Ordering::Relaxed), 6 + 3 * i);
+        }
+    }
+
+    /// A pool's threads have ended once it is freed, and those a decoder
+    /// kept once it is, down to what each thread keeps for itself: nothing
+    /// runs the library's code after.
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn freed_pools_have_no_threads_left() {
+        use crate::decoder::{Spread, Threads};
+
+        static ENDED: AtomicUsize = AtomicUsize::new(0);
+
+        /// Counts the thread that drops it as it ends.
+        struct Last;
+
+        impl Drop for Last {
+            fn drop(&mut self) {
+                // Late enough that a call that doesn't wait returns first.
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                ENDED.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        thread_local!(static LAST: Last = const { Last });
+
+        let pool = pnj2k_pool::new(3, true);
+        let kept = pool.kept.as_ref().expect("a pool of three threads");
+        kept.pool().broadcast(|_| LAST.with(|_| ()));
+        assert_eq!(ENDED.load(Ordering::Relaxed), 0);
+        // SAFETY: from `Box::into_raw`, as `pnj2k_pool_new` makes one, and
+        // freed once.
+        unsafe { super::pnj2k_pool_free(Box::into_raw(Box::new(pool))) };
+        assert_eq!(ENDED.load(Ordering::Relaxed), 3);
+
+        // Two, on a machine of one processor none.
+        let mut own = Threads::default();
+        let _ = own.executor(Spread::new(2, None), &mut None);
+        let threads = own.kept().map_or(0, |pool| {
+            pool.broadcast(|_| LAST.with(|_| ()));
+            pool.current_num_threads()
+        });
+        drop(own);
+        assert_eq!(ENDED.load(Ordering::Relaxed), 3 + threads);
+    }
 
     /// A pool that lends its threads lends each to one decode at a time: a
     /// decode that finds none spare runs on its caller's, and a decode's

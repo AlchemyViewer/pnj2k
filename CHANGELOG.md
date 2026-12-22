@@ -326,6 +326,12 @@ Notable changes to the pnj2k crates. The format follows
   more whole: of three tiles of three layers beside a tile of one, without
   the EOC marker alone, it kept one layer. A tile that holds all of its own
   layers no longer bounds the others.
+- C API: a program that unloaded the library straight after freeing a pool,
+  or a decoder, an encoder or a transcoder that had spread its work over
+  threads, could crash: the threads were still ending. The `_free` functions
+  now wait for the threads kept. Without the `parallel` feature each call
+  waits for the threads it starts, which adds about 10% to a decode of
+  256x256 on 4 threads and 3 to 4% to one of 512x512.
 
 ## [0.3.0] - 2026-12-06
 

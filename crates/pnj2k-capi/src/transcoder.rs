@@ -101,7 +101,9 @@ pub unsafe extern "C" fn pnj2k_transcoder_new(
 
 /// Frees a transcoder, and with it its message and warnings.
 ///
-/// The bytes its transcodes gave stay valid. NULL is ignored.
+/// The bytes its transcodes gave stay valid. NULL is ignored. It waits for
+/// the threads the transcoder kept to end, as `pnj2k_pool_free` does for a
+/// pool's.
 ///
 /// # Safety
 ///

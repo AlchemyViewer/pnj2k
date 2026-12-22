@@ -103,7 +103,8 @@ pub unsafe extern "C" fn pnj2k_encoder_new(alloc: *const pnj2k_allocator) -> *mu
 
 /// Frees an encoder, and with it its message.
 ///
-/// Codestreams it made stay valid. NULL is ignored.
+/// Codestreams it made stay valid. NULL is ignored. It waits for the threads
+/// the encoder kept to end, as `pnj2k_pool_free` does for a pool's.
 ///
 /// # Safety
 ///
