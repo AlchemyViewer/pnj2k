@@ -7,14 +7,16 @@ use std::{ptr, slice};
 
 use pnj2k::{
     Codestream, DecodeRequest, Decoder, Error, Limits, Mode, Warning,
-    decode::{Executor, ImageMut, PixelFormat, Plane, Planes, Reach, Samples, ScopedThreads},
+    decode::{Executor, ImageMut, PixelFormat, Plane, Planes, Reach, Samples},
 };
 
 use crate::ffi::{
     Allocator, Fail, Handle, Rows, Side, Unowned, arg, bytes, catch, clear_out, guard, overlap,
     read_in, read_known, status_text, text, with, write_known, write_out,
 };
-use crate::pool::{Share, most, pnj2k_pool};
+#[cfg(feature = "parallel")]
+use crate::pool::Kept;
+use crate::pool::{JoinedThreads, Share, most, pnj2k_pool};
 use crate::types::{
     PNJ2K_ALIGNMENT, PNJ2K_FLIP_ROWS, PNJ2K_FLOAT_PLANES, PNJ2K_FLOATING_POINT, PNJ2K_INTERPOLATE,
     PNJ2K_REACH_LEVELS, PNJ2K_SRGB, PNJ2K_UPSAMPLE, pnj2k_allocator, pnj2k_decode_params,
@@ -151,8 +153,8 @@ pub(crate) fn described(warnings: &[Warning]) -> Vec<(Warning, CString)> {
 pub(crate) struct Threads {
     /// A pool of the threads the last decode spread over asked for.
     #[cfg(feature = "parallel")]
-    pool: Option<rayon::ThreadPool>,
-    scoped: Option<ScopedThreads>,
+    pool: Option<Kept>,
+    scoped: Option<JoinedThreads>,
 }
 
 impl Threads {
@@ -189,19 +191,21 @@ impl Threads {
         }
         #[cfg(feature = "parallel")]
         {
-            if self
-                .pool
-                .as_ref()
-                .map(rayon::ThreadPool::current_num_threads)
-                != Some(n)
-            {
-                self.pool = rayon::ThreadPoolBuilder::new().num_threads(n).build().ok();
+            let kept = self.pool.as_ref().map(Kept::pool);
+            if kept.map(rayon::ThreadPool::current_num_threads) != Some(n) {
+                self.pool = Kept::new(rayon::ThreadPoolBuilder::new().num_threads(n));
             }
-            if let Some(pool) = &self.pool {
-                return Some(pool);
+            if let Some(kept) = &self.pool {
+                return Some(kept.pool());
             }
         }
-        Some(self.scoped.insert(ScopedThreads::new(n)))
+        Some(self.scoped.insert(JoinedThreads::new(n)))
+    }
+
+    /// The pool of the threads kept, where there are any.
+    #[cfg(all(test, feature = "parallel"))]
+    pub(crate) fn kept(&self) -> Option<&rayon::ThreadPool> {
+        self.pool.as_ref().map(Kept::pool)
     }
 }
 
@@ -280,7 +284,8 @@ pub unsafe extern "C" fn pnj2k_decoder_new(alloc: *const pnj2k_allocator) -> *mu
 /// Frees a decoder, and with it its message and warnings.
 ///
 /// Images and planes it decoded, and codestreams it parsed, stay valid. NULL
-/// is ignored.
+/// is ignored. It waits for the threads the decoder kept to end, as
+/// `pnj2k_pool_free` does for a pool's.
 ///
 /// # Safety
 ///
