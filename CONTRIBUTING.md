@@ -115,6 +115,10 @@ without a pull request is tested by running CI by hand
 
 - Tests and clippy, on Windows, Linux x86-64 and AArch64, and macOS.
   Linux x86 also runs tests that require a 32-bit address space.
+  GitHub runs short of macOS runners at times, so the macOS job may fail
+  without failing the run, and merging doesn't wait for it. A green run
+  therefore doesn't mean macOS passed: look at `Test (macos-latest)`
+  itself.
 - The minimum supported Rust version.
 - The fuzz targets: each is built and run for 45 seconds. Those that read
   codestreams run over seeds from the test data (`cargo xtask seed`)
@@ -1072,8 +1076,8 @@ the workspace's version. `pnj2k-oracle` and `xtask` are not.
 1. Date the CHANGELOG section, add its link,
    `[X.Y.Z]: https://github.com/AlchemyViewer/pnj2k/releases/tag/vX.Y.Z`,
    at the end of the file, and commit.
-2. Once CI has passed on that commit, tag it `vX.Y.Z`, an annotated tag,
-   and push the tag.
+2. Once CI has passed on that commit, `Test (macos-latest)` included, tag
+   it `vX.Y.Z`, an annotated tag, and push the tag.
 3. From a clean checkout of the tag, run
    `cargo publish --dry-run --locked -p pnj2k -p pnj2k-capi -p pnj2k-cli`,
    and then the same without `--dry-run`, to publish the three crates,
