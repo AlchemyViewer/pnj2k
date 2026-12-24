@@ -71,9 +71,8 @@ jobs:
       matrix:
         os: [windows-latest, ubuntu-latest, ubuntu-24.04-arm, macos-latest]
     runs-on: ${{ matrix.os }}
-    # GitHub runs short of macOS runners at times, and a job that never gets
-    # one ends without running a test. That marks this job alone, without
-    # failing the run, and merging doesn't require it.
+    # GitHub runs short of macOS runners at times, so the job may fail there
+    # without failing the run, and merging doesn't require it.
     continue-on-error: ${{ matrix.os == 'macos-latest' }}
     steps:
       - uses: actions/checkout@v7
