@@ -1141,6 +1141,16 @@ impl Reach {
         (self.first <= reduce && reduce < self.count).then(|| self.layers[usize::from(reduce)])
     }
 
+    /// Every number of discarded levels the reach counts for, from the
+    /// fewest, each with its complete layers: the calls of
+    /// [`layers`](Self::layers) that give a number.
+    ///
+    /// They follow one another, and begin at the levels discarded by the
+    /// decode that gave the reach.
+    pub fn layers_by_reduce(&self) -> impl Iterator<Item = (u8, u16)> + '_ {
+        (self.first..self.count).filter_map(|reduce| Some((reduce, self.layers(reduce)?)))
+    }
+
     /// Whether every packet of every tile was read and wholly present.
     ///
     /// For the decode of a region
@@ -2931,6 +2941,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The reach's numbers one after another are those `layers` gives one
+    /// at a time: from the first it counts, past none before it.
+    #[test]
+    fn a_reach_lists_what_it_gives_for_each_discard() {
+        let mut reach = Reach::default();
+        assert_eq!(reach.layers_by_reduce().count(), 0);
+        reach.layers[..5].copy_from_slice(&[9, 9, 2, 0, 7]);
+        (reach.first, reach.count) = (2, 5);
+        let listed: Vec<_> = reach.layers_by_reduce().collect();
+        assert_eq!(listed, [(2, 2), (3, 0), (4, 7)]);
+        let asked: Vec<_> = (0..=u8::MAX)
+            .filter_map(|r| Some((r, reach.layers(r)?)))
+            .collect();
+        assert_eq!(listed, asked);
     }
 
     /// Each shape of one to four channels of 8 or 16 bits has one format,

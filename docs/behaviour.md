@@ -505,8 +505,8 @@ come, and gives one of three states:
   the last update that succeeded is `Error::DataMismatch`. While the
   stream waits, there is nothing to compare.
 - Strict mode judges each prefix as a whole file. It never gives
-  `HeaderOnly`, and a prefix that ends inside a tile-part is
-  `Error::Strict`.
+  `HeaderOnly`, and a prefix that ends inside a tile-part's packet data
+  is `Error::Strict`.
 
 ### Quality as bytes arrive
 

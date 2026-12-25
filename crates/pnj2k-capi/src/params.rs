@@ -19,9 +19,8 @@ use crate::types::{
     PNJ2K_CS_LEVELS, PNJ2K_CS_MARKERS, PNJ2K_CS_PRECINCTS, PNJ2K_CS_PROFILE, PNJ2K_CS_PROGRESSION,
     PNJ2K_CS_PROGRESSION_CHANGES, PNJ2K_CS_QUANTISATION_STYLE, PNJ2K_CS_REGISTRATION, PNJ2K_CS_ROI,
     PNJ2K_CS_STEP, PNJ2K_CS_TILE_ALLOCATION, PNJ2K_CS_TILE_PARTS, PNJ2K_CS_TILES,
-    PNJ2K_CS_WEIGHTING_STRENGTH, PNJ2K_JP2_COLOURSPACE_UNKNOWN, PNJ2K_MARKER_EPH, PNJ2K_MARKER_PLM,
-    PNJ2K_MARKER_PLT, PNJ2K_MARKER_PPM, PNJ2K_MARKER_PPT, PNJ2K_MARKER_SOP, PNJ2K_MARKER_TLM,
-    pnj2k_codestream_params, pnj2k_component_params, pnj2k_jp2_params, pnj2k_resolution, pnj2k_roi,
+    PNJ2K_CS_WEIGHTING_STRENGTH, PNJ2K_JP2_COLOURSPACE_UNKNOWN, pnj2k_codestream_params,
+    pnj2k_component_params, pnj2k_jp2_params, pnj2k_resolution, pnj2k_roi,
 };
 
 /// The `pnj2k_progression` `v` names.
@@ -223,26 +222,15 @@ pub(crate) unsafe fn codestream(
     }
     let mut markers = extra;
     if has(PNJ2K_CS_MARKERS) {
-        let all = [
-            (PNJ2K_MARKER_SOP, Markers::SOP),
-            (PNJ2K_MARKER_EPH, Markers::EPH),
-            (PNJ2K_MARKER_TLM, Markers::TLM),
-            (PNJ2K_MARKER_PLT, Markers::PLT),
-            (PNJ2K_MARKER_PLM, Markers::PLM),
-            (PNJ2K_MARKER_PPM, Markers::PPM),
-            (PNJ2K_MARKER_PPT, Markers::PPT),
-        ];
-        let unknown = all.iter().fold(c.markers, |m, &(bit, _)| m & !bit);
-        if unknown != 0 {
-            return Err(arg(format!(
-                "markers {unknown:#x} has bits no PNJ2K_MARKER_* flag names"
-            )));
-        }
-        for (bit, marker) in all {
-            if c.markers & bit != 0 {
-                markers |= marker;
-            }
-        }
+        markers |= u8::try_from(c.markers)
+            .ok()
+            .and_then(Markers::from_bits)
+            .ok_or_else(|| {
+                arg(format!(
+                    "markers {:#x} has bits no PNJ2K_MARKER_* flag names",
+                    c.markers
+                ))
+            })?;
     }
     e = e.markers(markers);
     if has(PNJ2K_CS_PROFILE) {

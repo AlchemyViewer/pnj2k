@@ -404,7 +404,7 @@ pub(crate) fn info(info: &pnj2k::Info) -> types::Info {
     set(&o, "colourTransform", info.colour_transform);
     set(&o, "codeBlockWidth", info.code_block_width);
     set(&o, "codeBlockHeight", info.code_block_height);
-    set(&o, "ht", info.code_block_style & 0x40 != 0);
+    set(&o, "ht", info.ht());
     set(&o, "sop", info.sop);
     set(&o, "eph", info.eph);
     set(&o, "profile", info.profile);
@@ -481,15 +481,8 @@ pub(crate) fn format(name: &str) -> PixelFormat {
 
 /// `w` as a `Warning` object.
 fn warning(w: &Warning) -> Object {
-    // A warning's kind is its variant's name, which its debug form begins
-    // with.
-    let debug = format!("{w:?}");
-    let kind = debug
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .next()
-        .unwrap_or_default();
     let o = Object::new();
-    set(&o, "kind", kind);
+    set(&o, "kind", w.kind().name());
     set(&o, "message", w.to_string());
     o
 }
@@ -505,20 +498,18 @@ pub(crate) fn warnings(warnings: &[Warning]) -> types::Warnings {
 
 /// `reach` as a `Reach` object.
 pub(crate) fn reach(reach: &Reach) -> types::Reach {
-    // Part 1 has at most 32 levels; the entries past the last that means
-    // anything are left out.
-    let layers: Vec<Option<u16>> = (0..=32).map(|r| reach.layers(r)).collect();
-    let end = layers
-        .iter()
-        .rposition(Option::is_some)
-        .map_or(0, |i| i + 1);
-    let array: Array = layers[..end]
-        .iter()
-        .map(|l| l.map_or(JsValue::NULL, JsValue::from))
-        .collect();
+    // An entry for each number of levels discarded, null for those fewer
+    // than the reach counts from.
+    let layers = Array::new();
+    for (reduce, complete) in reach.layers_by_reduce() {
+        while layers.length() < reduce.into() {
+            layers.push(&JsValue::NULL);
+        }
+        layers.push(&complete.into());
+    }
     let o = Object::new();
     set(&o, "complete", reach.is_complete());
-    set(&o, "layers", array);
+    set(&o, "layers", layers);
     o.unchecked_into()
 }
 

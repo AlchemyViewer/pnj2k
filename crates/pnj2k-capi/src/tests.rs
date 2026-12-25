@@ -238,6 +238,42 @@ impl Drop for Cs {
     }
 }
 
+/// A stream freed when the test ends.
+struct Streamed(*mut pnj2k_stream);
+
+impl Streamed {
+    fn new(params: *const pnj2k_parse_params) -> Self {
+        // SAFETY: the tests pass NULL or valid parameters.
+        let stream = unsafe { pnj2k_stream_new(params) };
+        assert!(!stream.is_null());
+        Self(stream)
+    }
+
+    fn update(&self, dec: &Dec, data: &[u8]) -> pnj2k_status {
+        // SAFETY: valid decoder, stream and data.
+        unsafe { pnj2k_stream_update(dec.0, self.0, data.as_ptr(), data.len()) }
+    }
+
+    /// The state, the bytes parsed, and whether there is a codestream.
+    fn at(&self) -> (u32, usize, bool) {
+        // SAFETY: a live stream.
+        unsafe {
+            (
+                pnj2k_stream_get_state(self.0),
+                pnj2k_stream_parsed_len(self.0),
+                !pnj2k_stream_codestream(self.0).is_null(),
+            )
+        }
+    }
+}
+
+impl Drop for Streamed {
+    fn drop(&mut self) {
+        // SAFETY: made by `pnj2k_stream_new`, freed once.
+        unsafe { pnj2k_stream_free(self.0) };
+    }
+}
+
 /// An allocator that counts what it gives and takes back, and keeps each
 /// allocation's size, so that a free given another size is recorded, not
 /// passed on.
@@ -370,7 +406,7 @@ fn probe_reads_the_main_header() {
         i.progression,
         pnj2k_progression::PNJ2K_PROGRESSION_LRCP as u32
     );
-    assert!(i.reversible && !i.is_signed && !i.jp2);
+    assert!(i.reversible && !i.is_signed && !i.jp2 && !i.ht);
     assert_eq!(i.struct_size, size_of::<pnj2k_info>());
 }
 
@@ -609,7 +645,7 @@ fn struct_layouts_are_the_abi() {
         precision: 28, tile_width: 32, tile_height: 36, tiles: 40, levels: 44, max_reduce: 48,
         layers: 52, progression: 56, code_block_width: 60, code_block_height: 64, profile: 68,
         is_signed: 72, subsampled: 73, reversible: 74, colour_transform: 75, jp2: 76,
-        reserved: 77,
+        ht: 77, reserved: 78,
     });
     layout!(pnj2k_image, size 72, min 72, {
         struct_size: 0, pixels: 8, size: 16, stride: 24, width: 32, height: 36, format: 40,
@@ -763,8 +799,8 @@ fn reserved_fields_are_refused_set_and_written_zero() {
 
     // Filled structs have their reserved bytes written zero.
     let mut i = info();
-    // SAFETY: bytes 76 to 80 of an 80-byte struct; byte 76 is `jp2`,
-    // which the probe writes.
+    // SAFETY: bytes 76 to 80 of an 80-byte struct; bytes 76 and 77 are
+    // `jp2` and `ht`, which the probe writes.
     unsafe { poke(&mut i, 76, 0xAAAA_AA00) };
     // SAFETY: valid data and info.
     let s = unsafe { pnj2k_probe(data.as_ptr(), data.len(), &raw mut i) };
@@ -1139,6 +1175,27 @@ fn null_pointers_are_refused() {
             PNJ2K_INVALID_ARGUMENT
         );
         assert_eq!(pnj2k_codestream_comment_count(null()), 0);
+        assert_eq!(pnj2k_codestream_reduce_for(null(), 1, 1), 0);
+        assert_eq!(
+            pnj2k_stream_update(dec.0, null_mut(), p, n),
+            PNJ2K_INVALID_ARGUMENT
+        );
+        assert!(dec.error().contains("NULL"), "{}", dec.error());
+        // NULL parameters are the defaults.
+        let stream = Streamed(pnj2k_stream_new(null()));
+        assert_eq!(
+            pnj2k_stream_update(null_mut(), stream.0, p, n),
+            PNJ2K_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            pnj2k_stream_update(dec.0, stream.0, null(), n),
+            PNJ2K_INVALID_ARGUMENT
+        );
+        assert_eq!(pnj2k_stream_get_state(null()), 0);
+        assert_eq!(pnj2k_stream_parsed_len(null()), 0);
+        assert!(pnj2k_stream_codestream(null()).is_null());
+        pnj2k_stream_reset(null_mut());
+        pnj2k_stream_free(null_mut());
         assert_eq!(pnj2k_planes_count(null()), 0);
         assert_eq!(
             pnj2k_planes_get(null(), 0, &mut plane()),
@@ -2446,6 +2503,161 @@ fn codestreams_extend_over_appended_bytes() {
     }
 }
 
+/// A stream given a file a byte more at a time waits, holds the main header
+/// alone, then parses the rest, and at each length gives the codestream,
+/// the warnings and the decode that the calls it makes give on their own;
+/// then, reset, the next file.
+#[test]
+fn a_stream_gives_what_the_calls_it_makes_give() {
+    let by_hand = |dec: &Dec, data: &[u8]| {
+        let (p, n) = (data.as_ptr(), data.len());
+        let mut cs = null_mut();
+        // SAFETY: valid decoder, data and out pointer.
+        let mut s = unsafe { pnj2k_codestream_parse(dec.0, p, n, null(), &raw mut cs) };
+        if s == PNJ2K_TRUNCATED {
+            // SAFETY: as above.
+            s = unsafe { pnj2k_codestream_parse_main_header(dec.0, p, n, null(), &raw mut cs) };
+        }
+        (s == PNJ2K_OK).then_some(Cs(cs))
+    };
+    let kinds = |dec: &Dec| -> Vec<u32> {
+        // SAFETY: a valid decoder and warning.
+        unsafe {
+            (0..pnj2k_decoder_warning_count(dec.0))
+                .map(|i| {
+                    let mut w = warning();
+                    assert_eq!(pnj2k_decoder_warning(dec.0, i, &raw mut w), PNJ2K_OK);
+                    w.kind
+                })
+                .collect()
+        }
+    };
+    let decoded = |dec: &Dec, cs: *const pnj2k_codestream, data: &[u8]| {
+        let mut buf = [0u8; 192];
+        let mut img = image(&mut buf);
+        let (p, n) = (data.as_ptr(), data.len());
+        // SAFETY: valid decoder, codestream, data and image.
+        let s = unsafe { pnj2k_codestream_decode(dec.0, cs, p, n, null(), &raw mut img) };
+        assert_eq!(s, PNJ2K_OK, "{}", dec.error());
+        buf
+    };
+    let (dec, other) = (Dec::new(), Dec::new());
+    let stream = Streamed::new(null());
+    for file in [sample(1), sample(3)] {
+        assert_eq!(stream.at(), (0, 0, false));
+        let mut states = Vec::new();
+        for n in 0..=file.len() {
+            let data = &file[..n];
+            assert_eq!(stream.update(&dec, data), PNJ2K_OK, "{}", dec.error());
+            let warned = kinds(&dec);
+            let (state, parsed, has) = stream.at();
+            if states.last() != Some(&state) {
+                states.push(state);
+            }
+            let want = by_hand(&other, data);
+            assert_eq!((parsed, has), (if has { n } else { 0 }, want.is_some()));
+            let Some(want) = want else {
+                assert_eq!(warned, [0u32; 0]);
+                continue;
+            };
+            assert_eq!(warned, kinds(&other), "{n} bytes");
+            // SAFETY: a live stream, not updated until its codestream was
+            // last used.
+            let cs = unsafe { pnj2k_stream_codestream(stream.0) };
+            assert_eq!(decoded(&dec, cs, data), decoded(&other, want.0, data));
+        }
+        assert_eq!(states, [0, 1, 2]);
+        // SAFETY: a live stream, its codestream not used again.
+        unsafe { pnj2k_stream_reset(stream.0) };
+    }
+}
+
+/// A stream's update that fails keeps its state, its codestream and the
+/// length it was parsed from, with the message on the decoder; the stream's
+/// parameters hold for every file, and malformed ones make no stream.
+#[test]
+fn a_stream_that_fails_stays_as_it_was() {
+    let (file, other) = (sample(1), sample(3));
+    let dec = Dec::new();
+    let stream = Streamed::new(null());
+    assert_eq!(stream.update(&dec, b"not a file"), PNJ2K_NOT_JPEG2000);
+    assert_ne!(dec.error(), "");
+    assert_eq!(stream.at(), (0, 0, false));
+    let half = file.len() - 6;
+    assert_eq!(stream.update(&dec, &file[..half]), PNJ2K_OK);
+    for data in [&file[..half - 1], &other] {
+        assert_eq!(stream.update(&dec, data), PNJ2K_DATA_MISMATCH);
+        assert_eq!(stream.at(), (2, half, true));
+    }
+    assert_eq!(stream.update(&dec, &file), PNJ2K_OK);
+    assert_eq!(stream.at(), (2, file.len(), true));
+
+    let mut p = parse_params();
+    p.max_components = 1;
+    p.mode = pnj2k_mode::PNJ2K_MODE_STRICT as u32;
+    let strict = Streamed::new(&raw const p);
+    for _ in 0..2 {
+        // Cut in the tile-part's header it waits, and in its packet data
+        // it is refused, as a whole file cut there is.
+        assert_eq!(strict.update(&dec, &file[..half]), PNJ2K_OK);
+        assert_eq!(strict.update(&dec, &file[..half + 3]), PNJ2K_STRICT);
+        assert_eq!(strict.update(&dec, &other), PNJ2K_LIMIT_EXCEEDED);
+        assert_eq!(strict.at(), (0, 0, false));
+        assert_eq!(strict.update(&dec, &file), PNJ2K_OK);
+        // SAFETY: a live stream.
+        unsafe { pnj2k_stream_reset(strict.0) };
+    }
+
+    // SAFETY: malformed parameters, which are checked.
+    unsafe {
+        p.mode = 2;
+        assert!(pnj2k_stream_new(&raw const p).is_null());
+        p.mode = 0;
+        p.struct_size = 4;
+        assert!(pnj2k_stream_new(&raw const p).is_null());
+    }
+}
+
+/// Each stream state is a value of its own, in the order they come.
+#[test]
+fn every_stream_state_has_a_value_of_its_own() {
+    use pnj2k::StreamState as S;
+    let states = [S::Waiting, S::HeaderOnly, S::Parsed];
+    let values = states.map(|s| crate::stream::state_value(s) as u32);
+    assert_eq!(values, [0, 1, 2]);
+}
+
+/// The levels to discard for a size are the library's, and an info says
+/// whether the codestream is an HTJ2K one.
+#[test]
+fn a_codestream_gives_the_reduce_for_a_size_and_whether_it_is_ht() {
+    let px = gradient(64, 48, false);
+    let src = source(&px, 64, 48, 3);
+    let dec = Dec::new();
+    for ht in [false, true] {
+        let mut c = codestream_params();
+        c.fields = PNJ2K_CS_BLOCK_STYLE | PNJ2K_CS_LEVELS;
+        c.block_style = if ht { PNJ2K_BLOCK_HT } else { 0 };
+        c.levels = 3;
+        let mut p = encode_params();
+        p.codestream = &raw const c;
+        let bytes = encoded(&src, &p).unwrap();
+        let cs = Cs::parse(&dec, &bytes);
+        let (mut parsed, mut probed) = (info(), info());
+        // SAFETY: valid codestream, data and infos.
+        unsafe {
+            assert_eq!(pnj2k_codestream_info(cs.0, &raw mut parsed), PNJ2K_OK);
+            let s = pnj2k_probe(bytes.as_ptr(), bytes.len(), &raw mut probed);
+            assert_eq!(s, PNJ2K_OK);
+            assert_eq!((parsed.ht, probed.ht), (ht, ht));
+            for (width, height, reduce) in [(16, 12, 2), (17, 12, 1), (1, 1, 3), (65, 1, 0)] {
+                let got = pnj2k_codestream_reduce_for(cs.0, width, height);
+                assert_eq!(got, reduce, "{width}x{height}");
+            }
+        }
+    }
+}
+
 #[test]
 fn codestreams_parse_again_reuses_and_keeps_options() {
     let encode_rgb = |val: u8| {
@@ -3128,6 +3340,11 @@ fn panics_are_caught_at_the_boundary() {
     );
     panics!("extend", pnj2k_codestream_extend(d, c, p, n));
     panics!("parse_again", pnj2k_codestream_parse_again(d, c, p, n));
+    let stream = Streamed::new(null());
+    panics!("stream_update", pnj2k_stream_update(d, stream.0, p, n));
+    // The stream is as it was, and takes the data the next time.
+    assert_eq!(stream.at(), (0, 0, false));
+    assert_eq!(stream.update(&dec, &data), PNJ2K_OK);
     panics!("info", pnj2k_codestream_info(c, &mut info()));
     panics!("component", pnj2k_codestream_component(c, 0, &raw mut comp));
     panics!("comment", pnj2k_codestream_comment(c, 0, &raw mut com));
@@ -3172,6 +3389,16 @@ fn panics_are_caught_at_the_boundary() {
     hook::arm();
     assert!(pnj2k_pool_new(2).is_null());
     hook::arm();
+    // SAFETY: NULL asks for the defaults.
+    assert!(unsafe { pnj2k_stream_new(null()) }.is_null());
+    hook::arm();
+    // SAFETY: a live codestream.
+    assert_eq!(unsafe { pnj2k_codestream_reduce_for(c, 1, 1) }, 0);
+    hook::arm();
+    // SAFETY: a live stream, which the hook stops before it is reset.
+    unsafe { pnj2k_stream_reset(stream.0) };
+    assert_eq!(stream.at(), (2, n, true));
+    hook::arm();
     // SAFETY: NULL is ignored; the hook panics first anyway.
     unsafe { pnj2k_image_free(&mut owned_image()) };
 
@@ -3187,6 +3414,12 @@ fn panics_are_caught_at_the_boundary() {
         pnj2k_codestream_free(parsed);
         assert_eq!(pnj2k_codestream_info(parsed, &mut info()), PNJ2K_OK);
         pnj2k_codestream_free(parsed);
+
+        let kept = pnj2k_stream_new(null());
+        hook::arm();
+        pnj2k_stream_free(kept);
+        assert_eq!(pnj2k_stream_update(d, kept, p, n), PNJ2K_OK);
+        pnj2k_stream_free(kept);
 
         let s = pnj2k_decode_planes(d, p, n, null(), &raw mut planes);
         assert_eq!(s, PNJ2K_OK);
@@ -3226,6 +3459,9 @@ fn panics_are_caught_at_the_boundary() {
         let _ = pnj2k_version_string();
         let _ = pnj2k_status_message(PNJ2K_OK);
         let _ = pnj2k_codestream_comment_count(c);
+        let _ = pnj2k_stream_get_state(stream.0);
+        let _ = pnj2k_stream_parsed_len(stream.0);
+        let _ = pnj2k_stream_codestream(stream.0);
         let _ = pnj2k_decoder_warning_count(d);
         let _ = pnj2k_decoder_last_error(d);
         let _ = pnj2k_encoder_last_error(null());
@@ -5030,6 +5266,30 @@ fn codestream_and_jp2_params_out_of_range_are_refused() {
     p.jp2 = &raw const j;
     let (s, m) = encoded(&src, &p).unwrap_err();
     assert_eq!(s, PNJ2K_INVALID_REQUEST, "{m}");
+}
+
+/// Each `PNJ2K_MARKER_*` flag is the library's marker flag of its name,
+/// the same bit: `params::codestream` takes the bits as they are.
+#[test]
+fn marker_flags_are_the_librarys() {
+    use pnj2k::encode::Markers as M;
+    let flags = [
+        (PNJ2K_MARKER_SOP, M::SOP),
+        (PNJ2K_MARKER_EPH, M::EPH),
+        (PNJ2K_MARKER_TLM, M::TLM),
+        (PNJ2K_MARKER_PLT, M::PLT),
+        (PNJ2K_MARKER_PLM, M::PLM),
+        (PNJ2K_MARKER_PPM, M::PPM),
+        (PNJ2K_MARKER_PPT, M::PPT),
+    ];
+    let mut all = 0;
+    for (flag, marker) in flags {
+        assert_eq!(flag, u32::from(marker.bits()), "{marker:?}");
+        all |= flag;
+    }
+    // The library has no other.
+    let named = (0..8).filter(|&i| M::from_bits(1 << i).is_some()).count();
+    assert_eq!(named as u32, all.count_ones());
 }
 
 /// Each `PNJ2K_BLOCK_*` flag is the library's code-block style flag of

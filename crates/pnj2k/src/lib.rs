@@ -46,7 +46,7 @@ pub use decoder::{DecodeRequest, Decoder};
 #[doc(inline)]
 pub use encoder::{EncodeParams, Encoder, ImageRef};
 #[doc(inline)]
-pub use error::{Error, Mode, Warning};
+pub use error::{Error, Mode, Warning, WarningKind};
 #[doc(inline)]
 pub use limits::Limits;
 #[doc(inline)]

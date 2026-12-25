@@ -211,7 +211,8 @@ static void test_layout(void) {
     LAYOUT_FIELD(pnj2k_info, reversible, 74);
     LAYOUT_FIELD(pnj2k_info, colour_transform, 75);
     LAYOUT_FIELD(pnj2k_info, jp2, 76);
-    LAYOUT_FIELD(pnj2k_info, reserved, 77);
+    LAYOUT_FIELD(pnj2k_info, ht, 77);
+    LAYOUT_FIELD(pnj2k_info, reserved, 78);
     LAYOUT_END(pnj2k_info, 80);
 
     LAYOUT_FIELD(pnj2k_image, struct_size, 0);
@@ -682,7 +683,9 @@ static void test_codestream(const unsigned char *data, size_t len) {
     memset(&info, 0, sizeof info);
     info.struct_size = sizeof info;
     CHECK_STATUS(dec, pnj2k_codestream_info(cs, &info), PNJ2K_OK);
-    CHECK(info.components == 1 && info.max_reduce == 1);
+    CHECK(info.components == 1 && info.max_reduce == 1 && !info.ht);
+    CHECK(pnj2k_codestream_reduce_for(cs, 4, 4) == 1);
+    CHECK(pnj2k_codestream_reduce_for(cs, 5, 4) == 0);
 
     memset(&comp, 0, sizeof comp);
     comp.struct_size = sizeof comp;
@@ -762,6 +765,46 @@ static void test_codestream(const unsigned char *data, size_t len) {
                  PNJ2K_LIMIT_EXCEEDED);
 
     pnj2k_codestream_free(cs);
+    pnj2k_decoder_free(dec);
+}
+
+/* A file that arrives a byte at a time, and the next one after it. */
+static void test_stream(const unsigned char *data, size_t len) {
+    pnj2k_decoder *dec = pnj2k_decoder_new(NULL);
+    pnj2k_stream *stream = pnj2k_stream_new(NULL);
+    int file;
+
+    CHECK(stream != NULL);
+    for (file = 0; file < 2; file++) {
+        uint32_t state = PNJ2K_STREAM_WAITING;
+        size_t n;
+        CHECK(pnj2k_stream_get_state(stream) == PNJ2K_STREAM_WAITING);
+        for (n = 0; n <= len; n++) {
+            const pnj2k_codestream *cs;
+            CHECK_STATUS(dec, pnj2k_stream_update(dec, stream, data, n), PNJ2K_OK);
+            CHECK(pnj2k_stream_get_state(stream) >= state);
+            state = pnj2k_stream_get_state(stream);
+            cs = pnj2k_stream_codestream(stream);
+            CHECK((cs != NULL) == (state != PNJ2K_STREAM_WAITING));
+            CHECK(pnj2k_stream_parsed_len(stream) == (cs != NULL ? n : 0));
+            if (cs != NULL) {
+                unsigned char pixels[64];
+                pnj2k_image image = PNJ2K_INIT(pnj2k_image);
+                memset(pixels, 0, sizeof pixels);
+                image.pixels = pixels;
+                image.size = sizeof pixels;
+                CHECK_STATUS(dec, pnj2k_codestream_decode(dec, cs, data, n, NULL, &image),
+                             PNJ2K_OK);
+                CHECK(all_equal(pixels, sizeof pixels, 128));
+            }
+        }
+        CHECK(state == PNJ2K_STREAM_PARSED);
+        CHECK_STATUS(dec, pnj2k_stream_update(dec, stream, data, len - 1), PNJ2K_DATA_MISMATCH);
+        CHECK(pnj2k_stream_parsed_len(stream) == len);
+        pnj2k_stream_reset(stream);
+    }
+
+    pnj2k_stream_free(stream);
     pnj2k_decoder_free(dec);
 }
 
@@ -1486,6 +1529,7 @@ int main(int argc, char **argv) {
     test_probe(data, len);
     test_decode(data, len);
     test_codestream(data, len);
+    test_stream(data, len);
     test_planes(data, len);
     test_cancel(data, len);
     test_encode();

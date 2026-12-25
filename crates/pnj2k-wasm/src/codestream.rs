@@ -24,9 +24,6 @@ use crate::types::{
 #[derive(Debug)]
 pub struct Codestream {
     data: Vec<u8>,
-    /// How many of those bytes the codestream was parsed from: fewer than
-    /// are held once an append has thrown.
-    parsed: usize,
     stream: Stream,
 }
 
@@ -34,7 +31,6 @@ impl Codestream {
     /// Parses the data held, as far as it goes, and returns `ready`.
     fn parse(&mut self) -> Result<bool, JsValue> {
         self.stream.update(&self.data).map_err(js::thrown)?;
-        self.parsed = self.data.len();
         Ok(self.ready())
     }
 
@@ -43,7 +39,7 @@ impl Codestream {
     /// a transcode of HTJ2K copies into its output.
     pub(crate) fn parsed(&self) -> Result<(&pnj2k::Codestream, &[u8]), Error> {
         let cs = self.stream.codestream().ok_or(Error::Truncated)?;
-        Ok((cs, &self.data[..self.parsed]))
+        Ok((cs, &self.data[..self.stream.parsed_len()]))
     }
 }
 
@@ -69,7 +65,6 @@ impl Codestream {
         let (mode, limits) = js::parse_options(&options)?;
         let mut cs = Self {
             data: data.unwrap_or_default(),
-            parsed: 0,
             stream: Stream::new(pnj2k::ParseOptions::new().mode(mode).limits(limits)),
         };
         cs.parse()?;
@@ -103,7 +98,6 @@ impl Codestream {
     pub fn reset(&mut self, data: Option<Vec<u8>>) -> Result<bool, JsValue> {
         self.stream.reset();
         self.data.clear();
-        self.parsed = 0;
         match data {
             Some(data) => {
                 self.data = data;

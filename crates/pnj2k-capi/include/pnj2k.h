@@ -24,36 +24,39 @@
  *   Every function that can fail returns a pnj2k_status, PNJ2K_OK being 0.
  *   A call on a decoder keeps the message of its failure, which
  *   pnj2k_decoder_last_error returns, and the warnings of its success; they
- *   last until the next parse, extend, reach, layer ends, image info or
- *   decode on that decoder, or its free. A call on an encoder keeps the
- *   message of its failure, which pnj2k_encoder_last_error returns, until
- *   the next encode or resize on that encoder, or its free. A transcode
- *   keeps the message of its failure, which pnj2k_transcoder_last_error
- *   returns, and the warnings of its success, until the next transcode on
- *   that transcoder, or its free. Calls that take none of them keep no
- *   message: pnj2k_status_message describes their status.
+ *   last until the next parse, extend, stream update, reach, layer ends,
+ *   image info or decode on that decoder, or its free. A call on an encoder
+ *   keeps the message of its failure, which pnj2k_encoder_last_error
+ *   returns, until the next encode or resize on that encoder, or its free. A
+ *   transcode keeps the message of its failure, which
+ *   pnj2k_transcoder_last_error returns, and the warnings of its success,
+ *   until the next transcode on that transcoder, or its free. Calls that
+ *   take none of them keep no message: pnj2k_status_message describes their
+ *   status.
  *
  * Ownership
  *   The library keeps no pointer it is handed past the call, but the
  *   allocator's functions and user pointer, which a decoder or encoder and
  *   what it hands out keep. Each object it makes is freed with its own
  *   _free function, which ignores NULL: decoders, encoders, transcoders,
- *   codestreams, planes, cancellation tokens and pools. Memory it hands out
+ *   codestreams, streams, planes, cancellation tokens and pools. A stream's
+ *   codestream is the stream's, and goes with it. Memory it hands out
  *   comes from the allocator of the decoder, encoder or transcoder that
  *   made it, outlives it, and is freed with its own function: an image's
  *   pixels with pnj2k_image_free, planes with pnj2k_planes_free, an
  *   encode's or a transcode's bytes with pnj2k_buffer_free. A struct
  *   holding such memory must be freed before a call fills it again, which
  *   the call refuses otherwise. A comment's bytes last until its
- *   codestream is extended, parsed again or freed; a plane's samples until
- *   the planes are freed.
+ *   codestream is extended, parsed again or freed, or its stream updated or
+ *   reset; a plane's samples until the planes are freed.
  *
  * Threads
  *   A decoder, an encoder or a transcoder is used by one thread at a time:
  *   a program makes one for each thread. Any number of threads may decode
  *   from, transcode, ask the reach of, or query one codestream at once;
- *   extending it or parsing it again needs it alone. Planes are read by
- *   any number of threads at once and freed once. A cancellation token is
+ *   extending it or parsing it again needs it alone, as updating or
+ *   resetting a stream needs the stream and its codestream. Planes are read
+ *   by any number of threads at once and freed once. A cancellation token is
  *   raised or reset from any thread. Any number of decoders, encoders and
  *   transcoders work on one pool at once, sharing its threads. Every object
  *   may be freed on any thread; an allocator's allocate runs on the thread
@@ -746,6 +749,31 @@ typedef enum pnj2k_mode {
 } pnj2k_mode;
 
 /**
+ * How far the parse of a stream's file has come, which
+ * `pnj2k_stream_get_state` gives.
+ */
+typedef enum pnj2k_stream_state {
+  /**
+   * The main header has not come whole, so there is nothing to decode.
+   */
+  PNJ2K_STREAM_WAITING = 0,
+  /**
+   * The main header has come, and nothing after it.
+   *
+   * The codestream is the one `pnj2k_codestream_parse_main_header` gives:
+   * it decodes to mid-grey, at the image's size and in its pixel format.
+   * More of the main header may follow. Strict mode never gives it.
+   */
+  PNJ2K_STREAM_HEADER_ONLY = 1,
+  /**
+   * The main header has ended, as `pnj2k_codestream_parse` needs it to.
+   *
+   * The codestream decodes to what the data holds of the image.
+   */
+  PNJ2K_STREAM_PARSED = 2,
+} pnj2k_stream_state;
+
+/**
  * The order packets follow through a tile, for `pnj2k_info.progression`.
  */
 typedef enum pnj2k_progression {
@@ -1384,6 +1412,24 @@ typedef struct pnj2k_planes pnj2k_planes;
 typedef struct pnj2k_pool pnj2k_pool;
 
 /**
+ * A file parsed as its bytes arrive, and the next file after it.
+ *
+ * A program that fetches a file piece by piece hands `pnj2k_stream_update`
+ * everything that has come so far each time more arrives, and decodes from
+ * `pnj2k_stream_codestream`. The stream chooses among the calls it would
+ * otherwise make itself: `pnj2k_codestream_parse`,
+ * `pnj2k_codestream_parse_main_header`, `pnj2k_codestream_extend` and
+ * `pnj2k_codestream_parse_again`.
+ *
+ * It holds no reference to the data and keeps no copy of the file, so the
+ * buffer may move between calls. Any number of threads may use its
+ * codestream at once, and ask its state; updating, resetting or freeing it
+ * needs it alone. It outlives the decoders it is updated with, and may be
+ * freed on any thread.
+ */
+typedef struct pnj2k_stream pnj2k_stream;
+
+/**
  * A transcoder: the working memory transcodes reuse, and what its last
  * call reported.
  *
@@ -1506,9 +1552,14 @@ typedef struct pnj2k_info {
    */
   bool jp2;
   /**
+   * Whether the main header's coding style has HT code-blocks: the
+   * codestream is an HTJ2K one. Tiles and components may override it.
+   */
+  bool ht;
+  /**
    * Written zero; reserved for later fields.
    */
-  uint8_t reserved[3];
+  uint8_t reserved[2];
 } pnj2k_info;
 
 /**
@@ -3098,8 +3149,8 @@ typedef struct pnj2k_transcode_report {
  *
  * The decoder, encoder or transcoder it happened in has been reset and
  * can be used again. After one inside
- * `pnj2k_codestream_extend`, the codestream keeps the headers it had
- * before, and its decodes read its packets again.
+ * `pnj2k_codestream_extend` or `pnj2k_stream_update`, the codestream keeps
+ * the headers it had before, and its decodes read its packets again.
  */
 #define PNJ2K_INTERNAL 13
 
@@ -3344,6 +3395,26 @@ size_t pnj2k_codestream_comment_count(const struct pnj2k_codestream *cs);
 pnj2k_status pnj2k_codestream_comment(const struct pnj2k_codestream *cs,
                                       size_t index,
                                       struct pnj2k_comment *out);
+
+/**
+ * The most resolution levels a decode can discard and still give an image
+ * of at least `width` by `height` pixels.
+ *
+ * It is what to set `pnj2k_decode_params.reduce` to for a thumbnail of that
+ * size: never more than `pnj2k_info.max_reduce`, and 0 where the image
+ * itself is smaller. The sizes are those of the whole image, as a decode of
+ * no region gives it. 0 for NULL, and after an internal error, a panic
+ * caught at the boundary.
+ *
+ * # Safety
+ *
+ * `cs` is NULL or a codestream from `pnj2k_codestream_parse` or
+ * `pnj2k_codestream_parse_main_header`, not yet freed, that no thread is
+ * extending or parsing again.
+ */
+uint32_t pnj2k_codestream_reduce_for(const struct pnj2k_codestream *cs,
+                                     uint32_t width,
+                                     uint32_t height);
 
 /**
  * Fills `out` with how much of the codestream `data` holds.
@@ -3936,6 +4007,130 @@ uint32_t pnj2k_pool_threads(const struct pnj2k_pool *pool);
  * transcode is using, not used again.
  */
 void pnj2k_pool_free(struct pnj2k_pool *pool);
+
+/**
+ * Makes a stream, waiting for a file's first bytes.
+ *
+ * `params` gives the mode and limits every file is parsed with, NULL for
+ * lenient mode and the default limits.
+ *
+ * Returns NULL where `params` is malformed (a wrong `struct_size`, a mode
+ * that is no `pnj2k_mode`), or after an internal error, a panic caught at
+ * the boundary. Free the stream with `pnj2k_stream_free`.
+ *
+ * # Safety
+ *
+ * `params` is NULL or points to a `pnj2k_parse_params` whose `struct_size`
+ * is set.
+ */
+struct pnj2k_stream *pnj2k_stream_new(const struct pnj2k_parse_params *params);
+
+/**
+ * Frees a stream, and with it its codestream. NULL is ignored.
+ *
+ * # Safety
+ *
+ * `stream` is NULL or a stream from `pnj2k_stream_new` that no thread is
+ * using, nor its codestream, neither used again.
+ */
+void pnj2k_stream_free(struct pnj2k_stream *stream);
+
+/**
+ * Parses `data`, the file from its first byte as far as it has come.
+ *
+ * Data that ends before the main header does is not a failure: the call
+ * succeeds, and the stream waits for more. `pnj2k_stream_codestream` then
+ * says whether there is anything to decode. `dec` keeps the failure's
+ * message, and the parse's warnings.
+ *
+ * On failure, a panic's included, the stream stays as it was: it keeps its
+ * state and its codestream, which still decodes the data of the last
+ * update that succeeded or a longer prefix of the file, and the next update
+ * tries again. In lenient mode a failure the file is to blame for is nearly
+ * always final: stop fetching, and `pnj2k_stream_reset` for the next file.
+ * `PNJ2K_DATA_MISMATCH`, where `data` does not begin with the data of the
+ * last update that succeeded, is not the file's fault.
+ *
+ * Strict mode judges each update's data as if it were the whole file, so an
+ * update whose data ends inside a tile-part's packet data is
+ * `PNJ2K_STRICT`, which more of the file may clear.
+ *
+ * The codestream `pnj2k_stream_codestream` gave before the call, and
+ * comments read from it, are no longer valid after it.
+ *
+ * # Safety
+ *
+ * `dec` is NULL or a decoder from `pnj2k_decoder_new` that no other thread
+ * is using; `stream` is NULL or a stream from `pnj2k_stream_new`, not yet
+ * freed, that no other thread is using, nor its codestream; `data` points
+ * to `len` readable bytes, or is NULL with `len` 0.
+ */
+pnj2k_status pnj2k_stream_update(struct pnj2k_decoder *dec,
+                                 struct pnj2k_stream *stream,
+                                 const uint8_t *data,
+                                 size_t len);
+
+/**
+ * Begins another file, with the same mode and limits.
+ *
+ * The stream waits again, and the next `pnj2k_stream_update` takes the new
+ * file from its first byte. It keeps the memory of the last file's parse,
+ * and takes its main header again where the next file begins with the same
+ * one, as `pnj2k_codestream_parse_again` does: a program that decodes one
+ * texture after another keeps one stream for them all. NULL is ignored.
+ *
+ * The codestream `pnj2k_stream_codestream` gave before the call, and
+ * comments read from it, are no longer valid after it.
+ *
+ * # Safety
+ *
+ * `stream` is NULL or a stream from `pnj2k_stream_new`, not yet freed, that
+ * no other thread is using, nor its codestream.
+ */
+void pnj2k_stream_reset(struct pnj2k_stream *stream);
+
+/**
+ * How far the parse of the stream's file has come, a `pnj2k_stream_state`:
+ * what the last `pnj2k_stream_update` that succeeded left.
+ *
+ * `PNJ2K_STREAM_WAITING` for NULL.
+ *
+ * # Safety
+ *
+ * `stream` is NULL or a stream from `pnj2k_stream_new`, not yet freed, that
+ * no thread is updating or resetting.
+ */
+uint32_t pnj2k_stream_get_state(const struct pnj2k_stream *stream);
+
+/**
+ * How many of the file's bytes the stream's codestream was parsed from:
+ * the `len` of the last `pnj2k_stream_update` that succeeded.
+ *
+ * 0 while the stream waits, and for NULL. A program that goes on adding to
+ * its buffer after an update has failed hands a decode or a transcode these
+ * first bytes of it, and not the ones the stream refused.
+ *
+ * # Safety
+ *
+ * As `pnj2k_stream_get_state`.
+ */
+size_t pnj2k_stream_parsed_len(const struct pnj2k_stream *stream);
+
+/**
+ * The codestream parsed from the data so far, or NULL while the stream
+ * waits, and for NULL.
+ *
+ * Every function that takes a `const pnj2k_codestream *` takes it, with the
+ * data last given to `pnj2k_stream_update`. The stream owns it: it is not
+ * to be extended, parsed again or freed. It is valid until the next
+ * `pnj2k_stream_update` or `pnj2k_stream_reset`, or the stream's free: ask
+ * for it again after each update, one that failed included.
+ *
+ * # Safety
+ *
+ * As `pnj2k_stream_get_state`.
+ */
+const struct pnj2k_codestream *pnj2k_stream_codestream(const struct pnj2k_stream *stream);
 
 /**
  * Makes a transcoder.

@@ -102,8 +102,8 @@ pub const PNJ2K_OUT_OF_MEMORY: pnj2k_status = 12;
 ///
 /// The decoder, encoder or transcoder it happened in has been reset and
 /// can be used again. After one inside
-/// `pnj2k_codestream_extend`, the codestream keeps the headers it had
-/// before, and its decodes read its packets again.
+/// `pnj2k_codestream_extend` or `pnj2k_stream_update`, the codestream keeps
+/// the headers it had before, and its decodes read its packets again.
 pub const PNJ2K_INTERNAL: pnj2k_status = 13;
 
 /// What was handed in to encode or resize does not make an image.
@@ -154,6 +154,25 @@ pub enum pnj2k_mode {
     PNJ2K_MODE_LENIENT = 0,
     /// Fail with `PNJ2K_STRICT` where lenient mode would report a warning.
     PNJ2K_MODE_STRICT = 1,
+}
+
+/// How far the parse of a stream's file has come, which
+/// `pnj2k_stream_get_state` gives.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum pnj2k_stream_state {
+    /// The main header has not come whole, so there is nothing to decode.
+    PNJ2K_STREAM_WAITING = 0,
+    /// The main header has come, and nothing after it.
+    ///
+    /// The codestream is the one `pnj2k_codestream_parse_main_header` gives:
+    /// it decodes to mid-grey, at the image's size and in its pixel format.
+    /// More of the main header may follow. Strict mode never gives it.
+    PNJ2K_STREAM_HEADER_ONLY = 1,
+    /// The main header has ended, as `pnj2k_codestream_parse` needs it to.
+    ///
+    /// The codestream decodes to what the data holds of the image.
+    PNJ2K_STREAM_PARSED = 2,
 }
 
 /// The order packets follow through a tile, for `pnj2k_info.progression`.
@@ -726,8 +745,11 @@ pub struct pnj2k_info {
     pub colour_transform: bool,
     /// Whether the data is a JP2 file rather than a raw codestream.
     pub jp2: bool,
+    /// Whether the main header's coding style has HT code-blocks: the
+    /// codestream is an HTJ2K one. Tiles and components may override it.
+    pub ht: bool,
     /// Written zero; reserved for later fields.
-    pub reserved: [u8; 3],
+    pub reserved: [u8; 2],
 }
 
 /// An image's pixels: rows of interleaved samples `stride` bytes apart.
