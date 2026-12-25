@@ -637,10 +637,14 @@ and decode what it gives:
 pnj2k_stream *stream = pnj2k_stream_new(NULL);   /* or parse params */
 
 /* each time more of the file has come: len grows, data may have moved */
-if (pnj2k_stream_update(dec, stream, data, len) != PNJ2K_OK) { ... }
-const pnj2k_codestream *cs = pnj2k_stream_codestream(stream);
-if (cs != NULL) {
-    pnj2k_codestream_decode(dec, cs, data, len, &params, &image);
+if (pnj2k_stream_update(dec, stream, data, len) != PNJ2K_OK) {
+    /* stop fetching this file: the decoder's last error says why */
+    fprintf(stderr, "%s\n", pnj2k_decoder_last_error(dec));
+} else {
+    const pnj2k_codestream *cs = pnj2k_stream_codestream(stream);
+    if (cs != NULL) {
+        pnj2k_codestream_decode(dec, cs, data, len, &params, &image);
+    }
 }
 
 /* and for the next file: */
