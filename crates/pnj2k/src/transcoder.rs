@@ -17,13 +17,13 @@ mod tests;
 use std::sync::atomic::AtomicU64;
 
 use crate::codestream::markers::COD;
-use crate::codestream::{Codestream, MAGNITUDE_BOUNDS, RSIZ_HT, Siz, block_style, jp2};
+use crate::codestream::{Codestream, MAGNITUDE_BOUNDS, RSIZ_HT, block_style, jp2};
 use crate::encoder::{self, Jp2};
 use crate::error::{Kind, Warnings};
 use crate::executor::Executor;
 use crate::jp2::{ChannelDefinition, Jp2Header};
 use crate::tier2::{self, Keep};
-use crate::tile::{CompParams, Tile, TileParams};
+use crate::tile::{ColourTransform, CompParams, Tile, TileParams};
 use crate::{Error, Mode, Warning, limits};
 
 /// Which quality layers a transcode writes, and how a code-block's passes
@@ -577,34 +577,6 @@ fn written_boxes(cs: &Codestream, h: &Jp2Header) -> Result<Vec<u8>, Error> {
     file.boxes(&siz, false)
 }
 
-/// What a decode of every component of a tile of parameters `p` warns of
-/// its colour transform, which joins the first three components (T.800
-/// G.2, G.3), as the decoder decides it (`transform_in`): of an image of
-/// fewer than three components, or of three that differ in their wavelets
-/// or in their separation on the reference grid, the decode skips it
-/// ([`Warning::ColourTransformSkipped`]); of three that differ in bit
-/// depth, which G.2 and G.3 do not allow either, it applies it all the
-/// same ([`Warning::ColourTransformDepth`]). `None` where the tile has no
-/// colour transform or applies it as G.2 and G.3 have it.
-fn colour_transform(siz: &Siz, p: &TileParams, tile: u32) -> Option<Warning> {
-    if !p.mct {
-        return None;
-    }
-    let skipped = Some(Warning::ColourTransformSkipped { tile });
-    if p.comps.len() < 3 {
-        return skipped;
-    }
-    let reversible = p.comps[0].style.reversible;
-    let component = |c: usize| &siz.components[c];
-    let separation = |c: usize| (component(c).dx, component(c).dy);
-    if (1..3).any(|c| p.comps[c].style.reversible != reversible || separation(c) != separation(0)) {
-        return skipped;
-    }
-    (1..3)
-        .any(|c| component(c).precision != component(0).precision)
-        .then_some(Warning::ColourTransformDepth { tile })
-}
-
 /// Whether `cs` is HTJ2K already: a JPH file, or a codestream with a
 /// tile-component of HT code-blocks, which T.814 A.2 has Rsiz's bit 14 say
 /// and of which a parse warns where it does not ([`Warning::HtNotDeclared`]):
@@ -784,10 +756,10 @@ fn mixed_colour(cs: &Codestream, scan: &markers::Scan) -> bool {
         if flags != HELD {
             continue;
         }
-        let p = cs.tile_params(t);
-        match colour_transform(&cs.siz, p, t) {
-            Some(Warning::ColourTransformSkipped { .. }) => skipped = true,
-            _ => applied |= p.mct,
+        match cs.tile_params(t).colour_transform(&cs.siz) {
+            ColourTransform::Absent => {}
+            ColourTransform::Applied { .. } => applied = true,
+            ColourTransform::Skipped => skipped = true,
         }
     }
     skipped && applied
@@ -1221,17 +1193,12 @@ impl Transcoder {
         }
         if rewrite {
             let siz = &cs.siz;
-            let applied = |p: &TileParams, t| {
-                p.mct
-                    && !matches!(
-                        colour_transform(siz, p, t),
-                        Some(Warning::ColourTransformSkipped { .. })
-                    )
-            };
+            let applied =
+                |p: &TileParams| matches!(p.colour_transform(siz), ColourTransform::Applied { .. });
             let mct: Vec<bool> = (0..siz.tiles())
-                .map(|t| applied(cs.tile_params(t), t))
+                .map(|t| applied(cs.tile_params(t)))
                 .collect();
-            let main_mct = applied(&cs.main_params, 0);
+            let main_mct = applied(&cs.main_params);
             let cprl: Vec<bool> = (0..siz.tiles()).map(|t| resampled(cs, t)).collect();
             let pointers = rewrite::pointers(codestream, code.start, &mut self.raw);
             let missing = rewrite::lay_out(
@@ -1363,14 +1330,22 @@ impl Transcoder {
             // decode works around by applying it all the same, is carried:
             // the output keeps the COD that names it, of which a lenient
             // decode applies it as one of the input does.
-            let colour = colour_transform(&cs.siz, p, t);
-            match &colour {
-                Some(w) if mode == Mode::Strict => return Err(Error::Strict(w.clone())),
-                Some(Warning::ColourTransformDepth { .. }) => {
+            let colour = p.colour_transform(&cs.siz);
+            let warning = colour.warning(t);
+            if mode == Mode::Strict
+                && let Some(w) = warning
+            {
+                return Err(Error::Strict(w));
+            }
+            match colour {
+                ColourTransform::Applied { one_depth: false } => {
                     repairs |= Repairs::COLOUR_TRANSFORM_DEPTH;
                 }
-                Some(Warning::ColourTransformSkipped { .. }) if !rewrite => {
-                    if markers::has_own_cod(&self.scan, &self.at) {
+                ColourTransform::Skipped => {
+                    repairs |= Repairs::COLOUR_TRANSFORM;
+                    if rewrite {
+                        // The headers made again say so already.
+                    } else if markers::has_own_cod(&self.scan, &self.at) {
                         for &i in &self.at {
                             self.parts[i].mct_off = true;
                         }
@@ -1378,18 +1353,15 @@ impl Transcoder {
                         main_skipped = main_skipped.or(Some(t));
                     }
                 }
-                _ => {}
-            }
-            if matches!(colour, Some(Warning::ColourTransformSkipped { .. })) {
-                repairs |= Repairs::COLOUR_TRANSFORM;
+                ColourTransform::Absent | ColourTransform::Applied { one_depth: true } => {}
             }
             // A decode warns of a colour transform of fewer than three
             // components as it begins the tile, and of one of three it
             // cannot apply once it has read the tile's packets.
             let (colour_first, colour_after) = if p.comps.len() < 3 {
-                (colour, None)
+                (warning, None)
             } else {
-                (None, colour)
+                (None, warning)
             };
             if let Some(w) = colour_first {
                 warned.push(w)?;

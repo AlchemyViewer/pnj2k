@@ -853,7 +853,7 @@ fn one_coefficient_ht_packet(value: i32, mb: u32) -> Vec<u8> {
 /// code-blocks are HT ones where `ht` says, in an HTJ2K codestream whose
 /// magnitude bound, B 31 (T.814 A.3.7), holds magnitudes of 30 bits.
 fn two_samples(coefficients: &[(i32, i32)], planes: u8, mct: bool, ht: bool) -> Vec<u8> {
-    use crate::codestream::{RSIZ_HT, block_style, cap_body};
+    use crate::codestream::{RSIZ_HT, block_style, writer::cap_body};
 
     let segment = |out: &mut Vec<u8>, code: u16, body: &[u8]| {
         out.extend_from_slice(&code.to_be_bytes());

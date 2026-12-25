@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use crate::codestream::{Codestream, CodingStyle, CompList, Poc, Progression, Quant, Rect, Siz};
 use crate::tier2::{TagTrees, Walk};
-use crate::{Error, Limits, limits};
+use crate::{Error, Limits, Warning, limits};
 
 /// Resolved tile coding parameters. T.800 gives precedence to tile COC
 /// over tile COD, main COC and main COD, in that order. QCC and QCD follow
@@ -36,7 +36,64 @@ pub(crate) struct TileParams {
     pub(crate) comps: CompList,
 }
 
+/// What a decode does with a tile's colour transform, which joins its first
+/// three components ([`TileParams::colour_transform`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ColourTransform {
+    /// The tile has none, or a decode needs none of the components it joins.
+    Absent,
+    /// It is applied. T.800 G.2 and G.3 have the three share their bit
+    /// depth, which the transform needs not: `one_depth` says whether they
+    /// do.
+    Applied { one_depth: bool },
+    /// It is not applied: the image has fewer than three components, or the
+    /// three differ in their wavelets or in their separation on the
+    /// reference grid.
+    Skipped,
+}
+
+impl ColourTransform {
+    /// What a decode of tile `tile` warns of it.
+    pub(crate) fn warning(self, tile: u32) -> Option<Warning> {
+        match self {
+            Self::Absent | Self::Applied { one_depth: true } => None,
+            Self::Applied { one_depth: false } => Some(Warning::ColourTransformDepth { tile }),
+            Self::Skipped => Some(Warning::ColourTransformSkipped { tile }),
+        }
+    }
+}
+
 impl TileParams {
+    /// What a decode of the tile's first three components does with its
+    /// colour transform, of an image as `siz` has it. The three must share
+    /// their wavelet and, as T.800 G.2 and G.3 require, their separation on
+    /// the reference grid (XRsiz and YRsiz). Components of one separation
+    /// have the same samples in every tile, region and resolution, so that
+    /// one rectangle lays out all three. Components of others may happen to
+    /// have them too, where a tile or the image is a sample or so across,
+    /// and the transform is not applied there either.
+    ///
+    /// A decode and a transcode both go by this, so that a transcode's
+    /// output says the transform that a decode of its input applies.
+    pub(crate) fn colour_transform(&self, siz: &Siz) -> ColourTransform {
+        if !self.mct {
+            return ColourTransform::Absent;
+        }
+        if self.comps.len() < 3 {
+            return ColourTransform::Skipped;
+        }
+        let reversible = |c: usize| self.comps[c].style.reversible;
+        let separation = |c: usize| (siz.components[c].dx, siz.components[c].dy);
+        let depth = |c: usize| siz.components[c].precision;
+        if (1..3).all(|c| reversible(c) == reversible(0) && separation(c) == separation(0)) {
+            ColourTransform::Applied {
+                one_depth: (1..3).all(|c| depth(c) == depth(0)),
+            }
+        } else {
+            ColourTransform::Skipped
+        }
+    }
+
     /// The bytes a copy keeps ([`CompList::kept_bytes`]), with the
     /// progression volumes it shares.
     pub(crate) fn kept_bytes(&self) -> u64 {

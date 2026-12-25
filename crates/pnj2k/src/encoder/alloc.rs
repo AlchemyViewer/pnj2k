@@ -82,6 +82,8 @@ use super::write::{self, Header};
 use super::{Coded, Target, log_slope, slope_of};
 use crate::Error;
 use crate::codestream::block_style::{BYPASS, HT, TERMALL};
+use crate::codestream::markers::EOC;
+use crate::codestream::writer::length_bytes;
 use crate::tier2::segment_end;
 use std::ops::Range;
 
@@ -199,8 +201,8 @@ pub(crate) struct Allocator {
     ppm_parts: Vec<u32>,
     /// Each tile-part's packet lengths in the order they are written, its
     /// packet headers' bytes and the headers themselves where they are
-    /// packed apart; the tile-parts' lengths ([`written`](Self::written));
-    /// and the order they are written in.
+    /// packed apart; the lengths of the codestream's tile-parts written so
+    /// far; and the order an allocation writes its tile-parts in.
     lens: Vec<u32>,
     heads: Vec<u32>,
     packed: Vec<u8>,
@@ -305,6 +307,16 @@ const TOLERANCE: f64 = 0.002;
 /// it interpolates and bisects.
 const ESTIMATES: u32 = 4;
 
+/// A codestream begun ([`Allocator::begin`]): what its main header holds
+/// that is known only once every tile-part is written.
+#[derive(Debug)]
+pub(crate) struct Frame {
+    /// Where TLM gives each tile-part's length, in the order written.
+    tlm_at: Vec<usize>,
+    /// Where the main header ends, before PLM and PPM.
+    main: usize,
+}
+
 impl Allocator {
     /// Allocates `coded`'s passes to layers of `targets` over every tile at
     /// once and writes the codestream into `out`.
@@ -316,44 +328,82 @@ impl Allocator {
         header: &Header<'_>,
         out: &mut Vec<u8>,
     ) -> Result<Done, Error> {
-        out.clear();
-        self.start(params);
-        let tlm_at = write::main_header(out, header, coded, false);
-        let main = out.len();
+        let frame = self.begin(coded, params, header, false, out);
         let mut order = std::mem::take(&mut self.order);
         write::tile_part_order(coded, false, &mut order);
         let span = 0..coded.tiles.len();
-        let ran = self.run_span(coded, span, &order, targets, main, 2, out);
+        let ran = self.run_span(coded, span, &order, targets, frame.main, 2, out);
         self.order = order;
         let mut done = ran?;
-        write::patch_tlm(out, &tlm_at, &self.psots);
-        let added = self.finish_main(out, main)?;
-        out.extend_from_slice(&[0xFF, 0xD9]);
-        for e in &mut done.ends {
-            *e += added as u64;
-        }
-        done.header_bytes += added as u64;
-        if let Some(last) = done.ends.last_mut() {
-            *last += 2;
-        }
+        self.finish(&frame, &mut done, out)?;
         Ok(done)
     }
 
-    /// Readies the allocator for an encode with `params`' markers.
-    pub(crate) fn start(&mut self, params: &EncodeParams) {
+    /// Readies the allocator for an encode with `params`' markers, and
+    /// begins its codestream in `out`, in place of what it held, with the
+    /// main header `header` gives. The tile-parts follow, by
+    /// [`run_tile`](Self::run_tile), all of each tile's together where
+    /// `by_tile`, and [`finish`](Self::finish) ends it.
+    pub(crate) fn begin(
+        &mut self,
+        coded: &Coded,
+        params: &EncodeParams,
+        header: &Header<'_>,
+        by_tile: bool,
+        out: &mut Vec<u8>,
+    ) -> Frame {
         self.work = 0;
         self.markers = params.markers;
         self.single = params.ht_sets == HtSets::Single;
+        self.psots.clear();
         self.plm.clear();
         self.plm_bytes = 0;
         self.ppm.clear();
         self.ppm_heads.clear();
         self.ppm_parts.clear();
+        out.clear();
+        let tlm_at = write::main_header(out, header, coded, by_tile);
+        Frame {
+            tlm_at,
+            main: out.len(),
+        }
+    }
+
+    /// Ends the codestream `frame` began, whose tile-parts are written:
+    /// fills in their lengths in TLM, writes PLM and PPM at the main
+    /// header's end, and EOC. `done` says what the tile-parts came to, and
+    /// takes in these bytes: PLM's and PPM's come before every layer's end
+    /// and the first packet, and EOC before the last layer's end.
+    pub(crate) fn finish(
+        &mut self,
+        frame: &Frame,
+        done: &mut Done,
+        out: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        write::patch_tlm(out, &frame.tlm_at, &self.psots);
+        let mut segs = Vec::new();
+        if self.markers.contains(Markers::PLM) {
+            write::plm(&mut segs, &self.plm)?;
+        }
+        if self.markers.contains(Markers::PPM) {
+            write::ppm(&mut segs, &self.ppm, &self.ppm_heads, &self.ppm_parts)?;
+        }
+        let added = segs.len() as u64;
+        out.splice(frame.main..frame.main, segs);
+        out.extend_from_slice(&EOC.to_be_bytes());
+        for e in &mut done.ends {
+            *e += added;
+        }
+        done.header_bytes += added;
+        if let Some(last) = done.ends.last_mut() {
+            *last += 2;
+        }
+        Ok(())
     }
 
     /// Allocates tile `t`'s passes to layers of `targets`, as though it
     /// were alone after `before` bytes, and writes its tile-parts onto
-    /// `out`, each one's length then in [`written`](Self::written).
+    /// `out`.
     pub(crate) fn run_tile(
         &mut self,
         coded: &Coded,
@@ -370,31 +420,9 @@ impl Allocator {
         ran
     }
 
-    /// The lengths of the tile-parts the last allocation wrote, in the
-    /// order it wrote them.
-    pub(crate) fn written(&self) -> &[u32] {
-        &self.psots
-    }
-
-    /// Writes the PLM and PPM segments the tile-parts written so far need
-    /// at the main header's end, `main` bytes into `out`, giving their
-    /// bytes.
-    pub(crate) fn finish_main(&mut self, out: &mut Vec<u8>, main: usize) -> Result<usize, Error> {
-        let mut segs = Vec::new();
-        if self.markers.contains(Markers::PLM) {
-            write::plm(&mut segs, &self.plm)?;
-        }
-        if self.markers.contains(Markers::PPM) {
-            write::ppm(&mut segs, &self.ppm, &self.ppm_heads, &self.ppm_parts)?;
-        }
-        let n = segs.len();
-        out.splice(main..main, segs);
-        Ok(n)
-    }
-
-    /// The most bytes [`finish_main`](Self::finish_main) adds to the main
-    /// header for the tile-parts written so far, as
-    /// [`out_of_band`](Self::out_of_band) counts them.
+    /// The most bytes [`finish`](Self::finish) adds to the main header for
+    /// the tile-parts written so far, as [`out_of_band`](Self::out_of_band)
+    /// counts them.
     pub(crate) fn main_bytes(&self) -> usize {
         let plm = self.plm_bytes;
         let ppm = 4 * self.ppm_parts.len() + self.ppm.len();
@@ -421,13 +449,13 @@ impl Allocator {
         let body = sop + if packed { 0 } else { head };
         let mut fixed = parts * write::tile_header_len(None);
         if m.contains(Markers::PLT) {
-            fixed += packets * write::plt_bytes(body as u32) + 5 * parts;
+            fixed += packets * length_bytes(body as u32) + 5 * parts;
         }
         if m.contains(Markers::PPT) {
             fixed += packets * head + 5 * parts;
         }
         if m.contains(Markers::PLM) {
-            let plm = parts + packets * write::plt_bytes(body as u32);
+            let plm = parts + packets * length_bytes(body as u32);
             fixed += plm + segment_overhead(plm);
         }
         if m.contains(Markers::PPM) {
@@ -466,7 +494,6 @@ impl Allocator {
         let mut heads = std::mem::take(&mut self.heads);
         let mut packed = std::mem::take(&mut self.packed);
         let mut psots = std::mem::take(&mut self.psots);
-        psots.clear();
         let mut guess = self.out_of_band(coded, order, &mut lens, &mut heads, true);
         let tile_headers = order.len() * write::tile_header_len(None);
         let mut done;
@@ -528,7 +555,7 @@ impl Allocator {
                 out.extend_from_slice(&self.packets[at + skip as usize..at + n as usize]);
             }
             if m.contains(Markers::PLM) {
-                self.plm_bytes += 1 + lens.iter().map(|&l| write::plt_bytes(l)).sum::<usize>();
+                self.plm_bytes += 1 + lens.iter().map(|&l| length_bytes(l)).sum::<usize>();
                 self.plm.push(lens.clone());
             }
             if m.contains(Markers::PPM) {
@@ -542,7 +569,7 @@ impl Allocator {
         self.packed = packed;
         self.psots = psots;
         // The allocation counted the bytes it guessed, the main header's
-        // PLM and PPM among them, which [`finish_main`] adds once written;
+        // PLM and PPM among them, which [`finish`] adds once written;
         // those it saved were left unused.
         let shift = headers as i64 - (tile_headers + guess) as i64;
         for e in &mut done.ends {
@@ -575,7 +602,7 @@ impl Allocator {
                 total += write::ppt_len(heads);
             }
             if m.contains(Markers::PLM) {
-                plm += 1 + lens.iter().map(|&l| write::plt_bytes(l)).sum::<usize>();
+                plm += 1 + lens.iter().map(|&l| length_bytes(l)).sum::<usize>();
             }
             if m.contains(Markers::PPM) {
                 ppm += 4;

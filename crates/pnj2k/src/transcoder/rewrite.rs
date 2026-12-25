@@ -24,6 +24,7 @@ use super::markers::{self, PartIn, Scan, Seg};
 use crate::codestream::markers::{
     COC, COD, COM, CRG, PLM, PLT, POC, PPM, PPT, QCC, QCD, RGN, SIZ, SOC, SOT, TLM,
 };
+use crate::codestream::writer::{self, segment};
 use crate::codestream::{Codestream, CodingStyle, Poc, Quant, Siz};
 use crate::tile::TileParams;
 use crate::{Error, Progression};
@@ -122,7 +123,7 @@ pub(super) fn lay_out(
         at: 0..2,
     });
     let mut body = Vec::new();
-    siz_body(siz, &mut body);
+    writer::siz(&mut body, siz);
     seg(buf, &mut scan.main, SIZ, &body);
     for (marker, body) in coding(main, None, main_mct, wide)? {
         seg(buf, &mut scan.main, marker, &body);
@@ -137,10 +138,7 @@ pub(super) fn lay_out(
     let registration = cs.registration();
     if !registration.is_empty() {
         body.clear();
-        for &(x, y) in registration {
-            body.extend_from_slice(&x.to_be_bytes());
-            body.extend_from_slice(&y.to_be_bytes());
-        }
+        writer::registration(&mut body, registration);
         if body.len() > usize::from(u16::MAX) - 2 {
             return Err(Error::Unsupported(
                 "registration offsets longer than a CRG marker segment holds",
@@ -240,8 +238,7 @@ pub(super) fn lay_out(
             if !own.rgn.is_empty() {
                 for &(c, shift) in &own.rgn {
                     body.clear();
-                    component(c, wide, &mut body);
-                    body.extend_from_slice(&[0, shift]);
+                    writer::rgn(&mut body, c, wide, shift);
                     seg(buf, &mut part.header, RGN, &body);
                 }
             }
@@ -351,32 +348,32 @@ fn coding(
     if own.is_none_or(|o| o.coding) {
         let style = &first.style;
         let mut body = vec![scod(style) | u8::from(p.sop) << 1 | u8::from(p.eph) << 2];
-        body.push(progression_byte(p.progression));
+        body.push(p.progression.to_u8());
         body.extend_from_slice(&p.layers.to_be_bytes());
         body.push(u8::from(mct));
-        spcod(style, &mut body);
+        spcod(&mut body, style);
         out.push((COD, body));
         for c in 1..n {
             let style = &p.comps[c].style;
             if *style != first.style {
                 let mut body = Vec::new();
-                component(c as u16, wide, &mut body);
+                writer::component(&mut body, c as u16, wide);
                 body.push(scod(style));
-                spcod(style, &mut body);
+                spcod(&mut body, style);
                 out.push((COC, body));
             }
         }
     }
     if own.is_none_or(|o| o.quant) {
         let mut body = Vec::new();
-        sqcd(&first.quant, &mut body);
+        sqcd(&mut body, &first.quant);
         out.push((QCD, body));
         for c in 1..n {
             let quant = &p.comps[c].quant;
             if **quant != *first.quant {
                 let mut body = Vec::new();
-                component(c as u16, wide, &mut body);
-                sqcd(quant, &mut body);
+                writer::component(&mut body, c as u16, wide);
+                sqcd(&mut body, quant);
                 out.push((QCC, body));
             }
         }
@@ -386,8 +383,7 @@ fn coding(
             let shift = super::region_shift(&p.comps[c]);
             if shift > 0 {
                 let mut body = Vec::new();
-                component(c as u16, wide, &mut body);
-                body.extend_from_slice(&[0, shift]);
+                writer::rgn(&mut body, c as u16, wide, shift);
                 out.push((RGN, body));
             }
         }
@@ -407,41 +403,11 @@ fn coding(
 /// notes where in `list`.
 fn seg(buf: &mut Vec<u8>, list: &mut Vec<Seg>, marker: u16, body: &[u8]) {
     let at = buf.len();
-    buf.extend_from_slice(&marker.to_be_bytes());
-    buf.extend_from_slice(&(body.len() as u16 + 2).to_be_bytes());
-    buf.extend_from_slice(body);
+    segment(buf, marker, |out| out.extend_from_slice(body));
     list.push(Seg {
         marker,
         at: at..buf.len(),
     });
-}
-
-/// SIZ's body (T.800 A.5.1): the image, its tiles and its components as the
-/// parse took them, Rsiz as the input gives it, which the output's writer
-/// changes.
-fn siz_body(siz: &Siz, body: &mut Vec<u8>) {
-    body.clear();
-    body.extend_from_slice(&siz.rsiz.to_be_bytes());
-    for v in [
-        siz.x1, siz.y1, siz.x0, siz.y0, siz.tw, siz.th, siz.tx0, siz.ty0,
-    ] {
-        body.extend_from_slice(&v.to_be_bytes());
-    }
-    body.extend_from_slice(&(siz.components.len() as u16).to_be_bytes());
-    for c in &siz.components {
-        body.push((c.precision - 1) | u8::from(c.signed) << 7);
-        body.push(c.dx);
-        body.push(c.dy);
-    }
-}
-
-/// A component index, in one byte or, where `wide`, two (T.800 A.6.2).
-fn component(c: u16, wide: bool, body: &mut Vec<u8>) {
-    if wide {
-        body.extend_from_slice(&c.to_be_bytes());
-    } else {
-        body.push(c as u8);
-    }
 }
 
 /// Scod's or Scoc's precinct flag: whether `style` gives a precinct size
@@ -454,40 +420,14 @@ fn scod(style: &CodingStyle) -> u8 {
 /// SPcod's or SPcoc's bytes (T.800 Table A.15): the input's code-block
 /// style, which the output's writer makes HT's, and each resolution's
 /// precinct size where [`scod`] says.
-fn spcod(style: &CodingStyle, body: &mut Vec<u8>) {
-    body.extend_from_slice(&[
-        style.levels,
-        style.xcb - 2,
-        style.ycb - 2,
-        style.block_style,
-        u8::from(style.reversible),
-    ]);
-    if scod(style) != 0 {
-        body.extend_from_slice(&style.precincts[..=usize::from(style.levels)]);
-    }
+fn spcod(body: &mut Vec<u8>, style: &CodingStyle) {
+    writer::spcod(body, style, scod(style) != 0);
 }
 
-/// Sqcd or Sqcc, and its steps (T.800 Tables A.27 to A.30).
-fn sqcd(quant: &Quant, body: &mut Vec<u8>) {
-    body.push(quant.style | quant.guard_bits << 5);
-    for &(e, m) in &quant.steps {
-        if quant.style == 0 {
-            body.push(e << 3);
-        } else {
-            body.extend_from_slice(&(u16::from(e) << 11 | m).to_be_bytes());
-        }
-    }
-}
-
-/// The progression order's byte (T.800 Table A.16).
-fn progression_byte(p: Progression) -> u8 {
-    match p {
-        Progression::Lrcp => 0,
-        Progression::Rlcp => 1,
-        Progression::Rpcl => 2,
-        Progression::Pcrl => 3,
-        Progression::Cprl => 4,
-    }
+/// Sqcd or Sqcc, and its steps, as the parse took them.
+fn sqcd(body: &mut Vec<u8>, quant: &Quant) {
+    let steps = quant.steps.iter().copied();
+    writer::sqcd(body, quant.style, quant.guard_bits, steps);
 }
 
 /// POC's body (T.800 A.6.6) for progressions `pocs`, as a decode walks
@@ -511,13 +451,12 @@ fn poc_body(pocs: &[Poc], siz: &Siz, wide: bool) -> Result<Option<Vec<u8>>, Erro
         {
             continue;
         }
-        body.push(poc.res_start);
-        component(poc.comp_start, wide, &mut body);
-        body.extend_from_slice(&poc.layer_end.to_be_bytes());
-        body.push(res_end);
-        // A CEpoc of 256 is written as 0 in one byte (Table A.32).
-        component(comp_end, wide, &mut body);
-        body.push(progression_byte(poc.progression));
+        let poc = Poc {
+            res_end,
+            comp_end,
+            ..*poc
+        };
+        writer::progression(&mut body, &poc, wide);
     }
     if body.len() > usize::from(u16::MAX) - 2 {
         return Err(Error::Unsupported(

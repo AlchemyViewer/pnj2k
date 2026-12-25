@@ -6,7 +6,7 @@
 use std::sync::atomic::AtomicBool;
 
 use super::read_packets;
-use crate::codestream::{RSIZ_HT, cap_body};
+use crate::codestream::{RSIZ_HT, writer::cap_body};
 use crate::tier1::mq::Context;
 use crate::tier1::mq::encoder::MqEncoder;
 use crate::tier2::Packets;
@@ -8147,12 +8147,14 @@ mod counted_chains {
     use super::{InGroups, InTurn, Of, SmallBands, busy_image};
     use crate::decode::Executor;
     use crate::decoder::{
-        Path, Transform, alpha_at, band_line, block_grid, chain_bytes, has_parts, joined_path,
-        may_band, needs, path_of, requested, small_image, transform_in,
+        Path, alpha_at, band_line, block_grid, chain_bytes, has_parts, joined_path, may_band,
+        needs, path_of, requested, small_image, transform_in,
     };
     use crate::encode::{ComponentParams, PlanarImage, PlaneRef, Roi, Tiles};
     use crate::pipeline::{self, ahead, relay};
-    use crate::tile::{TileParams, band_rect, component_rect, rect_at_level, subbands};
+    use crate::tile::{
+        ColourTransform, TileParams, band_rect, component_rect, rect_at_level, subbands,
+    };
     use crate::{Codestream, DecodeRequest, EncodeParams, Encoder, Mode};
 
     /// [`chain_bytes`] as it was when it zeroed each component's strips
@@ -8458,7 +8460,10 @@ mod counted_chains {
         if c < 3 {
             let needed =
                 [0, 1, 2].map(|c| c < p.comps.len() && needs(siz, rect, joins, wanted(c), c));
-            if transform_in(siz, p, joins, &needed) == Transform::Applies {
+            if matches!(
+                transform_in(siz, p, joins, &needed),
+                ColourTransform::Applied { .. }
+            ) {
                 return Some(joined_path(siz, (0..3).map(own)));
             }
         }

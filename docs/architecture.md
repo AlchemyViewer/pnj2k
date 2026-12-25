@@ -90,6 +90,9 @@ tile-part's packet data lies, without keeping the input.
   longer prefix, and checks the parsed prefix's 64-bit digest.
 - `codestream/jp2.rs` checks JP2 compatibility, and warns about missing
   or misplaced boxes.
+- `codestream/segments.rs` reads each marker segment's body, and
+  `codestream/writer.rs` writes them, for the encoder and the transcoder
+  alike.
 - COM text stays stored as bytes. `Comment::text` and the encoder use
   `latin9.rs` for ISO/IEC 8859-15 conversion.
 
@@ -1663,7 +1666,7 @@ Second Life's upload profile is among them, as a preset:
 | Blocks in order | `blocks.rs` | stages each code-block on the caller's thread or an executor's, and commits them to the tile's lists in the one order they are coded in |
 | Weights | `weights.rs` | what a unit of error in each subband and component costs in the image |
 | Allocation and Tier-2 | `alloc.rs`, `packets.rs` | decides what each layer holds, over every tile or tile by tile, and writes the packets in the decoder's progression walk |
-| Markers | `write.rs` | the main and tile-part headers, every optional marker segment, tile-parts split where the plan says |
+| Markers | `write.rs`, `codestream/writer.rs` | the main and tile-part headers, every optional marker segment, tile-parts split where the plan says |
 | JP2 | `jp2.rs` | the signature, file type and header boxes around the codestream, from the JP2 reader's types |
 
 ### Admitting an encode
@@ -2322,7 +2325,7 @@ coded, and the headers and packets that say so.
 | Read | `tile.rs`, `tier2/` | each tile laid out and its packets read as a decode reads them, every layer the data holds whole kept; `tier2::Scratch::record` notes each packet in the order read, with the tile-part it came from |
 | Recode | `transcoder/block.rs`, `tier1/`, `encoder/ht.rs` | each code-block's passes decoded and the HT sets the output's layers take of them coded |
 | Packets | `transcoder/packets.rs` | each packet the input had, its header written again, in the tile-part that held it |
-| Markers | `transcoder/markers.rs` | the input's headers with Rsiz, CAP, CPF, the code-block style, the layer count and every length written again |
+| Markers | `transcoder/markers.rs`, `codestream/writer.rs` | the input's headers with Rsiz, CAP, CPF, the code-block style, the layer count and every length written again |
 | File | `transcoder.rs`, `encoder/jp2.rs` | for a JP2 file, a JPH file: the JP2 file writer's boxes for the input's header, then the codestream box |
 
 ### On threads

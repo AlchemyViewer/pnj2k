@@ -2,10 +2,16 @@
 //! tile-part header, and the packet length segments.
 
 use super::Coded;
-use super::params::QuantisationStyle;
+use super::params::{EncodeParams, HtSets, Markers, QuantisationStyle};
 use super::plan::Plan;
 use crate::Error;
-use crate::codestream::{CodingStyle, MAGNITUDE_BOUNDS, RSIZ_HT, block_style, cap_body, cpf_body};
+use crate::codestream::markers::{
+    CAP, COC, COD, COM, CPF, CRG, PLM, PLT, POC, PPM, PPT, QCC, QCD, RGN, SIZ, SOC, SOD, SOT,
+};
+use crate::codestream::writer::{
+    self, SERIES_BYTES, SERIES_SEGMENTS, Series, Split, length_bytes, push_length, segment,
+};
+use crate::codestream::{MAGNITUDE_BOUNDS, Poc, RSIZ_HT, block_style};
 
 /// What [`Error::LimitExceeded`] calls a tile-part, whose length Psot says
 /// in 32 bits (T.800 A.4.2).
@@ -24,6 +30,21 @@ pub(crate) struct Header<'a> {
     pub(crate) ppt: bool,
     /// Whether an HT code-block may hold more than one HT set.
     pub(crate) ht_sets: bool,
+}
+
+impl<'a> Header<'a> {
+    /// What an encode of `plan`, made from `params`, into `layers` layers
+    /// says.
+    pub(crate) fn new(plan: &'a Plan, params: &'a EncodeParams, layers: u16) -> Self {
+        Self {
+            plan,
+            comments: params.comment_list().collect(),
+            layers,
+            tlm: params.markers.contains(Markers::TLM),
+            ppt: params.markers.contains(Markers::PPT),
+            ht_sets: layers > 1 && params.ht_sets == HtSets::Multiple,
+        }
+    }
 }
 
 /// Part 15's capabilities (Ccap15, T.814 Table A.2), as the plan and the
@@ -81,27 +102,6 @@ fn ccap15(h: &Header<'_>, coded: &Coded) -> u16 {
     cap | p as u16
 }
 
-fn marker(out: &mut Vec<u8>, code: u16, body: &[u8]) {
-    out.extend_from_slice(&code.to_be_bytes());
-    out.extend_from_slice(&(body.len() as u16 + 2).to_be_bytes());
-    out.extend_from_slice(body);
-}
-
-/// SPcod or SPcoc: the levels, code-block size and style, the wavelet and,
-/// where signalled, the precincts of each resolution.
-fn spcod(out: &mut Vec<u8>, style: &CodingStyle, precincts: bool) {
-    out.extend_from_slice(&[
-        style.levels,
-        style.xcb - 2,
-        style.ycb - 2,
-        style.block_style,
-        u8::from(style.reversible),
-    ]);
-    if precincts {
-        out.extend_from_slice(&style.precincts[..=usize::from(style.levels)]);
-    }
-}
-
 /// Writes the main header in SOC, SIZ, COD, COC, QCD, QCC, POC, RGN,
 /// CRG, TLM, COM order.
 ///
@@ -119,64 +119,49 @@ pub(crate) fn main_header(
 ) -> Vec<usize> {
     let plan = h.plan;
     let siz = &plan.siz;
-    out.extend_from_slice(&[0xFF, 0x4F]);
+    out.extend_from_slice(&SOC.to_be_bytes());
     // Each segment's body is written in place, its length after it: an
     // encode's header made no list of its own for any of them.
-    segment(out, 0xFF51, |body| {
-        body.extend_from_slice(&siz.rsiz.to_be_bytes());
-        for v in [
-            siz.x1, siz.y1, siz.x0, siz.y0, siz.tw, siz.th, siz.tx0, siz.ty0,
-        ] {
-            body.extend_from_slice(&v.to_be_bytes());
-        }
-        body.extend_from_slice(&(siz.components.len() as u16).to_be_bytes());
-        for c in &siz.components {
-            body.extend_from_slice(&[(c.precision - 1) | u8::from(c.signed) << 7, c.dx, c.dy]);
-        }
-    });
+    segment(out, SIZ, |body| writer::siz(body, siz));
     if siz.rsiz & RSIZ_HT != 0 {
-        marker(out, 0xFF50, &cap_body(ccap15(h, coded)));
+        let cap = writer::cap_body(ccap15(h, coded));
+        segment(out, CAP, |body| body.extend_from_slice(&cap));
         if let Some(num) = plan.cpf {
-            marker(out, 0xFF59, &cpf_body(num));
+            segment(out, CPF, |body| {
+                body.extend_from_slice(&writer::cpf_body(num));
+            });
         }
     }
     let first = &plan.comps[0];
-    segment(out, 0xFF52, |body| {
+    segment(out, COD, |body| {
         body.push(u8::from(first.precincts) | u8::from(plan.sop) << 1 | u8::from(plan.eph) << 2);
-        body.push(progression_byte(plan.progression));
+        body.push(plan.progression.to_u8());
         body.extend_from_slice(&h.layers.to_be_bytes());
         body.push(u8::from(plan.mct));
-        spcod(body, &first.style, first.precincts);
+        writer::spcod(body, &first.style, first.precincts);
     });
     // Ccoc, Cqcc, Crgn and CSpoc take two bytes where Csiz passes 256
     // (Tables A.22, A.31, A.24 and A.32).
     let wide = siz.components.len() > 256;
-    let comp_bytes = |body: &mut Vec<u8>, c: usize| {
-        if wide {
-            body.extend_from_slice(&(c as u16).to_be_bytes());
-        } else {
-            body.push(c as u8);
-        }
-    };
     for (c, comp) in plan.comps.iter().enumerate().skip(1) {
         if comp.style != first.style || comp.precincts != first.precincts {
-            segment(out, 0xFF53, |body| {
-                comp_bytes(body, c);
+            segment(out, COC, |body| {
+                writer::component(body, c as u16, wide);
                 body.push(u8::from(comp.precincts));
-                spcod(body, &comp.style, comp.precincts);
+                writer::spcod(body, &comp.style, comp.precincts);
             });
         }
     }
     // QCD's body, against which each component's is held: a QCC is
     // written where the component's differs, and taken back where not.
     let qcd = out.len() + 4;
-    segment(out, 0xFF5C, |body| quantisation(coded, plan, 0, body));
+    segment(out, QCD, |body| quantisation(coded, plan, 0, body));
     let qcd = qcd..out.len();
     for c in 1..plan.comps.len() {
         let at = out.len();
         let mut q = 0;
-        segment(out, 0xFF5D, |body| {
-            comp_bytes(body, c);
+        segment(out, QCC, |body| {
+            writer::component(body, c as u16, wide);
             q = body.len();
             quantisation(coded, plan, c, body);
         });
@@ -187,37 +172,26 @@ pub(crate) fn main_header(
     // A header holds one POC segment (A.6.6); the plan bounds the changes
     // to what its length allows.
     if !plan.pocs.is_empty() {
-        segment(out, 0xFF5F, |body| {
+        segment(out, POC, |body| {
             for p in &plan.pocs {
-                body.push(p.res_start);
-                comp_bytes(body, usize::from(p.comp_start));
-                body.extend_from_slice(&p.layer_end.to_be_bytes());
-                body.push(p.res_end);
-                if wide {
-                    body.extend_from_slice(&p.comp_end.to_be_bytes());
+                // One byte takes no end past 256, nor needs one.
+                let comp_end = if wide {
+                    p.comp_end
                 } else {
-                    // An 8-bit CEpoc of 0 is 256.
-                    body.push(p.comp_end.min(siz.components.len() as u16) as u8);
-                }
-                body.push(progression_byte(p.progression));
+                    p.comp_end.min(siz.components.len() as u16)
+                };
+                writer::progression(body, &Poc { comp_end, ..*p }, wide);
             }
         });
     }
     for (c, &shift) in coded.roi.iter().enumerate() {
         if shift > 0 {
-            // Maxshift (Srgn 0) by `shift` bit-planes (A.6.3).
-            segment(out, 0xFF5E, |body| {
-                comp_bytes(body, c);
-                body.extend_from_slice(&[0, shift]);
-            });
+            segment(out, RGN, |body| writer::rgn(body, c as u16, wide, shift));
         }
     }
     if !plan.registration.is_empty() {
-        segment(out, 0xFF63, |body| {
-            for &(x, y) in &plan.registration {
-                body.extend_from_slice(&x.to_be_bytes());
-                body.extend_from_slice(&y.to_be_bytes());
-            }
+        segment(out, CRG, |body| {
+            writer::registration(body, &plan.registration);
         });
     }
     let mut lengths = Vec::new();
@@ -225,26 +199,20 @@ pub(crate) fn main_header(
         let st = tlm_index_bytes(coded.tiles.len());
         let mut tiles = Vec::new();
         tile_part_order(coded, by_tile, &mut tiles);
-        for (z, chunk) in tiles.chunks(tlm_per_segment(st)).enumerate() {
-            segment(out, 0xFF55, |body| {
-                body.push(z as u8);
-                // Stlm: ST, Ttlm's bytes, in bits 4 and 5, and SP set for
-                // a 32-bit Ptlm (Table A.34).
-                body.push((st as u8) << 4 | 1 << 6);
-                for &(t, _) in chunk {
-                    if st == 2 {
-                        body.extend_from_slice(&(t as u16).to_be_bytes());
-                    } else {
-                        body.push(t as u8);
-                    }
-                    lengths.push(body.len());
-                    body.extend_from_slice(&[0; 4]);
-                }
-            });
+        for (z, chunk) in tiles.chunks(writer::tlm_per_segment(st)).enumerate() {
+            // Past the marker, Ltlm, Ztlm and Stlm, each tile-part's
+            // index and then its length.
+            let mut at = out.len() + 6;
+            writer::tlm(out, z as u8, st, chunk.iter().map(|&(t, _)| (t as u16, 0)));
+            for _ in chunk {
+                at += usize::from(st);
+                lengths.push(at);
+                at += 4;
+            }
         }
     }
     for &(registration, text) in &h.comments {
-        segment(out, 0xFF64, |body| {
+        segment(out, COM, |body| {
             body.extend_from_slice(&registration.to_be_bytes());
             body.extend_from_slice(text);
         });
@@ -252,33 +220,16 @@ pub(crate) fn main_header(
     lengths
 }
 
-/// Writes marker segment `code` onto `out`, its body written by `body`
-/// onto `out` after the segment's length, which is then filled in.
-fn segment(out: &mut Vec<u8>, code: u16, body: impl FnOnce(&mut Vec<u8>)) {
-    out.extend_from_slice(&code.to_be_bytes());
-    let at = out.len();
-    out.extend_from_slice(&[0, 0]);
-    body(out);
-    let len = (out.len() - at) as u16;
-    out[at..at + 2].copy_from_slice(&len.to_be_bytes());
-}
-
 /// Returns the TLM tile-index width: one byte for up to 255 tiles, two
 /// otherwise. One-byte Ttlm indices range from 0 to 254 (T.800 Table A.33).
-fn tlm_index_bytes(tiles: usize) -> usize {
+fn tlm_index_bytes(tiles: usize) -> u8 {
     if tiles > 255 { 2 } else { 1 }
-}
-
-/// The tile-parts one TLM segment lists, each its tile's index of `st`
-/// bytes and its length of four, within the 65,535 its length field allows.
-fn tlm_per_segment(st: usize) -> usize {
-    (65_535 - 4) / (st + 4)
 }
 
 /// Refuses `tile_parts` tile-parts of `tiles` tiles where TLM cannot list
 /// them: Ztlm, one byte, indexes at most 256 segments (T.800 A.7.1).
 pub(crate) fn tlm_fits(tile_parts: usize, tiles: usize) -> Result<(), Error> {
-    let most = 256 * tlm_per_segment(tlm_index_bytes(tiles));
+    let most = SERIES_SEGMENTS * writer::tlm_per_segment(tlm_index_bytes(tiles));
     if tile_parts > most {
         return Err(Error::InvalidParameter(format!(
             "{tile_parts} tile-parts in TLM: its 256 segments list at most {most}"
@@ -291,19 +242,11 @@ pub(crate) fn tlm_fits(tile_parts: usize, tiles: usize) -> Result<(), Error> {
 /// [`tile_header`] splits them: none for a tile-part of no packets, which
 /// would leave a segment below the least Lplt allows (T.800 Table A.37).
 fn plt_segments(lens: &[u32]) -> usize {
-    if lens.is_empty() {
-        return 0;
-    }
-    let (mut segments, mut seg) = (1, 0);
+    let mut split = Split::new(PLT_SEGMENT);
     for &l in lens {
-        let n = plt_bytes(l);
-        if seg + n > PLT_SEGMENT {
-            segments += 1;
-            seg = 0;
-        }
-        seg += n;
+        split.unit(length_bytes(l));
     }
-    segments
+    split.segments()
 }
 
 /// Tile and tile-part indices in write order, into `order` in place of
@@ -342,39 +285,23 @@ pub(crate) fn patch_tlm(out: &mut [u8], at: &[usize], lens: &[u32]) {
     }
 }
 
-fn progression_byte(p: crate::Progression) -> u8 {
-    match p {
-        crate::Progression::Lrcp => 0,
-        crate::Progression::Rlcp => 1,
-        crate::Progression::Rpcl => 2,
-        crate::Progression::Pcrl => 3,
-        crate::Progression::Cprl => 4,
-    }
-}
-
 /// Component `c`'s Sqcd or Sqcc and its steps, in the order of T.800
 /// F.3.1: none for a reversible component; for an irreversible one an
 /// exponent and mantissa a subband (expounded), or its LL band's alone
 /// (derived), onto `q`. The steps are the first tile's: every tile's bands
 /// share them.
 fn quantisation(coded: &Coded, plan: &Plan, c: usize, q: &mut Vec<u8>) {
-    let guard = coded.guard_bits[c];
     let (_, bands) = coded.comp_bands(0, c);
-    if plan.comps[c].style.reversible {
-        q.push(guard << 5);
-        for b in bands {
-            q.push(b.eps << 3);
-        }
+    let (style, signalled) = if plan.comps[c].style.reversible {
+        (0, bands)
     } else if plan.comps[c].quant.style == QuantisationStyle::Derived {
         // The LL band's step alone, the others derived from it.
-        q.push(guard << 5 | 1);
-        q.extend_from_slice(&(u16::from(bands[0].eps) << 11 | bands[0].mant).to_be_bytes());
+        (1, &bands[..1])
     } else {
-        q.push(guard << 5 | 2);
-        for b in bands {
-            q.extend_from_slice(&(u16::from(b.eps) << 11 | b.mant).to_be_bytes());
-        }
-    }
+        (2, bands)
+    };
+    let steps = signalled.iter().map(|b| (b.eps, b.mant));
+    writer::sqcd(q, style, coded.guard_bits[c], steps);
 }
 
 /// The bytes SOT, PLT and SOD take, with PLT for `lens` where given.
@@ -391,39 +318,22 @@ const PLT_SEGMENT: usize = 65_000;
 /// segment closes before the length that would take it past
 /// [`PLT_SEGMENT`]. Each segment adds its marker, length and index.
 pub(crate) fn plt_len(lens: &[u32]) -> usize {
-    let total: usize = lens.iter().map(|&l| plt_bytes(l)).sum();
+    let total: usize = lens.iter().map(|&l| length_bytes(l)).sum();
     total + 5 * plt_segments(lens)
 }
-
-/// The bytes one packet length takes in PLT or PLM (Table A.36): seven
-/// bits a byte.
-pub(crate) fn plt_bytes(len: u32) -> usize {
-    (super::packets::bit_len(len).max(1)).div_ceil(7) as usize
-}
-
-/// The most packet header bytes one PPT, PLM or PPM segment holds: its
-/// length field less the length's and the index's bytes.
-const SEGMENT: usize = 65_535 - 3;
 
 /// The bytes the PPT segments for packet headers of `heads` bytes take,
 /// split as [`tile_header`] splits them: a segment ends with a whole
 /// packet header, so it closes before the header that would take it past
-/// [`SEGMENT`]. Each segment adds its marker, length and index.
+/// [`SERIES_BYTES`]. Each segment adds its marker, length and index.
 pub(crate) fn ppt_len(heads: &[u32]) -> usize {
-    if heads.is_empty() {
-        return 0;
-    }
-    let (mut total, mut segments, mut seg) = (0, 1, 0);
+    let mut split = Split::new(SERIES_BYTES);
+    let mut total = 0;
     for &h in heads {
-        let h = h as usize;
-        if seg + h > SEGMENT && seg > 0 {
-            segments += 1;
-            seg = 0;
-        }
-        seg += h;
-        total += h;
+        split.unit(h as usize);
+        total += h as usize;
     }
-    total + 5 * segments
+    total + 5 * split.segments()
 }
 
 /// SOT for tile `tile`'s tile-part `part` of `parts`, of `body` bytes of
@@ -443,7 +353,7 @@ pub(crate) fn tile_header(
     // A tile-part of no packets has no lengths to give: a PLT segment of
     // its index alone would be shorter than Table A.37 allows.
     let plt = plt.filter(|lens| !lens.is_empty());
-    if plt.is_some_and(|lens| plt_segments(lens) > 256) {
+    if plt.is_some_and(|lens| plt_segments(lens) > SERIES_SEGMENTS) {
         return Err(Error::InvalidParameter(
             "packet lengths of a tile-part past the 256 PLT segments it holds".into(),
         ));
@@ -458,7 +368,7 @@ pub(crate) fn tile_header(
         // whole tile, and refuses the second header's 0.
         split(
             &mut segs,
-            0xFF61,
+            PPT,
             packed,
             heads,
             "PPT segments in a tile-part header",
@@ -470,43 +380,33 @@ pub(crate) fn tile_header(
         value: length,
         limit: u32::MAX.into(),
     })?;
-    out.extend_from_slice(&[0xFF, 0x90, 0, 10]);
+    out.extend_from_slice(&SOT.to_be_bytes());
+    out.extend_from_slice(&[0, 10]);
     out.extend_from_slice(&tile.to_be_bytes());
     out.extend_from_slice(&psot.to_be_bytes());
     out.extend_from_slice(&[part, parts]);
     out.extend_from_slice(&segs);
     if let Some(lens) = plt {
-        let mut seg = Vec::new();
-        let mut index = 0u8;
-        let flush = |seg: &mut Vec<u8>, out: &mut Vec<u8>, index: &mut u8| {
-            let mut body = vec![*index];
-            body.extend_from_slice(seg);
-            marker(out, 0xFF58, &body);
-            seg.clear();
-            // Past the last segment only, which no segment then takes.
-            *index = index.wrapping_add(1);
-        };
+        let mut series = Series::new(PLT, PLT_SEGMENT);
         for &l in lens {
-            let n = plt_bytes(l);
-            if seg.len() + n > PLT_SEGMENT {
-                flush(&mut seg, out, &mut index);
-            }
-            push_length(&mut seg, l);
+            series.unit(out, length_bytes(l));
+            push_length(out, l);
         }
-        flush(&mut seg, out, &mut index);
+        series.end(out);
     }
-    out.extend_from_slice(&[0xFF, 0x93]);
+    out.extend_from_slice(&SOD.to_be_bytes());
     Ok(())
 }
 
-/// A packet length in seven-bit groups, most significant first, each but
-/// the last flagged (Table A.36).
-fn push_length(seg: &mut Vec<u8>, l: u32) {
-    let n = plt_bytes(l);
-    for i in (0..n).rev() {
-        let group = (l >> (7 * i)) as u8 & 0x7F;
-        seg.push(if i > 0 { group | 0x80 } else { group });
+/// Refuses a series of `segments` segments, which `what` names, where
+/// their index, one byte, cannot tell them apart.
+fn counted(segments: usize, what: &str) -> Result<(), Error> {
+    if segments > SERIES_SEGMENTS {
+        return Err(Error::InvalidParameter(format!(
+            "{segments} {what}: at most {SERIES_SEGMENTS}"
+        )));
     }
+    Ok(())
 }
 
 /// `packed`, packet headers each `heads` long, as segments of `code`, each
@@ -519,37 +419,20 @@ fn split(
     heads: &[u32],
     what: &str,
 ) -> Result<(), Error> {
-    // No packet, no segment: one of its index alone would be shorter than
-    // Table A.39 allows.
-    if heads.is_empty() {
-        return Ok(());
-    }
-    let mut index = 0usize;
-    let mut body = vec![index as u8];
+    let mut series = Series::new(code, SERIES_BYTES);
     let mut at = 0;
     for &h in heads {
         let h = h as usize;
-        if h > SEGMENT {
+        if h > SERIES_BYTES {
             return Err(Error::InvalidParameter(format!(
-                "a packet header of {h} bytes: {what} hold {SEGMENT}"
+                "a packet header of {h} bytes: {what} hold {SERIES_BYTES}"
             )));
         }
-        if body.len() - 1 + h > SEGMENT {
-            marker(out, code, &body);
-            index += 1;
-            body = vec![index as u8];
-        }
-        body.extend_from_slice(&packed[at..at + h]);
+        series.unit(out, h);
+        out.extend_from_slice(&packed[at..at + h]);
         at += h;
     }
-    if index > 255 {
-        return Err(Error::InvalidParameter(format!(
-            "{} {what}: at most 256",
-            index + 1
-        )));
-    }
-    marker(out, code, &body);
-    Ok(())
+    counted(series.end(out), what)
 }
 
 /// PLM segments holding the packet lengths of every tile-part, `parts` in
@@ -557,35 +440,21 @@ fn split(
 /// lengths, a tile-part never split; or an error where one needs more than
 /// the 255 bytes Nplm counts, or the lengths more than 256 segments.
 pub(crate) fn plm(out: &mut Vec<u8>, parts: &[Vec<u32>]) -> Result<(), Error> {
-    let mut index = 0usize;
-    let mut body = vec![0];
+    let mut series = Series::new(PLM, SERIES_BYTES);
     for (i, lens) in parts.iter().enumerate() {
-        let mut part = Vec::new();
+        let bytes: usize = lens.iter().map(|&l| length_bytes(l)).sum();
+        let nplm = u8::try_from(bytes).map_err(|_| {
+            Error::InvalidParameter(format!(
+                "PLM for tile-part {i}, whose packet lengths take {bytes} bytes: Nplm counts 255"
+            ))
+        })?;
+        series.unit(out, 1 + bytes);
+        out.push(nplm);
         for &l in lens {
-            push_length(&mut part, l);
+            push_length(out, l);
         }
-        if part.len() > 255 {
-            return Err(Error::InvalidParameter(format!(
-                "PLM for tile-part {i}, whose packet lengths take {} bytes: Nplm counts 255",
-                part.len()
-            )));
-        }
-        if body.len() - 1 + 1 + part.len() > SEGMENT {
-            marker(out, 0xFF57, &body);
-            index += 1;
-            body = vec![index as u8];
-        }
-        body.push(part.len() as u8);
-        body.extend_from_slice(&part);
     }
-    if index > 255 {
-        return Err(Error::InvalidParameter(format!(
-            "{} PLM segments: at most 256",
-            index + 1
-        )));
-    }
-    marker(out, 0xFF57, &body);
-    Ok(())
+    counted(series.end(out), "PLM segments")
 }
 
 /// Writes PPM segments containing packet headers from `packed`. `heads`
@@ -599,8 +468,10 @@ pub(crate) fn ppm(
     heads: &[u32],
     parts: &[u32],
 ) -> Result<(), Error> {
-    let mut index = 0usize;
-    let mut body = vec![0];
+    // Leave room for Nppm beside any header, even one that is not a
+    // tile-part's first.
+    const MOST: usize = SERIES_BYTES - 4;
+    let mut series = Series::new(PPM, SERIES_BYTES);
     let (mut at, mut next) = (0, 0);
     for &count in parts {
         let part = &heads[next..next + count as usize];
@@ -615,40 +486,27 @@ pub(crate) fn ppm(
         })?;
         // PPM segments split only between complete packet headers (T.800
         // A.7.4). Keep Nppm in the same segment as the first header, if any.
-        let first = part.first().map_or(0, |&h| h as usize);
-        if body.len() - 1 + 4 + first > SEGMENT {
-            marker(out, 0xFF60, &body);
-            index += 1;
-            body = vec![index as u8];
+        let nppm = bytes.to_be_bytes();
+        let mut lead = &nppm[..];
+        if part.is_empty() {
+            series.unit(out, lead.len());
+            out.extend_from_slice(lead);
         }
-        body.extend_from_slice(&bytes.to_be_bytes());
         for &h in part {
             let h = h as usize;
-            // Leave room for Nppm, even when this is not the first header.
-            // The first header in a tile-part must fit beside it.
-            if h > SEGMENT - 4 {
+            if h > MOST {
                 return Err(Error::InvalidParameter(format!(
-                    "a packet header of {h} bytes: PPM segments hold {}",
-                    SEGMENT - 4
+                    "a packet header of {h} bytes: PPM segments hold {MOST}"
                 )));
             }
-            if body.len() - 1 + h > SEGMENT {
-                marker(out, 0xFF60, &body);
-                index += 1;
-                body = vec![index as u8];
-            }
-            body.extend_from_slice(&packed[at..at + h]);
+            series.unit(out, lead.len() + h);
+            out.extend_from_slice(lead);
+            out.extend_from_slice(&packed[at..at + h]);
             at += h;
+            lead = &[];
         }
     }
-    if index > 255 {
-        return Err(Error::InvalidParameter(format!(
-            "{} PPM segments: at most 256",
-            index + 1
-        )));
-    }
-    marker(out, 0xFF60, &body);
-    Ok(())
+    counted(series.end(out), "PPM segments")
 }
 
 #[cfg(test)]
@@ -734,7 +592,7 @@ mod tests {
 
     #[test]
     fn packet_headers_take_the_bytes_counted_for_them() {
-        let s = SEGMENT as u32;
+        let s = SERIES_BYTES as u32;
         for heads in [
             vec![1],
             vec![s],
@@ -767,13 +625,13 @@ mod tests {
 
     #[test]
     fn ppt_segments_past_their_index_or_a_header_past_one_are_refused() {
-        let s = SEGMENT as u32;
+        let s = SERIES_BYTES as u32;
         // Headers that each fill a segment: a tile-part header holds 256
         // of them, the last indexed 255, and not one more.
         let fills = vec![s; 257];
-        let packed = vec![0u8; 257 * SEGMENT];
+        let packed = vec![0u8; 257 * SERIES_BYTES];
         let mut out = Vec::new();
-        let most = &packed[..256 * SEGMENT];
+        let most = &packed[..256 * SERIES_BYTES];
         assert_eq!(split(&mut out, 0xFF61, most, &fills[..256], "PPT"), Ok(()));
         let segs = segments(&out, 0xFF61);
         assert_eq!(segs.len(), 256);
@@ -846,7 +704,7 @@ mod tests {
 
     #[test]
     fn ppm_carries_tile_parts_on_across_segments() {
-        let s = SEGMENT as u32;
+        let s = SERIES_BYTES as u32;
         for (heads, parts) in [
             (vec![30_000; 7], vec![3, 0, 4]),
             (vec![s - 4, 1], vec![1, 1]),

@@ -32,6 +32,17 @@ impl Progression {
             _ => return None,
         })
     }
+
+    /// The order's byte in COD and POC (T.800 Table A.16).
+    pub(crate) fn to_u8(self) -> u8 {
+        match self {
+            Self::Lrcp => 0,
+            Self::Rlcp => 1,
+            Self::Rpcl => 2,
+            Self::Pcrl => 3,
+            Self::Cprl => 4,
+        }
+    }
 }
 
 /// The order's initials, as T.800 names it: `LRCP`, `RLCP`, `RPCL`, `PCRL`
@@ -357,7 +368,7 @@ pub(crate) const RSIZ_PRF: u16 = 0x0FFF;
 
 /// Pcap15: the fifteenth bit of Pcap from its most significant (T.800
 /// Table A.11ter).
-const PCAP15: u32 = 1 << (32 - 15);
+pub(super) const PCAP15: u32 = 1 << (32 - 15);
 
 /// Parses CAP, and says whether its body's length is not what its Pcap
 /// asks for: a Ccap for each part it flags.
@@ -431,14 +442,6 @@ pub(crate) const fn magnitude_bound(ccap15: u16) -> u8 {
     MAGNITUDE_BOUNDS[(ccap15 & 31) as usize]
 }
 
-/// Writes a CAP marker segment's body for Part 15's capabilities `ccap15`.
-pub(crate) fn cap_body(ccap15: u16) -> [u8; 6] {
-    let mut body = [0; 6];
-    body[..4].copy_from_slice(&PCAP15.to_be_bytes());
-    body[4..].copy_from_slice(&ccap15.to_be_bytes());
-    body
-}
-
 /// Parses CPF (T.814 A.6): the profile of the Part 1 codestream an HTJ2K
 /// one corresponds to, CPFnum, which is one less than the number its
 /// 16-bit words hold from the least significant; the most a `u32` holds
@@ -470,16 +473,6 @@ pub(crate) fn parse_prf(body: &[u8]) -> Option<u32> {
     // CPF's words hold one more than its number, and are otherwise these.
     let held = u64::from(parse_cpf(body)?) + 1;
     Some(u32::try_from(held + u64::from(RSIZ_PRF)).unwrap_or(u32::MAX))
-}
-
-/// Writes a CPF marker segment's body for corresponding profile `num`.
-pub(crate) fn cpf_body(num: u16) -> Vec<u8> {
-    let sum = u32::from(num) + 1;
-    let mut body = (sum as u16).to_be_bytes().to_vec();
-    if sum > 0xFFFF {
-        body.extend_from_slice(&((sum >> 16) as u16).to_be_bytes());
-    }
-    body
 }
 
 impl CodingStyle {
@@ -867,6 +860,7 @@ pub(crate) fn parse_poc(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codestream::writer::{cap_body, cpf_body};
 
     fn siz_body(width: u32, height: u32, components: &[(u8, u8, u8)]) -> Vec<u8> {
         let mut b = vec![0, 0];
