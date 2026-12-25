@@ -32,6 +32,7 @@ code-blocks, passes, precincts and packets.
 - [Conventions](#conventions)
 - [Decoding into a buffer](#decoding-into-a-buffer)
 - [Codestreams: parse once, decode many](#codestreams-parse-once-decode-many)
+- [Streams: decode a file as it arrives](#streams-decode-a-file-as-it-arrives)
 - [Reach](#reach)
 - [Planes](#planes)
 - [Warnings](#warnings)
@@ -242,7 +243,7 @@ describing its failure:
 
 | A call that takes | Keeps a message, returned by | Until |
 |---|---|---|
-| a decoder | `pnj2k_decoder_last_error` | the next parse, extend, reach, layer ends, image info or decode on that decoder, or its free |
+| a decoder | `pnj2k_decoder_last_error` | the next parse, extend, stream update, reach, layer ends, image info or decode on that decoder, or its free |
 | an encoder | `pnj2k_encoder_last_error` | the next encode or resize on it, or its free |
 | a transcoder | `pnj2k_transcoder_last_error` | the next transcode on it, or its free |
 
@@ -547,7 +548,11 @@ pnj2k_codestream_free(cs);
 ### Asking about the image
 
 - `pnj2k_codestream_info` fills `max_reduce`, the most levels a decode
-  can discard, which a probe cannot know.
+  can discard, which a probe cannot know. Its `ht` says whether the
+  codestream is an HTJ2K one.
+- `pnj2k_codestream_reduce_for` gives the most levels a decode can
+  discard and still give an image of at least a size: what to set
+  `params.reduce` to for a thumbnail.
 - `pnj2k_codestream_image_info` fills an image's width, height, format,
   stride and the `size` a decode of the same parameters needs, without
   decoding. It takes the `stride` it is given as the one asked for, as a
@@ -561,6 +566,10 @@ pnj2k_codestream_free(cs);
   ignored.
 
 ### When more bytes arrive
+
+A [stream](#streams-decode-a-file-as-it-arrives) makes these calls for
+you: the parse, the main header alone, the extends and the next file.
+Make them yourself where you need to choose among them.
 
 `pnj2k_codestream_extend` takes a longer prefix of the same file. It
 parses the headers again, and resumes at each tile's first incomplete
@@ -617,6 +626,60 @@ Also:
 - The one-shot `pnj2k_decode` and `pnj2k_decode_planes` keep a small raw
   codestream parse on the decoder, and reuse it in the same way when
   mode and limits match.
+
+## Streams: decode a file as it arrives
+
+To show an image while its file is still being fetched, hand a
+`pnj2k_stream` everything that has come so far, each time more arrives,
+and decode what it gives:
+
+```c
+pnj2k_stream *stream = pnj2k_stream_new(NULL);   /* or parse params */
+
+/* each time more of the file has come: len grows, data may have moved */
+if (pnj2k_stream_update(dec, stream, data, len) != PNJ2K_OK) {
+    /* stop fetching this file: the decoder's last error says why */
+    fprintf(stderr, "%s\n", pnj2k_decoder_last_error(dec));
+} else {
+    const pnj2k_codestream *cs = pnj2k_stream_codestream(stream);
+    if (cs != NULL) {
+        pnj2k_codestream_decode(dec, cs, data, len, &params, &image);
+    }
+}
+
+/* and for the next file: */
+pnj2k_stream_reset(stream);
+
+pnj2k_stream_free(stream);
+```
+
+The first bytes give no codestream. Once the main header has come, the
+image decodes to mid-grey at its size, and then sharper with each
+update.
+
+- **Waiting is not a failure.** Data that ends before the main header
+  does gives `PNJ2K_OK`, and `pnj2k_stream_codestream` gives NULL. Where
+  no more bytes will come and it is still NULL, the file holds no image.
+- **`pnj2k_stream_get_state`** says how far the parse has come:
+  `PNJ2K_STREAM_WAITING`, `PNJ2K_STREAM_HEADER_ONLY` or
+  `PNJ2K_STREAM_PARSED`.
+- **The codestream is the stream's.** Pass it to any function that takes
+  a `const pnj2k_codestream *`. Don't free it, and ask for it again after
+  each update.
+- **After a failure** the stream stays as it was, and its codestream
+  still decodes. In lenient mode an error in the file is nearly always
+  final: stop fetching. If your buffer has grown past what the stream
+  took, `pnj2k_stream_parsed_len` says how much of it to hand to a decode
+  or a transcode.
+- **One stream serves many files.** `pnj2k_stream_reset` keeps the last
+  parse's memory, and its main header where the next file begins with the
+  same one, as
+  [`pnj2k_codestream_parse_again`](#the-next-file) does.
+- **Strict mode** judges each update's data as if it were the whole file.
+  It never gives the main header alone. It refuses data that ends inside
+  the packet data of a tile-part that gives its length, with
+  `PNJ2K_STRICT`, until more comes, and waits where the data ends
+  anywhere else before the file does.
 
 ## Reach
 
@@ -729,8 +792,8 @@ for (size_t i = 0; i < pnj2k_decoder_warning_count(dec); i++) {
   than the header may give a kind past the last the header names. A
   program reads it as `PNJ2K_WARNING_OTHER`, and the message describes
   it.
-- Messages last until the next parse, extend, reach, layer ends, image
-  info or decode on the decoder, or its free.
+- Messages last until the next parse, extend, stream update, reach,
+  layer ends, image info or decode on the decoder, or its free.
 - A transcoder keeps what a lenient decode of its last successful
   transcode's input warns of, in the same way
   ([Transcoding](#transcoding)).
@@ -1258,8 +1321,9 @@ transform of one component warns
 |---|---|
 | `pnj2k_decoder` | One thread at a time. A program makes one for each thread that decodes. It keeps its working memory between decodes. |
 | `pnj2k_encoder` | One thread at a time, as a decoder. It keeps its working memory between encodes, including a block coder for each thread its encodes have spread over. |
-| `pnj2k_transcoder` | One thread at a time, as an encoder. It keeps its working memory between transcodes of the same parameters, including a code-block decoder and an HT block coder for each thread its transcodes have spread over. |
+| `pnj2k_transcoder` | One thread at a time, as an encoder. It keeps its working memory between transcodes, including a code-block decoder and an HT block coder for each thread its transcodes have spread over. |
 | `pnj2k_codestream` | Any number of threads may decode from, transcode, ask the reach of, or query (`_info`, `_component`, `_comment`, `_image_info`) one codestream at once. `pnj2k_codestream_extend`, `pnj2k_codestream_parse_again` and `pnj2k_codestream_free` need it alone. |
+| `pnj2k_stream` | One thread at a time to update, reset or free, with no other thread using its codestream. Between those, its codestream is shared as any other. |
 | `pnj2k_cancel` | Any thread may raise or reset a token while decodes that were given it run. |
 | `pnj2k_pool` | Any number of decoders, encoders and transcoders, each on its own thread, decode, encode and transcode on one pool at once. Free it once no decode, encode or transcode given it runs. |
 | `pnj2k_planes` | An opaque handle: read from any number of threads, and freed once, on any thread, which then runs `deallocate`. |
@@ -1445,7 +1509,9 @@ of a tile the decode would come to, which only the decode found.
 default since ABI 6: leave `quality_cap` 0.
 
 **New in ABI 7**, and nothing to change for: `PNJ2K_INIT`,
-`pnj2k_transcode_data`, `pnj2k_codestream_layer_ends`, and
+`pnj2k_transcode_data`, `pnj2k_codestream_layer_ends`,
+`pnj2k_codestream_reduce_for`, the `pnj2k_stream_` functions,
+`pnj2k_info.ht`, in a byte that was `reserved` and written zero, and
 `pnj2k_codestream_params`' `drop_opaque_alpha`, `weighting_strength` and
 `alpha_weight`.
 
@@ -1501,10 +1567,10 @@ defaults. It used to mean Second Life's upload profile.
 ## Not in the C API
 
 The C API reaches every option of a decode request, every limit, the
-probe, parse, extend, reach, comments, components and planes, every
-codestream option of the encoder, the JP2 writer's options, resizing,
-every option of the transcoder, and pools. It does not reach these parts
-of the Rust API:
+probe, parse, extend, streams, reach, comments, components and planes,
+every codestream option of the encoder, the JP2 writer's options,
+resizing, every option of the transcoder, and pools. It does not reach
+these parts of the Rust API:
 
 - **A JP2 or JPH file's header as read** (`Codestream::jp2_header`): its
   colour specifications and an ICC profile's bytes, palette, component
@@ -1516,7 +1582,8 @@ of the Rust API:
   flags, the precinct sizes, and the SOP and EPH flags of its coding
   style (`code_block_style`, `precincts()`, `sop`, `eph`), and the
   profile numbers a PRF or CPF marker segment gives (`profile_number`,
-  `corresponding_profile`). `pnj2k_info` has the rest.
+  `corresponding_profile`). `pnj2k_info` has the rest, and of the
+  code-block style flags HT's, as `ht`.
 - **The component registration offsets read**
   (`Codestream::registration`). An encode writes them
   (`PNJ2K_CS_REGISTRATION`).

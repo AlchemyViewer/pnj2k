@@ -196,6 +196,21 @@ fn ht_parameters_are_checked() {
     ));
     assert_eq!(BlockStyle::from_bits(0x48), Some(ht(true)));
     assert_eq!(BlockStyle::from_bits(0x80), None);
+    assert_eq!(Markers::from_bits(0x80), None);
+    let named = [
+        Markers::SOP,
+        Markers::EPH,
+        Markers::TLM,
+        Markers::PLT,
+        Markers::PLM,
+        Markers::PPM,
+        Markers::PPT,
+    ];
+    for (i, flag) in named.into_iter().enumerate() {
+        assert_eq!(flag.bits(), 1 << i);
+        assert_eq!(Markers::from_bits(1 << i), Some(flag));
+    }
+    assert_eq!(Markers::from_bits(0x09), Some(Markers::SOP | Markers::PLT));
 }
 
 /// A region of interest's coefficients, shifted above the rest (T.800

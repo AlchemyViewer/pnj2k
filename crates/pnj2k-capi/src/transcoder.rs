@@ -27,11 +27,7 @@ use crate::types::{
 /// thread at a time, and may be freed on any thread.
 #[derive(Debug)]
 pub struct pnj2k_transcoder {
-    /// The transcoder, made for `params`: the Rust transcoder's parameters
-    /// are its own from the start, so one is made again for a transcode
-    /// that asks for others.
     transcoder: Transcoder,
-    params: TranscodeParams,
     /// The threads of its own that its transcodes spread over.
     threads: Threads,
     /// The codestream a transcode writes before it is copied into memory
@@ -51,8 +47,7 @@ impl Handle for pnj2k_transcoder {
     }
 
     fn reset(&mut self) {
-        self.params = TranscodeParams::new();
-        self.transcoder = Transcoder::new(self.params);
+        self.transcoder = Transcoder::new(TranscodeParams::new());
         self.threads = Threads::default();
         self.bytes = Vec::new();
     }
@@ -83,10 +78,8 @@ pub unsafe extern "C" fn pnj2k_transcoder_new(
     catch(|| {
         // SAFETY: as this function's contract.
         let alloc = unsafe { Allocator::from_caller(alloc) }.ok()?;
-        let params = TranscodeParams::new();
         Some(Box::into_raw(Box::new(pnj2k_transcoder {
-            transcoder: Transcoder::new(params),
-            params,
+            transcoder: Transcoder::new(TranscodeParams::new()),
             threads: Threads::default(),
             bytes: Vec::new(),
             alloc,
@@ -342,10 +335,7 @@ unsafe fn transcode(
 ) -> Result<(), Fail> {
     // SAFETY: as this function's contract.
     let (params, over) = unsafe { transcode_params(params) }?;
-    if params != t.params {
-        t.transcoder = Transcoder::new(params);
-        t.params = params;
-    }
+    t.transcoder.set_params(params);
     let mut share = None;
     let executor = t.threads.executor(over, &mut share);
     let transcoded = match executor {

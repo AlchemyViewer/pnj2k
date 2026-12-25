@@ -19,7 +19,7 @@ use std::sync::atomic::AtomicU64;
 use crate::codestream::markers::COD;
 use crate::codestream::{Codestream, MAGNITUDE_BOUNDS, RSIZ_HT, Siz, block_style, jp2};
 use crate::encoder::{self, Jp2};
-use crate::error::{Kind, Warnings};
+use crate::error::{WarningKind, Warnings};
 use crate::executor::Executor;
 use crate::jp2::{ChannelDefinition, Jp2Header};
 use crate::tier2::{self, Keep};
@@ -613,7 +613,7 @@ fn is_htj2k(cs: &Codestream) -> bool {
     if cs.jp2_header().is_some_and(|h| h.jph) {
         return true;
     }
-    let declared = cs.siz.rsiz & RSIZ_HT != 0 || cs.kinds.contains(Kind::HtNotDeclared);
+    let declared = cs.siz.rsiz & RSIZ_HT != 0 || cs.kinds.contains(WarningKind::HtNotDeclared);
     let ht = |p: &TileParams| {
         p.comps
             .iter()
@@ -737,10 +737,10 @@ fn past_37(cs: &Codestream) -> bool {
 
 /// Whether a JP2 box's warning is of `kind`: the output's boxes are written
 /// afresh from what the parse read of the input's header box.
-fn is_box(kind: Kind) -> bool {
+fn is_box(kind: WarningKind) -> bool {
     matches!(
         kind,
-        Kind::MissingBox | Kind::MisplacedBox | Kind::InvalidBox
+        WarningKind::MissingBox | WarningKind::MisplacedBox | WarningKind::InvalidBox
     )
 }
 
@@ -748,10 +748,10 @@ fn is_box(kind: Kind) -> bool {
 /// ([`rewrite`]) where its parse gave a warning of `kind`: of anything but
 /// the end of a prefix, a tile-part a prefix cuts short, bytes after EOC,
 /// which the output does not hold, and a JP2 box's warning.
-fn rewrites(kind: Kind, cs: &Codestream) -> bool {
+fn rewrites(kind: WarningKind, cs: &Codestream) -> bool {
     match kind {
-        Kind::Truncated | Kind::TrailingData => false,
-        Kind::LengthPastEnd => !cs.truncated,
+        WarningKind::Truncated | WarningKind::TrailingData => false,
+        WarningKind::LengthPastEnd => !cs.truncated,
         kind => !is_box(kind),
     }
 }
@@ -803,15 +803,15 @@ fn mixed_colour(cs: &Codestream, scan: &markers::Scan) -> bool {
 /// and each the read passes over to take up again after it, empty
 /// ([`tier2::LOST`]). A progression the read takes as it is, though T.800
 /// does not allow it or the limits stop it, is carried.
-fn read_through(kind: Kind) -> Option<Repairs> {
+fn read_through(kind: WarningKind) -> Option<Repairs> {
     match kind {
-        Kind::TooManyPasses => Some(Repairs::CODE_BLOCKS),
-        Kind::BadPacketHeader
-        | Kind::TrailingPacketData
-        | Kind::MissingEph
-        | Kind::PackedHeaderSplit => Some(Repairs::PACKETS),
-        Kind::ProgressionSampling => Some(Repairs::PROGRESSION_SAMPLING),
-        Kind::TooManyVolumes => Some(Repairs::PROGRESSION_VOLUMES),
+        WarningKind::TooManyPasses => Some(Repairs::CODE_BLOCKS),
+        WarningKind::BadPacketHeader
+        | WarningKind::TrailingPacketData
+        | WarningKind::MissingEph
+        | WarningKind::PackedHeaderSplit => Some(Repairs::PACKETS),
+        WarningKind::ProgressionSampling => Some(Repairs::PROGRESSION_SAMPLING),
+        WarningKind::TooManyVolumes => Some(Repairs::PROGRESSION_VOLUMES),
         _ => None,
     }
 }
@@ -883,6 +883,17 @@ impl Transcoder {
             resolutions: Vec::new(),
             styles: Vec::new(),
         }
+    }
+
+    /// The parameters.
+    #[must_use]
+    pub fn params(&self) -> &TranscodeParams {
+        &self.params
+    }
+
+    /// Replaces the parameters, keeping the working memory.
+    pub fn set_params(&mut self, params: TranscodeParams) {
+        self.params = params;
     }
 
     /// The transcoder with its transcodes spread over `executor`'s
@@ -1633,7 +1644,7 @@ impl Transcoder {
         // transcoding, packet for packet; one layer is not. Of an input that
         // breaks the profile it declares, none: Rsiz 0's, of Part 1 alone.
         // Where Rsiz says 4095, PRF's as the parse read it (A.5.3).
-        let breaks = cs.kinds.contains(Kind::ProfileRestriction);
+        let breaks = cs.kinds.contains(WarningKind::ProfileRestriction);
         let profile = match u32::from(cs.siz.rsiz & 0x0FFF) {
             _ if breaks => 0,
             4095 => cs.info().profile_number.unwrap_or(4095),

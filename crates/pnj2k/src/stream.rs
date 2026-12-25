@@ -33,10 +33,12 @@ use crate::{Codestream, Error, ParseOptions, Warning};
 ///
 /// Strict mode judges each update's data as if it were the whole file. So a
 /// strict stream never gives [`StreamState::HeaderOnly`], and an update
-/// whose data ends inside a tile-part fails with
-/// [`Error::Strict`]`(`[`Warning::LengthPastEnd`]`)`, which may be damage or
-/// only a file still arriving. A later update with more of the file can
-/// succeed.
+/// whose data ends inside the packet data of a tile-part that gives its
+/// length fails with [`Error::Strict`]`(`[`Warning::LengthPastEnd`]`)`,
+/// which may be damage or only a file still arriving. A later update with
+/// more of the file can succeed. Where the data ends anywhere else before
+/// the file does, the stream waits: in a tile-part of length 0, too, which
+/// runs to the end of the codestream.
 ///
 /// # Examples
 ///
@@ -189,6 +191,19 @@ impl Stream {
         self.state
     }
 
+    /// How many of the file's bytes the [`codestream`](Self::codestream)
+    /// was parsed from: the length of the data the last
+    /// [`update`](Self::update) that succeeded took. 0 while the stream is
+    /// [waiting](StreamState::Waiting).
+    ///
+    /// A program that goes on adding to its buffer after an update has
+    /// failed hands a decode or a transcode these first bytes of it, and
+    /// not the ones the stream refused.
+    #[must_use]
+    pub fn parsed_len(&self) -> usize {
+        self.current.as_ref().map_or(0, |cs| cs.data_len)
+    }
+
     /// The codestream parsed from the data so far, or `None` while the
     /// stream is [waiting](StreamState::Waiting).
     ///
@@ -331,7 +346,14 @@ mod tests {
                     kept.reset();
                     let state = want.as_ref().map(|w| w.0).map_err(Clone::clone);
                     for s in [&mut anew, &mut kept, &mut grown] {
+                        let before = s.parsed_len();
                         assert_eq!(s.update(data), state, "{name}, {mode:?}, {n} bytes");
+                        let parsed = match state {
+                            Ok(StreamState::Waiting) => 0,
+                            Ok(_) => n,
+                            Err(_) => before,
+                        };
+                        assert_eq!(s.parsed_len(), parsed, "{name}, {mode:?}, {n} bytes");
                     }
                     last = state.clone().unwrap_or(last);
                     assert_eq!(grown.state(), last, "{name}, {mode:?}, {n} bytes");
@@ -432,6 +454,7 @@ mod tests {
         for data in [&bad[..end + coc.len()], &bad] {
             assert_eq!(s.update(data), Err(want.clone()));
             assert_eq!(s.state(), StreamState::HeaderOnly);
+            assert_eq!(s.parsed_len(), end);
             let cs = s.codestream().unwrap();
             let image = Decoder::new()
                 .decode(cs, data, &DecodeRequest::new())
@@ -439,8 +462,9 @@ mod tests {
             assert!(image.as_u8().unwrap().iter().all(|&v| v == 128));
         }
         s.reset();
-        assert_eq!(s.state(), StreamState::Waiting);
+        assert_eq!((s.state(), s.parsed_len()), (StreamState::Waiting, 0));
         assert_eq!(s.update(&file), Ok(StreamState::Parsed));
+        assert_eq!(s.parsed_len(), file.len());
     }
 
     /// A stream's limits hold for each file, and to the header alone, given

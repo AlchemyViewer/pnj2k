@@ -161,18 +161,27 @@ fn layer(value: JsValue, name: &str) -> Result<Layer, JsValue> {
     }
 }
 
+/// The bits of the flags `names` names, of `flags`, which lists each by its
+/// bit.
+fn bits(names: &[String], flags: &[&str]) -> u8 {
+    names
+        .iter()
+        .filter_map(|n| flags.iter().position(|f| f == n))
+        .fold(0, |bits, i| bits | 1 << i)
+}
+
+/// `bits` with those of `flag` set or cleared, as `on` says.
+fn with(bits: u8, flag: u8, on: bool) -> u8 {
+    if on { bits | flag } else { bits & !flag }
+}
+
 /// The code-block style `o.blockStyle` and `o.ht` give, where either is
 /// set.
 fn block_style(o: &Options) -> Result<Option<BlockStyle>, JsValue> {
-    let mut bits = o.choices("blockStyle", BLOCK_STYLES)?.map(|names| {
-        names
-            .iter()
-            .filter_map(|n| BLOCK_STYLES.iter().position(|s| s == n))
-            .fold(0u8, |bits, i| bits | 1 << i)
-    });
+    let names = o.choices("blockStyle", BLOCK_STYLES)?;
+    let mut bits = names.map(|names| bits(&names, BLOCK_STYLES));
     if let Some(ht) = o.bool("ht")? {
-        let style = bits.unwrap_or(0);
-        bits = Some(if ht { style | 0x40 } else { style & !0x40 });
+        bits = Some(with(bits.unwrap_or(0), BlockStyle::HT.bits(), ht));
     }
     bits.map(|bits| {
         BlockStyle::from_bits(bits).ok_or_else(|| {
@@ -588,27 +597,15 @@ fn params(o: &Options) -> Result<EncodeParams, JsValue> {
     let names = o.choices("markers", MARKERS)?;
     let lengths = o.bool("packetLengths")?;
     if names.is_some() || lengths.is_some() {
-        let all = [
-            Markers::SOP,
-            Markers::EPH,
-            Markers::TLM,
-            Markers::PLT,
-            Markers::PLM,
-            Markers::PPM,
-            Markers::PPT,
-        ];
-        let named = |m: &str| names.iter().flatten().any(|n| n == m);
+        let mut markers = bits(names.as_deref().unwrap_or_default(), MARKERS);
         // `packetLengths` says whether there are PLT marker segments,
         // whatever `markers` names.
-        let asked = |m: &str| match (m, lengths) {
-            ("plt", Some(on)) => on,
-            _ => named(m),
+        if let Some(on) = lengths {
+            markers = with(markers, Markers::PLT.bits(), on);
+        }
+        let Some(markers) = Markers::from_bits(markers) else {
+            unreachable!("each of MARKERS names a flag's bit")
         };
-        let markers = MARKERS
-            .iter()
-            .zip(all)
-            .filter(|(m, _)| asked(m))
-            .fold(Markers::NONE, |markers, (_, m)| markers | m);
         b = b.markers(markers);
     }
     if let Some(profile) = o.choice("profile", &["unrestricted", "profile0", "profile1"])? {

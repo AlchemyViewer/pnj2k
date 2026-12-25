@@ -148,6 +148,16 @@ impl Info {
     pub fn precincts(&self) -> &[(u8, u8)] {
         &self.precincts.exponents[..usize::from(self.precincts.count)]
     }
+
+    /// Whether the main header's coding style has HT code-blocks, every one
+    /// or some: bit 6 of [`code_block_style`](Self::code_block_style).
+    ///
+    /// The codestream is then an HTJ2K one. A tile-component may differ, as
+    /// that field's documentation says.
+    #[must_use]
+    pub fn ht(&self) -> bool {
+        self.code_block_style & 0x40 != 0
+    }
 }
 
 /// A coding style's precinct sizes, as [`Info::precincts`] lists them.
@@ -509,6 +519,7 @@ mod tests {
             let size = (info.code_block_width, info.code_block_height);
             assert_eq!(size, c.code_blocks, "{case}");
             assert_eq!(info.code_block_style, c.style.bits(), "{case}");
+            assert_eq!(info.ht(), c.style.contains(BlockStyle::HT), "{case}");
             assert_eq!(info.precincts(), c.listed, "{case}");
             assert_eq!(info.sop, c.markers.contains(Markers::SOP), "{case}");
             assert_eq!(info.eph, c.markers.contains(Markers::EPH), "{case}");
@@ -543,6 +554,7 @@ mod tests {
             data[style] = byte;
             let info = summary(&data, Mode::Lenient);
             assert_eq!(info.code_block_style, want, "{byte:#04X}");
+            assert!(info.ht(), "{byte:#04X}");
         }
     }
 }

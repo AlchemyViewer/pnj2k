@@ -103,7 +103,7 @@ pub(crate) use segments::{
 };
 pub use segments::{Component, Progression};
 
-use crate::error::{Kind, Kinds, Warnings};
+use crate::error::{Kinds, WarningKind, Warnings};
 use crate::few::Few;
 use crate::output::Reach;
 use crate::tier2::Packets;
@@ -397,7 +397,7 @@ pub struct Codestream {
     #[cfg(feature = "markers")]
     alone: bool,
     /// The length of the data parsed, and its [`digest`].
-    data_len: usize,
+    pub(crate) data_len: usize,
     data_digest: u64,
     /// Every tile's packets as read by [`extend`](Self::extend).
     pub(crate) packets: Option<Box<Packets>>,
@@ -1266,17 +1266,17 @@ impl Codestream {
     ///
     /// `None` otherwise, where a decoder works the estimate out each time.
     pub(crate) fn estimate_end(&self) -> Option<usize> {
-        let plain = |kind: Kind| {
+        let plain = |kind: WarningKind| {
             matches!(
                 kind,
-                Kind::Truncated
-                    | Kind::LengthPastEnd
-                    | Kind::TrailingData
-                    | Kind::TilePartOrder
-                    | Kind::ProfileRestriction
-                    | Kind::HtRestriction
-                    | Kind::HtNotDeclared
-                    | Kind::PackedHeaderSplit
+                WarningKind::Truncated
+                    | WarningKind::LengthPastEnd
+                    | WarningKind::TrailingData
+                    | WarningKind::TilePartOrder
+                    | WarningKind::ProfileRestriction
+                    | WarningKind::HtRestriction
+                    | WarningKind::HtNotDeclared
+                    | WarningKind::PackedHeaderSplit
             )
         };
         let tile = self.tiles.first()?.as_deref()?;

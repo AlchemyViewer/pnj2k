@@ -29,29 +29,15 @@ fn params(options: &Options) -> Result<TranscodeParams, JsValue> {
     Ok(params)
 }
 
-/// The transcoder kept for `params`: made again where they changed, as the
-/// transcoder's parameters are its own from when it is made.
-fn kept(
-    slot: &mut Option<(TranscodeParams, pnj2k::transcode::Transcoder)>,
-    params: TranscodeParams,
-) -> &mut pnj2k::transcode::Transcoder {
-    if slot.as_ref().is_none_or(|(p, _)| *p != params) {
-        *slot = Some((params, pnj2k::transcode::Transcoder::new(params)));
-    }
-    let Some((_, transcoder)) = slot else {
-        unreachable!("the slot was filled above")
-    };
-    transcoder
-}
-
 /// Transcodes `data`, which `cs` was parsed from, as `params` asks.
 fn run(
-    slot: &mut Option<(TranscodeParams, pnj2k::transcode::Transcoder)>,
+    transcoder: &mut pnj2k::transcode::Transcoder,
     params: TranscodeParams,
     cs: &pnj2k::Codestream,
     data: &[u8],
 ) -> Result<Transcoded, JsValue> {
-    let made = kept(slot, params).transcode(cs, data).map_err(js::thrown)?;
+    transcoder.set_params(params);
+    let made = transcoder.transcode(cs, data).map_err(js::thrown)?;
     let o = Object::new();
     // Setting a property of a new, ordinary object cannot fail.
     let _ = Reflect::set(&o, &"data".into(), &Uint8Array::from(made.bytes.as_slice()));
@@ -65,9 +51,15 @@ fn run(
 /// A transcode rewrites the coded data without decoding it to pixels, and
 /// decodes at full quality to the samples the input decodes to.
 #[wasm_bindgen]
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Transcoder {
-    inner: Option<(TranscodeParams, pnj2k::transcode::Transcoder)>,
+    inner: pnj2k::transcode::Transcoder,
+}
+
+impl Default for Transcoder {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 #[wasm_bindgen]
@@ -76,7 +68,9 @@ impl Transcoder {
     #[wasm_bindgen(constructor)]
     #[must_use]
     pub fn new() -> Transcoder {
-        Self::default()
+        Self {
+            inner: pnj2k::transcode::Transcoder::new(TranscodeParams::new()),
+        }
     }
 
     /// Transcodes the data `codestream` holds: a whole file, or a prefix,
@@ -110,8 +104,8 @@ impl Transcoder {
 
 thread_local! {
     /// The transcoder of [`transcode`]'s calls.
-    static TRANSCODER: RefCell<Option<(TranscodeParams, pnj2k::transcode::Transcoder)>> =
-        const { RefCell::new(None) };
+    static TRANSCODER: RefCell<pnj2k::transcode::Transcoder> =
+        RefCell::new(pnj2k::transcode::Transcoder::new(TranscodeParams::new()));
 }
 
 /// Transcodes a Part 1 codestream to an HTJ2K one, or a JP2 file to a JPH
@@ -139,5 +133,5 @@ pub fn transcode(
     let params = params(&options)?;
     let cs = pnj2k::Codestream::parse(data, pnj2k::ParseOptions::new().mode(mode).limits(limits))
         .map_err(js::thrown)?;
-    TRANSCODER.with_borrow_mut(|slot| run(slot, params, &cs, data))
+    TRANSCODER.with_borrow_mut(|t| run(t, params, &cs, data))
 }

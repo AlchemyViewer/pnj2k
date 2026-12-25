@@ -1,6 +1,8 @@
 //! Probing, and the codestream object: parsed once, decoded many times,
 //! extended as bytes arrive.
 
+use std::ptr;
+
 use pnj2k::{Codestream, Info, Progression};
 
 use crate::decoder::{
@@ -24,6 +26,24 @@ use crate::types::{
 #[derive(Debug)]
 pub struct pnj2k_codestream {
     cs: Codestream,
+}
+
+// What `pnj2k_codestream::of` rests on: the handle is its codestream and
+// nothing beside it. `repr(transparent)` would promise as much, but cbindgen
+// takes such a struct for another name of its field's type, and writes that
+// type's name in the header.
+const _: () = assert!(
+    size_of::<pnj2k_codestream>() == size_of::<Codestream>()
+        && align_of::<pnj2k_codestream>() == align_of::<Codestream>()
+        && std::mem::offset_of!(pnj2k_codestream, cs) == 0
+);
+
+impl pnj2k_codestream {
+    /// `cs` as a handle, where it lies: a stream's, which stays the
+    /// stream's. Only to be read through, and for as long as `cs` could be.
+    pub(crate) fn of(cs: &Codestream) -> *const Self {
+        ptr::from_ref(cs).cast()
+    }
 }
 
 /// An info as C sees it.
@@ -63,7 +83,8 @@ fn info_out(i: &Info, max_reduce: u8) -> pnj2k_info {
         reversible: i.reversible,
         colour_transform: i.colour_transform,
         jp2: i.jp2,
-        reserved: [0; 3],
+        ht: i.ht(),
+        reserved: [0; 2],
     }
 }
 
@@ -431,6 +452,33 @@ pub unsafe extern "C" fn pnj2k_codestream_comment(
         // SAFETY: as this function's contract.
         unsafe { write_out(out, &value) }
     })
+}
+
+/// The most resolution levels a decode can discard and still give an image
+/// of at least `width` by `height` pixels.
+///
+/// It is what to set `pnj2k_decode_params.reduce` to for a thumbnail of that
+/// size: never more than `pnj2k_info.max_reduce`, and 0 where the image
+/// itself is smaller. The sizes are those of the whole image, as a decode of
+/// no region gives it. 0 for NULL, and after an internal error, a panic
+/// caught at the boundary.
+///
+/// # Safety
+///
+/// `cs` is NULL or a codestream from `pnj2k_codestream_parse` or
+/// `pnj2k_codestream_parse_main_header`, not yet freed, that no thread is
+/// extending or parsing again.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pnj2k_codestream_reduce_for(
+    cs: *const pnj2k_codestream,
+    width: u32,
+    height: u32,
+) -> u32 {
+    catch(|| {
+        // SAFETY: as this function's contract.
+        unsafe { cs.as_ref() }.map_or(0, |c| c.cs.reduce_for(width, height).into())
+    })
+    .unwrap_or(0)
 }
 
 /// Fills `out` with how much of the codestream `data` holds.

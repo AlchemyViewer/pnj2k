@@ -255,6 +255,25 @@ impl Markers {
     /// ([`TileParts::One`]).
     pub const PPT: Self = Self(0x40);
 
+    /// The flags, each a bit, which stay as they are from release to
+    /// release.
+    #[must_use]
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    /// The flags of [`bits`](Self::bits).
+    ///
+    /// `None` where `bits` sets one that is none of these flags.
+    #[must_use]
+    pub const fn from_bits(bits: u8) -> Option<Self> {
+        if bits & !0x7F == 0 {
+            Some(Self(bits))
+        } else {
+            None
+        }
+    }
+
     /// Whether every marker of `other` is asked for.
     #[must_use]
     pub const fn contains(self, other: Self) -> bool {

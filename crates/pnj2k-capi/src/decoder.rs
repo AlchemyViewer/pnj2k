@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::{ptr, slice};
 
 use pnj2k::{
-    Codestream, DecodeRequest, Decoder, Error, Limits, Mode, Warning,
+    Codestream, DecodeRequest, Decoder, Error, Limits, Mode, Warning, WarningKind,
     decode::{Executor, ImageMut, PixelFormat, Plane, Planes, Reach, Samples},
 };
 
@@ -397,116 +397,65 @@ pub(crate) unsafe fn write_warning(
     unsafe { write_out(out, &value) }
 }
 
-/// A warning's kind, marker code, offset and tile.
+/// A warning's kind, marker code or box type, offset and tile, each 0 where
+/// it names none.
 pub(crate) fn warning_fields(w: &Warning) -> (pnj2k_warning_kind, u32, u64, u32) {
-    use pnj2k_warning_kind::{
-        PNJ2K_WARNING_BAD_HT_CODE_BLOCK, PNJ2K_WARNING_BAD_PACKET_HEADER,
-        PNJ2K_WARNING_BAD_SEGMENT_LENGTH, PNJ2K_WARNING_BAD_SEGMENTATION_SYMBOL,
-        PNJ2K_WARNING_BAD_TERMINATION, PNJ2K_WARNING_BAD_TILE_INDEX,
-        PNJ2K_WARNING_COLOUR_TRANSFORM_DEPTH, PNJ2K_WARNING_COLOUR_TRANSFORM_SKIPPED,
-        PNJ2K_WARNING_DUPLICATE_SEGMENT, PNJ2K_WARNING_HT_NOT_DECLARED,
-        PNJ2K_WARNING_HT_RESTRICTION, PNJ2K_WARNING_INVALID_BOX, PNJ2K_WARNING_INVALID_SEGMENT,
-        PNJ2K_WARNING_LENGTH_MISMATCH, PNJ2K_WARNING_LENGTH_PAST_END,
-        PNJ2K_WARNING_MARKER_IN_CODE_BLOCK, PNJ2K_WARNING_MISPLACED_BOX,
-        PNJ2K_WARNING_MISPLACED_MARKER, PNJ2K_WARNING_MISSING_BOX, PNJ2K_WARNING_MISSING_EPH,
-        PNJ2K_WARNING_MISSING_TILE, PNJ2K_WARNING_NO_TILE_PARTS, PNJ2K_WARNING_OTHER,
-        PNJ2K_WARNING_PACKED_HEADER_SPLIT, PNJ2K_WARNING_PROFILE_RESTRICTION,
-        PNJ2K_WARNING_PROGRESSION_SAMPLING, PNJ2K_WARNING_SEGMENT_OVERRUN,
-        PNJ2K_WARNING_TILE_PART_ORDER, PNJ2K_WARNING_TOO_MANY_PASSES,
-        PNJ2K_WARNING_TOO_MANY_VOLUMES, PNJ2K_WARNING_TRAILING_DATA,
-        PNJ2K_WARNING_TRAILING_PACKET_DATA, PNJ2K_WARNING_TRUNCATED, PNJ2K_WARNING_UNKNOWN_MARKER,
+    let code = match (w.marker(), w.box_type()) {
+        (Some(code), _) => code.into(),
+        (None, Some(kind)) => u32::from_be_bytes(kind),
+        (None, None) => 0,
     };
-    let at = |offset: &usize| *offset as u64;
-    match w {
-        Warning::Truncated => (PNJ2K_WARNING_TRUNCATED, 0, 0, 0),
-        Warning::TrailingData { offset } => (PNJ2K_WARNING_TRAILING_DATA, 0, at(offset), 0),
-        Warning::TrailingPacketData { offset } => {
-            (PNJ2K_WARNING_TRAILING_PACKET_DATA, 0, at(offset), 0)
-        }
-        Warning::LengthPastEnd { offset } => (PNJ2K_WARNING_LENGTH_PAST_END, 0, at(offset), 0),
-        Warning::LengthMismatch { offset } => (PNJ2K_WARNING_LENGTH_MISMATCH, 0, at(offset), 0),
-        Warning::UnknownMarker { code, offset, .. } => {
-            (PNJ2K_WARNING_UNKNOWN_MARKER, (*code).into(), at(offset), 0)
-        }
-        Warning::SegmentOverrun { code, offset } => {
-            (PNJ2K_WARNING_SEGMENT_OVERRUN, (*code).into(), at(offset), 0)
-        }
-        Warning::BadSegmentLength { code, offset } => (
-            PNJ2K_WARNING_BAD_SEGMENT_LENGTH,
-            (*code).into(),
-            at(offset),
-            0,
-        ),
-        Warning::InvalidSegment { code, offset } => {
-            (PNJ2K_WARNING_INVALID_SEGMENT, (*code).into(), at(offset), 0)
-        }
-        Warning::PackedHeaderSplit { code, offset } => (
-            PNJ2K_WARNING_PACKED_HEADER_SPLIT,
-            (*code).into(),
-            at(offset),
-            0,
-        ),
-        Warning::MisplacedMarker { code, offset } => (
-            PNJ2K_WARNING_MISPLACED_MARKER,
-            (*code).into(),
-            at(offset),
-            0,
-        ),
-        Warning::DuplicateSegment { code, offset } => (
-            PNJ2K_WARNING_DUPLICATE_SEGMENT,
-            (*code).into(),
-            at(offset),
-            0,
-        ),
-        Warning::NoTileParts => (PNJ2K_WARNING_NO_TILE_PARTS, 0, 0, 0),
-        Warning::MissingTile { tile } => (PNJ2K_WARNING_MISSING_TILE, 0, 0, *tile),
-        Warning::TilePartOrder { offset } => (PNJ2K_WARNING_TILE_PART_ORDER, 0, at(offset), 0),
-        Warning::BadTileIndex { offset } => (PNJ2K_WARNING_BAD_TILE_INDEX, 0, at(offset), 0),
-        Warning::BadPacketHeader { tile } => (PNJ2K_WARNING_BAD_PACKET_HEADER, 0, 0, *tile),
-        Warning::MissingEph { tile } => (PNJ2K_WARNING_MISSING_EPH, 0, 0, *tile),
-        Warning::MarkerInCodeBlock { tile } => (PNJ2K_WARNING_MARKER_IN_CODE_BLOCK, 0, 0, *tile),
-        Warning::TooManyPasses { tile } => (PNJ2K_WARNING_TOO_MANY_PASSES, 0, 0, *tile),
-        Warning::BackgroundPastMb { tile } => (
-            pnj2k_warning_kind::PNJ2K_WARNING_BACKGROUND_PAST_MB,
-            0,
-            0,
-            *tile,
-        ),
-        Warning::BadSegmentationSymbol { tile } => {
-            (PNJ2K_WARNING_BAD_SEGMENTATION_SYMBOL, 0, 0, *tile)
-        }
-        Warning::BadTermination { tile } => (PNJ2K_WARNING_BAD_TERMINATION, 0, 0, *tile),
-        Warning::BadHtCodeBlock { tile } => (PNJ2K_WARNING_BAD_HT_CODE_BLOCK, 0, 0, *tile),
-        Warning::ColourTransformSkipped { tile } => {
-            (PNJ2K_WARNING_COLOUR_TRANSFORM_SKIPPED, 0, 0, *tile)
-        }
-        Warning::ColourTransformDepth { tile } => {
-            (PNJ2K_WARNING_COLOUR_TRANSFORM_DEPTH, 0, 0, *tile)
-        }
-        Warning::TooManyVolumes { tile } => (PNJ2K_WARNING_TOO_MANY_VOLUMES, 0, 0, *tile),
-        Warning::ProgressionSampling { tile } => (PNJ2K_WARNING_PROGRESSION_SAMPLING, 0, 0, *tile),
-        Warning::HtNotDeclared => (PNJ2K_WARNING_HT_NOT_DECLARED, 0, 0, 0),
-        Warning::ProfileRestriction { .. } => (PNJ2K_WARNING_PROFILE_RESTRICTION, 0, 0, 0),
-        Warning::HtRestriction { .. } => (PNJ2K_WARNING_HT_RESTRICTION, 0, 0, 0),
-        Warning::MissingBox { kind } => {
-            (PNJ2K_WARNING_MISSING_BOX, u32::from_be_bytes(*kind), 0, 0)
-        }
-        Warning::MisplacedBox { kind, offset } => (
-            PNJ2K_WARNING_MISPLACED_BOX,
-            u32::from_be_bytes(*kind),
-            at(offset),
-            0,
-        ),
-        Warning::InvalidBox { kind, offset } => (
-            PNJ2K_WARNING_INVALID_BOX,
-            u32::from_be_bytes(*kind),
-            at(offset),
-            0,
-        ),
-        // A variant added to the library before it is given a C kind here
+    (
+        warning_kind(w.kind()),
+        code,
+        w.offset().unwrap_or(0) as u64,
+        w.tile().unwrap_or(0),
+    )
+}
+
+/// A warning's kind as C sees it.
+fn warning_kind(kind: WarningKind) -> pnj2k_warning_kind {
+    use WarningKind as K;
+    use pnj2k_warning_kind as C;
+    match kind {
+        K::Truncated => C::PNJ2K_WARNING_TRUNCATED,
+        K::TrailingData => C::PNJ2K_WARNING_TRAILING_DATA,
+        K::LengthPastEnd => C::PNJ2K_WARNING_LENGTH_PAST_END,
+        K::LengthMismatch => C::PNJ2K_WARNING_LENGTH_MISMATCH,
+        K::UnknownMarker => C::PNJ2K_WARNING_UNKNOWN_MARKER,
+        K::SegmentOverrun => C::PNJ2K_WARNING_SEGMENT_OVERRUN,
+        K::BadSegmentLength => C::PNJ2K_WARNING_BAD_SEGMENT_LENGTH,
+        K::InvalidSegment => C::PNJ2K_WARNING_INVALID_SEGMENT,
+        K::PackedHeaderSplit => C::PNJ2K_WARNING_PACKED_HEADER_SPLIT,
+        K::MisplacedMarker => C::PNJ2K_WARNING_MISPLACED_MARKER,
+        K::DuplicateSegment => C::PNJ2K_WARNING_DUPLICATE_SEGMENT,
+        K::NoTileParts => C::PNJ2K_WARNING_NO_TILE_PARTS,
+        K::MissingTile => C::PNJ2K_WARNING_MISSING_TILE,
+        K::TilePartOrder => C::PNJ2K_WARNING_TILE_PART_ORDER,
+        K::BadTileIndex => C::PNJ2K_WARNING_BAD_TILE_INDEX,
+        K::BadPacketHeader => C::PNJ2K_WARNING_BAD_PACKET_HEADER,
+        K::TrailingPacketData => C::PNJ2K_WARNING_TRAILING_PACKET_DATA,
+        K::MissingEph => C::PNJ2K_WARNING_MISSING_EPH,
+        K::MarkerInCodeBlock => C::PNJ2K_WARNING_MARKER_IN_CODE_BLOCK,
+        K::TooManyPasses => C::PNJ2K_WARNING_TOO_MANY_PASSES,
+        K::BackgroundPastMb => C::PNJ2K_WARNING_BACKGROUND_PAST_MB,
+        K::BadSegmentationSymbol => C::PNJ2K_WARNING_BAD_SEGMENTATION_SYMBOL,
+        K::BadTermination => C::PNJ2K_WARNING_BAD_TERMINATION,
+        K::BadHtCodeBlock => C::PNJ2K_WARNING_BAD_HT_CODE_BLOCK,
+        K::ColourTransformSkipped => C::PNJ2K_WARNING_COLOUR_TRANSFORM_SKIPPED,
+        K::ColourTransformDepth => C::PNJ2K_WARNING_COLOUR_TRANSFORM_DEPTH,
+        K::TooManyVolumes => C::PNJ2K_WARNING_TOO_MANY_VOLUMES,
+        K::ProgressionSampling => C::PNJ2K_WARNING_PROGRESSION_SAMPLING,
+        K::HtNotDeclared => C::PNJ2K_WARNING_HT_NOT_DECLARED,
+        K::ProfileRestriction => C::PNJ2K_WARNING_PROFILE_RESTRICTION,
+        K::HtRestriction => C::PNJ2K_WARNING_HT_RESTRICTION,
+        K::MissingBox => C::PNJ2K_WARNING_MISSING_BOX,
+        K::MisplacedBox => C::PNJ2K_WARNING_MISPLACED_BOX,
+        K::InvalidBox => C::PNJ2K_WARNING_INVALID_BOX,
+        // A kind added to the library before it is given one here
         // (`tests::every_warning_has_a_kind_of_its_own` fails until it is):
         // the message names it.
-        _ => (PNJ2K_WARNING_OTHER, 0, 0, 0),
+        _ => C::PNJ2K_WARNING_OTHER,
     }
 }
 
@@ -540,26 +489,19 @@ pub unsafe extern "C" fn pnj2k_decoder_reach(
 /// A reach as C sees it.
 pub(crate) fn reach_out(r: &Reach) -> pnj2k_reach {
     let mut layers = [0; PNJ2K_REACH_LEVELS];
-    // The entries that mean anything run from the first the reach counts,
-    // the levels a decode discarded, to the last.
-    let mut first = None;
-    let mut levels = 0;
-    for (i, slot) in layers.iter_mut().enumerate() {
-        match r.layers(i as u8) {
-            Some(l) => {
-                *slot = l;
-                first.get_or_insert(i);
-                levels = i + 1;
-            }
-            None if first.is_some() => break,
-            None => {}
-        }
+    // The levels a decode discarded, the first that counts, and one past
+    // the last.
+    let (mut first, mut levels) = (None, 0);
+    for (reduce, complete) in r.layers_by_reduce() {
+        layers[usize::from(reduce)] = complete;
+        first.get_or_insert(reduce);
+        levels = u32::from(reduce) + 1;
     }
     pnj2k_reach {
         struct_size: size_of::<pnj2k_reach>(),
-        levels: levels as u32,
+        levels,
         complete: r.is_complete(),
-        first: first.unwrap_or(0) as u8,
+        first: first.unwrap_or(0),
         layers,
     }
 }

@@ -205,69 +205,6 @@ pub fn encode(
     Ok(bytes)
 }
 
-#[cfg(test)]
-mod encode_tests {
-    use super::*;
-
-    #[test]
-    fn unweighted_lossless_encode_round_trips() {
-        let pixels: Vec<u8> = (0..16 * 16 * 3).map(|i| (i * 37) as u8).collect();
-        let bytes = encode(&pixels, 16, 16, 3, true, &[0], false).unwrap();
-        let planes = decode_planes(&bytes, 0, 0).unwrap();
-        assert_eq!(planes.len(), 3);
-        for (channel, plane) in planes.iter().enumerate() {
-            let expected: Vec<i32> = pixels
-                .iter()
-                .skip(channel)
-                .step_by(3)
-                .map(|&v| i32::from(v))
-                .collect();
-            assert_eq!(plane.samples, expected);
-        }
-    }
-
-    #[test]
-    fn a_decode_over_threads_gives_the_pixels_of_one() {
-        let pixels: Vec<u8> = (0..128 * 128 * 3).map(|i| (i * 37) as u8).collect();
-        let bytes = encode(&pixels, 128, 128, 3, true, &[0], false).unwrap();
-        let mut decoder = OpenJpeg::default();
-        let one = decoder.decode(&bytes, 0).unwrap();
-        assert_eq!(one.data, pixels);
-        // A library built with no thread support decodes on one alone.
-        if decoder.set_threads(4) {
-            assert_eq!(decoder.decode(&bytes, 0).unwrap(), one);
-        }
-        assert!(decoder.set_threads(1));
-        assert_eq!(decoder.decode(&bytes, 0).unwrap(), one);
-    }
-
-    #[test]
-    fn weighted_encode_requires_the_installed_hook() {
-        let pixels = vec![128u8; 16 * 16 * 3];
-        let encoded = encode(&pixels, 16, 16, 3, false, &[200], true);
-        if cfg!(openjpeg_component_weights) {
-            let bytes = encoded.unwrap();
-            assert_eq!(decode_planes(&bytes, 0, 0).unwrap().len(), 3);
-        } else {
-            assert_eq!(
-                encoded.unwrap_err().0,
-                "OpenJPEG component weighting requires a viewer-patched library"
-            );
-        }
-    }
-
-    #[test]
-    fn weights_remain_a_noop_for_reversible_or_fewer_than_three_components() {
-        for (reversible, components) in [(true, 3u8), (false, 1), (false, 2)] {
-            let pixels = vec![128u8; 16 * 16 * usize::from(components)];
-            let encode_with = |weighted| {
-                encode(&pixels, 16, 16, components, reversible, &[200], weighted).unwrap()
-            };
-            assert_eq!(encode_with(true), encode_with(false));
-        }
-    }
-}
-
 /// A component as OpenJPEG decodes it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plane {
@@ -654,4 +591,67 @@ fn decode_with<T>(
         return Err(Error::new("OpenJPEG: a component was not decoded"));
     }
     take(comps)
+}
+
+#[cfg(test)]
+mod encode_tests {
+    use super::*;
+
+    #[test]
+    fn unweighted_lossless_encode_round_trips() {
+        let pixels: Vec<u8> = (0..16 * 16 * 3).map(|i| (i * 37) as u8).collect();
+        let bytes = encode(&pixels, 16, 16, 3, true, &[0], false).unwrap();
+        let planes = decode_planes(&bytes, 0, 0).unwrap();
+        assert_eq!(planes.len(), 3);
+        for (channel, plane) in planes.iter().enumerate() {
+            let expected: Vec<i32> = pixels
+                .iter()
+                .skip(channel)
+                .step_by(3)
+                .map(|&v| i32::from(v))
+                .collect();
+            assert_eq!(plane.samples, expected);
+        }
+    }
+
+    #[test]
+    fn a_decode_over_threads_gives_the_pixels_of_one() {
+        let pixels: Vec<u8> = (0..128 * 128 * 3).map(|i| (i * 37) as u8).collect();
+        let bytes = encode(&pixels, 128, 128, 3, true, &[0], false).unwrap();
+        let mut decoder = OpenJpeg::default();
+        let one = decoder.decode(&bytes, 0).unwrap();
+        assert_eq!(one.data, pixels);
+        // A library built with no thread support decodes on one alone.
+        if decoder.set_threads(4) {
+            assert_eq!(decoder.decode(&bytes, 0).unwrap(), one);
+        }
+        assert!(decoder.set_threads(1));
+        assert_eq!(decoder.decode(&bytes, 0).unwrap(), one);
+    }
+
+    #[test]
+    fn weighted_encode_requires_the_installed_hook() {
+        let pixels = vec![128u8; 16 * 16 * 3];
+        let encoded = encode(&pixels, 16, 16, 3, false, &[200], true);
+        if cfg!(openjpeg_component_weights) {
+            let bytes = encoded.unwrap();
+            assert_eq!(decode_planes(&bytes, 0, 0).unwrap().len(), 3);
+        } else {
+            assert_eq!(
+                encoded.unwrap_err().0,
+                "OpenJPEG component weighting requires a viewer-patched library"
+            );
+        }
+    }
+
+    #[test]
+    fn weights_remain_a_noop_for_reversible_or_fewer_than_three_components() {
+        for (reversible, components) in [(true, 3u8), (false, 1), (false, 2)] {
+            let pixels = vec![128u8; 16 * 16 * usize::from(components)];
+            let encode_with = |weighted| {
+                encode(&pixels, 16, 16, components, reversible, &[200], weighted).unwrap()
+            };
+            assert_eq!(encode_with(true), encode_with(false));
+        }
+    }
 }

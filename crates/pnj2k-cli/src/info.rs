@@ -203,7 +203,7 @@ fn reduced(offset: u32, len: u32, reduce: u8) -> u64 {
 
 /// The reach's complete layers for each number of discarded levels.
 fn reach_layers(reach: &Reach) -> Vec<u16> {
-    (0..=32).map_while(|r| reach.layers(r)).collect()
+    reach.layers_by_reduce().map(|(_, layers)| layers).collect()
 }
 
 /// Component `c`'s decomposition levels in the main header: those of a

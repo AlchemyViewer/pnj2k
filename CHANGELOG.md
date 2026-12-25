@@ -57,8 +57,25 @@ Notable changes to the pnj2k crates. The format follows
   `codestream` gives what to decode, and `reset` begins the next file with
   the memory of the last. It makes the calls a program had to choose among
   itself: `parse`, `parse_main_header`, `extend` and `parse_again`.
-  `Stream::new` takes the options `parse` does. The JavaScript
+  `Stream::new` takes the options `parse` does, and `parsed_len` says how
+  many of the file's bytes the codestream was parsed from. The JavaScript
   `Codestream` is built on it.
+- C API: `pnj2k_stream`, which is `Stream` for C: `pnj2k_stream_new`,
+  `_update`, `_codestream`, `_get_state`, `_parsed_len`, `_reset` and
+  `_free`. A C program decodes a file as it arrives without choosing among
+  `pnj2k_codestream_parse`, `_parse_main_header`, `_extend` and
+  `_parse_again` itself. Also `pnj2k_codestream_reduce_for`, which is
+  `Codestream::reduce_for`, and `pnj2k_info.ht`, whether the codestream is
+  an HTJ2K one.
+- `Warning::kind` gives a `WarningKind`, whose `name` stays as it is from
+  release to release, and `Warning::offset`, `tile`, `marker` and
+  `box_type` give the place a warning names. The C and JavaScript bindings
+  take a warning apart with them.
+- `Transcoder::set_params`, as `Encoder` has it, keeps the working memory
+  from one set of parameters to the next, where a program had to make
+  another transcoder. The C and JavaScript transcoders do so now.
+- `Reach::layers_by_reduce`, `Markers::bits` and `from_bits`, and
+  `Info::ht`.
 - `PixelFormat::Rgba8` (C: `PNJ2K_FORMAT_RGBA8`) is taken for images of
   one to three channels, where it was refused: grey is put into red,
   green and blue, and alpha is 255 where there is none. Under the

@@ -46,6 +46,7 @@ mod encoder;
 mod ffi;
 mod params;
 mod pool;
+mod stream;
 mod transcoder;
 mod types;
 
@@ -62,6 +63,8 @@ pub use encoder::*;
 #[doc(inline)]
 pub use pool::*;
 #[doc(inline)]
+pub use stream::*;
+#[doc(inline)]
 pub use transcoder::*;
 #[doc(inline)]
 pub use types::*;
@@ -73,7 +76,7 @@ mod tests;
 // handles cross the boundary as raw pointers, which the compiler checks
 // nothing of: decoders, encoders, transcoders, planes and tokens move
 // between threads, with the warnings and reach a decoder keeps, and
-// codestreams, planes and pools are shared.
+// codestreams, streams, planes and pools are shared.
 const _: () = {
     const fn send<T: Send>() {}
     const fn sync<T: Sync>() {}
@@ -86,6 +89,8 @@ const _: () = {
     sync::<pnj2k::decode::Plane>();
     send::<pnj2k::Codestream>();
     sync::<pnj2k::Codestream>();
+    send::<pnj2k::Stream>();
+    sync::<pnj2k::Stream>();
     send::<pnj2k_cancel>();
     sync::<pnj2k_cancel>();
     send::<pnj2k_pool>();

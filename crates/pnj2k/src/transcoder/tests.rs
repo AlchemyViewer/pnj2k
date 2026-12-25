@@ -1309,6 +1309,43 @@ fn a_transcoder_is_kept_between_codestreams() {
     }
 }
 
+/// A transcoder set to other parameters gives what a new one of them
+/// gives, there and back: of an image of two layers, which `Exact` tells
+/// apart, and of 12 bits, which a bound of 8 cuts.
+#[test]
+fn a_transcoder_is_kept_between_parameters() {
+    let (w, h) = (64u32, 48u32);
+    let px: Vec<u16> = texture(w, h, 1, 5)
+        .iter()
+        .map(|&v| u16::from(v) << 4 | 9)
+        .collect();
+    let image = ImageRef16::new(&px, w, h, w as usize, 1).precision(12);
+    let params = EncodeParams::builder()
+        .reversible(true)
+        .layers(&[Layer::Bytes(900), Layer::All])
+        .build()
+        .unwrap();
+    let bytes = Encoder::new(params).encode(&image).unwrap();
+    let cs = Codestream::parse(&bytes, Mode::Strict).unwrap();
+    let mut transcoder = Transcoder::new(TranscodeParams::new());
+    let mut made = Vec::new();
+    for params in [
+        TranscodeParams::new().layers(Layers::Exact),
+        TranscodeParams::new().magnitude_bound(Some(8)),
+        TranscodeParams::new(),
+        TranscodeParams::new().layers(Layers::Exact),
+    ] {
+        transcoder.set_params(params);
+        assert_eq!(*transcoder.params(), params);
+        let kept = transcoder.transcode(&cs, &bytes).unwrap();
+        let fresh = Transcoder::new(params).transcode(&cs, &bytes).unwrap();
+        assert!(kept == fresh, "{params:?}");
+        made.push(kept.bytes);
+    }
+    assert!(made[0] != made[1] && made[0] != made[2] && made[1] != made[2]);
+    assert!(made[0] == made[3]);
+}
+
 /// Runs a set of jobs on the caller's thread, the last first.
 struct Backwards(usize);
 

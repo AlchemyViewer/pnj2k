@@ -894,26 +894,56 @@ fn box_name(kind: &[u8; 4]) -> String {
         .collect()
 }
 
-/// Makes [`Kind`] of the variants of [`Warning`], which the match holds to
-/// be every one.
+/// Makes [`WarningKind`] of the variants of [`Warning`], which the match
+/// holds to be every one.
 macro_rules! kinds {
     ($($kind:ident,)*) => {
         /// Which [`Warning`] a warning is, whatever place it names.
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        pub(crate) enum Kind {
-            $($kind,)*
+        ///
+        /// [`Warning::kind`] gives it.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        #[non_exhaustive]
+        pub enum WarningKind {
+            $(
+                #[doc = concat!("[`Warning::", stringify!($kind), "`].")]
+                $kind,
+            )*
         }
 
-        impl Kind {
-            /// Every kind, each at the place its number gives.
-            const ALL: &[Self] = &[$(Self::$kind,)*];
+        impl WarningKind {
+            /// Every kind.
+            // Each at the place its number gives.
+            pub const ALL: &'static [Self] = &[$(Self::$kind,)*];
+
+            /// The kind's name, that of its [`Warning`]: `"Truncated"`.
+            ///
+            /// It stays as it is from release to release, for a log to be
+            /// searched by and for bindings to other languages to hand on.
+            #[must_use]
+            pub const fn name(self) -> &'static str {
+                match self {
+                    $(Self::$kind => stringify!($kind),)*
+                }
+            }
         }
 
         impl Warning {
-            /// The warning's kind.
-            pub(crate) fn kind(&self) -> Kind {
+            /// Which warning it is, without the place it names.
+            ///
+            /// # Examples
+            ///
+            /// ```
+            /// use pnj2k::{Warning, WarningKind};
+            ///
+            /// let warning = Warning::MissingTile { tile: 3 };
+            /// assert_eq!(warning.kind(), WarningKind::MissingTile);
+            /// assert_eq!(warning.kind().name(), "MissingTile");
+            /// assert_eq!((warning.tile(), warning.offset()), (Some(3), None));
+            /// ```
+            #[must_use]
+            pub const fn kind(&self) -> WarningKind {
                 match self {
-                    $(Self::$kind { .. } => Kind::$kind,)*
+                    $(Self::$kind { .. } => WarningKind::$kind,)*
                 }
             }
         }
@@ -957,27 +987,128 @@ kinds! {
     InvalidBox,
 }
 
+/// The place a [`Warning`] names, as far as it names one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Place {
+    offset: Option<usize>,
+    tile: Option<u32>,
+    marker: Option<u16>,
+    box_type: Option<[u8; 4]>,
+}
+
+impl Warning {
+    /// The place the warning names. No variant is left to a wildcard, so
+    /// that one added says here what it names.
+    fn place(&self) -> Place {
+        let nowhere = Place::default();
+        match *self {
+            Self::Truncated
+            | Self::NoTileParts
+            | Self::HtNotDeclared
+            | Self::ProfileRestriction { .. }
+            | Self::HtRestriction { .. } => nowhere,
+            Self::TrailingData { offset }
+            | Self::LengthPastEnd { offset }
+            | Self::LengthMismatch { offset }
+            | Self::TilePartOrder { offset }
+            | Self::BadTileIndex { offset }
+            | Self::TrailingPacketData { offset } => Place {
+                offset: Some(offset),
+                ..nowhere
+            },
+            Self::UnknownMarker { code, offset, .. }
+            | Self::SegmentOverrun { code, offset }
+            | Self::BadSegmentLength { code, offset }
+            | Self::InvalidSegment { code, offset }
+            | Self::PackedHeaderSplit { code, offset }
+            | Self::MisplacedMarker { code, offset }
+            | Self::DuplicateSegment { code, offset } => Place {
+                offset: Some(offset),
+                marker: Some(code),
+                ..nowhere
+            },
+            Self::MissingTile { tile }
+            | Self::BadPacketHeader { tile }
+            | Self::MissingEph { tile }
+            | Self::MarkerInCodeBlock { tile }
+            | Self::TooManyPasses { tile }
+            | Self::BackgroundPastMb { tile }
+            | Self::BadSegmentationSymbol { tile }
+            | Self::BadTermination { tile }
+            | Self::BadHtCodeBlock { tile }
+            | Self::ColourTransformSkipped { tile }
+            | Self::ColourTransformDepth { tile }
+            | Self::TooManyVolumes { tile }
+            | Self::ProgressionSampling { tile } => Place {
+                tile: Some(tile),
+                ..nowhere
+            },
+            Self::MissingBox { kind } => Place {
+                box_type: Some(kind),
+                ..nowhere
+            },
+            Self::MisplacedBox { kind, offset } | Self::InvalidBox { kind, offset } => Place {
+                offset: Some(offset),
+                box_type: Some(kind),
+                ..nowhere
+            },
+        }
+    }
+
+    /// Where in the data it is, in bytes from the data's start.
+    ///
+    /// `None` for a warning that names no offset.
+    #[must_use]
+    pub fn offset(&self) -> Option<usize> {
+        self.place().offset
+    }
+
+    /// The tile it is of.
+    ///
+    /// `None` for a warning that names no tile.
+    #[must_use]
+    pub fn tile(&self) -> Option<u32> {
+        self.place().tile
+    }
+
+    /// The code of the marker it is of, as `0xFF52` for COD.
+    ///
+    /// `None` for a warning that names no marker.
+    #[must_use]
+    pub fn marker(&self) -> Option<u16> {
+        self.place().marker
+    }
+
+    /// The type of the JP2 box it is of, as `*b"ihdr"`.
+    ///
+    /// `None` for a warning that names no box.
+    #[must_use]
+    pub fn box_type(&self) -> Option<[u8; 4]> {
+        self.place().box_type
+    }
+}
+
 /// The kinds of warning a parse or decode met, a bit for each: those of the
 /// warnings dropped past [`MAX_WARNINGS`] among them, so that what is
 /// decided from what was met is decided from these, never from the list.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Kinds(u64);
 
-const _: () = assert!(Kind::ALL.len() < 64, "a bit for each kind");
+const _: () = assert!(WarningKind::ALL.len() < 64, "a bit for each kind");
 
 impl Kinds {
-    fn insert(&mut self, kind: Kind) {
+    fn insert(&mut self, kind: WarningKind) {
         self.0 |= 1 << kind as u32;
     }
 
-    pub(crate) fn contains(self, kind: Kind) -> bool {
+    pub(crate) fn contains(self, kind: WarningKind) -> bool {
         self.0 & 1 << kind as u32 != 0
     }
 
-    pub(crate) fn iter(self) -> impl Iterator<Item = Kind> {
+    pub(crate) fn iter(self) -> impl Iterator<Item = WarningKind> {
         let mut left = self.0;
         std::iter::from_fn(move || {
-            let kind = *Kind::ALL.get(left.trailing_zeros() as usize)?;
+            let kind = *WarningKind::ALL.get(left.trailing_zeros() as usize)?;
             left &= left - 1;
             Some(kind)
         })
@@ -1183,15 +1314,22 @@ mod tests {
         w.push(Warning::HtNotDeclared).unwrap();
         w.push(Warning::Truncated).unwrap();
         assert_eq!(w.len(), MAX_WARNINGS);
-        assert!(w.kinds().contains(Kind::HtNotDeclared));
-        assert!(!w.kinds().contains(Kind::MissingTile));
-        let kinds: Vec<Kind> = w.kinds().iter().collect();
+        assert!(w.kinds().contains(WarningKind::HtNotDeclared));
+        assert!(!w.kinds().contains(WarningKind::MissingTile));
+        let kinds: Vec<WarningKind> = w.kinds().iter().collect();
         assert_eq!(
             kinds,
-            [Kind::Truncated, Kind::BadTileIndex, Kind::HtNotDeclared]
+            [
+                WarningKind::Truncated,
+                WarningKind::BadTileIndex,
+                WarningKind::HtNotDeclared
+            ]
         );
         w.truncate(full);
-        assert_eq!(w.kinds().iter().collect::<Vec<_>>(), [Kind::BadTileIndex]);
+        assert_eq!(
+            w.kinds().iter().collect::<Vec<_>>(),
+            [WarningKind::BadTileIndex]
+        );
         assert_eq!(w.len(), MAX_WARNINGS);
         w.truncate(Mark::default());
         assert_eq!(w.kinds(), Kinds::default());
@@ -1236,6 +1374,84 @@ mod tests {
                 proptest::prop_assert_eq!(w.kinds(), kinds);
             }
         }
+    }
+
+    /// The kinds' names, which the JavaScript API hands on as they are:
+    /// a variant renamed or taken away fails here, and one added is added
+    /// here.
+    #[test]
+    fn the_kinds_keep_their_names() {
+        let names: Vec<&str> = WarningKind::ALL.iter().map(|k| k.name()).collect();
+        assert_eq!(
+            names,
+            [
+                "Truncated",
+                "TrailingData",
+                "LengthPastEnd",
+                "LengthMismatch",
+                "UnknownMarker",
+                "SegmentOverrun",
+                "BadSegmentLength",
+                "InvalidSegment",
+                "PackedHeaderSplit",
+                "MisplacedMarker",
+                "DuplicateSegment",
+                "NoTileParts",
+                "MissingTile",
+                "TilePartOrder",
+                "BadTileIndex",
+                "BadPacketHeader",
+                "TrailingPacketData",
+                "MissingEph",
+                "MarkerInCodeBlock",
+                "TooManyPasses",
+                "BackgroundPastMb",
+                "BadSegmentationSymbol",
+                "BadTermination",
+                "BadHtCodeBlock",
+                "ColourTransformSkipped",
+                "ColourTransformDepth",
+                "TooManyVolumes",
+                "ProgressionSampling",
+                "HtNotDeclared",
+                "ProfileRestriction",
+                "HtRestriction",
+                "MissingBox",
+                "MisplacedBox",
+                "InvalidBox",
+            ]
+        );
+    }
+
+    /// A warning gives the place it names, and `None` for what it does not
+    /// (`pnj2k-capi`'s `every_warning_has_a_kind_of_its_own` has every
+    /// variant).
+    #[test]
+    fn a_warning_gives_the_place_it_names() {
+        let place = |w: Warning| (w.offset(), w.tile(), w.marker(), w.box_type());
+        let (code, offset, tile) = (0xFF52, 9, 3);
+        assert_eq!(place(Warning::Truncated), (None, None, None, None));
+        assert_eq!(
+            place(Warning::BadTileIndex { offset }),
+            (Some(9), None, None, None)
+        );
+        assert_eq!(
+            place(Warning::DuplicateSegment { code, offset }),
+            (Some(9), None, Some(0xFF52), None)
+        );
+        assert_eq!(
+            place(Warning::MissingEph { tile }),
+            (None, Some(3), None, None)
+        );
+        let kind = *b"ihdr";
+        assert_eq!(
+            place(Warning::MissingBox { kind }),
+            (None, None, None, Some(*b"ihdr"))
+        );
+        assert_eq!(
+            place(Warning::InvalidBox { kind, offset }),
+            (Some(9), None, None, Some(*b"ihdr"))
+        );
     }
 
     #[test]
