@@ -33,10 +33,12 @@ use crate::{Codestream, Error, ParseOptions, Warning};
 ///
 /// Strict mode judges each update's data as if it were the whole file. So a
 /// strict stream never gives [`StreamState::HeaderOnly`], and an update
-/// whose data ends inside a tile-part's packet data fails with
-/// [`Error::Strict`]`(`[`Warning::LengthPastEnd`]`)`, which may be damage or
-/// only a file still arriving. A later update with more of the file can
-/// succeed.
+/// whose data ends inside the packet data of a tile-part that gives its
+/// length fails with [`Error::Strict`]`(`[`Warning::LengthPastEnd`]`)`,
+/// which may be damage or only a file still arriving. A later update with
+/// more of the file can succeed. Where the data ends anywhere else before
+/// the file does, the stream waits: in a tile-part of length 0, too, which
+/// runs to the end of the codestream.
 ///
 /// # Examples
 ///

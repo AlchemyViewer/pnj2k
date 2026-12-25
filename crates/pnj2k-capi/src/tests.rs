@@ -2607,6 +2607,15 @@ fn a_stream_that_fails_stays_as_it_was() {
         // SAFETY: a live stream.
         unsafe { pnj2k_stream_reset(strict.0) };
     }
+    // A tile-part of length 0 runs to the end of the codestream, so cut in
+    // its packet data it waits.
+    let mut open = file.clone();
+    let sot = open.windows(2).position(|w| w == [0xFF, 0x90]).unwrap();
+    open[sot + 6..sot + 10].fill(0);
+    assert_eq!(strict.update(&dec, &open[..half + 3]), PNJ2K_OK);
+    assert_eq!(strict.at(), (0, 0, false));
+    assert_eq!(strict.update(&dec, &open), PNJ2K_OK);
+    assert_eq!(strict.at(), (2, open.len(), true));
 
     // SAFETY: malformed parameters, which are checked.
     unsafe {

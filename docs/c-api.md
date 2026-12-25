@@ -672,8 +672,10 @@ update.
   same one, as
   [`pnj2k_codestream_parse_again`](#the-next-file) does.
 - **Strict mode** judges each update's data as if it were the whole file.
-  It never gives the main header alone, and refuses data that ends inside
-  a tile-part's packet data with `PNJ2K_STRICT`, until more comes.
+  It never gives the main header alone. It refuses data that ends inside
+  the packet data of a tile-part that gives its length, with
+  `PNJ2K_STRICT`, until more comes, and waits where the data ends
+  anywhere else before the file does.
 
 ## Reach
 

@@ -4052,8 +4052,10 @@ void pnj2k_stream_free(struct pnj2k_stream *stream);
  * last update that succeeded, is not the file's fault.
  *
  * Strict mode judges each update's data as if it were the whole file, so an
- * update whose data ends inside a tile-part's packet data is
- * `PNJ2K_STRICT`, which more of the file may clear.
+ * update whose data ends inside the packet data of a tile-part that gives
+ * its length is `PNJ2K_STRICT`, which more of the file may clear. Where the
+ * data ends anywhere else before the file does, the stream waits: in a
+ * tile-part of length 0, too, which runs to the end of the codestream.
  *
  * The codestream `pnj2k_stream_codestream` gave before the call, and
  * comments read from it, are no longer valid after it.
