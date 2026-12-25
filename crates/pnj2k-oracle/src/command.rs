@@ -304,71 +304,6 @@ fn split(line: &str) -> Result<Vec<String>, Error> {
     Ok(args)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn splits_on_whitespace_and_keeps_quoted_spaces() {
-        let args = split(r#""C:\Program Files\x.exe"  -i {in} -o "" -r {reduce}"#).unwrap();
-        assert_eq!(
-            args,
-            [
-                r"C:\Program Files\x.exe",
-                "-i",
-                "{in}",
-                "-o",
-                "",
-                "-r",
-                "{reduce}"
-            ]
-        );
-        split(r#"a "b"#).unwrap_err();
-    }
-
-    #[test]
-    fn fills_the_placeholders() {
-        let c = Command::new("t", "dec -i {in} -o {out} -reduce {reduce}").unwrap();
-        assert_eq!(
-            c.arguments("a.j2c", "c0.pgm,c1.pgm", 2, 1),
-            ["dec", "-i", "a.j2c", "-o", "c0.pgm,c1.pgm", "-reduce", "2"]
-        );
-    }
-
-    #[test]
-    fn a_timer_passes_the_threads_its_template_names() {
-        let t = Timer::new("t", "dec -i {in} -threads {threads} -r {reduce}", "x").unwrap();
-        assert!(t.threaded());
-        assert_eq!(
-            t.command.arguments("a.j2c", "", 1, 12),
-            ["dec", "-i", "a.j2c", "-threads", "12", "-r", "1"]
-        );
-        assert!(!Timer::new("t", "dec -i {in}", "x").unwrap().threaded());
-    }
-
-    #[test]
-    fn needs_input_and_output() {
-        Command::new("t", "dec -i {in}").unwrap_err();
-        Command::new("t", "").unwrap_err();
-    }
-
-    #[test]
-    fn reads_the_seconds_after_the_pattern() {
-        let text = "Header\nDecode time = 0.259000 seconds (0.02 us/sample)\n";
-        assert_eq!(seconds_after(text, "Decode time ="), Some(0.259));
-        assert_eq!(seconds_after(text, "Missing"), None);
-        Timer::new("t", "dec -o {out}", "x").unwrap_err();
-    }
-
-    #[test]
-    fn interleaves_planes() {
-        let p = interleave(&[(2, 1, vec![1, 2]), (2, 1, vec![3, 4])]).unwrap();
-        assert_eq!((p.width, p.height, p.channels), (2, 1, 2));
-        assert_eq!(p.data, [1, 3, 2, 4]);
-        interleave(&[(2, 1, vec![1, 2]), (1, 1, vec![3])]).unwrap_err();
-    }
-}
-
 /// An encoder run as a command-line tool, from a template held in an
 /// environment variable, as [`Command`] runs a decoder. Four placeholders
 /// are replaced in each argument:
@@ -492,5 +427,70 @@ impl EncodeCommand {
 impl Drop for EncodeCommand {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_on_whitespace_and_keeps_quoted_spaces() {
+        let args = split(r#""C:\Program Files\x.exe"  -i {in} -o "" -r {reduce}"#).unwrap();
+        assert_eq!(
+            args,
+            [
+                r"C:\Program Files\x.exe",
+                "-i",
+                "{in}",
+                "-o",
+                "",
+                "-r",
+                "{reduce}"
+            ]
+        );
+        split(r#"a "b"#).unwrap_err();
+    }
+
+    #[test]
+    fn fills_the_placeholders() {
+        let c = Command::new("t", "dec -i {in} -o {out} -reduce {reduce}").unwrap();
+        assert_eq!(
+            c.arguments("a.j2c", "c0.pgm,c1.pgm", 2, 1),
+            ["dec", "-i", "a.j2c", "-o", "c0.pgm,c1.pgm", "-reduce", "2"]
+        );
+    }
+
+    #[test]
+    fn a_timer_passes_the_threads_its_template_names() {
+        let t = Timer::new("t", "dec -i {in} -threads {threads} -r {reduce}", "x").unwrap();
+        assert!(t.threaded());
+        assert_eq!(
+            t.command.arguments("a.j2c", "", 1, 12),
+            ["dec", "-i", "a.j2c", "-threads", "12", "-r", "1"]
+        );
+        assert!(!Timer::new("t", "dec -i {in}", "x").unwrap().threaded());
+    }
+
+    #[test]
+    fn needs_input_and_output() {
+        Command::new("t", "dec -i {in}").unwrap_err();
+        Command::new("t", "").unwrap_err();
+    }
+
+    #[test]
+    fn reads_the_seconds_after_the_pattern() {
+        let text = "Header\nDecode time = 0.259000 seconds (0.02 us/sample)\n";
+        assert_eq!(seconds_after(text, "Decode time ="), Some(0.259));
+        assert_eq!(seconds_after(text, "Missing"), None);
+        Timer::new("t", "dec -o {out}", "x").unwrap_err();
+    }
+
+    #[test]
+    fn interleaves_planes() {
+        let p = interleave(&[(2, 1, vec![1, 2]), (2, 1, vec![3, 4])]).unwrap();
+        assert_eq!((p.width, p.height, p.channels), (2, 1, 2));
+        assert_eq!(p.data, [1, 3, 2, 4]);
+        interleave(&[(2, 1, vec![1, 2]), (1, 1, vec![3])]).unwrap_err();
     }
 }

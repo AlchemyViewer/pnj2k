@@ -908,7 +908,7 @@ fn rate(rows: &[&Row], get: impl Fn(&Row) -> Option<Duration>) -> Option<f64> {
             secs += t.as_secs_f64();
         }
     }
-    (secs > 0.0).then(|| mp / secs)
+    (secs > 0.0).then_some(mp / secs)
 }
 
 fn class_name(c: u32) -> String {
