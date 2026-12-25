@@ -48,8 +48,8 @@ use crate::rows::RowTap;
 use crate::tier1;
 use crate::tier2::{self, Keep, Packets, TilePackets};
 use crate::tile::{
-    CompParams, Contribution, Orient, Tile, TileParams, band_rect, component_rect, rect_at_level,
-    subbands,
+    ColourTransform, CompParams, Contribution, Orient, Tile, TileParams, band_rect, component_rect,
+    rect_at_level, subbands,
 };
 use crate::timing::{self, Stage};
 use crate::transform::kernels::{self, FIX};
@@ -3121,22 +3121,14 @@ impl Decoder {
             self.paths.push(path);
             self.windows.push(window);
         }
-        let mct_ok = match transform_in(&cs.siz, p, joins, &self.needed) {
-            Transform::Applies => {
-                // Of one bit depth too, which the transform needs not.
-                let depth = |c: usize| cs.siz.components[c].precision;
-                if (1..3).any(|c| depth(c) != depth(0)) {
-                    w.push(Warning::ColourTransformDepth { tile: t })?;
-                }
-                widen_paths(&cs.siz, &mut self.paths);
-                true
-            }
-            Transform::Skipped => {
-                w.push(Warning::ColourTransformSkipped { tile: t })?;
-                false
-            }
-            Transform::Absent => false,
-        };
+        let colour = transform_in(&cs.siz, p, joins, &self.needed);
+        if let Some(warning) = colour.warning(t) {
+            w.push(warning)?;
+        }
+        let mct_ok = matches!(colour, ColourTransform::Applied { .. });
+        if mct_ok {
+            widen_paths(&cs.siz, &mut self.paths);
+        }
         target.tap().tile(mct_ok, self.counted)?;
         // The budget works out the paths from the headers ([`tile_path`]),
         // and must come to these.
@@ -4934,41 +4926,16 @@ fn coded_error(tile: &Tile, c: usize, reduce: u8, layers: u16, roi: u8, cap: f64
     (error / samples, held)
 }
 
-/// What the colour transform does in a tile.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Transform {
-    /// It joins none of the components a decode needs.
-    Absent,
-    /// It joins the first three.
-    Applies,
-    /// It would join them, but they differ in their wavelets or their
-    /// separation on the reference grid.
-    Skipped,
-}
-
-/// What the colour transform of a tile of parameters `p` does in a decode,
-/// where `joins` says the tile transforms a component the decode asks for
-/// and `needed` which components it decodes. The three must share their
-/// wavelet and, as T.800 G.2 and G.3 require, their separation on the
-/// reference grid (XRsiz and YRsiz). Components of one separation have the
-/// same samples in every tile, region and resolution, so that one rectangle
-/// lays out all three. Components of others may happen to have them too,
-/// where a tile or the image is a sample or so across, and the transform is
-/// not applied there either. From the headers alone, so that the budget of
-/// a decode resolves the paths its tiles take as they do.
-fn transform_in(siz: &Siz, p: &TileParams, joins: bool, needed: &[bool]) -> Transform {
-    if !(joins && needed.len() >= 3 && needed[..3].iter().all(|&b| b)) {
-        return Transform::Absent;
-    }
-    // The components' wavelets, not their paths: the deep path runs both.
-    let reversible = p.comps[0].style.reversible;
-    let same_wavelet = (1..3).all(|c| p.comps[c].style.reversible == reversible);
-    let separation = |c: usize| (siz.components[c].dx, siz.components[c].dy);
-    let same_separation = (1..3).all(|c| separation(c) == separation(0));
-    if same_wavelet && same_separation {
-        Transform::Applies
+/// What the colour transform of a tile of parameters `p` does in a decode
+/// ([`TileParams::colour_transform`]), where `joins` says the tile
+/// transforms a component the decode asks for and `needed` which components
+/// it decodes. From the headers alone, so that the budget of a decode
+/// resolves the paths its tiles take as they do.
+fn transform_in(siz: &Siz, p: &TileParams, joins: bool, needed: &[bool]) -> ColourTransform {
+    if joins && needed.len() >= 3 && needed[..3].iter().all(|&b| b) {
+        p.colour_transform(siz)
     } else {
-        Transform::Skipped
+        ColourTransform::Absent
     }
 }
 
@@ -7047,7 +7014,8 @@ fn tile_path(
             let needed =
                 [0, 1, 2].map(|c| c < p.comps.len() && needs(siz, rect, joins, wanted(c), c));
             let transform = transform_in(siz, p, joins, &needed);
-            (transform == Transform::Applies).then(|| joined_path(siz, (0..3).map(own)))
+            matches!(transform, ColourTransform::Applied { .. })
+                .then(|| joined_path(siz, (0..3).map(own)))
         });
         if path.is_some() {
             return path;

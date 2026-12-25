@@ -267,6 +267,22 @@ pub struct Report {
     pub header_bytes: u64,
 }
 
+impl Report {
+    /// What an encode of `plan` to `targets` made, whose allocation came to
+    /// `done`.
+    fn new(plan: &Plan, targets: &[Target], done: alloc::Done) -> Self {
+        Self {
+            targets: targets.iter().map(|t| t.bytes()).collect(),
+            ends: done.ends,
+            thresholds: done.thresholds,
+            components: plan.comps.len() as u16,
+            colour_transform: plan.mct,
+            plt_bytes: done.plt_bytes,
+            header_bytes: done.header_bytes,
+        }
+    }
+}
+
 /// An encoder: one per thread, keeping its working memory between images.
 ///
 /// # Examples
@@ -1118,14 +1134,7 @@ impl Working {
                 )?;
             }
             self.set_guard_bits(plan)?;
-            let header = write::Header {
-                plan,
-                comments: params.comment_list().collect(),
-                layers,
-                tlm: params.markers.contains(Markers::TLM),
-                ppt: params.markers.contains(Markers::PPT),
-                ht_sets: layers > 1 && params.ht_sets == HtSets::Multiple,
-            };
+            let header = write::Header::new(plan, params, layers);
             let done = self
                 .alloc
                 .run(&self.coded, &targets, params, &header, out)?;
@@ -1147,15 +1156,7 @@ impl Working {
             #[cfg(test)]
             self.coded_again();
         };
-        self.report = Report {
-            targets: targets.iter().map(|t| t.bytes()).collect(),
-            ends: done.ends,
-            thresholds: done.thresholds,
-            components: plan.comps.len() as u16,
-            colour_transform: plan.mct,
-            plt_bytes: done.plt_bytes,
-            header_bytes: done.header_bytes,
-        };
+        self.report = Report::new(plan, &targets, done);
         Ok(())
     }
 
@@ -1188,18 +1189,8 @@ impl Working {
         }
         self.set_guard_bits(plan)?;
         let layers = targets.len() as u16;
-        let header = write::Header {
-            plan,
-            comments: params.comment_list().collect(),
-            layers,
-            tlm: params.markers.contains(Markers::TLM),
-            ppt: params.markers.contains(Markers::PPT),
-            ht_sets: layers > 1 && params.ht_sets == HtSets::Multiple,
-        };
-        out.clear();
-        self.alloc.start(params);
-        let tlm_at = write::main_header(out, &header, &self.coded, true);
-        let main = out.len() as u64;
+        let header = write::Header::new(plan, params, layers);
+        let frame = self.alloc.begin(&self.coded, params, &header, true, out);
         let area = |t: usize| plan.tile_rect(t as u32).area();
         // What the tiles not yet written take at the least, and their area.
         let least: Vec<(u64, u64)> = (0..tiles)
@@ -1210,10 +1201,12 @@ impl Working {
             .fold((0, 0), |(f, p), &(tf, tp)| (f + tf, p + tp));
         let mut left: u64 = (0..tiles).map(area).sum();
         let last = targets.len() - 1;
-        let mut ends = vec![main; targets.len()];
-        let mut thresholds = vec![0; targets.len()];
-        let (mut plt_bytes, mut header_bytes) = (0, 0);
-        let mut psots = Vec::new();
+        // What the tiles written so far came to, after the main header.
+        let mut done = alloc::Done {
+            ends: vec![out.len() as u64; targets.len()],
+            thresholds: vec![0; targets.len()],
+            ..alloc::Done::default()
+        };
         for t in 0..tiles {
             // What each byte target leaves the tiles from this one on: past
             // the main header, the PLM and PPM segments the tiles before
@@ -1234,7 +1227,7 @@ impl Working {
                 .map(|(l, target)| match *target {
                     Target::Bytes(b) => {
                         let eoc = if l == last { 2 } else { 0 };
-                        let room = b.saturating_sub(ends[l] + before + eoc);
+                        let room = b.saturating_sub(done.ends[l] + before + eoc);
                         let layers = l as u64 + 1;
                         let spare = room.saturating_sub(fixed + layers * per_layer);
                         Target::Bytes(own + layers * own_layer + (spare as f64 * share) as u64)
@@ -1264,43 +1257,25 @@ impl Working {
                 psnr,
                 executor,
             )?;
-            let done = self.alloc.run_tile(&self.coded, t, &tile_targets, 0, out)?;
+            let tile = self.alloc.run_tile(&self.coded, t, &tile_targets, 0, out)?;
             if t == 0 {
-                header_bytes = done.header_bytes;
+                done.header_bytes = tile.header_bytes;
             }
             // Each tile is allocated as though alone and written whole, so
             // a layer's end sums every tile's bytes through that layer
             // rather than marking a place in the codestream.
-            for (l, e) in done.ends.iter().enumerate() {
-                ends[l] += e;
-                thresholds[l] = thresholds[l].max(done.thresholds[l]);
+            for (l, e) in tile.ends.iter().enumerate() {
+                done.ends[l] += e;
+                done.thresholds[l] = done.thresholds[l].max(tile.thresholds[l]);
             }
-            plt_bytes += done.plt_bytes;
-            psots.extend_from_slice(self.alloc.written());
+            done.plt_bytes += tile.plt_bytes;
             // The tile is written: its codewords and hulls go.
             self.coded.data.clear();
             self.coded.hull.clear();
             self.coded.lens.clear();
         }
-        write::patch_tlm(out, &tlm_at, &psots);
-        let added = self.alloc.finish_main(out, main as usize)? as u64;
-        out.extend_from_slice(&[0xFF, 0xD9]);
-        for e in &mut ends {
-            *e += added;
-        }
-        header_bytes += added;
-        if let Some(last) = ends.last_mut() {
-            *last += 2;
-        }
-        self.report = Report {
-            targets: targets.iter().map(|t| t.bytes()).collect(),
-            ends,
-            thresholds,
-            components: plan.comps.len() as u16,
-            colour_transform: plan.mct,
-            plt_bytes,
-            header_bytes,
-        };
+        self.alloc.finish(&frame, &mut done, out)?;
+        self.report = Report::new(plan, targets, done);
         Ok(())
     }
 

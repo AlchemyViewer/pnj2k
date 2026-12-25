@@ -729,7 +729,7 @@ whose header a PPT segment in a later tile-part's header holds
 (`Warning::MisplacedMarker`, naming the segment), found as packets are
 read; lenient mode reads it with no warning.
 `a_ppt_segment_after_its_packets_data_fails_strict_mode`, in
-`crates/pnj2k/src/tier2/mod.rs`, moves a tile-part's PPT segment into the
+`crates/pnj2k/src/tier2/tests.rs`, moves a tile-part's PPT segment into the
 next one's header.
 
 The suite's codestreams of packed headers keep the rule, and pass in
@@ -741,7 +741,7 @@ headers; `p1_02`, `p1_03`, `ds1_ht_02_b11` and `_b12` and
 `ds1_ht_03_b11` and `_b12` hold theirs in one segment each.
 
 `packed_segments_end_with_whole_headers`, in
-`crates/pnj2k/src/tier2/mod.rs`, cuts the same two headers, under PPM and
+`crates/pnj2k/src/tier2/tests.rs`, cuts the same two headers, under PPM and
 under PPT, inside the first, between it and its EPH marker, inside the
 marker, and between the headers;
 `a_packed_segment_cut_inside_a_header_fails_strict_mode` decodes such a
@@ -820,7 +820,7 @@ the coding style's order where no POC gives the tile volumes, and each
 volume's order over the components it covers otherwise. CPRL, which
 B.12.1.5 leaves unrestricted, is not warned of.
 `position_orders_need_sampling_by_powers_of_two`, in
-`crates/pnj2k/src/tier2/mod.rs`, decodes each order over a component
+`crates/pnj2k/src/tier2/tests.rs`, decodes each order over a component
 sampled 3 or 6 apart, and under POC volumes over one component or both,
 in both modes.
 
@@ -886,7 +886,7 @@ in `crates/pnj2k/tests/nonregression.rs`, and
 `crates/pnj2k/src/decoder/tests.rs`).
 `strict_mode_holds_sop_segments_to_their_length_and_number` and
 `bytes_past_a_tiles_packets_are_warned_of`, in
-`crates/pnj2k/src/tier2/mod.rs`, read each case in both modes.
+`crates/pnj2k/src/tier2/tests.rs`, read each case in both modes.
 
 The pointer segments, which the decoder does not read, are held to what
 a parse can see of them without the packets: in a codestream whole,

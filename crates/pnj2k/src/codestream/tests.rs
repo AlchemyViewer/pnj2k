@@ -2572,7 +2572,7 @@ fn bits_marked_r_are_ignored_and_warned_of() {
     let stream = |ccap15: u16, main: &[(u16, Vec<u8>)], header: &[(u16, Vec<u8>)]| {
         let mut body = siz(8, 8, 8, 2);
         body[..2].copy_from_slice(&RSIZ_HT.to_be_bytes());
-        let cap = segments::cap_body(ccap15);
+        let cap = writer::cap_body(ccap15);
         let mut segments = vec![(markers::CAP, &cap[..])];
         segments.extend(main.iter().map(|(c, b)| (*c, b.as_slice())));
         segments.push((markers::QCD, &expounded[..]));
@@ -2667,7 +2667,7 @@ fn bits_marked_r_are_ignored_and_warned_of() {
             b.windows(4).rposition(|w| w == head).unwrap()
         };
         let offset = if warned == markers::CAP {
-            segment(&(markers::CAP, segments::cap_body(ccap15).to_vec()))
+            segment(&(markers::CAP, writer::cap_body(ccap15).to_vec()))
         } else {
             let set = main
                 .iter()
@@ -5037,7 +5037,7 @@ fn rsiz_and_cap_declare_ht_code_blocks() {
         seg(&mut b, markers::QCD, &QCD);
         eoc([b, tile_part(0, &[], &[0], None)].concat())
     };
-    let cap = segments::cap_body(0);
+    let cap = writer::cap_body(0);
     assert_eq!(lenient(&stream(0x4000, Some(&cap))).warnings(), []);
     for b in [stream(0, Some(&cap)), stream(0x4000, None)] {
         assert_eq!(lenient(&b).warnings(), [Warning::HtNotDeclared]);
@@ -5091,7 +5091,7 @@ fn ccap15_is_held_to_the_tile_components_and_rgn_segments() {
     let stream = |ccap15: u16, main: &[(u16, Vec<u8>)], header: &[(u16, Vec<u8>)]| {
         let mut body = siz(8, 8, 8, 2);
         body[..2].copy_from_slice(&RSIZ_HT.to_be_bytes());
-        let mut segments = vec![(markers::CAP, segments::cap_body(ccap15).to_vec())];
+        let mut segments = vec![(markers::CAP, writer::cap_body(ccap15).to_vec())];
         segments.extend_from_slice(main);
         segments.push((markers::QCD, expounded.clone()));
         codestream_of(&body, &slices(&segments), &slices(header))
@@ -5208,7 +5208,7 @@ fn a_homogeneous_codestream_holds_no_coding_segment_in_a_tile_part_header() {
     let stream = |ccap15: u16, header: &[(u16, &[u8])]| {
         let mut body = siz(8, 8, 8, 2);
         body[..2].copy_from_slice(&RSIZ_HT.to_be_bytes());
-        let cap = segments::cap_body(ccap15);
+        let cap = writer::cap_body(ccap15);
         let main = [
             (markers::CAP, &cap[..]),
             (markers::COD, &cod[..]),
@@ -5325,7 +5325,7 @@ fn ccap15_is_held_to_what_each_of_several_tiles_takes() {
         let mut body = siz(16, 8, 8, 3);
         body[..2].copy_from_slice(&RSIZ_HT.to_be_bytes());
         seg(&mut b, SIZ, &body);
-        seg(&mut b, markers::CAP, &segments::cap_body(1 << 11));
+        seg(&mut b, markers::CAP, &writer::cap_body(1 << 11));
         seg(&mut b, markers::COD, &cod(ht));
         seg(&mut b, COC, &coc(2, part_1));
         seg(&mut b, markers::QCD, &expounded);
@@ -5444,7 +5444,7 @@ fn prf_gives_a_profile_number_past_rsiz() {
 /// none is warned of.
 #[test]
 fn cap_prf_and_cpf_come_first_in_their_order() {
-    let cap: (u16, &[u8]) = (markers::CAP, &segments::cap_body(0));
+    let cap: (u16, &[u8]) = (markers::CAP, &writer::cap_body(0));
     let prf: (u16, &[u8]) = (markers::PRF, &[0, 9]);
     let cpf: (u16, &[u8]) = (markers::CPF, &[0, 2]);
     let com: (u16, &[u8]) = (COM, &[0, 1, b'h', b'i']);

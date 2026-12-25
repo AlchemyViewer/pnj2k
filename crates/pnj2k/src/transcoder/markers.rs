@@ -5,11 +5,14 @@
 use std::ops::Range;
 
 use crate::Error;
+use crate::codestream::block_style;
 use crate::codestream::markers::{
     CAP, COC, COD, CPF, EOC, PLM, PLT, POC, PPM, PPT, PRF, QCC, QCD, RGN, SIZ, SOC, SOD, SOT, TLM,
     is_lengthless,
 };
-use crate::codestream::{block_style, cap_body, cpf_body};
+use crate::codestream::writer::{
+    self, SERIES_BYTES, SERIES_SEGMENTS, Series, length_bytes, push_length, segment,
+};
 
 /// A marker segment: its marker and its bytes in the data, the marker's
 /// among them.
@@ -199,114 +202,22 @@ impl Header {
     }
 }
 
-fn put_segment(out: &mut Vec<u8>, marker: u16, body: &[u8]) {
-    out.extend_from_slice(&marker.to_be_bytes());
-    out.extend_from_slice(&(body.len() as u16 + 2).to_be_bytes());
-    out.extend_from_slice(body);
-}
-
-/// Begins a marker segment of `marker` at the end of `out`, its length to
-/// be given by [`end_segment`]: where it begins.
-fn begin_segment(out: &mut Vec<u8>, marker: u16) -> usize {
-    let at = out.len();
-    out.extend_from_slice(&marker.to_be_bytes());
-    out.extend_from_slice(&[0, 0]);
-    at
-}
-
-/// Ends the marker segment that begins at `at`, the rest of `out`: its
-/// length.
-fn end_segment(out: &mut [u8], at: usize) {
-    let len = (out.len() - at - 2) as u16;
-    out[at + 2..at + 4].copy_from_slice(&len.to_be_bytes());
-}
-
-/// A packet length as PLT and PLM give it (Table A.36): seven bits a byte,
-/// the most significant first, each byte but the last with its top bit set.
-pub(super) fn length_bytes(len: u32, out: &mut Vec<u8>) {
-    let groups = (32 - len.leading_zeros()).div_ceil(7).max(1);
-    for g in (0..groups).rev() {
-        let more = if g > 0 { 0x80 } else { 0 };
-        out.push(((len >> (7 * g)) & 0x7F) as u8 | more);
+/// Readies `out` for a unit of `bytes` of `series` ([`Series::unit`]),
+/// which the caller then writes, where the system gives the room for it.
+fn unit(series: &mut Series, out: &mut Vec<u8>, bytes: usize) -> Result<(), Error> {
+    if bytes > SERIES_BYTES {
+        return Err(Error::Unsupported(
+            "a packet header longer than a marker segment holds",
+        ));
     }
-}
-
-/// The most bytes of parameters after the index that one PLM, PLT, PPM or
-/// PPT marker segment holds: Lxxx counts itself and the index.
-const MOST: usize = 65_535 - 3;
-
-/// Units of a series of marker segments ([`put_series`]), one after
-/// another, each a packet's length or header that one segment holds whole.
-#[derive(Debug, Default)]
-struct Units {
-    bytes: Vec<u8>,
-    /// Where each ends in `bytes`.
-    ends: Vec<usize>,
-}
-
-impl Units {
-    fn clear(&mut self) {
-        self.bytes.clear();
-        self.ends.clear();
+    // The unit, and a segment's marker, length and index before it.
+    out.try_reserve(bytes + 5)?;
+    series.unit(out, bytes);
+    if series.segments() > SERIES_SEGMENTS {
+        return Err(Error::Unsupported(
+            "packet lengths or headers past 256 marker segments",
+        ));
     }
-
-    /// Reserves room for `units` more units of `bytes` bytes together, where
-    /// the system may refuse it.
-    fn reserve(&mut self, bytes: usize, units: usize) -> Result<(), Error> {
-        self.bytes.try_reserve(bytes)?;
-        self.ends.try_reserve(units)?;
-        Ok(())
-    }
-
-    /// Ends the unit whose bytes were put since the last ended.
-    fn end(&mut self) {
-        self.ends.push(self.bytes.len());
-    }
-
-    fn iter(&self) -> impl Iterator<Item = &[u8]> {
-        let mut start = 0;
-        self.ends.iter().map(move |&end| {
-            let unit = &self.bytes[start..end];
-            start = end;
-            unit
-        })
-    }
-}
-
-/// Writes `units` as a series of marker segments of `marker`, each its
-/// index and then whole units, as many as fit (A.7.2 to A.7.5: each ends
-/// with a whole packet length or header).
-fn put_series(out: &mut Vec<u8>, marker: u16, units: &Units) -> Result<(), Error> {
-    // No units, as a tile-part of no packets has, take no segment: one of
-    // an index alone is shorter than the least Lplt and Lppt allow.
-    if units.ends.is_empty() {
-        return Ok(());
-    }
-    let mut index = 0u8;
-    let mut at = begin_segment(out, marker);
-    out.push(index);
-    let mut held = 0;
-    for u in units.iter() {
-        if u.len() > MOST {
-            return Err(Error::Unsupported(
-                "a packet header longer than a marker segment holds",
-            ));
-        }
-        // The unit, and a segment's marker, length and index before it.
-        out.try_reserve(u.len() + 5)?;
-        if held + u.len() > MOST {
-            end_segment(out, at);
-            index = index.checked_add(1).ok_or(Error::Unsupported(
-                "packet lengths or headers past 256 marker segments",
-            ))?;
-            at = begin_segment(out, marker);
-            out.push(index);
-            held = 0;
-        }
-        out.extend_from_slice(u);
-        held += u.len();
-    }
-    end_segment(out, at);
     Ok(())
 }
 
@@ -365,7 +276,6 @@ pub(super) struct Scratch {
     tparts: Vec<u8>,
     /// Each tile's tile-parts in the output, by tile.
     counts: Vec<u32>,
-    units: Units,
     /// The output's main header.
     main: Vec<u8>,
 }
@@ -415,23 +325,14 @@ pub(super) fn prepare(
             }
         }
         if plt {
-            s.units.clear();
-            s.units.reserve(5 * p.lens.len(), p.lens.len())?;
-            for &l in &p.lens {
-                length_bytes(l, &mut s.units.bytes);
-                s.units.end();
-            }
-            put_series(&mut s.headers, PLT, &s.units)?;
+            write_plt(&mut s.headers, &p.lens)?;
         }
         // Packed headers not in PPM go in a PPT series in the header of
         // the tile-part that holds their packets, wherever the input's
         // PPT segments lay: A.7.5 lets them lie in that tile-part's header
         // or an earlier one of the tile.
         if !main_ppm && !p.head_lens.is_empty() {
-            s.units.clear();
-            s.units.reserve(p.heads.len(), p.head_lens.len())?;
-            append_header_units(&p.heads, &p.head_lens, None, &mut s.units);
-            put_series(&mut s.headers, PPT, &s.units)?;
+            write_ppt(&mut s.headers, p)?;
         }
         let psot = 12 + s.headers.len() - start + 2 + p.body.len();
         s.psots.push(
@@ -459,9 +360,12 @@ pub(super) fn prepare(
                 // fits, CPF names it (T.814 A.6), as in T.803's HTJ2K
                 // codestreams (`Header::cpf`).
                 out[at + 4..at + 6].copy_from_slice(&((rsiz & 0x8000) | 0x4000).to_be_bytes());
-                put_segment(out, CAP, &cap_body(h.ccap15));
+                let cap = writer::cap_body(h.ccap15);
+                segment(out, CAP, |body| body.extend_from_slice(&cap));
                 if let Some(num) = h.cpf {
-                    put_segment(out, CPF, &cpf_body(num));
+                    segment(out, CPF, |body| {
+                        body.extend_from_slice(&writer::cpf_body(num));
+                    });
                 }
             }
             COD | COC => put_coding_style(out, bytes, seg.marker, h, h.mct_off),
@@ -471,18 +375,8 @@ pub(super) fn prepare(
             TLM if bytes.len() > 5 && !std::mem::replace(&mut tlm, true) => {
                 write_tlm(out, bytes[5] >> 4 & 3, scan, parts, &s.psots)?;
             }
-            PLM if !std::mem::replace(&mut plm, true) => write_plm(out, parts, &mut s.units)?,
-            PPM if !std::mem::replace(&mut ppm, true) => {
-                s.units.clear();
-                let heads = parts.iter().map(|p| p.heads.len() + 4).sum();
-                let units = parts.iter().map(|p| p.head_lens.len().max(1)).sum();
-                s.units.reserve(heads, units)?;
-                for p in parts {
-                    let nppm = p.heads.len();
-                    append_header_units(&p.heads, &p.head_lens, Some(nppm), &mut s.units);
-                }
-                put_series(out, PPM, &s.units)?;
-            }
+            PLM if !std::mem::replace(&mut plm, true) => write_plm(out, parts)?,
+            PPM if !std::mem::replace(&mut ppm, true) => write_ppm(out, parts)?,
             // Written once, above, from what the output holds. PRF names a
             // profile of Part 1 alone, beside an Rsiz of 4095 (T.800 Table
             // A.10), and the output's Rsiz no longer says 4095, nor are its
@@ -525,22 +419,60 @@ pub(super) fn put(d: &[u8], scan: &Scan, parts: &[PartOut], s: &Scratch, out: &m
     out.extend_from_slice(&EOC.to_be_bytes());
 }
 
-/// A tile-part's packet headers as units of a PPM or PPT series, each
-/// whole, onto `units`; for PPM, its Nppm before the first.
-fn append_header_units(heads: &[u8], lens: &[u32], nppm: Option<usize>, units: &mut Units) {
-    if let Some(n) = nppm {
-        units.bytes.extend_from_slice(&(n as u32).to_be_bytes());
-    }
-    let mut at = 0usize;
+/// Writes PLT over a tile-part's packets, of lengths `lens`.
+fn write_plt(out: &mut Vec<u8>, lens: &[u32]) -> Result<(), Error> {
+    let mut series = Series::new(PLT, SERIES_BYTES);
     for &l in lens {
-        units.bytes.extend_from_slice(&heads[at..at + l as usize]);
-        units.end();
-        at += l as usize;
+        unit(&mut series, out, length_bytes(l))?;
+        push_length(out, l);
     }
-    // A tile-part of no packets has its Nppm of 0 alone.
-    if nppm.is_some() && lens.is_empty() {
-        units.end();
+    series.end(out);
+    Ok(())
+}
+
+/// Writes PPT over the packet headers of `p`'s packets.
+fn write_ppt(out: &mut Vec<u8>, p: &PartOut) -> Result<(), Error> {
+    let mut series = Series::new(PPT, SERIES_BYTES);
+    write_heads(&mut series, out, &[], p)?;
+    series.end(out);
+    Ok(())
+}
+
+/// Writes PPM over the output's tile-parts: each its Nppm, the bytes of
+/// its packets' headers, and the headers.
+fn write_ppm(out: &mut Vec<u8>, parts: &[PartOut]) -> Result<(), Error> {
+    let mut series = Series::new(PPM, SERIES_BYTES);
+    for p in parts {
+        let nppm = (p.heads.len() as u32).to_be_bytes();
+        // A tile-part of no packets has its Nppm of 0 alone.
+        if p.head_lens.is_empty() {
+            unit(&mut series, out, nppm.len())?;
+            out.extend_from_slice(&nppm);
+        }
+        write_heads(&mut series, out, &nppm, p)?;
     }
+    series.end(out);
+    Ok(())
+}
+
+/// Writes `p`'s packet headers into `series`, each a unit, the first with
+/// `lead` before it.
+fn write_heads(
+    series: &mut Series,
+    out: &mut Vec<u8>,
+    mut lead: &[u8],
+    p: &PartOut,
+) -> Result<(), Error> {
+    let mut heads = &*p.heads;
+    for &l in &p.head_lens {
+        let (head, rest) = heads.split_at(l as usize);
+        unit(series, out, lead.len() + head.len())?;
+        out.extend_from_slice(lead);
+        out.extend_from_slice(head);
+        lead = &[];
+        heads = rest;
+    }
+    Ok(())
 }
 
 /// TLM over the output's tile-parts: Ttlm of the input's width where it
@@ -559,26 +491,13 @@ fn write_tlm(
         0 | 1 if (0..parts.len()).all(|i| tile(i) < 255) => 1,
         _ => 2,
     };
-    let per = ((65_535 - 4) / (usize::from(st) + 4)).max(1);
+    let per = writer::tlm_per_segment(st);
     out.try_reserve(parts.len() * (usize::from(st) + 4) + 6 * (parts.len() / per + 1))?;
-    let mut first = 0;
-    while first < parts.len() {
-        let z = u8::try_from(first / per)
+    for (z, (parts, psots)) in parts.chunks(per).zip(psots.chunks(per)).enumerate() {
+        let z = u8::try_from(z)
             .map_err(|_| Error::Unsupported("tile-part lengths past 256 TLM segments"))?;
-        let at = begin_segment(out, TLM);
-        out.extend_from_slice(&[z, st << 4 | 1 << 6]);
-        let last = (first + per).min(parts.len());
-        for (i, psot) in psots.iter().enumerate().take(last).skip(first) {
-            let t = tile(i);
-            match st {
-                1 => out.push(t as u8),
-                2 => out.extend_from_slice(&t.to_be_bytes()),
-                _ => {}
-            }
-            out.extend_from_slice(&psot.to_be_bytes());
-        }
-        end_segment(out, at);
-        first = last;
+        let tiles = parts.iter().map(|p| scan.parts[p.part].tile);
+        writer::tlm(out, z, st, tiles.zip(psots.iter().copied()));
     }
     Ok(())
 }
@@ -586,27 +505,26 @@ fn write_tlm(
 /// PLM over the output's tile-parts: each its Nplm and its packets'
 /// lengths. A tile-part whose lengths take more than Nplm's 255 bytes
 /// cannot be listed, and A.7.2 then forbids PLM.
-fn write_plm(out: &mut Vec<u8>, parts: &[PartOut], units: &mut Units) -> Result<(), Error> {
-    units.clear();
-    let bytes = parts.iter().map(|p| 1 + 5 * p.lens.len()).sum();
-    let count = parts.iter().map(|p| p.lens.len().max(1)).sum();
-    units.reserve(bytes, count)?;
+fn write_plm(out: &mut Vec<u8>, parts: &[PartOut]) -> Result<(), Error> {
+    let mut series = Series::new(PLM, SERIES_BYTES);
     for p in parts {
+        let bytes: usize = p.lens.iter().map(|&l| length_bytes(l)).sum();
+        let nplm = u8::try_from(bytes)
+            .map_err(|_| Error::Unsupported("a tile-part whose packet lengths PLM cannot list"))?;
         // Each length a unit, the first with Nplm before it, which counts
         // the bytes of them all; Nplm alone where the part has none.
-        let nplm = units.bytes.len();
-        units.bytes.push(0);
-        for &l in &p.lens {
-            length_bytes(l, &mut units.bytes);
-            units.end();
+        let first = p.lens.first().map_or(0, |&l| length_bytes(l));
+        unit(&mut series, out, 1 + first)?;
+        out.push(nplm);
+        for (i, &l) in p.lens.iter().enumerate() {
+            if i > 0 {
+                unit(&mut series, out, length_bytes(l))?;
+            }
+            push_length(out, l);
         }
-        if p.lens.is_empty() {
-            units.end();
-        }
-        units.bytes[nplm] = u8::try_from(units.bytes.len() - nplm - 1)
-            .map_err(|_| Error::Unsupported("a tile-part whose packet lengths PLM cannot list"))?;
     }
-    put_series(out, PLM, units)
+    series.end(out);
+    Ok(())
 }
 
 /// Whether a functional marker segment, or PPT, lies in a tile-part header
@@ -650,28 +568,14 @@ mod tests {
     use super::*;
     use crate::encoder::write;
 
-    #[test]
-    fn lengths_are_seven_bits_a_byte() {
-        let bytes = |l| {
-            let mut v = Vec::new();
-            length_bytes(l, &mut v);
-            v
-        };
-        assert_eq!(bytes(0), [0]);
-        assert_eq!(bytes(127), [127]);
-        assert_eq!(bytes(128), [0x81, 0x00]);
-        assert_eq!(bytes(16_383), [0xFF, 0x7F]);
-        assert_eq!(bytes(16_384), [0x81, 0x80, 0x00]);
-    }
-
     /// A TLM marker segment too short to hold its Stlm, which no parse lets
     /// through to here unrepaired, is left out, and not read past its end.
     #[test]
     fn a_tlm_too_short_for_its_stlm_is_left_out() {
         for tlm in [&[][..], &[0]] {
             let mut d = SOC.to_be_bytes().to_vec();
-            put_segment(&mut d, SIZ, &[0; 38]);
-            put_segment(&mut d, TLM, tlm);
+            segment(&mut d, SIZ, |body| body.extend_from_slice(&[0; 38]));
+            segment(&mut d, TLM, |body| body.extend_from_slice(tlm));
             d.extend_from_slice(&EOC.to_be_bytes());
             let mut found = Scan::default();
             scan(&d, 0, &mut found).unwrap();
@@ -692,26 +596,6 @@ mod tests {
             scan(&out, 0, &mut found).unwrap();
             assert!(found.main_has(CAP) && !found.main_has(TLM));
         }
-    }
-
-    /// A series ends each segment with a whole unit and numbers them.
-    #[test]
-    fn a_series_ends_segments_on_whole_units() {
-        let mut units = Units::default();
-        for i in 0..3u8 {
-            units.bytes.extend(std::iter::repeat_n(i, 30_000));
-            units.end();
-        }
-        let mut out = Vec::new();
-        put_series(&mut out, PPT, &units).unwrap();
-        // Two units fit the first segment, the third the second.
-        let first = usize::from(u16::from_be_bytes([out[2], out[3]]));
-        assert_eq!(first, 2 + 1 + 60_000);
-        assert_eq!(out[4], 0);
-        let second = 2 + first;
-        assert_eq!(u16_at(&out, second), Some(PPT));
-        assert_eq!(out[second + 4], 1);
-        assert_eq!(out.len(), second + 2 + 2 + 1 + 30_000);
     }
 
     /// The segments of `marker` from `at`, read as T.800 A.7 has them: each
@@ -797,13 +681,8 @@ mod tests {
     #[test]
     fn plt_and_ppt_series_agree_with_the_encoders() {
         for lens in length_cases() {
-            let mut units = Units::default();
-            for &l in &lens {
-                length_bytes(l, &mut units.bytes);
-                units.end();
-            }
             let mut ours = Vec::new();
-            put_series(&mut ours, PLT, &units).unwrap();
+            write_plt(&mut ours, &lens).unwrap();
             let mut theirs = Vec::new();
             write::tile_header(&mut theirs, (0, 0, 1), None, Some(&lens), 0).unwrap();
             let mut got = Vec::new();
@@ -825,10 +704,13 @@ mod tests {
         }
         for (count, most) in [(300, 40), (150_000, 900), (200_000, 30_000)] {
             let (packed, heads) = header_case(count, most, count as u32);
-            let mut units = Units::default();
-            append_header_units(&packed, &heads, None, &mut units);
+            let part = PartOut {
+                heads: packed.clone(),
+                head_lens: heads.clone(),
+                ..PartOut::default()
+            };
             let mut ours = Vec::new();
-            put_series(&mut ours, PPT, &units).unwrap();
+            write_ppt(&mut ours, &part).unwrap();
             let mut theirs = Vec::new();
             write::tile_header(&mut theirs, (0, 0, 1), Some((&packed, &heads)), None, 0).unwrap();
             let header_ends: Vec<usize> = heads
@@ -897,7 +779,7 @@ mod tests {
             }
             // PLM.
             let mut ours = Vec::new();
-            write_plm(&mut ours, &outs, &mut Units::default()).unwrap();
+            write_plm(&mut ours, &outs).unwrap();
             let mut theirs = Vec::new();
             write::plm(&mut theirs, &lists).unwrap();
             let mut segments = Vec::new();
@@ -926,12 +808,8 @@ mod tests {
                 assert_eq!(ours, theirs);
             }
             // PPM.
-            let mut units = Units::default();
-            for p in &outs {
-                append_header_units(&p.heads, &p.head_lens, Some(p.heads.len()), &mut units);
-            }
             let mut ours = Vec::new();
-            put_series(&mut ours, PPM, &units).unwrap();
+            write_ppm(&mut ours, &outs).unwrap();
             let mut theirs = Vec::new();
             write::ppm(&mut theirs, &packed, &heads, &counts).unwrap();
             let mut segments = Vec::new();

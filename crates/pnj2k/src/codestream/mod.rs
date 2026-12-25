@@ -83,6 +83,7 @@ mod probe;
 mod profile;
 mod reader;
 mod segments;
+pub(crate) mod writer;
 
 use std::borrow::Cow;
 use std::ops::Range;
@@ -98,8 +99,7 @@ pub use options::ParseOptions;
 pub(crate) use params::{CodingParams, CompList};
 pub use probe::{Info, probe, probe_with_limits};
 pub(crate) use segments::{
-    Cod, CodingStyle, MAGNITUDE_BOUNDS, Poc, Quant, RSIZ_HT, Rect, Siz, block_style, cap_body,
-    cpf_body,
+    Cod, CodingStyle, MAGNITUDE_BOUNDS, Poc, Quant, RSIZ_HT, Rect, Siz, block_style,
 };
 pub use segments::{Component, Progression};
 
